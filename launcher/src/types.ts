@@ -282,7 +282,21 @@ export interface ModEntry {
   installedFiles: string[]
   isCoopBundle: boolean
   coopLauncherReady: boolean
+  configFile: string | null
   guide: ModGuide
+}
+
+export interface ModConfigEntry {
+  section: string
+  key: string
+  value: string
+}
+
+export interface ModConfigPayload {
+  modId: string
+  fileName: string
+  path: string
+  entries: ModConfigEntry[]
 }
 
 export interface LocalModFile {

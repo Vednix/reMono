@@ -161,7 +161,7 @@ fn resolve_mfg_unlocker(
     if !launch.use_mfg_unlocker || !streamline_present {
         return Ok(None);
     }
-    if !launch.mfg_unlocker.as_os_str().is_empty() {
+    if !launch.mfg_unlocker.as_os_str().is_empty() && launch.mfg_unlocker.is_file() {
         config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
         return Ok(Some(launch.mfg_unlocker.clone()));
     }
@@ -375,7 +375,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         return Ok(child);
     }
 
-    config::validate_path("bindings", &paths.bindings)?;
+    // `bindings.ini` is optional: only validate an explicit path when it actually exists;
+    // if a stale path from another PC/drive is left over, gracefully fall back to local/default bindings.
+    let explicit_bindings = if !paths.bindings.as_os_str().is_empty() && paths.bindings.is_file() {
+        config::validate_path("bindings", &paths.bindings)?;
+        Some(paths.bindings.clone())
+    } else {
+        None
+    };
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LARP_DATA_DIR", data);
     if let Some(sdl_dir) = [root.to_path_buf(), paths.game_dir.join("bin")]
@@ -405,11 +412,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let bindings_file = if !paths.bindings.as_os_str().is_empty() {
-        Some(paths.bindings.clone())
+    let bindings_file = if let Some(explicit) = explicit_bindings {
+        Some(explicit)
     } else {
+        let local_beside = root.join("bindings.ini");
         let candidate = paths.game_dir.join("bindings.ini");
-        if candidate.is_file() {
+        if local_beside.is_file() {
+            Some(local_beside)
+        } else if candidate.is_file() {
             Some(candidate)
         } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
             Some(candidate)

@@ -29,6 +29,9 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
+    // Preload local sunset.rgb boot artwork in the background so the splash curtain
+    // appears instantly when the presentation window is created.
+    larp_gpu::overlay::boot::preload();
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.

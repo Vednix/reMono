@@ -2,8 +2,23 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+static CANCEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+
+pub fn request_cancel() {
+    CANCEL_DOWNLOAD.store(true, Ordering::SeqCst);
+}
+
+fn reset_cancel() {
+    CANCEL_DOWNLOAD.store(false, Ordering::SeqCst);
+}
+
+fn is_cancelled() -> bool {
+    CANCEL_DOWNLOAD.load(Ordering::SeqCst)
+}
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
@@ -329,7 +344,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
-        detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
+        detail: "Required to enable DLSS Frame Generation (2×/3×/4×) and NVIDIA Reflex/PCL (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
         folder: "streamline",
         source: Source::Archive {
             url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
@@ -525,12 +540,18 @@ fn download(
     url: &str,
     name: &str,
 ) -> Result<NamedTempFile> {
+    if is_cancelled() {
+        bail!("Download cancelado pelo usuário.");
+    }
     let mut response = client
         .get(url)
         .send()
         .with_context(|| format!("Downloading {name}"))?
         .error_for_status()
         .with_context(|| format!("Downloading {name}"))?;
+    if is_cancelled() {
+        bail!("Download cancelado pelo usuário.");
+    }
     let total = response.content_length();
     let limit = package.download_limit();
     ensure!(
@@ -538,11 +559,14 @@ fn download(
         "{name} exceeds the download size limit"
     );
     let mut file = NamedTempFile::new_in(dir)?;
-    let mut buffer = vec![0u8; 128 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
     progress(app, package, name, 0, total);
     loop {
+        if is_cancelled() {
+            bail!("Download cancelado pelo usuário.");
+        }
         let read = response.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -553,7 +577,7 @@ fn download(
             "{name} exceeds the download size limit"
         );
         file.write_all(&buffer[..read])?;
-        if last.elapsed() >= Duration::from_millis(100) {
+        if last.elapsed() >= Duration::from_millis(120) {
             progress(app, package, name, bytes, total);
             last = Instant::now();
         }
@@ -567,14 +591,32 @@ fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedT
     // Stage on the runtime filesystem so persisting into a subdirectory is atomic.
     let mut output = NamedTempFile::new_in(parent)?;
     let limit = member.size_limit();
-    let bytes = std::io::copy(&mut source.by_ref().take(limit + 1), &mut output)?;
-    ensure!(
-        bytes <= limit,
-        "{} exceeds the file size limit",
-        member.name
-    );
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        if is_cancelled() {
+            bail!("Download cancelado pelo usuário.");
+        }
+        let read = source.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        ensure!(
+            bytes <= limit,
+            "{} exceeds the file size limit",
+            member.name
+        );
+        output.write_all(&buf[..read])?;
+    }
+    if is_cancelled() {
+        bail!("Download cancelado pelo usuário.");
+    }
     output.seek(SeekFrom::Start(0))?;
     verify(&hash(&mut output, limit)?, member.sha256, member.name)?;
+    if is_cancelled() {
+        bail!("Download cancelado pelo usuário.");
+    }
     output.as_file().sync_all()?;
     Ok(output)
 }
@@ -588,6 +630,9 @@ fn extract<'a>(
     pin: Option<&str>,
     archive_limit: u64,
 ) -> Result<Staged<'a>> {
+    if is_cancelled() {
+        bail!("Download cancelado pelo usuário.");
+    }
     if let Some(pin) = pin {
         verify(&hash(&mut archive, archive_limit)?, pin, "the runtime archive")?;
         archive.seek(SeekFrom::Start(0))?;
@@ -596,6 +641,9 @@ fn extract<'a>(
     members
         .iter()
         .map(|member| {
+            if is_cancelled() {
+                bail!("Download cancelado pelo usuário.");
+            }
             let entry = archive
                 .by_name(member.in_archive)
                 .with_context(|| format!("Finding {} in the runtime archive", member.in_archive))?;
@@ -668,6 +716,7 @@ fn install_one(
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
+    reset_cancel();
     let client = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
@@ -684,6 +733,9 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     }
     let mut errors = Vec::new();
     for package in PACKAGES {
+        if is_cancelled() {
+            bail!("Download cancelado pelo usuário.");
+        }
         if package.is_nr() {
             continue;
         }
@@ -691,6 +743,39 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         if current.status == State::Missing
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
+            if is_cancelled() {
+                bail!("Download cancelado pelo usuário.");
+            }
+            errors.push(format!("{}: {error:#}", package.title));
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(())
+}
+
+/// Installs an explicit ordered list of runtime package IDs (used by First-Boot Wizard
+/// to install only the essential dependencies needed for the detected GPU).
+pub fn install_selected(app: &AppHandle, root: &Path, ids: &[String]) -> Result<()> {
+    reset_cancel();
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(900))
+        .user_agent(format!("reMono-Launcher/{}", crate::updater::CURRENT_VERSION))
+        .build()?;
+    let mut errors = Vec::new();
+    for id in ids {
+        if is_cancelled() {
+            bail!("Download cancelado pelo usuário.");
+        }
+        let package = lookup(id)?;
+        let current = status(root, package);
+        if current.status != State::Verified
+            && let Err(error) = install_one(app, &client, root, package, &current)
+        {
+            if is_cancelled() {
+                bail!("Download cancelado pelo usuário.");
+            }
             errors.push(format!("{}: {error:#}", package.title));
         }
     }

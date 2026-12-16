@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 
-import { createInitialState, esc, fmtEta, fmtNum, nowTime } from './state'
+import { createInitialState, esc, fmtBytes, fmtEta, fmtNum, nowTime } from './state'
 import './style.css'
 import type {
   BindingsPayload,
@@ -14,6 +14,7 @@ import type {
   ImportZipReply,
   LogFilter,
   LogLine,
+  ModConfigPayload,
   ModProgress,
   ModsPayload,
   PhaseInfo,
@@ -37,7 +38,7 @@ import type {
   UpdateProgress,
   Values,
 } from './types'
-import { renderApp, renderSaveCardsHtml } from './views'
+import { essentialRuntimeIdsForGpu, renderApp, renderSaveCardsHtml } from './views'
 
 const state = createInitialState()
 const root = document.getElementById('app')!
@@ -47,6 +48,44 @@ const appWindow = getCurrentWindow()
 
 let toastTimer: number | null = null
 let saveConfigTimer: number | null = null
+
+function patchRuntimeProgressDom(p: RuntimeProgress): boolean {
+  const pct = p.total && p.total > 0 ? Math.min(100, Math.round((p.bytes / p.total) * 100)) : null
+  const metaText = p.total ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}` : p.bytes > 0 ? `${fmtBytes(p.bytes)} baixados` : 'Conectando...'
+  let patched = false
+
+  const idSel = CSS.escape(p.id)
+  const msgEl = document.querySelector(`[data-rt-prog-msg="${idSel}"]`)
+  const pctEl = document.querySelector(`[data-rt-prog-pct="${idSel}"]`)
+  const fillEl = document.querySelector(`[data-rt-prog-fill="${idSel}"]`) as HTMLElement | null
+  const metaEl = document.querySelector(`[data-rt-prog-meta="${idSel}"]`)
+  const badgeEl = document.querySelector(`[data-rt-badge="${idSel}"]`)
+  if (msgEl && pctEl && fillEl && metaEl) {
+    msgEl.textContent = p.message
+    pctEl.textContent = pct != null ? `${pct}%` : 'Em andamento...'
+    fillEl.style.width = `${pct ?? 100}%`
+    fillEl.classList.toggle('indeterminate', pct == null)
+    metaEl.textContent = metaText
+    if (badgeEl) {
+      badgeEl.textContent = pct != null ? `Baixando ${pct}%` : 'Baixando...'
+    }
+    patched = true
+  }
+
+  const wMsg = document.querySelector('[data-welcome-prog-msg]')
+  const wPct = document.querySelector('[data-welcome-prog-pct]')
+  const wFill = document.querySelector('[data-welcome-prog-fill]') as HTMLElement | null
+  const wMeta = document.querySelector('[data-welcome-prog-meta]')
+  if (wMsg && wPct && wFill && wMeta) {
+    wMsg.textContent = p.message
+    wPct.textContent = pct != null ? `${pct}%` : '...'
+    wFill.style.width = `${pct ?? 100}%`
+    wFill.classList.toggle('indeterminate', pct == null)
+    wMeta.textContent = metaText
+    patched = true
+  }
+  return patched
+}
 
 function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
   // Update bottom dock status in-place (zero DOM rebuild on every tab!)
@@ -538,7 +577,36 @@ async function handleClick(el: HTMLElement): Promise<void> {
       await invoke('open_custom_url', { url: value }).catch((e) => showToast(String(e), true))
       return
 
-    case 'finish-welcome':
+    case 'toggle-welcome-deps':
+      state.welcomeAutoInstallDeps = !state.welcomeAutoInstallDeps
+      render()
+      return
+    case 'finish-welcome': {
+      const essentialIds = essentialRuntimeIdsForGpu(state.hardware?.gpu ?? '')
+      const missingIds = state.runtimes
+        .filter((r) => essentialIds.includes(r.id) && r.status !== 'Verified')
+        .map((r) => r.id)
+      if (state.welcomeAutoInstallDeps && missingIds.length > 0 && state.config.paths.larpExe) {
+        state.welcomeInstalling = true
+        state.downloadingRuntime = 'welcome'
+        state.cancellingRuntime = false
+        render()
+        try {
+          state.runtimes = await invoke<RuntimePackage[]>('install_runtime_list', {
+            larpExe: state.config.paths.larpExe,
+            ids: missingIds,
+          })
+          showToast('Dependências essenciais instaladas e verificadas (SHA-256)!')
+        } catch (err) {
+          const msg = String(err)
+          showToast(msg.includes('cancelado') ? 'Download cancelado.' : `Aviso nos runtimes: ${msg}`, !msg.includes('cancelado'))
+          await refreshRuntimes()
+        }
+        state.welcomeInstalling = false
+        state.downloadingRuntime = null
+        state.cancellingRuntime = false
+        state.runtimeProgress = {}
+      }
       state.config.launch.firstBootDone = true
       await persistConfigNow()
       if (!state.shaderCache) {
@@ -547,12 +615,17 @@ async function handleClick(el: HTMLElement): Promise<void> {
       if (state.shaderCache && !state.shaderCache.hasMinimumShaders) {
         state.tab = 'shaders'
         render()
-        showToast('Passo obrigatório: clique em "Iniciar Compilação" no topo para preparar os shaders antes de jogar.')
+        showToast(
+          state.config.paths.gameDir
+            ? 'Passo obrigatório: clique em "Compilar" no topo para preparar os shaders antes de jogar.'
+            : 'Selecione a pasta do jogo no topo e depois clique em "Compilar" para preparar os shaders.',
+        )
       } else {
         render()
-        showToast('Preferências iniciais salvas!')
+        showToast('Configuração inicial concluída!')
       }
       return
+    }
 
     case 'launch-console':
       state.config.launch.console = value
@@ -942,6 +1015,24 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       return
     case 'start-shaders':
+      if (state.shaderProgress?.active) return
+      // Instant visual feedback (< 16 ms) before backend starts scanning cache/shaders.rpf.
+      state.shaderProgress = {
+        active: true,
+        tier: state.shaderTier,
+        stage: 'preparing',
+        phaseTitle: 'Iniciando compilação de shaders...',
+        done: 0,
+        total: 0,
+        made: 0,
+        cached: 0,
+        failed: 0,
+        ratePerSec: 0,
+        etaSeconds: null,
+        finished: false,
+        error: null,
+      }
+      render()
       try {
         await persistConfigNow()
         await invoke('start_shader_compile', {
@@ -951,10 +1042,19 @@ async function handleClick(el: HTMLElement): Promise<void> {
           forceRetranslate: state.forceRetranslate,
         })
       } catch (err) {
+        state.shaderProgress = null
+        render()
         showToast(String(err), true)
       }
       return
     case 'stop-shaders':
+      if (state.shaderProgress?.active) {
+        state.shaderProgress = {
+          ...state.shaderProgress,
+          phaseTitle: 'Pausando compilação (salvando progresso em disco)...',
+        }
+        if (!patchShaderProgressDom(state.shaderProgress)) render()
+      }
       await invoke('stop_shader_compile').catch((e) => showToast(String(e), true))
       return
 
@@ -1013,13 +1113,53 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.expandedGuides[id] = !state.expandedGuides[id]
       render()
       return
+    case 'toggle-mod-config': {
+      const next = !state.expandedModConfigs[id]
+      state.expandedModConfigs[id] = next
+      if (next && !state.modConfigs[id]) {
+        try {
+          state.modConfigs[id] = await invoke<ModConfigPayload>('load_mod_config', {
+            config: state.config,
+            id,
+          })
+        } catch (err) {
+          state.expandedModConfigs[id] = false
+          showToast(String(err), true)
+        }
+      }
+      render()
+      return
+    }
+    case 'save-mod-config': {
+      const cfg = state.modConfigs[id]
+      if (!cfg) return
+      try {
+        state.modConfigs[id] = await invoke<ModConfigPayload>('save_mod_config', {
+          config: state.config,
+          id,
+          entries: cfg.entries,
+        })
+        showToast(`Configurações de ${cfg.fileName} salvas com sucesso!`)
+      } catch (err) {
+        showToast(`Erro ao salvar config do mod: ${err}`, true)
+      }
+      render()
+      return
+    }
     case 'install-mod':
       try {
         state.modProgress[id] = { id, stage: 'fetch', message: 'Consultando repositório...' }
         render()
         state.mods = await invoke<ModsPayload>('install_mod', { config: state.config, id })
         delete state.modProgress[id]
-        showToast('Mod instalado com sucesso!')
+        delete state.modConfigs[id]
+        if (id === 'variable-weather' && state.config.launch.weatherFix) {
+          state.config.launch.weatherFix = false
+          await persistConfigNow()
+          showToast('VarIable Weather instalado! O Weather Fix interno foi desligado automaticamente para evitar conflito.')
+        } else {
+          showToast('Mod instalado com sucesso!')
+        }
       } catch (err) {
         delete state.modProgress[id]
         showToast(`Erro ao instalar mod: ${err}`, true)
@@ -1030,11 +1170,17 @@ async function handleClick(el: HTMLElement): Promise<void> {
       const mod = state.mods?.curated.find((m) => m.id === key)
       if (!mod) return
       try {
+        const enabling = !mod.enabled
         state.mods = await invoke<ModsPayload>('toggle_curated_mod', {
           config: state.config,
           id: key,
-          enable: !mod.enabled,
+          enable: enabling,
         })
+        if (key === 'variable-weather' && enabling && state.config.launch.weatherFix) {
+          state.config.launch.weatherFix = false
+          await persistConfigNow()
+          showToast('VarIable Weather ativado (Weather Fix interno desligado automaticamente).')
+        }
       } catch (err) {
         showToast(String(err), true)
       }
@@ -1116,20 +1262,56 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'refresh-runtimes':
       await refreshRuntimes()
       return
-    case 'install-all-runtimes':
+    case 'cancel-runtime-download':
+      if (state.cancellingRuntime) return
+      state.cancellingRuntime = true
+      render()
       try {
-        state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {
-          larpExe: state.config.paths.larpExe,
-          id: null,
-        })
-        showToast('Todos os runtimes faltantes foram instalados e verificados (SHA-256)!')
+        await invoke('cancel_runtime_download')
+        showToast('Cancelando download...')
       } catch (err) {
-        showToast(`Erro ao instalar runtimes: ${err}`, true)
+        state.cancellingRuntime = false
+        render()
+        showToast(String(err), true)
       }
+      return
+    case 'install-all-runtimes': {
+      if (state.downloadingRuntime) return
+      const essentialIds = essentialRuntimeIdsForGpu(state.hardware?.gpu ?? '')
+      const idsToInstall = state.runtimes
+        .filter((r) => essentialIds.includes(r.id) && r.status !== 'Verified')
+        .map((r) => r.id)
+      if (idsToInstall.length === 0) {
+        showToast('Todas as dependências essenciais já estão instaladas e verificadas!')
+        return
+      }
+      state.downloadingRuntime = idsToInstall[0]
+      state.cancellingRuntime = false
+      state.runtimeProgress[idsToInstall[0]] = { id: idsToInstall[0], message: 'Conectando...', bytes: 0, total: null }
+      render()
+      try {
+        state.runtimes = await invoke<RuntimePackage[]>('install_runtime_list', {
+          larpExe: state.config.paths.larpExe,
+          ids: idsToInstall,
+        })
+        showToast('Dependências essenciais instaladas e verificadas (SHA-256)!')
+      } catch (err) {
+        const msg = String(err)
+        showToast(msg.includes('cancelado') ? 'Download cancelado.' : `Erro ao instalar runtimes: ${msg}`, !msg.includes('cancelado'))
+        await refreshRuntimes()
+      }
+      state.downloadingRuntime = null
+      state.cancellingRuntime = false
       state.runtimeProgress = {}
       render()
       return
+    }
     case 'install-runtime':
+      if (state.downloadingRuntime) return
+      state.downloadingRuntime = id
+      state.cancellingRuntime = false
+      state.runtimeProgress[id] = { id, message: 'Conectando...', bytes: 0, total: null }
+      render()
       try {
         state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {
           larpExe: state.config.paths.larpExe,
@@ -1137,8 +1319,12 @@ async function handleClick(el: HTMLElement): Promise<void> {
         })
         showToast('Runtime instalado e verificado (SHA-256)!')
       } catch (err) {
-        showToast(`Erro ao instalar runtime: ${err}`, true)
+        const msg = String(err)
+        showToast(msg.includes('cancelado') ? 'Download cancelado.' : `Erro ao instalar runtime: ${msg}`, !msg.includes('cancelado'))
+        await refreshRuntimes()
       }
+      state.downloadingRuntime = null
+      state.cancellingRuntime = false
       delete state.runtimeProgress[id]
       render()
       return
@@ -1654,6 +1840,22 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
     case 'shader-jobs':
       state.shaderJobs = el.value ? Number(el.value) : null
       return
+    case 'mod-cfg-field': {
+      const modId = el.dataset.id ?? ''
+      const section = el.dataset.section ?? ''
+      const fieldKey = el.dataset.key ?? ''
+      const cfg = state.modConfigs[modId]
+      if (!cfg) return
+      const found = cfg.entries.find(
+        (e) => e.section.toLowerCase() === section.toLowerCase() && e.key.toLowerCase() === fieldKey.toLowerCase(),
+      )
+      if (found) {
+        found.value = el.value
+      } else {
+        cfg.entries.push({ section, key: fieldKey, value: el.value })
+      }
+      return
+    }
     case 'toggle-force-retranslate':
       if (el instanceof HTMLInputElement) {
         state.forceRetranslate = el.checked
@@ -1914,8 +2116,20 @@ async function init(): Promise<void> {
   })
 
   await listen<RuntimeProgress>('runtime-progress', (ev) => {
-    state.runtimeProgress[ev.payload.id] = ev.payload
-    render()
+    const prevId = state.downloadingRuntime
+    const alreadyHadRow = Boolean(state.runtimeProgress[ev.payload.id])
+    if (prevId && prevId !== ev.payload.id && prevId !== 'welcome') {
+      state.runtimeProgress = { [ev.payload.id]: ev.payload }
+    } else {
+      state.runtimeProgress[ev.payload.id] = ev.payload
+    }
+    if (!state.welcomeInstalling && prevId !== ev.payload.id) {
+      state.downloadingRuntime = ev.payload.id
+    }
+    // Patch progress DOM in-place so the Cancel button is NEVER destroyed mid-click!
+    if (!alreadyHadRow || !patchRuntimeProgressDom(ev.payload)) {
+      render()
+    }
   })
 
   await listen<ModProgress>('mod-progress', (ev) => {
@@ -1933,7 +2147,24 @@ async function init(): Promise<void> {
   })
 
   // Non-blocking background hydration: exact shader stats (if needed or silent refresh),
-  // runtimes, mods, PC Setup checks, and automatic GitHub release check.
+  // runtimes, mods, PC Setup checks, automatic GitHub release check, and fast (<=3s) gameDir auto-detect on first boot.
+  if (state.config && !state.config.launch.firstBootDone && !state.config.paths.gameDir) {
+    state.detectingGameDir = true
+    render()
+    void invoke<string | null>('auto_detect_game_dir')
+      .then((found) => {
+        state.detectingGameDir = false
+        if (found && state.config && !state.config.paths.gameDir) {
+          state.config.paths.gameDir = found
+          state.detectedGameDir = found
+        }
+        render()
+      })
+      .catch(() => {
+        state.detectingGameDir = false
+        render()
+      })
+  }
   void refreshShaderCache(true)
   void refreshRuntimes()
   void refreshMods()

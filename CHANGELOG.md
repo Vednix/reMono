@@ -2,6 +2,35 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.1.0-pre.6` (Pre-Release)
+
+### Engine (`reMono.exe`)
+- **Larger, Bold `F9` Overlay Typography, `FPS Native AVG Total` & Optically Centered Badges:**
+  - Switched metric values to bold `Segoe UI` (~35–45% larger and crisper across 1080p–4K) while preserving the compact card footprint.
+  - Added **`FPS Native AVG Total`** in Detailed `F9` mode alongside `FPS Native AVG 60s` so you see both the rolling 60s average and the full gameplay average from second `0` (independent of `F9` toggles).
+  - Replaced box-metric pill centering with tight ink bounding-box centering so `NVIDIA` / `AMD` / `INTEL`, `REMONO-X` build badges, and `FG` pills align to the exact pixel horizontally and vertically.
+- **Boot Intro & Splash Curtain Reliability (`sunset.rgb`):**
+  - Fixed Z-order race where borderless Composed Flip (`monitor_height - 1`) dropped `reMono.Boot` behind the topmost game window (eliminating the initial black screen, disappearing intro artwork before `READY TO PLAY`, and Alt-Tab Z-order flicker).
+  - Preloads `sunset.rgb` asynchronously at startup so the animated `reMono` intro appears immediately with zero disk-read stall.
+
+### Launcher (`reMono-Launcher.exe`)
+- **100% Native Rust Multi-Phase Shader & PSO Catalog Predictor (Zero Python / Zero Node):**
+  - Ported the full 10-phase pipeline catalog predictor (`shaders.rpf` SGD5 + PS09 parser, canonical D3D12 state normalization, and `quad_mask` prediction) natively into Rust inside `reMono-Launcher.exe`.
+  - Added newly discovered shader/pipeline patterns (`PS09` exact Mesh-only & Vertex-only passes + `(0,)` Vertex-only transitions) and full standalone clean-install support with zero prior gameplay cache.
+  - Instant UI reaction on **Compile** and reliable **Pause (Saves Progress)** at every stage.
+- **First-Boot Onboarding Wizard & Hardware-Aware Essential Runtimes:**
+  - Fast bounded (`<= 3s`) automatic game directory detection on first launch with one-click confirm or change.
+  - Optional one-click essential runtime download tailored to your GPU (`RTX 50`, `RTX 40`, `RTX 20/30`, `GTX`, `AMD`, `Intel Arc`) without forcing unneeded NVIDIA or `MFG-Unlocker` packages.
+- **Mods Manager — `VarIable Weather Everywhere` & Individual Per-Mod Configuration Submenu:**
+  - Integrated curated support for **`VarIable Weather Everywhere`** (`Adstar123/VarIable-Weather-Everywhere`, GPL-3.0) with automatic conflict prevention (disables internal `LARP_WEATHER_FIX` when installed/enabled).
+  - Added a per-mod **`Configure`** submenu inside each installed mod card with comment-preserving `.ini` editing (rich tailored controls for `VarIableWeather.ini` plus a generic `.ini` editor for any mod).
+- **Reliable Runtime Download Cancellation & Stale Path Auto-Healing:**
+  - Fixed `PC Setup → Runtimes` download cancellation via in-place DOM progress updates and chunked cancellation checks across download, staging, and extraction.
+  - Importing saves/settings bundles from another PC now preserves local paths, and stale optional `bindings.ini` / `MFGUnlocker.dll` paths auto-heal on load so Play is never blocked by `"Select an existing .ini file"`.
+- **Live Red Missing-Dependency Alerts & Clearer Resolution Labels:**
+  - Accurate missing-dependency alerts on Home and **Settings → Upscaling, DLSS 5 & FG** (never falsely demanding `MFG-Unlocker` on RTX 50 or when FG is OFF).
+  - Clarified output dropdown labels (`Xbox Series X Output` / `Xbox Series S Output`) and live estimator pill (`Internal W×H → Output W×H`).
+
 ## `v1.1.0-pre.5` (First Public Pre-Release)
 
 ### Distribution & Auto-Updater

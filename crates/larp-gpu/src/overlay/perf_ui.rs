@@ -93,10 +93,10 @@ pub struct PerfView {
 
 /// Continuous resolution-aware scale for the compact F9 card, respecting `panel_scale` (75..200%).
 pub fn perf_scale(output_w: u32, output_h: u32, panel_percent: u32, design_w: f32, design_h: f32) -> f32 {
-    let base = (output_h as f32 / 1280.0) * (panel_percent as f32 / 100.0);
-    let max_w = (output_w as f32 * 0.25) / design_w.max(1.0);
-    let max_h = (output_h as f32 * 0.72) / design_h.max(1.0);
-    base.clamp(0.58, 2.05).min(max_w).min(max_h).max(0.45)
+    let base = (output_h as f32 / 1140.0) * (panel_percent as f32 / 100.0);
+    let max_w = (output_w as f32 * 0.26) / design_w.max(1.0);
+    let max_h = (output_h as f32 * 0.78) / design_h.max(1.0);
+    base.clamp(0.62, 2.25).min(max_w).min(max_h).max(0.48)
 }
 
 pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percent: u32) -> FloatingPicture {
@@ -112,25 +112,26 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     const WARN: [u8; 3] = [251, 191, 36];
     const BORDER: [u8; 3] = [148, 163, 184];
 
-    let design_w: f32 = if view.compact { 238.0 } else { 274.0 };
-    let pad = 10.0;
+    // Keep card compact horizontally while giving generous, crisp typography across 1080p–4K.
+    let design_w: f32 = if view.compact { 278.0 } else { 318.0 };
+    let pad = 11.0;
 
-    // Precompute compact vertical layout height in virtual units.
-    let mut y: f32 = 2.5; // top gradient bar
-    let header_y = y + 6.0;
-    y = header_y + 19.0; // header brand + GPU + version badges
+    // Precompute vertical layout height in virtual units.
+    let mut y: f32 = 2.8; // top gradient bar
+    let header_y = y + 6.5;
+    y = header_y + 22.0; // header brand + GPU + version badges
     let hero_y = y + 3.0;
-    y = hero_y + if view.fg_pill.is_some() { 34.0 } else { 30.0 };
+    y = hero_y + if view.fg_pill.is_some() { 40.0 } else { 35.0 };
     let render_y = if view.render_line.is_some() {
         let at = y + 2.0;
-        y = at + 15.0;
+        y = at + 18.0;
         Some(at)
     } else {
         None
     };
     let graph_y = if !view.graph.is_empty() {
         let at = y + 4.0;
-        y = at + 26.0;
+        y = at + 28.0;
         Some(at)
     } else {
         None
@@ -138,27 +139,27 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     let div_y = y + 4.5;
     y = div_y + 6.5;
 
-    let row_step = if view.compact { 16.0 } else { 15.0 };
+    let row_step = if view.compact { 19.5 } else { 18.5 };
     let rows_y = y;
     for r in &view.rows {
         y += row_step;
         if r.bar.is_some() {
-            y += 4.5;
+            y += 6.0;
         }
     }
 
     let stack_y = if view.vram_stack.is_some() {
-        let at = y + 4.0;
-        y = at + 9.0;
+        let at = y + 4.5;
+        y = at + 10.5;
         Some(at)
     } else {
         None
     };
     let pools_y = y;
     for _ in &view.pool_rows {
-        y += 17.5;
+        y += 22.8;
     }
-    let design_h = (y + 8.0).max(86.0);
+    let design_h = (y + 9.0).max(96.0);
 
     let k = perf_scale(output_w, output_h, panel_percent, design_w, design_h);
     let pw = (design_w * k).round().max(1.0) as u32;
@@ -167,49 +168,53 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     let mut c = Canvas::new(pw, ph);
     c.k = k;
 
-    let r_outer = 9.0 * k;
+    let r_outer = 9.5 * k;
     // Glass card background + subtle Neon Sunset corner accents
     c.fill_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r_outer, BG_DARK, 0.91);
-    c.radial_glow(pw as f32 * 0.92, 0.0, 115.0 * k, PINK, 0.13, r_outer);
-    c.radial_glow(pw as f32 * 0.06, ph as f32, 115.0 * k, CYAN, 0.09, r_outer);
-    c.fill_gradient_h(5.0 * k, 0.5 * k, pw as f32 - 10.0 * k, 2.2 * k, CYAN, PINK, 0.98);
+    c.radial_glow(pw as f32 * 0.92, 0.0, 125.0 * k, PINK, 0.13, r_outer);
+    c.radial_glow(pw as f32 * 0.06, ph as f32, 125.0 * k, CYAN, 0.09, r_outer);
+    c.fill_gradient_h(5.0 * k, 0.5 * k, pw as f32 - 10.0 * k, 2.4 * k, CYAN, PINK, 0.98);
 
-    // 1. Header row: reMono (left) + [GPU badge] [version badge] (right, side-by-side)
-    let w_re = c.text_ui(Face::Ui, pad * k, header_y * k, 11.5 * k, 800, FG, 1.0, Align::Left, "re");
-    c.text_ui(Face::Ui, pad * k + (w_re - 4.0).max(0.0), header_y * k, 11.5 * k, 800, CYAN, 1.0, Align::Left, "Mono");
+    // 1. Header row: reMono (left) + [GPU badge] [version badge] (right, side-by-side, optically centered)
+    let w_re = c.text_ui(Face::Ui, pad * k, (header_y + 0.5) * k, 14.5 * k, 800, FG, 1.0, Align::Left, "re");
+    c.text_ui(Face::Ui, pad * k + (w_re - 4.0).max(0.0), (header_y + 0.5) * k, 14.5 * k, 800, CYAN, 1.0, Align::Left, "Mono");
 
-    let ver_w = (Canvas::measure(Face::Ui, 8.2 * k, 700, &view.badge_text).0 / k + 10.0).max(52.0);
+    let badge_h = 18.5;
+    let badge_fs = 10.2;
+    let ver_ink_w = Canvas::measure_ink(Face::Ui, badge_fs * k, 700, &view.badge_text).0 / k;
+    let ver_w = (ver_ink_w + 15.0).max(66.0);
     let ver_x = design_w - pad - ver_w;
     c.pill(
         ver_x * k,
-        (header_y - 0.5) * k,
+        header_y * k,
         ver_w * k,
-        15.0 * k,
+        badge_h * k,
         PINK,
-        0.16,
+        0.17,
         PINK,
-        0.65,
+        0.68,
         [251, 207, 232],
-        8.2 * k,
+        badge_fs * k,
         700,
         &view.badge_text,
     );
 
     if let Some(vendor) = view.gpu_vendor {
         let (v_lbl, v_accent, v_txt) = vendor.style();
-        let gw = (Canvas::measure(Face::Ui, 8.2 * k, 800, v_lbl).0 / k + 10.0).max(34.0);
-        let gx = ver_x - 4.0 - gw;
+        let g_ink_w = Canvas::measure_ink(Face::Ui, badge_fs * k, 800, v_lbl).0 / k;
+        let gw = (g_ink_w + 15.0).max(46.0);
+        let gx = ver_x - 5.0 - gw;
         c.pill(
             gx * k,
-            (header_y - 0.5) * k,
+            header_y * k,
             gw * k,
-            15.0 * k,
+            badge_h * k,
             v_accent,
             0.22,
             v_accent,
-            0.82,
+            0.85,
             v_txt,
-            8.2 * k,
+            badge_fs * k,
             800,
             v_lbl,
         );
@@ -220,7 +225,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         Face::Names,
         pad * k,
         (hero_y - 2.0) * k,
-        27.0 * k,
+        33.0 * k,
         700,
         FG,
         1.0,
@@ -229,9 +234,9 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     );
     let w_unit = c.text_ui(
         Face::Ui,
-        pad * k + w_fps + 4.0 * k,
-        (hero_y + 11.5) * k,
-        10.0 * k,
+        pad * k + w_fps + 3.0 * k,
+        (hero_y + 14.0) * k,
+        12.5 * k,
         700,
         FG_MUTED,
         1.0,
@@ -240,10 +245,10 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     );
     if let Some(native) = &view.native_fps_text {
         c.text_ui(
-            Face::Names,
-            pad * k + w_fps + 4.0 * k + w_unit + 4.0 * k,
-            (hero_y + 7.5) * k,
-            13.5 * k,
+            Face::Ui,
+            pad * k + w_fps + 3.0 * k + w_unit + 3.5 * k,
+            (hero_y + 10.0) * k,
+            15.5 * k,
             700,
             CYAN,
             1.0,
@@ -253,11 +258,11 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     }
 
     c.text_ui(
-        Face::Names,
+        Face::Ui,
         (design_w - pad) * k,
         (hero_y + 0.5) * k,
-        13.5 * k,
-        600,
+        15.8 * k,
+        700,
         CYAN,
         1.0,
         Align::Right,
@@ -265,39 +270,40 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     );
 
     if let Some(fg) = &view.fg_pill {
-        let fg_w = (Canvas::measure(Face::Ui, 8.5 * k, 700, fg).0 / k + 12.0).max(46.0);
+        let fg_ink_w = Canvas::measure_ink(Face::Ui, 10.5 * k, 700, fg).0 / k;
+        let fg_w = (fg_ink_w + 15.0).max(52.0);
         c.pill(
             (design_w - pad - fg_w) * k,
-            (hero_y + 17.0) * k,
+            (hero_y + 20.5) * k,
             fg_w * k,
-            15.0 * k,
+            18.5 * k,
             OK,
             0.16,
             OK,
-            0.65,
+            0.68,
             [167, 243, 208],
-            8.5 * k,
+            10.5 * k,
             700,
             fg,
         );
     }
 
-    // 3. Optional Render pipeline line (`Render 1707x960 > 2560x1440`)
+    // 3. Optional Render pipeline line (`Render 2560x1440 > 3840x2160`)
     if let (Some(ry), Some(line)) = (render_y, &view.render_line) {
-        let rw = c.text_ui(Face::Ui, pad * k, ry * k, 9.8 * k, 700, FG_SUBTLE, 1.0, Align::Left, "Render");
-        let fit = Canvas::fit_text(Face::Names, 10.2 * k, 600, line, (design_w - pad * 2.0) * k - rw - 6.0 * k);
-        c.text_ui(Face::Names, (design_w - pad) * k, (ry - 0.3) * k, 10.2 * k, 600, FG, 1.0, Align::Right, &fit);
+        let rw = c.text_ui(Face::Ui, pad * k, ry * k, 12.2 * k, 700, FG_SUBTLE, 1.0, Align::Left, "Render");
+        let fit = Canvas::fit_text(Face::Ui, 12.4 * k, 700, line, (design_w - pad * 2.0) * k - rw - 6.0 * k);
+        c.text_ui(Face::Ui, (design_w - pad) * k, ry * k, 12.4 * k, 700, FG, 1.0, Align::Right, &fit);
     }
 
     // 4. Optional Frametime bar graph (integer device-pixel pitch so every bar stays distinct)
     if let Some(gy) = graph_y {
         let gw = design_w - pad * 2.0;
-        let gh = 24.0;
+        let gh = 26.0;
         c.fill_rounded_rect(pad * k, gy * k, gw * k, gh * k, 5.0 * k, WELL_BG, 0.88);
         c.stroke_rounded_rect(pad * k, gy * k, gw * k, gh * k, 5.0 * k, 0.8 * k, BORDER, BORDER, 0.16);
         let inner_px = ((gw - 6.0) * k).floor().max(1.0);
         let gap_px = (1.0 * k).round().max(1.0);
-        let bar_px = (1.8 * k).round().max(1.0);
+        let bar_px = (2.0 * k).round().max(1.0);
         let step_px = bar_px + gap_px;
         let max_bars = (inner_px / step_px).floor() as usize;
         let shown = view.graph.len().min(max_bars);
@@ -317,28 +323,29 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     // Divider
     c.fill_rect(pad * k, div_y * k, (design_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.18);
 
-    // 5. Key/value telemetry rows
+    // 5. Key/value telemetry rows (crisp non-condensed Segoe UI for both labels and bold values)
     let mut cur_y = rows_y;
     for row in &view.rows {
-        let lbl_fit = Canvas::fit_text(Face::Ui, 10.2 * k, 600, &row.label, (design_w * 0.50) * k);
-        c.text_ui(
+        let lbl_fit = Canvas::fit_text(Face::Ui, 13.0 * k, 600, &row.label, (design_w * 0.48) * k);
+        let lbl_w = c.text_ui(
             Face::Ui,
             pad * k,
             cur_y * k,
-            10.2 * k,
+            13.0 * k,
             600,
             row.label_tone.rgb(),
             1.0,
             Align::Left,
             &lbl_fit,
         );
-        let val_fit = Canvas::fit_text(Face::Names, 10.8 * k, 600, &row.value, (design_w * 0.50) * k);
+        let val_max_w = ((design_w - pad * 2.0) * k - lbl_w - 6.0 * k).max(design_w * 0.35 * k);
+        let val_fit = Canvas::fit_text(Face::Ui, 13.2 * k, 700, &row.value, val_max_w);
         c.text_ui(
-            Face::Names,
+            Face::Ui,
             (design_w - pad) * k,
-            (cur_y - 0.3) * k,
-            10.8 * k,
-            600,
+            cur_y * k,
+            13.2 * k,
+            700,
             row.value_tone.rgb(),
             1.0,
             Align::Right,
@@ -347,67 +354,69 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         cur_y += row_step;
         if let Some((frac, col)) = row.bar {
             let bw = design_w - pad * 2.0;
-            c.fill_rounded_rect(pad * k, (cur_y - 2.5) * k, bw * k, 2.5 * k, 1.2 * k, ROW_TRACK, 0.90);
+            c.fill_rounded_rect(pad * k, (cur_y - 1.2) * k, bw * k, 2.8 * k, 1.4 * k, ROW_TRACK, 0.90);
             let fw = bw * frac.clamp(0.0, 1.0);
             if fw > 0.5 {
-                c.fill_rounded_rect(pad * k, (cur_y - 2.5) * k, fw * k, 2.5 * k, 1.2 * k, col, 0.95);
+                c.fill_rounded_rect(pad * k, (cur_y - 1.2) * k, fw * k, 2.8 * k, 1.4 * k, col, 0.95);
             }
-            cur_y += 4.5;
+            cur_y += 6.0;
         }
     }
 
     // 6. Detailed stacked VRAM bar + per-pool breakdown
     if let (Some(sy), Some(stack)) = (stack_y, &view.vram_stack) {
         let bw = design_w - pad * 2.0;
-        c.fill_rounded_rect(pad * k, sy * k, bw * k, 4.2 * k, 2.0 * k, ROW_TRACK, 0.92);
+        c.fill_rounded_rect(pad * k, sy * k, bw * k, 4.6 * k, 2.2 * k, ROW_TRACK, 0.92);
         let mut sx = pad;
         for &(frac, col) in &stack.parts {
             let seg = (bw * frac.clamp(0.0, 1.0)).min((pad + bw - sx).max(0.0));
             if seg > 0.5 {
-                c.fill_rect(sx * k, sy * k, seg * k, 4.2 * k, col, 0.95);
+                c.fill_rect(sx * k, sy * k, seg * k, 4.6 * k, col, 0.95);
                 sx += seg;
             }
         }
         if let Some(mark) = stack.mark {
             let mx = pad + bw * mark.clamp(0.0, 1.0);
-            c.fill_rect(mx * k, (sy - 1.2) * k, 1.4 * k, 6.6 * k, FG, 0.95);
+            c.fill_rect(mx * k, (sy - 1.3) * k, 1.5 * k, 7.2 * k, FG, 0.95);
         }
     }
 
     let mut py = pools_y;
     for row in &view.pool_rows {
-        let lbl_fit = Canvas::fit_text(Face::Ui, 9.8 * k, 600, &row.label, (design_w * 0.62) * k);
-        c.text_ui(
+        let lbl_fit = Canvas::fit_text(Face::Ui, 12.4 * k, 600, &row.label, (design_w * 0.62) * k);
+        let lbl_w = c.text_ui(
             Face::Ui,
             pad * k,
             py * k,
-            9.8 * k,
+            12.4 * k,
             600,
             row.label_tone.rgb(),
             1.0,
             Align::Left,
             &lbl_fit,
         );
+        let val_max_w = ((design_w - pad * 2.0) * k - lbl_w - 6.0 * k).max(design_w * 0.25 * k);
+        let val_fit = Canvas::fit_text(Face::Ui, 12.8 * k, 700, &row.value, val_max_w);
         c.text_ui(
-            Face::Names,
+            Face::Ui,
             (design_w - pad) * k,
-            (py - 0.3) * k,
-            10.2 * k,
-            600,
+            py * k,
+            12.8 * k,
+            700,
             row.value_tone.rgb(),
             1.0,
             Align::Right,
-            &row.value,
+            &val_fit,
         );
         if let Some((frac, col)) = row.bar {
             let bw = design_w - pad * 2.0;
-            c.fill_rounded_rect(pad * k, (py + 12.2) * k, bw * k, 2.2 * k, 1.1 * k, ROW_TRACK, 0.90);
+            c.fill_rounded_rect(pad * k, (py + 17.6) * k, bw * k, 2.4 * k, 1.2 * k, ROW_TRACK, 0.90);
             let fw = bw * frac.clamp(0.0, 1.0);
             if fw > 0.5 {
-                c.fill_rounded_rect(pad * k, (py + 12.2) * k, fw * k, 2.2 * k, 1.1 * k, col, 0.92);
+                c.fill_rounded_rect(pad * k, (py + 17.6) * k, fw * k, 2.4 * k, 1.2 * k, col, 0.92);
             }
         }
-        py += 17.5;
+        py += 22.8;
     }
 
     // Crisp outer glass border

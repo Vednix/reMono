@@ -168,6 +168,26 @@ impl Canvas {
         }
     }
 
+    /// Measures tight non-transparent ink width and height in pixels for crisp badge sizing.
+    pub fn measure_ink(face: Face, size: f32, weight: i32, text: &str) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, size);
+        }
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(face);
+            let Some(found) = g.cached(size, weight, text) else {
+                return (0.0, size);
+            };
+            let (w, h, mask) = (found.0, found.1, &found.2);
+            let Some((x0, y0, x1, y1)) = ink_bounds(w, h, mask) else {
+                return (w as f32, h as f32);
+            };
+            ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32)
+        })
+    }
+
     /// Measures `text` width and height in pixels for the given `face`, `size`, and `weight`.
     pub fn measure(face: Face, size: f32, weight: i32, text: &str) -> (f32, f32) {
         if text.is_empty() {
@@ -599,7 +619,7 @@ impl Canvas {
         }
     }
 
-    /// Pill badge with rounded fill, crisp 1px border, and centered text.
+    /// Pill badge with rounded fill, crisp 1px border, and optically ink-centered text.
     #[allow(clippy::too_many_arguments)]
     pub fn pill(
         &mut self,
@@ -619,9 +639,40 @@ impl Canvas {
         let r = h * 0.5;
         self.fill_rounded_rect(x, y, w, h, r, fill, fill_a);
         self.stroke_rounded_rect(x, y, w, h, r, (h / 20.0).max(1.0), border, border, border_a);
-        let (_, th) = Self::measure(Face::Ui, font_size, weight, label);
-        let ty = y + (h - th) * 0.5 + font_size * 0.02;
-        self.text_ui(Face::Ui, x + w * 0.5, ty, font_size, weight, text_col, 1.0, Align::Center, label);
+        if label.is_empty() {
+            return;
+        }
+        let Some(found) = GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(Face::Ui);
+            g.cached(font_size, weight, label)
+        }) else {
+            return;
+        };
+        let (tw, th, mask) = (found.0, found.1, &found.2);
+        let (ink_cx, ink_cy) = match ink_bounds(tw, th, mask) {
+            Some((ix0, iy0, ix1, iy1)) => (
+                (ix0 + ix1 + 1) as f32 * 0.5,
+                (iy0 + iy1 + 1) as f32 * 0.5,
+            ),
+            None => (tw as f32 * 0.5, th as f32 * 0.5),
+        };
+        let x0 = (x + w * 0.5 - ink_cx).round() as i32;
+        let y0 = (y + h * 0.5 - ink_cy).round() as i32;
+        for yy in 0..th {
+            let py = y0 + yy as i32;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let row_off = (yy * tw) as usize;
+            for xx in 0..tw {
+                let m = mask[row_off + xx as usize];
+                if m > 0 {
+                    self.put(x0 + xx as i32, py, text_col, f32::from(m) / 255.0);
+                }
+            }
+        }
     }
 
     /// Anti-aliased filled circle (for slider thumb).
@@ -640,6 +691,27 @@ impl Canvas {
             }
         }
     }
+}
+
+/// Finds the tight bounding box `(min_x, min_y, max_x, max_y)` of visible ink pixels (`> 16`)
+/// so pill badges center uppercase labels optically without GDI's trailing/descender padding bias.
+fn ink_bounds(w: u32, h: u32, mask: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for y in 0..h {
+        let row = (y * w) as usize;
+        for x in 0..w {
+            if mask[row + x as usize] > 16 {
+                if x < min_x { min_x = x; }
+                if x > max_x { max_x = x; }
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
+            }
+        }
+    }
+    (min_x <= max_x && min_y <= max_y).then_some((min_x, min_y, max_x, max_y))
 }
 
 /// Whether this thread's GDI draws `face` in one of Bahnschrift's.

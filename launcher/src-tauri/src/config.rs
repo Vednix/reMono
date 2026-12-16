@@ -354,6 +354,12 @@ impl Config {
         let hw = crate::hardware::detect();
         let mut launch = LaunchOptions::default();
         launch.preload_no_depth = hw.recommended_preload;
+        let gpu_lower = hw.gpu.as_deref().unwrap_or("").to_ascii_lowercase();
+        let is_rtx_legacy = gpu_lower.contains("rtx 20")
+            || gpu_lower.contains("rtx 30")
+            || gpu_lower.contains("rtx 40");
+        // RTX 50 has native hardware MFG 2x/3x/4x via Streamline; non-NVIDIA GPUs do not use MFG-Unlocker.
+        launch.use_mfg_unlocker = is_rtx_legacy;
         let cfg = Self {
             paths: Paths {
                 game_dir,
@@ -384,6 +390,31 @@ impl Config {
                     && let Some(found) = read_game_dir_txt(base).or_else(|| beside.as_deref().and_then(read_game_dir_txt))
                 {
                     config.paths.game_dir = found;
+                    dirty = true;
+                }
+                // Auto-heal stale optional/portable paths (e.g. folder moved to another PC/drive or imported config).
+                if !config.paths.bindings.as_os_str().is_empty() && !config.paths.bindings.is_file() {
+                    config.paths.bindings = [base.join("bindings.ini"), config.paths.game_dir.join("bindings.ini")]
+                        .into_iter()
+                        .find(|f| f.is_absolute() && f.is_file())
+                        .unwrap_or_default();
+                    dirty = true;
+                }
+                if !config.paths.shader_replace.as_os_str().is_empty() && !config.paths.shader_replace.is_dir() {
+                    let local = base.join("shader-replace");
+                    config.paths.shader_replace = if local.is_dir() { local } else { PathBuf::new() };
+                    dirty = true;
+                }
+                if !config.launch.mfg_unlocker.as_os_str().is_empty() && !config.launch.mfg_unlocker.is_file() {
+                    config.launch.mfg_unlocker = PathBuf::new();
+                    dirty = true;
+                }
+                if writable_dir(&config.paths.data_dir).is_err() {
+                    config.paths.data_dir = base.join("data");
+                    dirty = true;
+                }
+                if writable_dir(&config.paths.cache_dir).is_err() {
+                    config.paths.cache_dir = base.join("cache");
                     dirty = true;
                 }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
@@ -815,14 +846,19 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             );
         }
         "bindings" | "mfgUnlocker" => {
-            let ext = if key == "bindings" { "ini" } else { "dll" };
+            let (ext, label) = if key == "bindings" {
+                ("ini", "bindings.ini")
+            } else {
+                ("dll", "MFGUnlocker.dll")
+            };
             ensure!(
                 path.as_os_str().is_empty()
                     || (absolute(path)?.is_file()
                         && path
                             .extension()
                             .is_some_and(|given| given.eq_ignore_ascii_case(ext))),
-                "Select an existing .{ext} file"
+                "{label} not found or invalid ({}): select an existing .{ext} file or leave empty for default",
+                path.display()
             );
         }
         _ => anyhow::bail!("Unknown path field"),
@@ -843,6 +879,163 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
         }
     }
     false
+}
+
+/// Fast, bounded (<= 3 s) auto-detection of the game folder (`MicrosoftGame.config` + title executable)
+/// across common local drives and user directories for the First-Boot Wizard.
+pub fn auto_detect_game_dir(base: &Path, max_ms: u64) -> Option<PathBuf> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(max_ms.clamp(250, 3000));
+    let beside = env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_owned));
+    let cwd = env::current_dir().ok();
+
+    // 1. Instant local checks (< 1 ms): env, game-dir.txt, parent/grandparent folders.
+    if let Some(env_dir) = env::var_os("LARP_GAME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && resolve_game_exe(&env_dir).is_some()
+    {
+        remember_title_id_from_game_dir(&env_dir);
+        return Some(env_dir);
+    }
+    for root in [Some(base), beside.as_deref(), cwd.as_deref()].into_iter().flatten() {
+        if let Some(found) = read_game_dir_txt(root)
+            && resolve_game_exe(&found).is_some()
+        {
+            remember_title_id_from_game_dir(&found);
+            return Some(found);
+        }
+        for anc in root.ancestors().take(4) {
+            if resolve_game_exe(anc).is_some() {
+                let p = anc.to_path_buf();
+                remember_title_id_from_game_dir(&p);
+                return Some(p);
+            }
+        }
+    }
+
+    // 2. Prioritize dedicated game folders across ALL drives first (< 20 ms), then Downloads/Desktop,
+    //    then shallow drive roots — so `D:\Games\...` or `C:\Users\...\Downloads\...` is found immediately.
+    let mut high_priority_roots: Vec<PathBuf> = Vec::new();
+    let mut user_roots: Vec<PathBuf> = Vec::new();
+    let mut drive_roots: Vec<PathBuf> = Vec::new();
+
+    for letter in b'C'..=b'Z' {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let drive = PathBuf::from(format!("{}:\\", letter as char));
+        if !drive.is_dir() {
+            continue;
+        }
+        for sub in ["Games", "XboxGames", "Jogos", "Program Files\\ModifiableWindowsApps"] {
+            let p = drive.join(sub);
+            if p.is_dir() {
+                high_priority_roots.push(p);
+            }
+        }
+        drive_roots.push(drive);
+    }
+    if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        for sub in ["Games", "Downloads", "Desktop"] {
+            let p = home.join(sub);
+            if p.is_dir() {
+                user_roots.push(p);
+            }
+        }
+    }
+
+    let skip_dir = |name: &str| -> bool {
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "windows"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+                | "$recycle.bin"
+                | "system volume information"
+                | "appdata"
+                | "recovery"
+                | "perflogs"
+                | "msocache"
+                | "node_modules"
+                | "target"
+                | "cache"
+                | ".git"
+                | "blobs"
+                | "shaders"
+        ) || lower.starts_with('.')
+    };
+
+    let scan_roots = |roots: &[PathBuf], max_depth: u8| -> Option<PathBuf> {
+        for root in roots {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            let mut sub_dirs: Vec<PathBuf> = Vec::new();
+            for entry in entries.flatten() {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                if skip_dir(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
+                let path = entry.path();
+                if resolve_game_exe(&path).is_some() {
+                    remember_title_id_from_game_dir(&path);
+                    return Some(path);
+                }
+                if max_depth >= 2 {
+                    sub_dirs.push(path);
+                }
+            }
+            if max_depth >= 2 {
+                for dir in sub_dirs {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    let Ok(sub_entries) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for sub in sub_entries.flatten() {
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
+                        if !sub.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        if skip_dir(&sub.file_name().to_string_lossy()) {
+                            continue;
+                        }
+                        let sub_path = sub.path();
+                        if resolve_game_exe(&sub_path).is_some() {
+                            remember_title_id_from_game_dir(&sub_path);
+                            return Some(sub_path);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(found) = scan_roots(&high_priority_roots, 2) {
+        return Some(found);
+    }
+    if let Some(found) = scan_roots(&user_roots, 2) {
+        return Some(found);
+    }
+    scan_roots(&drive_roots, 1)
 }
 
 #[cfg(test)]

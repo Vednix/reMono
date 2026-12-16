@@ -277,20 +277,10 @@ fn apply_config_files(
     if let Some(bytes) = cfg_bytes {
         let mut parsed: Config =
             serde_json::from_slice(&bytes).context("Invalid or corrupted launcher-config.json")?;
-        // Preserve this PC's valid local paths when importing a config exported from another PC.
-        if crate::config::resolve_game_exe(&parsed.paths.game_dir).is_none() {
-            parsed.paths.game_dir = current.paths.game_dir.clone();
-        }
-        if !parsed.paths.larp_exe.is_file() || crate::config::is_launcher_exe(&parsed.paths.larp_exe)
-        {
-            parsed.paths.larp_exe = current.paths.larp_exe.clone();
-        }
-        if parsed.paths.data_dir.as_os_str().is_empty() {
-            parsed.paths.data_dir = current.paths.data_dir.clone();
-        }
-        if parsed.paths.cache_dir.as_os_str().is_empty() {
-            parsed.paths.cache_dir = current.paths.cache_dir.clone();
-        }
+        // ALWAYS preserve this PC's local paths when importing a config exported from another PC
+        // so stale paths like another drive's `bindings.ini`, `cacheDir`, or `mfgUnlocker` never break Play.
+        parsed.paths = current.paths.clone();
+        parsed.launch.mfg_unlocker = current.launch.mfg_unlocker.clone();
         parsed
             .validate()
             .context("Imported launcher configuration contains invalid values")?;
@@ -309,7 +299,12 @@ fn apply_config_files(
     }
 
     if let Some(text) = bind_text {
-        let bind_path = bindings::resolve_path(&current.paths.bindings, &current.paths.game_dir, base);
+        let resolved = bindings::resolve_path(&current.paths.bindings, &current.paths.game_dir, base);
+        let bind_path = if resolved.parent().is_some_and(|p| p.exists()) {
+            resolved
+        } else {
+            base.join("bindings.ini")
+        };
         if bind_path.is_file() {
             let _ = fs::copy(&bind_path, bind_path.with_extension("ini.bak"));
         }

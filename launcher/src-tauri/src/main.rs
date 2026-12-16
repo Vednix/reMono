@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
+mod catalog_predictor;
 mod config;
 mod hardware;
 mod mods;
@@ -330,6 +331,14 @@ fn runtime_operation(
 }
 
 #[tauri::command]
+async fn auto_detect_game_dir(state: State<'_, Launcher>) -> Reply<Option<PathBuf>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || Ok(config::auto_detect_game_dir(&base, 2800)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn install_runtimes(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -344,6 +353,28 @@ async fn install_runtimes(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn install_runtime_list(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    ids: Vec<String>,
+) -> Reply<Vec<runtimes::Status>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(runtime_operation(&state, &larp_exe, |root| {
+            runtimes::install_selected(&app, root, &ids)
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_runtime_download() {
+    runtimes::request_cancel();
 }
 
 #[tauri::command]
@@ -468,6 +499,23 @@ fn launch_coop(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     reply(ensure_play_ready(&state.base, &config))?;
     let root = runtime_root(&state, &config);
     reply(mods::launch_coop(&root, &config))
+}
+
+#[tauri::command]
+fn load_mod_config(state: State<'_, Launcher>, config: Config, id: String) -> Reply<mods::ModConfigPayload> {
+    let root = runtime_root(&state, &config);
+    reply(mods::load_mod_config(&root, &id))
+}
+
+#[tauri::command]
+fn save_mod_config(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    entries: Vec<mods::ModConfigEntry>,
+) -> Reply<mods::ModConfigPayload> {
+    let root = runtime_root(&state, &config);
+    reply(mods::save_mod_config(&root, &id, entries))
 }
 
 #[tauri::command]
@@ -831,7 +879,10 @@ fn main() {
             shader_phases_info,
             zip_logs,
             runtime_status,
+            auto_detect_game_dir,
             install_runtimes,
+            install_runtime_list,
+            cancel_runtime_download,
             import_runtime,
             check_update,
             install_update,
@@ -842,6 +893,8 @@ fn main() {
             toggle_local_mod,
             uninstall_mod,
             launch_coop,
+            load_mod_config,
+            save_mod_config,
             list_save_slots,
             backup_save_slot,
             rename_save_slot,

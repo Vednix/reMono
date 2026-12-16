@@ -37,13 +37,13 @@ function formatResolutionOption(r: string, lang: 'pt-BR' | 'en'): string {
   if (r === 'default') return 'Auto / Monitor'
   if (r === '2560x1440') {
     return lang === 'en'
-      ? '2560×1440 · 1440p (Xbox Series S Native)'
-      : '2560×1440 · 1440p (Nativa Xbox Series S)'
+      ? '2560×1440 · 1440p (Xbox Series S Output)'
+      : '2560×1440 · 1440p (Saída Xbox Series S)'
   }
   if (r === '3840x2160') {
     return lang === 'en'
-      ? '3840×2160 · 4K (Xbox Series X Native)'
-      : '3840×2160 · 4K (Nativa Xbox Series X)'
+      ? '3840×2160 · 4K (Xbox Series X Output)'
+      : '3840×2160 · 4K (Saída Xbox Series X)'
   }
   if (r === '1920x1080') return '1920×1080 · 1080p Full HD'
   if (r === '1280x720') return '1280×720 · 720p HD'
@@ -126,9 +126,179 @@ function estimateRenderResolution(
   const rw = Math.round((ow * scale) / 2) * 2
   const rh = Math.round((oh * scale) / 2) * 2
   if (scale >= 0.999) {
-    return `Render: ${ow}×${oh} (100% Native)`
+    return lang === 'en' ? `Internal ${ow}×${oh} (100% Native)` : `Interno ${ow}×${oh} (100% Nativo)`
   }
-  return `Render: ${rw}×${rh} → ${ow}×${oh}`
+  return lang === 'en' ? `Internal ${rw}×${rh} → Output ${ow}×${oh}` : `Interno ${rw}×${rh} → Saída ${ow}×${oh}`
+}
+
+interface MissingConfigDep {
+  runtimeId: string
+  area: 'core' | 'upscaler' | 'rt' | 'dlss5' | 'fg'
+  title: string
+  reason: string
+}
+
+export function essentialRuntimeIdsForGpu(gpu: string): string[] {
+  const isRtx = /\brtx\b|blackwell|\bada\b/i.test(gpu)
+  const isRtx50 = /\brtx\s*50\d{2}\b|blackwell/i.test(gpu)
+  const isRtx40 = /\brtx\s*40\d{2}\b|\bada\b/i.test(gpu)
+  const isIntel = /\bintel\b|\barc\b/i.test(gpu)
+  const ids = ['agility', 'sdl']
+  if (isRtx) {
+    ids.push('dlss')
+    // Streamline enables native DLSS Frame Generation (2x on RTX 40, 2x/3x/4x on RTX 50) + Reflex.
+    // Older RTX 20/30 use DLSS upscaling + universal FSR 2x FG without forcing Streamline/MFG.
+    if (isRtx50 || isRtx40) {
+      ids.push('streamline')
+    } else {
+      ids.push('fsr')
+    }
+  } else if (isIntel) {
+    ids.push('xess', 'fsr')
+  } else {
+    // AMD Radeon, NVIDIA GTX (no Tensor Cores / no DLSS), or unknown GPU -> universal AMD FidelityFX (FSR)
+    ids.push('fsr')
+  }
+  return ids
+}
+
+function collectMissingConfigDeps(s: AppState, lang: 'pt-BR' | 'en'): MissingConfigDep[] {
+  if (s.runtimes.length === 0 || !s.config) return []
+  const hasRt = (id: string) => s.runtimes.find((r) => r.id === id)?.status === 'Verified'
+  const gpu = s.hardware?.gpu ?? ''
+  const isRtx = /\brtx\b|blackwell|\bada\b/i.test(gpu)
+  const isRtx50 = /\brtx\s*50\d{2}\b|blackwell/i.test(gpu)
+  const isRtx40 = /\brtx\s*40\d{2}\b|\bada\b/i.test(gpu)
+  const isRtx2030 = /\brtx\s*[23]0\d{2}\b|\brtx\s*a\d{3,4}\b/i.test(gpu)
+  const isIntel = /\bintel\b|\barc\b/i.test(gpu)
+  const upscaler = (s.settings['upscaler'] ?? 'default').toLowerCase()
+  const fg = (s.settings['frame_generation'] ?? 'default').toLowerCase()
+  const fgGen = (s.settings['frame_generator'] ?? 'default').toLowerCase()
+  const rr = (s.settings['ray_reconstruction'] ?? 'off').toLowerCase()
+  const nr = (s.settings['neural_rendering'] ?? 'off').toLowerCase()
+  const deps: MissingConfigDep[] = []
+
+  if (!hasRt('agility')) {
+    deps.push({
+      runtimeId: 'agility',
+      area: 'core',
+      title: 'Direct3D 12 Agility SDK',
+      reason: lang === 'en' ? 'Required core DirectX 12 runtime (D3D12Core.dll).' : 'Runtime DirectX 12 obrigatório para iniciar o jogo (D3D12Core.dll).',
+    })
+  }
+  if (!hasRt('sdl')) {
+    deps.push({
+      runtimeId: 'sdl',
+      area: 'core',
+      title: 'SDL3',
+      reason: lang === 'en' ? 'Required for game window and controller input (SDL3.dll).' : 'Obrigatório para a janela do jogo e suporte a controles (SDL3.dll).',
+    })
+  }
+  if ((upscaler === 'dlss' || (upscaler === 'default' && isRtx)) && !hasRt('dlss')) {
+    deps.push({
+      runtimeId: 'dlss',
+      area: 'upscaler',
+      title: 'NVIDIA DLSS',
+      reason: lang === 'en'
+        ? 'DLSS upscaling is selected, but nvngx_dlss.dll is missing (game will fall back to default upscaler).'
+        : 'DLSS está selecionado, mas nvngx_dlss.dll está ausente (o jogo cairá para o upscaler padrão).',
+    })
+  }
+  if ((upscaler === 'fsr' || (upscaler === 'default' && !isRtx && !isIntel) || ((fg === '2x' || fg === '3x' || fg === '4x') && (fgGen === 'fsr' || (fgGen === 'default' && !isRtx)))) && !hasRt('fsr')) {
+    deps.push({
+      runtimeId: 'fsr',
+      area: upscaler === 'fsr' || (upscaler === 'default' && !isRtx && !isIntel) ? 'upscaler' : 'fg',
+      title: 'AMD FidelityFX (FSR)',
+      reason: lang === 'en'
+        ? 'AMD FSR / FSR Frame Generation is selected (or default for AMD/GTX GPUs), but the FidelityFX runtime is not installed.'
+        : 'AMD FSR / Frame Generation FSR selecionado (ou padrão para GPUs AMD/GTX), mas o runtime FidelityFX não está instalado.',
+    })
+  }
+  if ((upscaler === 'xess' || (upscaler === 'default' && isIntel) || ((fg === '2x' || fg === '3x' || fg === '4x') && fgGen === 'xess')) && !hasRt('xess')) {
+    deps.push({
+      runtimeId: 'xess',
+      area: upscaler === 'xess' || (upscaler === 'default' && isIntel) ? 'upscaler' : 'fg',
+      title: 'Intel XeSS',
+      reason: lang === 'en'
+        ? 'Intel XeSS is selected (or default for Intel Arc), but the XeSS runtime is not installed.'
+        : 'Intel XeSS selecionado (ou padrão para Intel Arc), mas o runtime XeSS não está instalado.',
+    })
+  }
+  if (rr === 'on' && !hasRt('dlss-rr')) {
+    deps.push({
+      runtimeId: 'dlss-rr',
+      area: 'rt',
+      title: 'NVIDIA DLSS Ray Reconstruction',
+      reason: lang === 'en'
+        ? 'Ray Reconstruction is enabled, but nvngx_dlssd.dll is missing.'
+        : 'Ray Reconstruction está ativado, mas nvngx_dlssd.dll não está instalado.',
+    })
+  }
+  const nrOk = hasRt('dlss-nr') || hasRt('dlss-nr-compat')
+  if (nr === 'on' && !nrOk) {
+    const recNr = recommendedNrRuntimeId(gpu)
+    deps.push({
+      runtimeId: recNr,
+      area: 'dlss5',
+      title: recNr === 'dlss-nr' ? 'DLSS 5 Neural Rendering (RTX 50)' : 'DLSS 5 Neural Rendering (openNR)',
+      reason: lang === 'en'
+        ? 'DLSS 5 Neural Rendering is ON, but nvngx_dlssnr.dll is not installed — it will not activate in-game.'
+        : 'DLSS 5 Neural Rendering está ativado, mas nvngx_dlssnr.dll não está instalado — ele não será ativado no jogo.',
+    })
+  }
+  const wantsDlssFg = (fg === '2x' || fg === '3x' || fg === '4x') && (fgGen === 'dlss' || (fgGen === 'default' && isRtx))
+  if (wantsDlssFg && !hasRt('streamline')) {
+    deps.push({
+      runtimeId: 'streamline',
+      area: 'fg',
+      title: 'NVIDIA Streamline',
+      reason: lang === 'en'
+        ? 'DLSS Frame Generation requires NVIDIA Streamline (sl.interposer.dll / sl.dlss_g.dll). Without it, DLSS FG stays disabled or falls back to FSR.'
+        : 'DLSS Frame Generation exige o NVIDIA Streamline (sl.interposer.dll / sl.dlss_g.dll). Sem ele, o DLSS FG não ativa ou cai para FSR.',
+    })
+  }
+  // RTX 50 has native hardware 2x/3x/4x MFG via Streamline and NEVER needs MFG-Unlocker.
+  // RTX 40 only needs MFG-Unlocker for 3x/4x; RTX 20/30 needs it only if DLSS FG is actively enabled.
+  const wantsMfg = wantsDlssFg && !isRtx50 && (isRtx2030 || (isRtx40 && (fg === '3x' || fg === '4x')))
+  if (wantsMfg && !hasRt('mfg')) {
+    deps.push({
+      runtimeId: 'mfg',
+      area: 'fg',
+      title: 'Universal MFG-Unlocker',
+      reason: lang === 'en'
+        ? 'DLSS Multi-Frame Gen (3×/4× on RTX 40, or DLSS FG on RTX 20/30) requires Universal MFG-Unlocker.'
+        : 'DLSS Multi-Frame Gen (3×/4× na RTX 40 ou DLSS FG na RTX 20/30) exige o Universal MFG-Unlocker.',
+    })
+  }
+  return deps
+}
+
+function renderInlineDepAlerts(s: AppState, deps: MissingConfigDep[], area: MissingConfigDep['area'], lang: 'pt-BR' | 'en'): string {
+  const list = deps.filter((d) => d.area === area)
+  if (list.length === 0) return ''
+  const anyDownloading = Boolean(s.downloadingRuntime)
+  return list
+    .map((d) => {
+      const thisActive = s.downloadingRuntime === d.runtimeId || Boolean(s.runtimeProgress[d.runtimeId])
+      const p = s.runtimeProgress[d.runtimeId]
+      const pct = p && p.total && p.total > 0 ? Math.min(100, Math.round((p.bytes / p.total) * 100)) : null
+      return `
+      <div class="dep-alert">
+        <div style="min-width:0;flex:1">
+          <strong>${lang === 'en' ? 'Missing dependency' : 'Dependência faltando'}: ${esc(d.title)}</strong> — ${esc(d.reason)}
+          ${p ? `<div style="margin-top:3px;color:var(--accent);font-family:var(--font-mono)">${esc(p.message)}${pct != null ? ` · ${pct}%` : ''}${p.total ? ` (${fmtBytes(p.bytes)} / ${fmtBytes(p.total)})` : ''}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0">
+          ${
+            thisActive
+              ? `<button type="button" class="btn danger sm" data-action="cancel-runtime-download">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>`
+              : `<button type="button" class="btn danger sm" data-action="install-runtime" data-id="${esc(d.runtimeId)}" ${anyDownloading ? 'disabled' : ''}>${lang === 'en' ? `Install ${d.title}` : `Instalar ${d.title}`}</button>`
+          }
+          <button type="button" class="btn sm" data-action="goto-runtimes">PC Setup → Runtimes</button>
+        </div>
+      </div>`
+    })
+    .join('')
 }
 
 function recommendedNrRuntimeId(gpuName: string): 'dlss-nr' | 'dlss-nr-compat' {
@@ -436,7 +606,7 @@ function renderRtPresetRow(s: AppState): string {
 
 function renderTitlebar(s: AppState): string {
   const lang = getLang(s)
-  const ver = s.boot?.appVersion ?? '1.1.0-pre.5'
+  const ver = s.boot?.appVersion ?? '1.1.0-pre.6'
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
@@ -473,7 +643,7 @@ function renderTitlebar(s: AppState): string {
 function renderTopNav(s: AppState): string {
   const lang = getLang(s)
   const warnCount = s.pcChecks.filter((c) => c.status === 'warn' || c.status === 'bad').length
-  const missingRt = s.runtimes.filter((r) => r.status === 'Missing' && r.id !== 'dlss-nr' && r.id !== 'dlss-nr-compat').length
+  const missingRt = collectMissingConfigDeps(s, lang).length
   const setupBadge = warnCount + missingRt
   const needShaders = s.shaderCache != null && (!s.shaderCache.hasMinimumShaders || s.shaderCache.cacheOutdated)
   const updateAvail = Boolean(s.updateInfo?.updateAvailable)
@@ -551,9 +721,8 @@ function renderHome(s: AppState): string {
   const renderEst = estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, seriesS, lang)
   const updateBanner = s.updateInfo?.updateAvailable ? s.updateInfo : null
 
-  const streamlineOk = s.runtimes.find((r) => r.id === 'streamline')?.status === 'Verified'
-  const mfgOk = s.runtimes.find((r) => r.id === 'mfg')?.status === 'Verified'
-  const showFgWarn = (fg === '2x' || fg === '3x' || fg === '4x') && (fgGen === 'dlss' || fgGen === 'default') && (!streamlineOk || !mfgOk)
+  const missingDeps = collectMissingConfigDeps(s, lang)
+  const anyRtDownloading = Boolean(s.downloadingRuntime)
 
   const ramTotal = hw?.totalRamBytes ? `${Math.round(hw.totalRamBytes / 1073741824)} GB` : '--'
   const ramAvail = hw?.availRamBytes ? `${(hw.availRamBytes / 1073741824).toFixed(1)} GB livre` : ''
@@ -609,6 +778,20 @@ function renderHome(s: AppState): string {
     </div>
 
     ${
+      !cfg.paths.gameDir
+        ? `
+      <div class="banner warn">
+        <div>
+          <h3>${lang === 'en' ? 'Select the Game Folder to get started' : 'Selecione a pasta do jogo para começar'}</h3>
+          <p>${lang === 'en' ? 'Choose the folder containing <code>MicrosoftGame.config</code> and the game executable. You do not need to open Advanced Settings.' : 'Escolha a pasta onde está o arquivo <code>MicrosoftGame.config</code>. Não precisa abrir Configurações Avançadas.'}</p>
+        </div>
+        <button type="button" class="btn primary" data-action="browse-path" data-key="gameDir" data-dir="1">${lang === 'en' ? 'Select Game Folder' : 'Selecionar Pasta do Jogo'}</button>
+      </div>
+    `
+        : ''
+    }
+
+    ${
       updateBanner
         ? `
       <div class="banner info">
@@ -647,14 +830,34 @@ function renderHome(s: AppState): string {
     }
 
     ${
-      showFgWarn
+      missingDeps.length > 0
         ? `
-      <div class="banner warn">
-        <div>
-          <h3>${esc(t(lang, 'home.fgWarningTitle'))}</h3>
-          <p>${esc(t(lang, 'home.fgWarningDesc'))}</p>
+      <div class="banner danger">
+        <div style="min-width:0;flex:1">
+          <h3>${
+            lang === 'en'
+              ? `Missing runtime dependenc${missingDeps.length === 1 ? 'y' : 'ies'} for your current settings (${missingDeps.length})`
+              : `Dependência${missingDeps.length === 1 ? '' : 's'} faltando para a configuração atual (${missingDeps.length})`
+          }</h3>
+          <p>${
+            lang === 'en'
+              ? 'The game may still launch, but features like DLSS, DLSS 5, Ray Reconstruction or Frame Generation will not activate until installed in PC Setup → Runtimes:'
+              : 'O jogo até pode abrir, mas recursos configurados como DLSS, DLSS 5, Ray Reconstruction ou Frame Generation não serão ativados sem estas dependências:'
+          }</p>
+          <ul class="dep-banner-list">
+            ${missingDeps.map((d) => `<li><strong>${esc(d.title)}:</strong> ${esc(d.reason)}</li>`).join('')}
+          </ul>
         </div>
-        <button type="button" class="btn warn" data-action="goto-runtimes">${esc(t(lang, 'home.fgWarningBtn'))}</button>
+        <div class="dep-banner-actions">
+          ${
+            anyRtDownloading
+              ? `<button type="button" class="btn danger sm" data-action="cancel-runtime-download">${lang === 'en' ? 'Cancel Download' : 'Cancelar Download'}</button>`
+              : missingDeps.length === 1
+                ? `<button type="button" class="btn danger sm" data-action="install-runtime" data-id="${esc(missingDeps[0].runtimeId)}">${lang === 'en' ? `Install ${missingDeps[0].title}` : `Instalar ${missingDeps[0].title}`}</button>`
+                : `<button type="button" class="btn danger sm" data-action="goto-runtimes">${lang === 'en' ? 'Install in PC Setup → Runtimes' : 'Instalar em PC Setup → Runtimes'}</button>`
+          }
+          ${missingDeps.length === 1 ? `<button type="button" class="btn sm" data-action="goto-runtimes">PC Setup → Runtimes</button>` : ''}
+        </div>
       </div>
     `
         : ''
@@ -724,6 +927,7 @@ function renderHome(s: AppState): string {
             <span class="pill info render-est-pill">${esc(renderEst)}</span>
           </div>
           <div class="setting-desc">${esc(t(lang, 'home.upscalerDesc'))}</div>
+          ${renderInlineDepAlerts(s, missingDeps, 'upscaler', lang)}
         </div>
         <div class="setting-ctrl">
           ${segButtons(
@@ -739,16 +943,17 @@ function renderHome(s: AppState): string {
       </div>
 
       ${renderRtPresetRow(s)}
+      ${renderInlineDepAlerts(s, missingDeps, 'rt', lang)}
 
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-label">
             DLSS 5 · Neural Rendering
-            <span class="pill ${nrMode === 'on' ? (nrRuntimeOk ? 'ok' : 'warn') : nrRuntimeOk ? 'info' : ''}">${
+            <span class="pill ${nrMode === 'on' ? (nrRuntimeOk ? 'ok' : 'bad') : nrRuntimeOk ? 'info' : ''}">${
               nrMode === 'on'
                 ? nrRuntimeOk
                   ? `${lang === 'en' ? 'Active' : 'Ativo'} · ${esc(nrScale)}`
-                  : lang === 'en' ? 'Runtime Missing' : 'Falta Runtime DLSS 5'
+                  : lang === 'en' ? 'Dependency Missing' : 'Dependência Faltando'
                 : nrRuntimeOk
                   ? lang === 'en' ? 'Ready · Off' : 'Pronto · Off'
                   : lang === 'en' ? 'Optional · Not Installed' : 'Opcional · Não Instalado'
@@ -759,6 +964,7 @@ function renderHome(s: AppState): string {
               ? `Neural Rendering (DLSS 5) pass over the final frame (live toggle in F10). Uses <strong>dlss-nr</strong> on RTX 50 or <strong>dlss-nr-compat</strong> on RTX 20/30/40.`
               : `Renderização Neural DLSS 5 sobre o quadro final (alternável ao vivo no F10). Usa <strong>dlss-nr</strong> na RTX 50 ou <strong>dlss-nr-compat</strong> nas RTX 20/30/40.`
           }${nrProg ? ` <strong style="color:var(--accent)">${esc(nrProg.message)}${nrProg.total ? ` (${fmtBytes(nrProg.bytes)} / ${fmtBytes(nrProg.total)})` : ''}</strong>` : ''}</div>
+          ${renderInlineDepAlerts(s, missingDeps, 'dlss5', lang)}
         </div>
         <div class="setting-ctrl">
           ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
@@ -772,7 +978,9 @@ function renderHome(s: AppState): string {
           )}
           ${
             !nrRuntimeOk
-              ? `<button type="button" class="btn sm primary" data-action="install-runtime" data-id="${esc(recNrId)}" ${nrProg ? 'disabled' : ''}>${nrProg ? (lang === 'en' ? 'Installing...' : 'Instalando...') : lang === 'en' ? 'Install DLSS 5' : 'Instalar DLSS 5'}</button>`
+              ? nrProg || s.downloadingRuntime === recNrId
+                ? `<button type="button" class="btn sm danger" data-action="cancel-runtime-download">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>`
+                : `<button type="button" class="btn sm primary" data-action="install-runtime" data-id="${esc(recNrId)}" ${anyRtDownloading ? 'disabled' : ''}>${lang === 'en' ? 'Install DLSS 5' : 'Instalar DLSS 5'}</button>`
               : ''
           }
         </div>
@@ -782,6 +990,7 @@ function renderHome(s: AppState): string {
         <div class="setting-info">
           <div class="setting-label">${esc(t(lang, 'home.fg'))}</div>
           <div class="setting-desc">${esc(t(lang, 'home.fgDesc'))}</div>
+          ${renderInlineDepAlerts(s, missingDeps, 'fg', lang)}
         </div>
         <div class="setting-ctrl">
           ${segButtons(
@@ -1093,17 +1302,29 @@ function renderShadersTab(s: AppState): string {
       </div>
     </div>
 
-    <div class="shader-action-bar ${actionBannerNeeds ? 'needs-action' : ''}">
+    <div class="shader-action-bar ${actionBannerNeeds || !s.config?.paths.gameDir ? 'needs-action' : ''}">
       <div class="shader-action-top">
         <div style="min-width:0;flex:1">
-          <strong style="font-size:15px">${actionTitle}</strong>
-          <div style="font-size:12.5px;color:var(--fg-muted);margin-top:4px">${actionDesc}</div>
+          <strong style="font-size:15px">${
+            !s.config?.paths.gameDir
+              ? (lang === 'en' ? 'Game folder not selected yet' : 'Pasta do jogo ainda não selecionada')
+              : actionTitle
+          }</strong>
+          <div style="font-size:12.5px;color:var(--fg-muted);margin-top:4px">${
+            !s.config?.paths.gameDir
+              ? (lang === 'en'
+                  ? 'Select the folder containing <code>MicrosoftGame.config</code> first so reMono can read <code>shaders.rpf</code> and compile shaders.'
+                  : 'Selecione primeiro a pasta onde está o arquivo <code>MicrosoftGame.config</code> para o reMono localizar <code>shaders.rpf</code> e compilar os shaders.')
+              : actionDesc
+          }</div>
         </div>
         <div style="display:flex;gap:8px;flex-shrink:0">
           ${
-            compiling
-              ? `<button type="button" class="btn danger play-cta" data-action="stop-shaders">${esc(t(lang, 'shaders.pauseCompile'))}</button>`
-              : `<button type="button" class="btn primary play-cta" data-action="start-shaders">${esc(compileBtnLabel)}</button>`
+            !s.config?.paths.gameDir
+              ? `<button type="button" class="btn primary play-cta" data-action="browse-path" data-key="gameDir" data-dir="1">${lang === 'en' ? 'Select Game Folder' : 'Selecionar Pasta do Jogo'}</button>`
+              : compiling
+                ? `<button type="button" class="btn danger play-cta" data-action="stop-shaders">${esc(t(lang, 'shaders.pauseCompile'))}</button>`
+                : `<button type="button" class="btn primary play-cta" data-action="start-shaders">${esc(compileBtnLabel)}</button>`
           }
         </div>
       </div>
@@ -1336,10 +1557,166 @@ function renderShadersTab(s: AppState): string {
   `
 }
 
+function renderModConfigPanel(s: AppState, mod: ModEntry, lang: 'pt-BR' | 'en'): string {
+  const cfg = s.modConfigs[mod.id]
+  if (!cfg) {
+    return `<div class="mod-guide">${lang === 'en' ? 'Loading mod configuration...' : 'Carregando configurações do mod...'}</div>`
+  }
+  const val = (section: string, key: string, fb = '') =>
+    cfg.entries.find(
+      (e) => e.section.toLowerCase() === section.toLowerCase() && e.key.toLowerCase() === key.toLowerCase(),
+    )?.value ?? fb
+
+  if (mod.id === 'variable-weather') {
+    const enabled = val('weather', 'enabled', '1') === '1'
+    const fairShare = val('weather', 'fair_share', '40')
+    const minH = val('weather', 'spell_hours_min', '4')
+    const maxH = val('weather', 'spell_hours_max', '48')
+    const variance = val('weather', 'variance', 'high').toLowerCase()
+    const hurricanes = val('weather', 'hurricanes', '1') === '1'
+    const force = val('weather', 'force', 'none')
+    const dev = val('dev', 'dev', '0') === '1'
+    const fast = val('dev', 'fast', '1') === '1'
+    const forceChoices = [
+      'none',
+      'Clouds',
+      'Overcast',
+      'Dark overcast',
+      'Drizzle',
+      'Shower',
+      'Rain',
+      'Thunder',
+      'Thunderstorm',
+      'Tropical storm',
+      'Hurricane',
+      'Misty',
+      'Fog',
+    ]
+    return `
+      <div class="mod-guide" style="margin-top:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+          <strong>${lang === 'en' ? 'Mod Settings' : 'Configurações do Mod'} · <code>${esc(cfg.fileName)}</code></strong>
+          <button type="button" class="btn primary sm" data-action="save-mod-config" data-id="${esc(mod.id)}">${lang === 'en' ? 'Save Mod Settings' : 'Salvar Config do Mod'}</button>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Enable Dynamic Weather (enabled)' : 'Ativar Clima Dinâmico (enabled)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Turns the mod on or off without removing the DLL.' : 'Liga ou desliga o mod sem precisar remover a DLL.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            <select data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="enabled">
+              <option value="1" ${enabled ? 'selected' : ''}>On (1)</option>
+              <option value="0" ${!enabled ? 'selected' : ''}>Off (0)</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Fair Weather Share (%)' : 'Porcentagem de Tempo Bom (fair_share)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Percent of time in clear chapter weather (default 40%). Lower = more rain & storms.' : 'Porcentagem do tempo no clima bom padrão do capítulo (padrão 40%). Menor = mais chuvas e tempestades.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" max="100" step="5" value="${esc(fairShare)}" style="width:88px" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="fair_share">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Storm Intensity / Variance' : 'Intensidade & Variedade (variance)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'How quickly weather shifts and how often storm systems roll in.' : 'Controla a frequência de tempestades e velocidade das transições climáticas.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            <select data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="variance">
+              ${(['low', 'medium', 'high', 'extreme'] as const)
+                .map((v) => `<option value="${v}" ${variance === v ? 'selected' : ''}>${v.toUpperCase()}</option>`)
+                .join('')}
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Spell Duration (in-game hours)' : 'Duração dos Ciclos (horas no jogo)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Min and max hours per fair/unsettled spell (default 4–48 h).' : 'Duração mínima e máxima de cada ciclo climático (padrão 4 a 48 h).'}</div>
+          </div>
+          <div class="setting-ctrl" style="gap:6px">
+            <input type="number" min="1" max="168" value="${esc(minH)}" style="width:74px" title="Min" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="spell_hours_min">
+            <span style="color:var(--fg-muted)">–</span>
+            <input type="number" min="1" max="168" value="${esc(maxH)}" style="width:74px" title="Max" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="spell_hours_max">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Rare Hurricanes (hurricanes)' : 'Furacões Raros (hurricanes)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Allow rare hurricanes during severe storm systems.' : 'Permite a ocorrência rara de furacões durante tempestades fortes.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            <select data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="hurricanes">
+              <option value="1" ${hurricanes ? 'selected' : ''}>On (1)</option>
+              <option value="0" ${!hurricanes ? 'selected' : ''}>Off (0)</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Force Fixed Weather (force)' : 'Forçar Clima Fixo (force)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Hold one weather constantly outside story missions, or keep "none" for dynamic cycles.' : 'Mantém um único clima fixo fora de missões, ou deixe "none" para ciclos dinâmicos.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            <select data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="force">
+              ${forceChoices
+                .map((w) => `<option value="${esc(w)}" ${force.toLowerCase() === w.toLowerCase() ? 'selected' : ''}>${w === 'none' ? (lang === 'en' ? 'none (Dynamic Cycles)' : 'none (Ciclos Dinâmicos)') : esc(w)}</option>`)
+                .join('')}
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Dev Mode & Fast Clock (PageUp/PageDown hotkeys)' : 'Modo Dev & Relógio Rápido (atalhos PageUp/PageDown)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Enable live weather hotkeys (PageUp next, PageDown storm, Home new spell) and fast 60s/hour clock for testing.' : 'Habilita atalhos ao vivo no jogo (PageUp próximo clima, PageDown tempestade, Home novo ciclo) e relógio rápido para testar.'}</div>
+          </div>
+          <div class="setting-ctrl" style="gap:6px">
+            <select data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="dev" data-key="dev">
+              <option value="0" ${!dev ? 'selected' : ''}>Dev: Off</option>
+              <option value="1" ${dev ? 'selected' : ''}>Dev: On</option>
+            </select>
+            <select data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="dev" data-key="fast">
+              <option value="1" ${fast ? 'selected' : ''}>Fast: On</option>
+              <option value="0" ${!fast ? 'selected' : ''}>Fast: Off</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  return `
+    <div class="mod-guide" style="margin-top:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+        <strong>${lang === 'en' ? 'Mod Settings' : 'Configurações do Mod'} · <code>${esc(cfg.fileName)}</code></strong>
+        <button type="button" class="btn primary sm" data-action="save-mod-config" data-id="${esc(mod.id)}">${lang === 'en' ? 'Save Mod Settings' : 'Salvar Config do Mod'}</button>
+      </div>
+      ${cfg.entries
+        .map(
+          (e) => `
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${e.section ? `[${esc(e.section)}] ` : ''}${esc(e.key)}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="text" class="mono" style="width:180px" value="${esc(e.value)}" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="${esc(e.section)}" data-key="${esc(e.key)}">
+          </div>
+        </div>
+      `,
+        )
+        .join('')}
+    </div>
+  `
+}
+
 function renderModCard(s: AppState, mod: ModEntry): string {
   const lang = getLang(s)
   const prog = s.modProgress[mod.id]
   const guideOpen = Boolean(s.expandedGuides[mod.id])
+  const cfgOpen = Boolean(s.expandedModConfigs[mod.id])
   const draft = s.repoDrafts[mod.id] ?? mod.effectiveRepo
   const sourceBadge = mod.customRepo
     ? `<span class="pill warn">${lang === 'en' ? 'Custom Fork' : 'Fork Personalizado'}</span>`
@@ -1380,6 +1757,11 @@ function renderModCard(s: AppState, mod: ModEntry): string {
           `
               : ''
           }
+          ${
+            mod.installed && mod.configFile
+              ? `<button type="button" class="btn sm ${cfgOpen ? 'primary' : ''}" data-action="toggle-mod-config" data-id="${esc(mod.id)}">${cfgOpen ? (lang === 'en' ? 'Close Settings' : 'Fechar Config') : lang === 'en' ? '⚙ Configure' : '⚙ Configurar'}</button>`
+              : ''
+          }
           <button type="button" class="btn sm" data-action="toggle-guide" data-id="${esc(mod.id)}">
             ${guideOpen ? (lang === 'en' ? 'Hide Guide' : 'Ocultar Guia') : lang === 'en' ? 'Quick Guide' : 'Guia Rápido'}
           </button>
@@ -1387,6 +1769,8 @@ function renderModCard(s: AppState, mod: ModEntry): string {
       </div>
 
       ${prog ? `<div style="margin-top:8px;font-size:12px;color:var(--accent)">${esc(prog.message)}</div>` : ''}
+
+      ${cfgOpen ? renderModConfigPanel(s, mod, lang) : ''}
 
       <div class="mod-repo-bar">
         <span style="font-size:11.5px;color:var(--fg-muted);font-weight:700">Git / Fork URL:</span>
@@ -1504,12 +1888,15 @@ function renderCheckRow(c: SetupCheck, lang: 'pt-BR' | 'en'): string {
 function renderSetupTab(s: AppState): string {
   const lang = getLang(s)
   const pcAlerts = s.pcChecks.filter((c) => c.status === 'warn' || c.status === 'bad').length
-  const requiredRuntimes = s.runtimes.filter((r) => r.id !== 'dlss-nr' && r.id !== 'dlss-nr-compat')
-  const verifiedReq = requiredRuntimes.filter((r) => r.status === 'Verified').length
-  const missingReq = requiredRuntimes.filter((r) => r.status === 'Missing').length
   const gpuName = s.hardware?.gpu ?? ''
   const isRtx50 = /\brtx\s*50\d{2}\b|blackwell/i.test(gpuName)
   const isRtxLegacy = /\brtx\s*[234]0\d{2}\b|\brtx\s*a\d{3,4}\b|\bada\b/i.test(gpuName)
+  const essentialIds = new Set(essentialRuntimeIdsForGpu(gpuName))
+  const configDeps = collectMissingConfigDeps(s, lang)
+  const neededIds = new Set([...essentialIds, ...configDeps.map((d) => d.runtimeId)])
+  const missingEssential = s.runtimes.filter((r) => neededIds.has(r.id) && r.status !== 'Verified')
+  const missingReq = configDeps.length
+  const verifiedTotal = s.runtimes.filter((r) => r.status === 'Verified').length
 
   return `
     <div class="page-header">
@@ -1522,8 +1909,14 @@ function renderSetupTab(s: AppState): string {
           s.setupSub === 'pc'
             ? `<button type="button" class="btn sm" data-action="recheck-pc" ${s.checkingPc ? 'disabled' : ''}>${s.checkingPc ? 'Verificando...' : esc(t(lang, 'setup.recheck'))}</button>`
             : `
-          <button type="button" class="btn sm" data-action="refresh-runtimes">${esc(t(lang, 'setup.recheck'))}</button>
-          ${missingReq > 0 ? `<button type="button" class="btn primary sm" data-action="install-all-runtimes">${esc(t(lang, 'setup.installAll'))} (${missingReq})</button>` : ''}
+          <button type="button" class="btn sm" data-action="refresh-runtimes" ${s.downloadingRuntime ? 'disabled' : ''}>${esc(t(lang, 'setup.recheck'))}</button>
+          ${
+            s.downloadingRuntime
+              ? `<button type="button" class="btn danger sm" data-action="cancel-runtime-download" ${s.cancellingRuntime ? 'disabled' : ''}>${s.cancellingRuntime ? (lang === 'en' ? 'Cancelling...' : 'Cancelando...') : (lang === 'en' ? 'Cancel Download' : 'Cancelar Download')}</button>`
+              : missingEssential.length > 0
+                ? `<button type="button" class="btn primary sm" data-action="install-all-runtimes">${lang === 'en' ? `Install Essentials (${missingEssential.length})` : `Instalar Essenciais (${missingEssential.length})`}</button>`
+                : ''
+          }
         `
         }
       </div>
@@ -1536,7 +1929,7 @@ function renderSetupTab(s: AppState): string {
       </button>
       <button type="button" class="subtab ${s.setupSub === 'runtimes' ? 'active' : ''}" data-action="setup-sub" data-value="runtimes">
         <span>${esc(t(lang, 'setup.tabRuntimes'))}</span>
-        ${missingReq > 0 ? `<span class="subtab-badge">${missingReq}</span>` : `<span class="subtab-badge ok">${verifiedReq}/${requiredRuntimes.length}</span>`}
+        ${missingReq > 0 ? `<span class="subtab-badge">${missingReq}</span>` : `<span class="subtab-badge ok">${verifiedTotal} OK</span>`}
       </button>
     </div>
 
@@ -1556,53 +1949,95 @@ function renderSetupTab(s: AppState): string {
         : `
       <div class="banner info">
         <div>
-          <h3>Sobre os dois pacotes opcionais de DLSS 5 Neural Rendering</h3>
-          <p>Eles ficam em <strong>pastas separadas</strong> (<code>dlss\\nvngx_dlssnr.dll</code> para RTX 50 assinada pela NVIDIA e <code>dlss-nr-compat\\nvngx_dlssnr.dll</code> para RTX 20/30/40 via openNR). Mesmo se você instalar ambos, <strong>eles nunca se sobrescrevem nem entram em conflito</strong> — o reMono escolhe automaticamente o correto para sua GPU${gpuName ? ` (<strong>${esc(gpuName)}</strong>)` : ''}.</p>
+          <h3>${lang === 'en' ? 'When should I install each runtime?' : 'Quando instalar cada runtime?'}</h3>
+          <p>${
+            lang === 'en'
+              ? `<strong>D3D12 Agility SDK &amp; SDL3</strong> are always required. <strong>NVIDIA DLSS</strong> enables DLSS upscaling; <strong>NVIDIA Streamline</strong> is required for <strong>DLSS Frame Generation (2×/3×/4×) &amp; Reflex</strong> (<strong>MFG-Unlocker</strong> is only for RTX 20/30/40 — never needed on RTX 50). The two optional <strong>DLSS 5 Neural Rendering</strong> packages live in separate folders and never conflict${gpuName ? ` (GPU: <strong>${esc(gpuName)}</strong>)` : ''}.`
+              : `<strong>D3D12 Agility SDK e SDL3</strong> são obrigatórios. <strong>NVIDIA DLSS</strong> ativa o upscaling DLSS; <strong>NVIDIA Streamline</strong> é obrigatório para <strong>DLSS Frame Generation (2×/3×/4×) e Reflex</strong> (<strong>MFG-Unlocker</strong> é apenas para RTX 20/30/40 — não precisa na RTX 50). Os dois pacotes opcionais de <strong>DLSS 5 Neural Rendering</strong> ficam em pastas separadas e nunca entram em conflito${gpuName ? ` (GPU: <strong>${esc(gpuName)}</strong>)` : ''}.`
+          }</p>
         </div>
       </div>
       <div class="card">
         ${s.runtimes
           .map((rt) => {
             const p = s.runtimeProgress[rt.id]
-            const isOptionalNr = rt.id === 'dlss-nr' || rt.id === 'dlss-nr-compat'
-            const statusCls = rt.status === 'Verified' ? 'ok' : rt.status === 'Installed' ? 'warn' : isOptionalNr ? '' : 'bad'
-            const statusLbl = rt.status === 'Verified' ? 'SHA-256 OK' : rt.status === 'Installed' ? 'Hash diferente' : isOptionalNr ? 'Opcional' : 'Ausente'
+            const anyDownloading = Boolean(s.downloadingRuntime)
+            const isThisDownloading = s.downloadingRuntime === rt.id || Boolean(p)
+            const pct = p && p.total && p.total > 0 ? Math.min(100, Math.round((p.bytes / p.total) * 100)) : null
+            const isRequiredForThisPc = neededIds.has(rt.id)
+            const statusCls = isThisDownloading ? 'info' : rt.status === 'Verified' ? 'ok' : rt.status === 'Installed' ? 'warn' : isRequiredForThisPc ? 'bad' : ''
+            const statusLbl = isThisDownloading
+              ? (lang === 'en' ? (pct != null ? `Downloading ${pct}%` : 'Downloading...') : (pct != null ? `Baixando ${pct}%` : 'Baixando...'))
+              : rt.status === 'Verified'
+                ? 'SHA-256 OK'
+                : rt.status === 'Installed'
+                  ? (lang === 'en' ? 'Hash mismatch' : 'Hash diferente')
+                  : isRequiredForThisPc
+                    ? (lang === 'en' ? 'Recommended / Missing' : 'Faltando p/ seu PC')
+                    : (lang === 'en' ? 'Optional' : 'Opcional')
             let nrHint = ''
-            let mutedInstall = false
+            let mutedInstall = !isRequiredForThisPc
             if (rt.id === 'dlss-nr') {
-              if (isRtx50) nrHint = `<span class="pill info">Recomendado p/ sua RTX 50</span>`
-              else if (isRtxLegacy) {
+              if (isRtx50) {
+                nrHint = `<span class="pill info">Recomendado p/ sua RTX 50</span>`
+                mutedInstall = false
+              } else if (isRtxLegacy) {
                 nrHint = `<span class="pill">Só RTX 50 (use openNR abaixo)</span>`
                 mutedInstall = true
               }
             } else if (rt.id === 'dlss-nr-compat') {
-              if (isRtxLegacy) nrHint = `<span class="pill info">Recomendado p/ sua RTX 20/30/40</span>`
-              else if (isRtx50) {
+              if (isRtxLegacy) {
+                nrHint = `<span class="pill info">Recomendado p/ sua RTX 20/30/40</span>`
+                mutedInstall = false
+              } else if (isRtx50) {
                 nrHint = `<span class="pill">Só RTX 20/30/40 (não precisa na RTX 50)</span>`
                 mutedInstall = true
               }
+            } else if (rt.id === 'mfg' && isRtx50) {
+              nrHint = `<span class="pill">${lang === 'en' ? 'Not needed on RTX 50 (native MFG)' : 'Não precisa na RTX 50 (FG nativo)'}</span>`
+              mutedInstall = true
+            } else if (rt.id === 'dlss-int8' && isRtx50) {
+              nrHint = `<span class="pill">${lang === 'en' ? 'RTX 20/30 only' : 'Só RTX 20/30'}</span>`
+              mutedInstall = true
+            } else if (rt.id === 'streamline' && (isRtx50 || isRtxLegacy)) {
+              nrHint = `<span class="pill info">${lang === 'en' ? 'Required for DLSS FG' : 'Necessário p/ DLSS FG'}</span>`
             }
             return `
-            <div class="setting-row">
+            <div class="setting-row runtime-row ${isThisDownloading ? 'downloading' : ''}">
               <div class="setting-info">
                 <div class="setting-label">
                   ${esc(rt.title)}
-                  <span class="pill ${statusCls}">${statusLbl}</span>
+                  <span class="pill ${statusCls}" data-rt-badge="${esc(rt.id)}">${statusLbl}</span>
                   ${nrHint}
                   <span class="pill" style="font-family:var(--font-mono)">${esc(rt.folder || '.\\')}</span>
                 </div>
                 <div class="setting-desc">${esc(rt.detail)}</div>
-                ${rt.missing.length ? `<div class="setting-desc" style="color:${isOptionalNr ? 'var(--fg-muted)' : 'var(--warn)'}">Faltando: ${esc(rt.missing.join(', '))}</div>` : ''}
-                ${rt.mismatched.length ? `<div class="setting-desc" style="color:var(--warn)">Arquivo com hash diferente da versão oficial: ${esc(rt.mismatched.join(', '))}</div>` : ''}
-                ${p ? `<div class="setting-desc" style="color:var(--accent)">${esc(p.message)} ${p.total ? `(${fmtBytes(p.bytes)} / ${fmtBytes(p.total)})` : ''}</div>` : ''}
+                ${!isThisDownloading && rt.missing.length ? `<div class="setting-desc" style="color:${isRequiredForThisPc ? 'var(--danger)' : 'var(--fg-muted)'}">${lang === 'en' ? 'Missing' : 'Faltando'}: ${esc(rt.missing.join(', '))}</div>` : ''}
+                ${!isThisDownloading && rt.mismatched.length ? `<div class="setting-desc" style="color:var(--warn)">${lang === 'en' ? 'Hash mismatch vs official release' : 'Arquivo com hash diferente da versão oficial'}: ${esc(rt.mismatched.join(', '))}</div>` : ''}
+                ${
+                  isThisDownloading
+                    ? `
+                  <div class="rt-dl-box">
+                    <div class="rt-dl-head">
+                      <span data-rt-prog-msg="${esc(rt.id)}">${esc(p?.message ?? (lang === 'en' ? 'Starting download...' : 'Iniciando download...'))}</span>
+                      <span class="rt-dl-pct" data-rt-prog-pct="${esc(rt.id)}">${pct != null ? `${pct}%` : (lang === 'en' ? 'Working...' : 'Em andamento...')}</span>
+                    </div>
+                    <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${pct == null ? 'indeterminate' : ''}" data-rt-prog-fill="${esc(rt.id)}" style="width:${pct ?? 100}%"></div></div>
+                    <div class="rt-dl-meta" data-rt-prog-meta="${esc(rt.id)}">${p && p.total ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}` : p && p.bytes > 0 ? `${fmtBytes(p.bytes)} baixados` : (lang === 'en' ? 'Connecting to official server...' : 'Conectando ao servidor oficial...')}</div>
+                  </div>
+                `
+                    : ''
+                }
               </div>
               <div class="setting-ctrl">
                 ${
-                  rt.status !== 'Verified'
-                    ? `<button type="button" class="btn ${mutedInstall ? '' : 'primary'} sm" data-action="install-runtime" data-id="${esc(rt.id)}" ${p ? 'disabled' : ''}>${rt.status === 'Installed' ? 'Atualizar' : 'Instalar'}</button>`
-                    : ''
+                  isThisDownloading
+                    ? `<button type="button" class="btn danger sm" data-action="cancel-runtime-download" ${s.cancellingRuntime ? 'disabled' : ''}>${s.cancellingRuntime ? (lang === 'en' ? 'Cancelling...' : 'Cancelando...') : (lang === 'en' ? 'Cancel' : 'Cancelar')}</button>`
+                    : rt.status !== 'Verified'
+                      ? `<button type="button" class="btn ${mutedInstall ? '' : 'primary'} sm" data-action="install-runtime" data-id="${esc(rt.id)}" ${anyDownloading ? 'disabled' : ''}>${rt.status === 'Installed' ? (lang === 'en' ? 'Update' : 'Atualizar') : (lang === 'en' ? 'Install' : 'Instalar')}</button>`
+                      : ''
                 }
-                <button type="button" class="btn sm" data-action="import-runtime" data-id="${esc(rt.id)}">Importar</button>
+                <button type="button" class="btn sm" data-action="import-runtime" data-id="${esc(rt.id)}" ${anyDownloading ? 'disabled' : ''}>${lang === 'en' ? 'Import' : 'Importar'}</button>
               </div>
             </div>
           `
@@ -2094,6 +2529,7 @@ function renderSettingsTab(s: AppState): string {
     const upExtra = ['upscaler_sharpening', 'upscaler_sharpener', 'ray_reconstruction', 'reflex']
       .map((k) => defByKey(k))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
+    const upDeps = collectMissingConfigDeps(s, lang)
     body = `
       <div class="card">
         <div class="card-title"><span>Super Resolução (DLSS · FSR · XeSS)</span></div>
@@ -2104,6 +2540,7 @@ function renderSettingsTab(s: AppState): string {
               <span class="pill info render-est-pill">${esc(estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, seriesS, lang))}</span>
             </div>
             <div class="setting-desc">${lang === 'en' ? 'DLSS is recommended on GeForce RTX; Quality balances sharpness and FPS.' : 'DLSS é recomendado em GeForce RTX; Quality oferece a melhor relação entre nitidez e FPS.'}</div>
+            ${renderInlineDepAlerts(s, upDeps, 'upscaler', lang)}
           </div>
           <div class="setting-ctrl">
             ${segButtons(
@@ -2146,7 +2583,7 @@ function renderSettingsTab(s: AppState): string {
       <div class="card">
         <div class="card-title"><span>DLSS 5 Neural Rendering, Frame Generation &amp; Ray Tracing</span></div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5)</div><div class="setting-desc">Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).</div></div>
+          <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5)</div><div class="setting-desc">Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).</div>${renderInlineDepAlerts(s, upDeps, 'dlss5', lang)}</div>
           <div class="setting-ctrl">
             ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
               { value: 'off', label: 'Off' },
@@ -2160,7 +2597,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Frame Generation &amp; Gerador</div><div class="setting-desc">DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.</div></div>
+          <div class="setting-info"><div class="setting-label">Frame Generation &amp; Gerador</div><div class="setting-desc">DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.</div>${renderInlineDepAlerts(s, upDeps, 'fg', lang)}</div>
           <div class="setting-ctrl">
             ${segButtons(
               'setting-frame_generation',
@@ -2179,6 +2616,7 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.useMfgUnlocker, 'useMfgUnlocker')}</div>
         </div>
         ${renderRtPresetRow(s)}
+        ${renderInlineDepAlerts(s, upDeps, 'rt', lang)}
       </div>
     `
   } else if (s.settingsSub === 'otimizacoes') {
@@ -3170,14 +3608,24 @@ function renderModals(s: AppState): string {
 
   if (s.config && !s.config.launch.firstBootDone) {
     const cfg = s.config
+    const gpuName = s.hardware?.gpu ?? ''
+    const essentialIds = essentialRuntimeIdsForGpu(gpuName)
+    const missingEss = s.runtimes.filter((r) => essentialIds.includes(r.id) && r.status !== 'Verified')
+    const activeProg = Object.values(s.runtimeProgress)[0]
+    const activePct = activeProg && activeProg.total && activeProg.total > 0 ? Math.min(100, Math.round((activeProg.bytes / activeProg.total) * 100)) : null
+    const hasGameDir = Boolean(cfg.paths.gameDir)
     return `
       <div class="modal-backdrop">
-        <div class="modal">
-          <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px">
+        <div class="modal" style="max-width:600px">
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
             <img class="welcome-icon-img" src="${remonoIconUrl}" alt="reMono">
             <div>
-              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.5')}</span></h2>
-              <p class="modal-sub" style="margin:2px 0 0">${esc(t(lang, 'welcome.subtitle'))}</p>
+              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.6')}</span></h2>
+              <p class="modal-sub" style="margin:2px 0 0">${
+                lang === 'en'
+                  ? 'Quick automatic setup so everything is ready before you play.'
+                  : 'Configuração rápida e automática para deixar tudo pronto antes de jogar.'
+              }</p>
             </div>
           </div>
 
@@ -3191,45 +3639,100 @@ function renderModals(s: AppState): string {
             </div>
           </div>
 
+          <div class="setting-row" style="${!hasGameDir && !s.detectingGameDir ? 'border:1px solid rgba(251,191,36,0.45);border-radius:10px;padding:10px 12px;margin:4px 0;background:rgba(251,191,36,0.06)' : ''}">
+            <div class="setting-info">
+              <div class="setting-label">
+                ${lang === 'en' ? '1. Game Folder (MicrosoftGame.config)' : '1. Pasta do Jogo (MicrosoftGame.config)'}
+                ${
+                  s.detectingGameDir
+                    ? `<span class="pill info">${lang === 'en' ? 'Auto-detecting...' : 'Procurando...'}</span>`
+                    : hasGameDir
+                      ? `<span class="pill ok">${s.detectedGameDir === cfg.paths.gameDir ? (lang === 'en' ? 'Auto-detected ✓' : 'Detectada ✓') : 'OK ✓'}</span>`
+                      : `<span class="pill warn">${lang === 'en' ? 'Required' : 'Obrigatório'}</span>`
+                }
+              </div>
+              <div class="setting-desc" style="font-family:var(--font-mono);word-break:break-all">${
+                s.detectingGameDir
+                  ? (lang === 'en' ? 'Quick scan across local drives (up to 3s)...' : 'Varredura rápida nos discos locais (até 3s)...')
+                  : hasGameDir
+                    ? esc(cfg.paths.gameDir)
+                    : (lang === 'en' ? 'Not found automatically — click Select Folder to point to your game folder.' : 'Não encontrada automaticamente — clique em Selecionar Pasta para apontar a pasta do jogo.')
+              }</div>
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="btn ${hasGameDir ? 'sm' : 'primary sm'}" data-action="browse-path" data-key="gameDir" data-dir="1" ${s.welcomeInstalling ? 'disabled' : ''}>${
+                hasGameDir ? (lang === 'en' ? 'Change' : 'Trocar') : (lang === 'en' ? 'Select Folder' : 'Selecionar Pasta')
+              }</button>
+            </div>
+          </div>
+
           <div class="setting-row">
             <div class="setting-info">
-              <div class="setting-label">Manter arquivos .log das gameplays? <span class="pill ok">~0% impacto · Sem Admin</span></div>
-              <div class="setting-desc">Salva resumo de FPS, coordenadas, velocidade e erros em <code>logs/sessions/</code>.</div>
+              <div class="setting-label">
+                ${lang === 'en' ? '2. Essential Dependencies (GPU + DLSS/FG)' : '2. Dependências Essenciais (GPU + DLSS/FG)'}
+                ${
+                  missingEss.length === 0 && s.runtimes.length > 0
+                    ? `<span class="pill ok">${lang === 'en' ? 'All Ready ✓' : 'Tudo Pronto ✓'}</span>`
+                    : `<span class="pill info">${missingEss.length || essentialIds.length} ${lang === 'en' ? 'packages' : 'pacotes'}</span>`
+                }
+              </div>
+              <div class="setting-desc">${
+                missingEss.length === 0 && s.runtimes.length > 0
+                  ? (lang === 'en' ? 'All essential runtimes for your GPU are already installed and verified (SHA-256).' : 'Todas as dependências essenciais para sua GPU já estão instaladas e verificadas (SHA-256).')
+                  : (lang === 'en'
+                      ? `Download & verify automatically: <strong>${esc(missingEss.length > 0 ? missingEss.map((r) => r.title).join(', ') : essentialIds.join(', '))}</strong>.`
+                      : `Baixar e verificar automaticamente: <strong>${esc(missingEss.length > 0 ? missingEss.map((r) => r.title).join(', ') : essentialIds.join(', '))}</strong>.`)
+              }</div>
+            </div>
+            <div class="setting-ctrl">
+              ${
+                missingEss.length > 0 || s.runtimes.length === 0
+                  ? toggleBtn('toggle-welcome-deps', s.welcomeAutoInstallDeps, 'welcomeAutoInstallDeps')
+                  : ''
+              }
+            </div>
+          </div>
+
+          ${
+            s.welcomeInstalling
+              ? `
+            <div class="rt-dl-box" style="margin:8px 0">
+              <div class="rt-dl-head">
+                <span data-welcome-prog-msg>${esc(activeProg?.message ?? (lang === 'en' ? 'Downloading essential runtimes...' : 'Baixando dependências essenciais...'))}</span>
+                <span class="rt-dl-pct" data-welcome-prog-pct>${activePct != null ? `${activePct}%` : '...'}</span>
+              </div>
+              <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${activePct == null ? 'indeterminate' : ''}" data-welcome-prog-fill style="width:${activePct ?? 100}%"></div></div>
+              <div class="rt-dl-meta" data-welcome-prog-meta>${activeProg && activeProg.total ? `${fmtBytes(activeProg.bytes)} / ${fmtBytes(activeProg.total)}` : (lang === 'en' ? 'Verifying SHA-256 automatically...' : 'Verificando SHA-256 automaticamente...')}</div>
+            </div>
+          `
+              : ''
+          }
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">${lang === 'en' ? '3. Keep gameplay .log files?' : '3. Manter arquivos .log das gameplays?'} <span class="pill ok">~0% impacto</span></div>
+              <div class="setting-desc">${lang === 'en' ? 'Saves FPS summary and errors in logs/sessions/.' : 'Salva resumo de FPS e erros em logs/sessions/.'}</div>
             </div>
             <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.keepGameplayLogs, 'keepGameplayLogs')}</div>
           </div>
 
-          <div class="setting-row">
-            <div class="setting-info">
-              <div class="setting-label">${lang === 'en' ? 'Advanced Diagnostics Capture?' : 'Coleta Avançada de Diagnóstico?'} <span class="pill info">${lang === 'en' ? '~0.5–1.5% CPU · No Admin' : '~0,5–1,5% CPU · Sem Admin'}</span></div>
-              <div class="setting-desc">${
-                lang === 'en'
-                  ? 'Optional: records internal streaming timings (<code>LARP_STREAM_TIMING=1</code>), <code>profile.json</code>, and <code>metrics.csv</code> (RAM/CPU) to diagnose stutters.'
-                  : 'Opcional: grava tempos internos de streaming (<code>LARP_STREAM_TIMING=1</code>), <code>profile.json</code> e <code>metrics.csv</code> (RAM/CPU) para diagnosticar travadas e sugerir melhorias.'
-              }</div>
+          <div class="modal-footer" style="justify-content:space-between;align-items:center">
+            <span style="font-size:12px;color:var(--fg-muted)">${
+              !hasGameDir && !s.detectingGameDir
+                ? (lang === 'en' ? 'Tip: select your game folder above before continuing.' : 'Dica: selecione a pasta do jogo acima antes de continuar.')
+                : (lang === 'en' ? 'After setup, you can customize any option anytime.' : 'Depois daqui você só mexe em configurações se quiser.')
+            }</span>
+            <div style="display:flex;gap:8px">
+              ${
+                s.welcomeInstalling
+                  ? `<button type="button" class="btn danger" data-action="cancel-runtime-download" ${s.cancellingRuntime ? 'disabled' : ''}>${s.cancellingRuntime ? (lang === 'en' ? 'Cancelling...' : 'Cancelando...') : (lang === 'en' ? 'Cancel' : 'Cancelar')}</button>`
+                  : `<button type="button" class="btn primary" data-action="finish-welcome" ${s.detectingGameDir ? 'disabled' : ''}>${
+                      s.welcomeAutoInstallDeps && missingEss.length > 0
+                        ? (lang === 'en' ? 'Install Essentials & Continue' : 'Instalar Essenciais e Continuar')
+                        : esc(t(lang, 'welcome.save'))
+                    }</button>`
+              }
             </div>
-            <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.diagnosticCapture, 'diagnosticCapture')}</div>
-          </div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <div class="setting-label">Pasta do Jogo (MicrosoftGame.config)</div>
-              <div class="setting-desc" style="font-family:var(--font-mono)">${cfg.paths.gameDir ? esc(cfg.paths.gameDir) : 'Não detectada ainda — selecione a pasta do jogo'}</div>
-            </div>
-            <div class="setting-ctrl">
-              <button type="button" class="btn sm" data-action="browse-path" data-key="gameDir" data-dir="1">Selecionar</button>
-            </div>
-          </div>
-
-          <div class="banner info" style="margin-top:12px;margin-bottom:0">
-            <div>
-              <h3>Compilação inicial de shaders</h3>
-              <p>Na primeira execução sem cache, o reMono pedirá para compilar pelo menos os shaders Básicos (ou até o pacote Completo de ~349k) na aba <strong>Shaders & Updates</strong> para garantir fluidez máxima.</p>
-            </div>
-          </div>
-
-          <div class="modal-footer">
-            <button type="button" class="btn primary" data-action="finish-welcome">${esc(t(lang, 'welcome.save'))}</button>
           </div>
         </div>
       </div>

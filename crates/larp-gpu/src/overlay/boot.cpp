@@ -146,23 +146,49 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
         }
         HMONITOR mon=MonitorFromWindow(game,MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{}; mi.cbSize=sizeof(mi);
+        // Allow up to 2 px slack because borderless Composed Flip mode uses monitor_height - 1.
         bool fullMonitor=GetMonitorInfoW(mon,&mi)
-            && origin.x<=mi.rcMonitor.left && origin.y<=mi.rcMonitor.top
-            && origin.x+width>=mi.rcMonitor.right && origin.y+height>=mi.rcMonitor.bottom;
-        bool wantTopmost=fullMonitor && (GetForegroundWindow()==game);
+            && origin.x<=mi.rcMonitor.left+2 && origin.y<=mi.rcMonitor.top+2
+            && origin.x+width>=mi.rcMonitor.right-2 && origin.y+height>=mi.rcMonitor.bottom-2;
+        bool gameTopmost=(GetWindowLongPtrW(game,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;
+        bool wantTopmost=gameTopmost || (fullMonitor && GetForegroundWindow()==game);
         bool isTopmost=(GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;
+        // Verify that `w` is actually above `game` in Z-order: if the game window promoted
+        // itself via SetWindowPos(..., HWND_TOPMOST, SWP_NOOWNERZORDER), `w` would otherwise
+        // stay buried behind `game` (showing black/menu background until Alt-Tab).
+        auto isAboveGame=[](HWND top, HWND below){
+            for(HWND cur=GetWindow(below,GW_HWNDPREV); cur; cur=GetWindow(cur,GW_HWNDPREV)) {
+                if(cur==top) return true;
+            }
+            return false;
+        };
+        bool above=isAboveGame(w,game);
         RECT old{}; GetWindowRect(w,&old);
         bool moved=old.left!=origin.x||old.top!=origin.y||old.right!=origin.x+width||old.bottom!=origin.y+height;
-        if(moved || wantTopmost!=isTopmost) {
-            HWND zAfter=wantTopmost ? HWND_TOPMOST : HWND_NOTOPMOST;
-            SetWindowPos(w,zAfter,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+        if(moved || wantTopmost!=isTopmost || !above) {
+            if(wantTopmost) {
+                SetWindowPos(w,HWND_TOPMOST,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+            } else {
+                if(isTopmost) {
+                    SetWindowPos(w,HWND_NOTOPMOST,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+                }
+                HWND prev=GetWindow(game,GW_HWNDPREV);
+                if(prev!=w) {
+                    SetWindowPos(w,prev ? prev : HWND_TOP,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+                }
+            }
         }
         float params[8]={std::chrono::duration<float>(Clock::now()-start).count(),0,float(textWidth),float(state),float(width),float(height)};
         ctx->UpdateSubresource(constants.Get(),0,nullptr,params,0,0);
         ctx->OMSetRenderTargets(1,target.GetAddressOf(),nullptr); ctx->Draw(3,0);
         HRESULT hr=swap->Present(1,0);
         if(FAILED(hr)) return -11;
-        if(!IsWindowVisible(w)) ShowWindow(w,SW_SHOWNOACTIVATE);
+        if(!IsWindowVisible(w)) {
+            ShowWindow(w,SW_SHOWNOACTIVATE);
+            if(wantTopmost) {
+                SetWindowPos(w,HWND_TOPMOST,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+            }
+        }
         if(hr==DXGI_STATUS_OCCLUDED) Sleep(32); else ++frames;
     }
     return frames;

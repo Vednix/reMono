@@ -723,15 +723,25 @@ mod sampler {
 
     // One session per process, independent of F9's sampler and rolling windows.
     static GAMEPLAY_START: OnceLock<Instant> = OnceLock::new();
+    static GAMEPLAY_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn gameplay_time(seconds: u64) -> String {
         format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
     }
 
+    fn gameplay_total_avg_fps(frames: u64, elapsed_secs: f64) -> Option<f64> {
+        if frames == 0 || elapsed_secs < 0.25 {
+            return None;
+        }
+        Some(frames as f64 / elapsed_secs)
+    }
+
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if GAMEPLAY_START.get().is_none() && crate::dlssfg::latest_camera_pos().is_some() {
+        if GAMEPLAY_START.get().is_some() {
+            GAMEPLAY_FRAMES.fetch_add(1, Ordering::Relaxed);
+        } else if crate::dlssfg::latest_camera_pos().is_some() {
             GAMEPLAY_START.get_or_init(Instant::now);
         }
         if Size::of(toggles()) == Size::Off {
@@ -1053,6 +1063,13 @@ mod sampler {
         assert_eq!(s.averages(), Some((30.0, 70.0)));
     }
 
+    #[test]
+    fn gameplay_total_avg_counts_from_second_zero() {
+        assert_eq!(gameplay_total_avg_fps(0, 10.0), None);
+        assert_eq!(gameplay_total_avg_fps(5, 0.1), None);
+        assert!((gameplay_total_avg_fps(3000, 60.0).unwrap() - 50.0).abs() < 1e-6);
+    }
+
     impl Sampler {
         fn averages(&self) -> Option<(f64, f64)> {
             if self.minute.is_empty() || self.minute_ms <= 0.0 {
@@ -1225,11 +1242,36 @@ mod sampler {
                     format!("{native:.1} FPS"),
                     PerfTone::Normal,
                 ));
+                if mode == Size::Full {
+                    let total_avg = GAMEPLAY_START
+                        .get()
+                        .and_then(|start| {
+                            gameplay_total_avg_fps(
+                                GAMEPLAY_FRAMES.load(Ordering::Relaxed),
+                                start.elapsed().as_secs_f64(),
+                            )
+                        });
+                    match total_avg {
+                        Some(avg) => rows.push(prow(
+                            "FPS Native AVG Total",
+                            format!("{avg:.1} FPS"),
+                            PerfTone::Normal,
+                        )),
+                        None => rows.push(prow(
+                            "FPS Native AVG Total",
+                            "-".to_owned(),
+                            PerfTone::Muted,
+                        )),
+                    }
+                }
                 if each > 0 && xess.is_none() {
                     rows.push(prow("FPS AVG (With FG)", format!("{output:.1} FPS"), PerfTone::Ok));
                 }
             } else {
                 rows.push(prow("FPS Native AVG", "-".to_owned(), PerfTone::Muted));
+                if mode == Size::Full {
+                    rows.push(prow("FPS Native AVG Total", "-".to_owned(), PerfTone::Muted));
+                }
             }
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
                 rows.push(prow("1% Low", rate_and_time(one).trim().to_owned(), PerfTone::Accent));

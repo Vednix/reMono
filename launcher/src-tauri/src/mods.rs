@@ -40,7 +40,25 @@ pub struct ModEntry {
     pub installed_files: Vec<String>,
     pub is_coop_bundle: bool,
     pub coop_launcher_ready: bool,
+    pub config_file: Option<String>,
     pub guide: ModGuide,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModConfigEntry {
+    pub section: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModConfigPayload {
+    pub mod_id: String,
+    pub file_name: String,
+    pub path: PathBuf,
+    pub entries: Vec<ModConfigEntry>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -146,6 +164,18 @@ const CURATED: &[CuratedSpec] = &[
         guide_pt: "IMPORTANTE: O modo completo com Câmera Dinâmica e roteamento exclusivo de controles usa o executável próprio 'larp-coop.exe' incluído na release!\n\n• Opção A (Recomendada — Co-op Completo): Instale aqui e use o botão 'Jogar Co-op (4PlayersCoop)' na aba Mods ou na Home. O launcher configura automaticamente o caminho do jogo.\n• Opção B (Apenas Plugin no reMono): Ative o plugin story_probe.asi na pasta mods/ (sem câmera dinâmica compartilhada).\n• Jogando Online (Parsec): Abra o jogo em Co-op, convide 1–3 amigos no Parsec dando permissão apenas de Gamepad (ou Teclado) para cada um, aperte F8 (ou RB + D-Pad Esquerdo), crie Clone 1..3, atribua o controle de cada amigo em Clone X -> Device e ligue 'Dynamic camera'.",
         guide_en: "IMPORTANT: Full Co-op with Dynamic Shared Camera and exclusive host input routing uses its bundled 'larp-coop.exe' runtime!\n\n• Option A (Recommended — Full Co-op): Install here and click 'Play Co-op (4PlayersCoop)' in Mods or Home.\n• Option B (Plugin Only in reMono): Toggle story_probe.asi inside mods/ (without dynamic shared camera).\n• Online via Parsec: Launch Co-op, invite 1–3 friends in Parsec granting Gamepad-only access per friend, press F8 (or RB + D-Pad Left), create Clone 1..3, assign each device under Clone X -> Device, and enable 'Dynamic camera'.",
     },
+    CuratedSpec {
+        id: "variable-weather",
+        name: "VarIable Weather Everywhere",
+        category: "Clima Dinâmico",
+        default_repo: "https://github.com/Adstar123/VarIable-Weather-Everywhere",
+        is_coop_bundle: false,
+        desc_pt: "Clima dinâmico realista em ciclos (nuvens, garoa, chuva, trovoadas, tempestades tropicais e furacões raros), compatível com missões e estações do save.",
+        desc_en: "Realistic dynamic weather in spells (clouds, rain, thunderstorms, tropical storms, and rare hurricanes), mission-aware and chapter-season accurate.",
+        hotkey: "Automático (Modo Dev: PageUp / PageDown / Home / End)",
+        guide_pt: "1. Clique em Instalar para baixar VarIableWeather.dll e VarIableWeather.ini direto em mods/.\n2. Totalmente compatível com o reMono! O launcher desliga automaticamente o 'Weather Fix' interno para os dois não disputarem o clima.\n3. Clique em '⚙ Configurar' neste card para ajustar frequência de chuvas (fair_share), intensidade (variance), furacões ou forçar um clima fixo (ex: Hurricane) sem editar texto manualmente.",
+        guide_en: "1. Click Install to download VarIableWeather.dll and VarIableWeather.ini directly into mods/.\n2. Fully compatible with reMono! The launcher automatically turns off the built-in Weather Fix toggle so both never conflict.\n3. Click '⚙ Configure' on this card to adjust fair weather %, storm intensity, hurricanes, or force a fixed weather (e.g. Hurricane) directly from the launcher.",
+    },
 ];
 
 fn mods_root(base: &Path) -> PathBuf {
@@ -233,6 +263,10 @@ pub fn list(base: &Path, config: &Config) -> ModsPayload {
             let installed = meta.is_some_and(|m| !m.files.is_empty()) || coop_launcher_ready;
             let enabled = meta.map_or(installed, |m| m.enabled);
 
+            let installed_files = meta.map(|m| m.files.clone()).unwrap_or_default();
+            let config_file = find_mod_config_file(base, spec.id, &installed_files)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+
             ModEntry {
                 id: spec.id.to_owned(),
                 name: spec.name.to_owned(),
@@ -246,9 +280,10 @@ pub fn list(base: &Path, config: &Config) -> ModsPayload {
                 installed,
                 enabled,
                 installed_version: meta.and_then(|m| m.version.clone()),
-                installed_files: meta.map(|m| m.files.clone()).unwrap_or_default(),
+                installed_files,
                 is_coop_bundle: spec.is_coop_bundle,
                 coop_launcher_ready,
+                config_file,
                 guide: ModGuide {
                     hotkey: spec.hotkey.to_owned(),
                     pt_br: spec.guide_pt.to_owned(),
@@ -363,20 +398,21 @@ pub fn install(app: &AppHandle, base: &Path, config: &Config, id: &str) -> Resul
     let body = resp.text().context("Lendo resposta da release")?;
     let release: GhRelease = serde_json::from_str(&body).context("Lendo JSON da release")?;
 
-    // Pick best asset (prefer Windows release zip or .dll/.asi; skip source zips)
+    // Pick best asset: prefer non-source release `.zip` first (bundles DLL + default `.ini` config),
+    // then standalone `.dll` / `.asi`.
     let asset = release
         .assets
         .iter()
         .find(|a| {
             let l = a.name.to_ascii_lowercase();
-            !l.contains("source")
-                && !l.contains("sha256")
-                && (l.ends_with(".dll") || l.ends_with(".asi") || (l.ends_with(".zip") && (l.contains("release") || l.contains("win"))))
+            !l.contains("source") && !l.contains("sha256") && l.ends_with(".zip")
         })
         .or_else(|| {
             release.assets.iter().find(|a| {
                 let l = a.name.to_ascii_lowercase();
-                !l.contains("source") && (l.ends_with(".zip") || l.ends_with(".dll") || l.ends_with(".asi"))
+                !l.contains("source")
+                    && !l.contains("sha256")
+                    && (l.ends_with(".dll") || l.ends_with(".asi"))
             })
         })
         .context("Nenhum asset instalável (.zip, .dll ou .asi) encontrado nesta release")?;
@@ -432,8 +468,11 @@ pub fn install(app: &AppHandle, base: &Path, config: &Config, id: &str) -> Resul
                 || ext.eq_ignore_ascii_case("json")
             {
                 let target = mdir.join(fname);
-                let mut out = File::create(&target)?;
-                std::io::copy(&mut entry, &mut out)?;
+                // Preserve user's existing `.ini` configuration when updating a mod.
+                if !(ext.eq_ignore_ascii_case("ini") && target.is_file()) {
+                    let mut out = File::create(&target)?;
+                    std::io::copy(&mut entry, &mut out)?;
+                }
                 written_files.push(fname.to_owned());
             }
         }
@@ -558,4 +597,112 @@ pub fn launch_coop(base: &Path, config: &Config) -> Result<()> {
         .spawn()
         .context("Iniciando larp-coop.exe")?;
     Ok(())
+}
+
+fn find_mod_config_file(base: &Path, id: &str, files: &[String]) -> Option<PathBuf> {
+    let mdir = mods_root(base);
+    let ddir = mods_disabled_root(base);
+    for f in files {
+        if f.to_ascii_lowercase().ends_with(".ini") {
+            let active = mdir.join(f);
+            if active.is_file() {
+                return Some(active);
+            }
+            let disabled = ddir.join(f);
+            if disabled.is_file() {
+                return Some(disabled);
+            }
+        }
+    }
+    if id == "variable-weather" {
+        for root in [&mdir, &ddir] {
+            let p = root.join("VarIableWeather.ini");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn load_mod_config(base: &Path, id: &str) -> Result<ModConfigPayload> {
+    let map = load_installed_map(base);
+    let files = map.get(id).map(|m| m.files.clone()).unwrap_or_default();
+    let path = find_mod_config_file(base, id, &files)
+        .with_context(|| format!("Nenhum arquivo de configuração (.ini) encontrado para o mod '{id}'."))?;
+    let text = fs::read_to_string(&path).with_context(|| format!("Lendo {}", path.display()))?;
+    let mut section = String::new();
+    let mut entries = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                entries.push(ModConfigEntry {
+                    section: section.clone(),
+                    key: key.to_owned(),
+                    value: v.trim().to_owned(),
+                });
+            }
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mod.ini".to_owned());
+    Ok(ModConfigPayload {
+        mod_id: id.to_owned(),
+        file_name,
+        path,
+        entries,
+    })
+}
+
+pub fn save_mod_config(base: &Path, id: &str, updates: Vec<ModConfigEntry>) -> Result<ModConfigPayload> {
+    let map = load_installed_map(base);
+    let files = map.get(id).map(|m| m.files.clone()).unwrap_or_default();
+    let path = find_mod_config_file(base, id, &files)
+        .with_context(|| format!("Nenhum arquivo de configuração (.ini) encontrado para o mod '{id}'."))?;
+    let text = fs::read_to_string(&path).with_context(|| format!("Lendo {}", path.display()))?;
+    let mut pending: BTreeMap<(String, String), String> = BTreeMap::new();
+    for u in updates {
+        pending.insert(
+            (u.section.trim().to_ascii_lowercase(), u.key.trim().to_ascii_lowercase()),
+            u.value.trim().to_owned(),
+        );
+    }
+
+    let mut section = String::new();
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            out_lines.push(raw_line.to_owned());
+            continue;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with(';') && !trimmed.starts_with('#') {
+            if let Some((k, _)) = raw_line.split_once('=') {
+                let key_clean = k.trim();
+                let lookup = (section.clone(), key_clean.to_ascii_lowercase());
+                if let Some(new_val) = pending.remove(&lookup) {
+                    out_lines.push(format!("{key_clean} = {new_val}"));
+                    continue;
+                }
+            }
+        }
+        out_lines.push(raw_line.to_owned());
+    }
+
+    let mut final_text = out_lines.join("\r\n");
+    final_text.push_str("\r\n");
+    crate::settings::atomic_write(&path, final_text.as_bytes())?;
+    load_mod_config(base, id)
 }

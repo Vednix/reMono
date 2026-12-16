@@ -575,7 +575,7 @@ fn start_raw_input_thread() {
                 unsafe {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
-                let class_name: Vec<u16> = "VodkaRawMouseInput\0".encode_utf16().collect();
+                let class_name: Vec<u16> = "ReMonoRawMouseInput\0".encode_utf16().collect();
                 // SAFETY: null requests the current executable's HMODULE.
                 let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
                 let wc = WNDCLASSEXW {

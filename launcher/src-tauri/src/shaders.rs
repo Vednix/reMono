@@ -262,6 +262,7 @@ pub struct PhaseInfo {
 #[derive(Default)]
 struct CompilerState {
     child: Option<Child>,
+    running: bool,
     cancelled: bool,
 }
 
@@ -377,20 +378,6 @@ fn count_framed_bin(path: &Path, tag: &[u8; 8]) -> u64 {
     count
 }
 
-fn find_predictor_script(base: &Path) -> Option<PathBuf> {
-    let candidates = [
-        base.join("tools").join("predict_pipelines_v123.py"),
-        base.join("predict_pipelines_v123.py"),
-        base.parent()
-            .map(|p| p.join("1.3.1.0").join("predict_pipelines_v123.py"))
-            .unwrap_or_default(),
-        base.parent()
-            .map(|p| p.join("1.3.0.2").join("predict_pipelines_v123.py"))
-            .unwrap_or_default(),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
 fn checkpoint_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("pipelines").join("remono-compiler-state.json")
 }
@@ -408,7 +395,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
     let (cache_outdated, outdated_reason) = check_cache_outdated(cache_dir, true);
-    let predictor_available = find_predictor_script(base).is_some();
+    let predictor_available = true;
 
     if let Some(saved) = load_cached_stats(cache_dir)
         && (saved.dxil_count >= 500 || saved.blob_count >= 1000)
@@ -452,7 +439,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     }
 }
 
-pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
+pub fn cache_status(_base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     let shaders_dir = cache_dir.join("shaders");
     let pipes_dir = cache_dir.join("pipelines");
     // Translated shader cache files in `cache/shaders/` are content-addressed hashes (no .dxil extension).
@@ -485,7 +472,7 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         drawn_pipelines,
         has_minimum_shaders,
         stage1_ready,
-        predictor_available: find_predictor_script(base).is_some(),
+        predictor_available: true,
         cache_outdated,
         outdated_reason,
         checkpoint,
@@ -676,101 +663,47 @@ fn seed_catalog_for_tier(
     };
     fs::create_dir_all(&target_dir)?;
 
-    if let Some(pred_script) = find_predictor_script(base) {
-        if let Some(pred_dir) = pred_script.parent() {
-            let max_phase = tier.max_phase();
-            emit_console(
-                app,
-                format!(
-                    "[reMono Shaders] Gerando catálogo expandido (Fases 0..={max_phase} para {})...",
-                    tier.label_pt()
-                ),
-            );
-            let py_code = format!(
-                r#"
-import sys, struct, pathlib
-sys.path.insert(0, r"{pred_dir}")
-import predict_pipelines_v123 as pred
+    let max_phase = tier.max_phase();
+    emit_console(
+        app,
+        format!(
+            "[reMono Shaders] Gerando catálogo expandido em Rust nativo (Fases 0..={max_phase} para {})...",
+            tier.label_pt()
+        ),
+    );
 
-base_root = pathlib.Path(r"{base_root}")
-game = pathlib.Path(r"{game_dir}")
-out_pipes = pathlib.Path(r"{out_pipes}")
-out_pipes.mkdir(parents=True, exist_ok=True)
+    let report = crate::catalog_predictor::generate_expanded_catalog(
+        base,
+        &config.paths.cache_dir,
+        &config.paths.game_dir,
+        &target_dir,
+        max_phase,
+        |line| emit_console(app, line),
+    )
+    .map_err(|err| {
+        emit_console(app, format!("[Catalog] ERRO ao gerar catálogo expandido: {err:#}"));
+        anyhow::anyhow!("Falha ao gerar catálogo expandido ({}): {err}", tier.label_pt())
+    })?;
 
-plan = pred.build_all_phases(base_root, game)
-max_phase = {max_phase}
-records = list(plan.get("seed_bodies", []))
-quads = set(plan.get("observed_quads", []))
-for idx, ph in enumerate(plan.get("phases", [])):
-    if idx <= max_phase:
-        records.extend(ph.get("records", []))
-        quads.update(ph.get("quad_keys", []))
+    if report.pipelines_written > 0 && target_dir.join("created-pipelines.bin").is_file() {
+        return Ok(if use_separate_catalog { Some(target_dir) } else { None });
+    }
 
-seen = set()
-dedup = []
-for r in records:
-    if r not in seen:
-        seen.add(r)
-        dedup.append(r)
-
-shaders_map = plan.get("shaders_map", {{}})
-if dedup:
-    (out_pipes / "created-pipelines.bin").write_bytes(pred.frame_records(dedup))
-if shaders_map:
-    buf = bytearray(b"VICPSHD1")
-    for container in shaders_map.values():
-        buf += struct.pack("<I", len(container))
-        buf += container
-    (out_pipes / "created-shaders.bin").write_bytes(bytes(buf))
-if quads:
-    (out_pipes / "quad-pipelines.txt").write_text("\n".join(sorted(quads)) + "\n", encoding="utf-8")
-print(f"CATALOG_READY pipelines={{len(dedup)}} shaders={{len(shaders_map)}} quads={{len(quads)}}")
-"#,
-                pred_dir = pred_dir.display(),
-                base_root = base.display(),
-                game_dir = config.paths.game_dir.display(),
-                out_pipes = target_dir.display(),
-                max_phase = max_phase,
-            );
-            let out = process::command("python")
-                .args(["-c", &py_code])
-                .output();
-            match out {
-                Ok(o) => {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    for line in s.lines() {
-                        emit_console(app, format!("[Catalog] {line}"));
-                    }
-                    if o.status.success() && target_dir.join("created-pipelines.bin").is_file() {
-                        return Ok(if use_separate_catalog { Some(target_dir) } else { None });
-                    }
-                    let e = String::from_utf8_lossy(&o.stderr);
-                    let tail = e.lines().last().unwrap_or("erro desconhecido no preditor");
-                    emit_console(app, format!("[Catalog] ERRO ao gerar catálogo expandido: {tail}"));
-                    if tier != ShaderTier::Basic {
-                        anyhow::bail!("Falha ao gerar catálogo expandido ({}): {tail}", tier.label_pt());
-                    }
-                }
-                Err(err) => {
-                    emit_console(app, format!("[Catalog] Python não encontrado ({err}); usando catálogo base."));
-                    if tier != ShaderTier::Basic {
-                        anyhow::bail!("Python é necessário para gerar o catálogo {} ({err}).", tier.label_pt());
-                    }
-                }
-            }
-        }
-    } else {
-        // Portable fallback with zero Python: copy existing created-pipelines.bin from sibling install if missing
-        let target_bin = pipes_dir.join("created-pipelines.bin");
-        if !target_bin.is_file() {
-            if let Some(parent) = base.parent() {
-                for sib in ["1.3.1.0", "1.3.0.2", "1.3.0.1", "reMono-0.5.3"] {
-                    let cand = parent.join(sib).join("cache").join("pipelines");
+    // Fallback: if no catalog was generated and `created-pipelines.bin` is missing, try sibling cache copy.
+    let target_bin = pipes_dir.join("created-pipelines.bin");
+    if !target_bin.is_file() {
+        if let Some(parent) = base.parent() {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let cand = entry.path().join("cache").join("pipelines");
                     if cand.join("created-pipelines.bin").is_file() {
                         let _ = fs::copy(cand.join("created-pipelines.bin"), &target_bin);
                         let _ = fs::copy(cand.join("created-shaders.bin"), pipes_dir.join("created-shaders.bin"));
                         let _ = fs::copy(cand.join("quad-pipelines.txt"), pipes_dir.join("quad-pipelines.txt"));
-                        emit_console(app, format!("[Catalog] Catálogo base importado de {sib}."));
+                        emit_console(
+                            app,
+                            format!("[Catalog] Catálogo base importado de {}.", entry.file_name().to_string_lossy()),
+                        );
                         break;
                     }
                 }
@@ -782,7 +715,8 @@ print(f"CATALOG_READY pipelines={{len(dedup)}} shaders={{len(shaders_map)}} quad
 
 impl ShaderCompiler {
     pub fn busy(&self) -> bool {
-        self.active.lock().unwrap().child.is_some()
+        let st = self.active.lock().unwrap();
+        st.running || st.child.is_some()
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -813,24 +747,54 @@ impl ShaderCompiler {
         let active = self.active.clone();
         {
             let mut st = active.lock().unwrap();
+            st.running = true;
             st.cancelled = false;
         }
 
         thread::spawn(move || {
+            let _ = app.emit(
+                "shader-progress",
+                ShaderProgressEvent {
+                    active: true,
+                    tier,
+                    stage: "preparing".into(),
+                    phase_title: "Verificando cache local e preparando compilação...".into(),
+                    done: 0,
+                    total: 0,
+                    made: 0,
+                    cached: 0,
+                    failed: 0,
+                    rate_per_sec: 0.0,
+                    eta_seconds: None,
+                    finished: false,
+                    error: None,
+                },
+            );
             let run_result: Result<()> = (|| {
                 let exe = &config.paths.larp_exe;
                 let root = exe.parent().unwrap_or(&base);
                 let cache_dir = &config.paths.cache_dir;
                 fs::create_dir_all(cache_dir)?;
 
-                // STAGE 1: Automatically skip if base shaders from shaders.rpf are already translated and up-to-date
-                // (unless the user explicitly enabled `force_retranslate` in Advanced Mode).
-                let (existing_dxil, _) = count_dir_files(&cache_dir.join("shaders"), None);
+                if active.lock().unwrap().cancelled {
+                    return Ok(());
+                }
+
+                // STAGE 1: Fast-path via stage1 stamp (< 1 ms) before walking up to 25k files on disk.
                 let outdated_schema = fs::read_to_string(cache_version_path(cache_dir))
                     .ok()
                     .is_some_and(|v| v.trim().split('|').next().unwrap_or("") != CACHE_SCHEMA_VERSION);
-                let auto_skip_stage1 =
-                    !force_retranslate && is_stage1_ready(cache_dir, &config.paths.game_dir, existing_dxil, outdated_schema);
+                let stamp_valid = !outdated_schema
+                    && !force_retranslate
+                    && is_stage1_ready(cache_dir, &config.paths.game_dir, 0, false);
+                let auto_skip_stage1 = if force_retranslate || outdated_schema {
+                    false
+                } else if stamp_valid {
+                    true
+                } else {
+                    let existing_dxil = count_files_up_to(&cache_dir.join("shaders"), 25_000);
+                    is_stage1_ready(cache_dir, &config.paths.game_dir, existing_dxil, outdated_schema)
+                };
 
                 if !auto_skip_stage1 {
                     let shaders_rpf = config.paths.game_dir.join("shaders.rpf");
@@ -979,6 +943,10 @@ impl ShaderCompiler {
                     },
                 );
                 let catalog_dir = seed_catalog_for_tier(&app, &base, &config, tier)?;
+                if active.lock().unwrap().cancelled {
+                    emit_console(&app, "[reMono Shaders] Pausado pelo usuário antes do aquecimento da GPU.");
+                    return Ok(());
+                }
 
                 let (warm_batch, warm_floor_gb, warm_label) = match config.launch.shader_warm_profile.as_str() {
                     "conservative" => ("512", "4", "Conservador (Lotes 512 · 4 GB livre)"),
@@ -1153,26 +1121,41 @@ impl ShaderCompiler {
                 Ok(())
             })();
 
+            let cancelled = {
+                let mut st = active.lock().unwrap();
+                st.running = false;
+                st.child = None;
+                st.cancelled
+            };
             let err = run_result.err().map(|e| format!("{e:#}"));
             let _ = app.emit(
                 "shader-progress",
                 ShaderProgressEvent {
                     active: false,
                     tier,
-                    stage: if err.is_some() { "error" } else { "done" }.into(),
+                    stage: if err.is_some() {
+                        "error"
+                    } else if cancelled {
+                        "paused"
+                    } else {
+                        "done"
+                    }
+                    .into(),
                     phase_title: if err.is_some() {
                         "Erro na compilação de shaders".into()
+                    } else if cancelled {
+                        "Compilação pausada — progresso salvo (você pode retomar quando quiser).".into()
                     } else {
                         "Shaders compilados e prontos para jogar!".into()
                     },
-                    done: 1,
-                    total: 1,
+                    done: if cancelled { 0 } else { 1 },
+                    total: if cancelled { 0 } else { 1 },
                     made: 0,
                     cached: 0,
                     failed: 0,
                     rate_per_sec: 0.0,
                     eta_seconds: Some(0),
-                    finished: err.is_none(),
+                    finished: err.is_none() && !cancelled,
                     error: err,
                 },
             );

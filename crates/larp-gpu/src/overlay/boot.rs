@@ -22,6 +22,38 @@ static DEVICE: AtomicU64 = AtomicU64::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static CACHED: AtomicBool = AtomicBool::new(false);
 static CONFIRMED_AT: OnceLock<Instant> = OnceLock::new();
+static PRELOADED_ART: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+const ART_BYTES: usize = (1920 * 1080 + 256 * 256) * 4;
+
+fn load_art_bytes() -> Option<Vec<u8>> {
+    if std::env::var("LARP_LOADING_ART").as_deref() == Ok("0") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.with_file_name("sunset.rgb");
+    if !path.metadata().is_ok_and(|m| m.len() == ART_BYTES as u64) {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    (data.len() == ART_BYTES).then_some(data)
+}
+
+/// Starts preloading `sunset.rgb` into RAM early during process boot so the splash
+/// curtain appears immediately on window creation without waiting on disk I/O.
+pub fn preload() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("LARP_LOADING_ART").as_deref() == Ok("0") {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("boot-preload".into())
+            .spawn(|| {
+                let _ = PRELOADED_ART.get_or_init(load_art_bytes);
+            });
+    });
+}
 
 pub fn input(ps: bool, pad: bool, keyboard: bool, ps_used: bool, pad_used: bool) {
     if !active() {
@@ -241,18 +273,10 @@ pub(crate) fn launch(hwnd: usize) {
         let _ = std::thread::Builder::new()
             .name("boot-display".into())
             .spawn(move || {
-                let Ok(exe) = std::env::current_exe() else {
+                let Some(data) = PRELOADED_ART.get_or_init(load_art_bytes).as_ref() else {
                     return;
                 };
-                let path = exe.with_file_name("sunset.rgb");
-                const BYTES: usize = (1920 * 1080 + 256 * 256) * 4;
-                if !path.metadata().is_ok_and(|m| m.len() == BYTES as u64) {
-                    return;
-                }
-                let Ok(data) = std::fs::read(path) else {
-                    return;
-                };
-                if data.len() != BYTES || !active() {
+                if data.len() != ART_BYTES || !active() {
                     return;
                 }
                 VISIBLE.store(true, Release);

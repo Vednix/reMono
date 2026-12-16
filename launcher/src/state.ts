@@ -7,6 +7,7 @@ import type {
   Hardware,
   Lang,
   LogFilter,
+  ModConfigPayload,
   ModProgress,
   ModsPayload,
   PhaseInfo,
@@ -79,11 +80,19 @@ export interface AppState {
   mods: ModsPayload | null
   modProgress: Record<string, ModProgress>
   expandedGuides: Record<string, boolean>
+  expandedModConfigs: Record<string, boolean>
+  modConfigs: Record<string, ModConfigPayload>
   repoDrafts: Record<string, string>
   pcChecks: SetupCheck[]
   checkingPc: boolean
   runtimes: RuntimePackage[]
   runtimeProgress: Record<string, RuntimeProgress>
+  downloadingRuntime: string | null
+  cancellingRuntime: boolean
+  detectingGameDir: boolean
+  detectedGameDir: string | null
+  welcomeAutoInstallDeps: boolean
+  welcomeInstalling: boolean
   bindings: BindingsPayload | null
   saveSlots: SaveSlotsPayload | null
   importableSaves: SaveSource[]
@@ -135,11 +144,19 @@ export function createInitialState(): AppState {
     mods: null,
     modProgress: {},
     expandedGuides: {},
+    expandedModConfigs: {},
+    modConfigs: {},
     repoDrafts: {},
     pcChecks: [],
     checkingPc: false,
     runtimes: [],
     runtimeProgress: {},
+    downloadingRuntime: null,
+    cancellingRuntime: false,
+    detectingGameDir: false,
+    detectedGameDir: null,
+    welcomeAutoInstallDeps: true,
+    welcomeInstalling: false,
     bindings: null,
     saveSlots: null,
     importableSaves: [],
