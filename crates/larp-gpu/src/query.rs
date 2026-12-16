@@ -254,6 +254,59 @@ pub(crate) struct Open {
     lost: bool,
 }
 
+/// Maximum pooled query chunks kept idle across list resets.
+const MAX_POOLED_CHUNKS: usize = 32;
+
+struct ChunkPool<T> {
+    idle: std::sync::Mutex<Vec<T>>,
+}
+
+impl<T> ChunkPool<T> {
+    const fn new() -> Self {
+        Self { idle: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    fn acquire(&self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        // Allocate outside the pool lock so a driver heap/buffer creation
+        // never blocks another list's reset or acquire.
+        idle.or_else(make)
+    }
+
+    fn release(&self, chunks: &mut Vec<T>) {
+        if chunks.is_empty() {
+            return;
+        }
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let keep = chunks.len().min(MAX_POOLED_CHUNKS - idle.len());
+            idle.extend(chunks.drain(chunks.len() - keep..));
+        }
+        // Release excess driver resources outside the pool lock.
+        chunks.clear();
+    }
+
+    fn prewarm(&self, count: usize, mut make: impl FnMut() -> Option<T>) {
+        let target = count.min(MAX_POOLED_CHUNKS);
+        let present = self.idle.lock().unwrap_or_else(|e| e.into_inner()).len();
+        for _ in present..target {
+            let Some(chunk) = make() else { break };
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() >= target {
+                break;
+            }
+            idle.push(chunk);
+        }
+    }
+}
+
+static CHUNK_POOL: ChunkPool<Chunk> = ChunkPool::new();
+
+/// Optional gameplay startup warmup, after the host device is published.
+pub(crate) fn prewarm(count: usize) {
+    CHUNK_POOL.prewarm(count, chunk);
+}
+
 impl Queries {
     fn hold(&mut self, answers: &Arc<Answers>) {
         if !self.held.iter().any(|a| Arc::ptr_eq(a, answers)) {
@@ -302,7 +355,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match CHUNK_POOL.acquire(chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -596,7 +649,45 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    // Deferred Written::Add steps borrow mapped addresses. Only reset after
+    // landing may recycle them. An unreset list drops its chunks outright.
+    CHUNK_POOL.release(&mut q.chunks);
     list.queries().open.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod chunk_pool_tests {
+    use super::*;
+
+    #[test]
+    fn chunks_reuse_only_after_reset_and_allocate_unlocked() {
+        let pool = ChunkPool::new();
+        let mut chunks = vec![pool.acquire(|| {
+            assert!(pool.idle.try_lock().is_ok());
+            Some(7)
+        }).unwrap()];
+        assert_eq!(pool.acquire(|| None), None);
+        pool.release(&mut chunks);
+        assert!(chunks.is_empty());
+        assert_eq!(pool.acquire(|| panic!("expected reuse")), Some(7));
+    }
+
+    #[test]
+    fn prewarm_and_release_bound_idle_chunks() {
+        let pool = ChunkPool::new();
+        let mut made = 0;
+        pool.prewarm(usize::MAX, || {
+            assert!(pool.idle.try_lock().is_ok());
+            made += 1;
+            Some(made)
+        });
+        assert_eq!(made, MAX_POOLED_CHUNKS);
+        pool.prewarm(8, || panic!("already warm"));
+        let mut burst = vec![pool.acquire(|| None).unwrap(), 0, 0];
+        pool.release(&mut burst);
+        assert!(burst.is_empty());
+        assert_eq!(pool.idle.lock().unwrap().len(), MAX_POOLED_CHUNKS);
+    }
 }
 
 // The counters (diagnostics builds).

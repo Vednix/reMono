@@ -518,6 +518,15 @@ fn report() {
     );
 }
 
+/// Logical processors available to frame recording and subrender workers
+/// (the bound P-core / L3-domain pool when fast or primary mode binds, else
+/// total logical processors).
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 

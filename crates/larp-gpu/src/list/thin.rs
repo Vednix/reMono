@@ -1965,6 +1965,8 @@ thread_local! {
     /// threads of ours, whatever [`adapt`] says), the tables it has locked,
     /// and their locks.
     static REWRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(windows)]
+    static REWRITE_PREV_PRIO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static LOCKED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
     static HELD: std::cell::RefCell<Vec<std::sync::RwLockWriteGuard<'static, ()>>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -1986,6 +1988,29 @@ impl Drop for Rewriting {
         REWRITING.set(false);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
+        #[cfg(windows)]
+        if let Some(previous) = REWRITE_PREV_PRIO.take() {
+            set_rewrite_priority(previous);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_rewrite_priority(level: i32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    #[cfg(test)]
+    HELD.with_borrow(|held| assert!(held.is_empty(), "priority changed while holding table locks"));
+    // SAFETY: the rewrite and its non-Send guard run on this same thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), level) != 0 }
+}
+
+#[cfg(windows)]
+fn elevate_writer() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    // SAFETY: synchronous query on this thread. The error sentinel is i32::MAX.
+    let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+    if before < THREAD_PRIORITY_ABOVE_NORMAL && set_rewrite_priority(THREAD_PRIORITY_ABOVE_NORMAL) {
+        REWRITE_PREV_PRIO.set(Some(before));
     }
 }
 
@@ -2005,6 +2030,10 @@ pub(crate) fn table_writing(i: u32) {
     let table = i as usize % TABLES;
     if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 {
         return;
+    }
+    #[cfg(windows)]
+    if LOCKED.get() == 0 && !matches!(priority_mode(), PriorityMode::Normal) {
+        elevate_writer();
     }
     HELD.with_borrow_mut(|held| {
         let shards = &LOCKS[table][..lanes()];

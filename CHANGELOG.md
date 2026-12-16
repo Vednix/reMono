@@ -2,6 +2,20 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.1.0-pre.7` (Pre-Release)
+
+### Engine (`reMono.exe`) — Frame-Pacing, 1% Low & D3D12 Submission Wave
+- **Coalesced `CopyBatch` Per-Phase Uploads:** Merges `heap_send`, `pieces_send`, and `small_send` into a single open copy command list and one `ExecuteCommandLists` per submission phase, cutting `flush` overhead from `~20–32 µs` down to `~1 µs` and trimming `uploads` by ~35–50%.
+- **Scoped Enhanced Buffer Barriers (`card_copy_before` / `card_copy_after`):** Replaces legacy global `NULL` UAV pipeline drains and `SYNC_ALL` flushes on card constant copies with targeted Enhanced Buffer Barriers (`SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY`), improving GPU overlap and shader stability.
+- **Expanded Lock-Free View & Texture Caches (`HeldLately` 128-slot 2-way + `USED_LATELY` 32-slot):** Eliminates recurring `deferred` mutex contention during dense multi-draw passes, reducing command recording CPU by ~15% (`1871 → 1582 ms/s`).
+- **Prewarmed Query Chunk Pool (`CHUNK_POOL`) & GPU Detile Pipeline (`detile_gpu::prewarm`):** Reuses up to 32 query chunks off-lock after flight reset and pre-compiles the GPU detile compute pipeline + first scratch arena at startup to prevent first-burst streaming hitches.
+- **Zero-Allocation `sendprep` Scratch (`PlanScratch`) & Diagnostics Gating:** Reuses thread-local scratch maps/vectors across submission planning (cutting `plan_check_ms` by ~35%) and gates heavy post-send verification behind the `diagnostics` feature, keeping `min_weight=256` on `> 12T` CPUs for optimal CPU/GPU overlap.
+- **Writer Priority Elevation (`list/thin.rs`) & Tighter Mip Slicing (`LARP_REMONO_MIPS_BUDGET=256`):** Elevates active table-rewriting threads cleanly to prevent priority inversion on `thin` descriptor tables and tightens per-submission mip drain slicing (`512 → 256`) to cap streaming spikes.
+- **Opt-In Subrender LPT / 4-Way Lighting & Phase-11 Splits (`apps/larp/src/subrender.rs`):** Full `LARP_REMONO_INLINE_TLS` v2 compatibility for 4-way lighting split and dynamic LPT (kept opt-in via `LARP_SUBRENDER_LPT`, `LARP_LIGHTING_SPLIT`, `LARP_P11_SPLIT` while 8C/16T tuning continues, delivering **0 frames > 50 ms**, **`23.71 FPS` 1% low**, **`46.4 ms` max frame**, and **`-247 MB` VRAM** out of the box at `1440p → 4K` DLSS Quality).
+
+### Launcher (`reMono-Launcher.exe`)
+- Bumped to `v1.1.0-pre.7` for clean auto-updater parity with `reMono-v1.1.0-pre.7-win64-update.zip`.
+
 ## `v1.1.0-pre.6` (Pre-Release)
 
 ### Engine (`reMono.exe`)

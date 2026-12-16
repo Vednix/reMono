@@ -45,6 +45,7 @@ pub(super) fn frame(dt_us: u32, draws: u64, h: &[u64]) {
         late_pieces, late, drain, map, copy, retire, readback, "frame uploads us");
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(super) enum PiecePhase {
     Take,
@@ -100,6 +101,7 @@ impl PieceClock {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn copied(&mut self, regions: u64, bytes: u64) {
         if let Some((_, send)) = &mut self.0 {
             send.copy_lists += 1;

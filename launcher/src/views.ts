@@ -606,7 +606,7 @@ function renderRtPresetRow(s: AppState): string {
 
 function renderTitlebar(s: AppState): string {
   const lang = getLang(s)
-  const ver = s.boot?.appVersion ?? '1.1.0-pre.6'
+  const ver = s.boot?.appVersion ?? '1.1.0-pre.7'
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
@@ -3620,7 +3620,7 @@ function renderModals(s: AppState): string {
           <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
             <img class="welcome-icon-img" src="${remonoIconUrl}" alt="reMono">
             <div>
-              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.6')}</span></h2>
+              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.7')}</span></h2>
               <p class="modal-sub" style="margin:2px 0 0">${
                 lang === 'en'
                   ? 'Quick automatic setup so everything is ready before you play.'

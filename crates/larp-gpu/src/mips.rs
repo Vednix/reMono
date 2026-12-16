@@ -674,10 +674,10 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// `LARP_REMONO_MIPS_BUDGET`: maximum mip operations drained per submission
-/// when a streaming burst queues >N ops (default 512; `0` disables slicing).
-/// Normal frames (<512 ops) take the whole queue with zero overhead; bursts
-/// (e.g. 6,000+ mips while driving fast) slice cleanly right after an
-/// `Op::Shows` boundary so no single submission freezes the render thread.
+/// when a streaming burst queues >N ops (default 256; `0` disables slicing).
+/// Normal frames (<256 ops) take the whole queue with zero overhead; bursts
+/// slice cleanly right after an `Op::Shows` boundary so per-submission mip
+/// resolve/record stays under ~2-3 ms instead of spiking 5-10 ms.
 fn mips_budget() -> usize {
     static BUDGET: OnceLock<usize> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -691,7 +691,7 @@ fn mips_budget() -> usize {
                     s.parse::<usize>().ok()
                 }
             })
-            .unwrap_or(512);
+            .unwrap_or(256);
         tracing::info!(
             enabled = max_ops > 0,
             max_ops,

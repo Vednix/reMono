@@ -26,7 +26,7 @@ const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 /// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// while CPU-bound, and 256 on >12T CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -140,6 +140,7 @@ fn said(counter: &str, what: std::fmt::Arguments) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn reason_name(r: usize) -> &'static str {
     match r {
         CUT_TWICE => "a list named twice",
@@ -313,7 +314,24 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
 struct Plan {
     bounds: Vec<usize>,
     hosts: Vec<usize>,
+    #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
+}
+
+#[derive(Default)]
+struct PlanScratch {
+    seen: super::FastSet<This>,
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+impl PlanScratch {
+    fn clear(&mut self) {
+        use super::Reuse;
+        self.seen.reuse();
+        self.written.reuse();
+        self.by_copy.reuse();
+    }
 }
 
 /// Fast zero-allocation lower-bound weight estimate for `lists` so small
@@ -356,25 +374,47 @@ fn plan(lists: &[This]) -> Plan {
 }
 
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
+    thread_local! {
+        static SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
+    }
+    let mut scratch = SCRATCH.take();
+    let plan = plan_in(lists, threshold, &mut scratch);
+    scratch.clear();
+    SCRATCH.set(scratch);
+    plan
+}
+
+fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
+    let PlanScratch { seen, written, by_copy } = scratch;
     let n = lists.len();
-    let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
-        return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
+        return Plan {
+            bounds: vec![0, n],
+            hosts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            summaries: Vec::new(),
+        };
     }
-    let (written, by_copy) = {
+    {
         let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
+        written.extend_from_slice(&line.written);
+        by_copy.extend_from_slice(&line.by_copy);
+    }
     let mut counts = Vec::with_capacity(n);
     let mut sums = Vec::with_capacity(n);
     for &list in lists {
-        let (count, summary) = summary_of_list(list, Some((&written, &by_copy)));
+        let (count, summary) = summary_of_list(list, Some((written, by_copy)));
         counts.push(count);
         sums.push(summary);
     }
     let bounds = cut_bounds_with(&sums, parts(), threshold);
-    Plan { bounds, hosts: counts, summaries: sums }
+    Plan {
+        bounds,
+        hosts: counts,
+        #[cfg(feature = "diagnostics")]
+        summaries: sums,
+    }
 }
 
 #[cfg(test)]
@@ -443,7 +483,9 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
+    #[cfg(feature = "diagnostics")]
     bounds: Vec<usize>,
+    #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
     /// Report: where each group's runs end in the one submission.
     run_ends: Vec<usize>,
@@ -513,7 +555,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
+                    #[cfg(feature = "diagnostics")]
                     bounds: plan.bounds,
+                    #[cfg(feature = "diagnostics")]
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
@@ -534,7 +578,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
             mode: m,
+            #[cfg(feature = "diagnostics")]
             bounds: plan.bounds.clone(),
+            #[cfg(feature = "diagnostics")]
             summaries: plan.summaries,
             run_ends: Vec::new(),
             group: 0,
@@ -672,6 +718,13 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         call.last_sent = Some((g, *fence));
         call.sends.push(now);
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = (back, backs, closed);
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
         let end = call.bounds[g + 1];
         let rest = &call.summaries[end..];
         if rest.is_empty() {
@@ -711,6 +764,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
         }
         add(PLAN_US, now.elapsed().as_micros() as u64);
+        }
     });
 }
 

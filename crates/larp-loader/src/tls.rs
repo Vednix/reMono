@@ -93,6 +93,13 @@ pub fn title_teb_tls_val_offset() -> Option<u32> {
     (off != 0).then_some(off)
 }
 
+/// TEB byte offset (`0x1480 + slot * 8`) holding `&TEB.TlsSlots[slot_val]`
+/// directly when `LARP_REMONO_INLINE_TLS` v2 TEB slots are active.
+pub fn title_teb_tls_ptr_offset() -> Option<u32> {
+    let off = FAST_PTR_OFF.load(Ordering::Relaxed);
+    (off != 0).then_some(off)
+}
+
 /// `LARP_REMONO_INLINE_TLS` (default ON): eliminate out-of-line `call/ret`
 /// static TLS thunks using verified x64 TEB `TlsSlots` (falling back to
 /// inline `gs:[0x58] + lea` + thunk page if low TEB slots are unavailable).
