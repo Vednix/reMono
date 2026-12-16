@@ -1,0 +1,215 @@
+import type {
+  BindingsPayload,
+  Bootstrap,
+  CacheVerifyReport,
+  Config,
+  Definition,
+  Hardware,
+  Lang,
+  LogFilter,
+  ModProgress,
+  ModsPayload,
+  PhaseInfo,
+  ProcessStatus,
+  RuntimePackage,
+  RuntimeProgress,
+  SaveKindFilter,
+  SaveSlotsPayload,
+  SaveSource,
+  SettingsSubTab,
+  SetupCheck,
+  SetupSubTab,
+  ShaderCacheStatus,
+  ShaderProgressEvent,
+  ShaderTier,
+  StoredLogLine,
+  Tab,
+  UpdateInfo,
+  UpdateProgress,
+  Values,
+} from './types'
+
+export interface PendingUac {
+  checkId: string
+  title: string
+  detail: string
+  reboot: boolean
+}
+
+export interface PendingSaveAction {
+  kind: 'restore-slot' | 'restore-latest' | 'import-zip'
+  title: string
+  slotName?: string
+  zipPath?: string
+  saveFiles?: number
+  configFiles: string[]
+  includeConfig: boolean
+}
+
+export interface AppState {
+  boot: Bootstrap | null
+  config: Config | null
+  settings: Values
+  definitions: Definition[]
+  hardware: Hardware | null
+  tab: Tab
+  setupSub: SetupSubTab
+  settingsSub: SettingsSubTab
+  consoleOpen: boolean
+  consoleFilter: LogFilter
+  consoleAutoScroll: boolean
+  consoleUnread: number
+  logs: StoredLogLine[]
+  processStatus: ProcessStatus | null
+  shaderCache: ShaderCacheStatus | null
+  shaderBaseBlobs: number | null
+  shaderTier: ShaderTier
+  shaderJobs: number | null
+  forceRetranslate: boolean
+  shaderProgress: ShaderProgressEvent | null
+  verifyReport: CacheVerifyReport | null
+  phasesInfo: PhaseInfo[]
+  showPhasesModal: boolean
+  showFaqModal: boolean
+  showResetSaveModal: boolean
+  updateInfo: UpdateInfo | null
+  updateProgress: UpdateProgress | null
+  updateCheckError: string | null
+  checkingUpdate: boolean
+  mods: ModsPayload | null
+  modProgress: Record<string, ModProgress>
+  expandedGuides: Record<string, boolean>
+  repoDrafts: Record<string, string>
+  pcChecks: SetupCheck[]
+  checkingPc: boolean
+  runtimes: RuntimePackage[]
+  runtimeProgress: Record<string, RuntimeProgress>
+  bindings: BindingsPayload | null
+  saveSlots: SaveSlotsPayload | null
+  importableSaves: SaveSource[]
+  saveSearch: string
+  saveFilter: SaveKindFilter
+  renamingSlot: string | null
+  renameDraft: string
+  pendingSaveAction: PendingSaveAction | null
+  pendingUac: PendingUac | null
+  toast: { text: string; error: boolean } | null
+  busyAction: string | null
+  allowBypassShaderGate: boolean
+  /** Active interactive keybind capture target (`{ action, mode }`) when listening for keyboard/mouse/wheel. */
+  capturingBind: { action: string; append: boolean } | null
+  lastSettingsMtime: number
+}
+
+export function createInitialState(): AppState {
+  return {
+    boot: null,
+    config: null,
+    settings: {},
+    definitions: [],
+    hardware: null,
+    tab: 'home',
+    setupSub: 'pc',
+    settingsSub: 'principais',
+    consoleOpen: false,
+    consoleFilter: 'all',
+    consoleAutoScroll: true,
+    consoleUnread: 0,
+    logs: [],
+    processStatus: null,
+    shaderCache: null,
+    shaderBaseBlobs: null,
+    shaderTier: 'recommended',
+    shaderJobs: null,
+    forceRetranslate: false,
+    shaderProgress: null,
+    verifyReport: null,
+    phasesInfo: [],
+    showPhasesModal: false,
+    showFaqModal: false,
+    showResetSaveModal: false,
+    updateInfo: null,
+    updateProgress: null,
+    updateCheckError: null,
+    checkingUpdate: false,
+    mods: null,
+    modProgress: {},
+    expandedGuides: {},
+    repoDrafts: {},
+    pcChecks: [],
+    checkingPc: false,
+    runtimes: [],
+    runtimeProgress: {},
+    bindings: null,
+    saveSlots: null,
+    importableSaves: [],
+    saveSearch: '',
+    saveFilter: 'all',
+    renamingSlot: null,
+    renameDraft: '',
+    pendingSaveAction: null,
+    pendingUac: null,
+    toast: null,
+    busyAction: null,
+    allowBypassShaderGate: false,
+    capturingBind: null,
+    lastSettingsMtime: 0,
+  }
+}
+
+export function getLang(s: AppState): Lang {
+  const raw = s.config?.launch.language?.toLowerCase() ?? ''
+  if (raw.startsWith('pt')) return 'pt-BR'
+  if (raw.startsWith('en')) return 'en'
+  return typeof navigator !== 'undefined' && navigator.language?.toLowerCase().startsWith('pt') ? 'pt-BR' : 'en'
+}
+
+export function esc(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+export function fmtBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let v = bytes
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`
+}
+
+export function fmtNum(n: number | null | undefined): string {
+  if (n == null) return '0'
+  return n.toLocaleString()
+}
+
+export function fmtEta(sec: number | null | undefined): string {
+  if (sec == null || !Number.isFinite(sec) || sec <= 0) return '--'
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = Math.floor(sec % 60)
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`
+  return `${s}s`
+}
+
+export function fmtEpoch(epoch: number): string {
+  if (!epoch) return '--'
+  try {
+    return new Date(epoch * 1000).toLocaleString()
+  } catch {
+    return String(epoch)
+  }
+}
+
+export function nowTime(): string {
+  const d = new Date()
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+}

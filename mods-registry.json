@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "description": "Official remote mod repository pointers for reMono Launcher. If an upstream mod repo is taken down or migrates to a new fork, updating this file automatically updates the default source for users who have not set a custom override.",
+  "mods": {
+    "vise": "https://github.com/letilav0/VISE",
+    "vicehook": "https://github.com/0x000NULL/vicehook",
+    "4playerscoop": "https://github.com/vyksav/4PlayersCoop"
+  }
+}

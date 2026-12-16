@@ -1,0 +1,5 @@
+# Pin exact CRLF line endings for these two files so shader_cache::build()
+# hash_source_normalized() stays 100% cache-compatible with existing
+# pre-warmed shader caches (backslash-newline string continuations).
+crates/larp-gpu/src/shader_cache.rs text eol=crlf
+crates/larp-shader/src/emit/halves.rs text eol=crlf

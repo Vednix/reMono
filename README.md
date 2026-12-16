@@ -1,0 +1,114 @@
+<p align="center">
+  <img src="assets/remono-banner.png" alt="reMono — High-FPS DX12 Compatibility Layer & Launcher" width="760">
+</p>
+
+# reMono
+
+**Many origins. One core.**
+
+**reMono** is an independent, high-performance Windows x64 DirectX 12 compatibility layer and native desktop launcher for running Xbox Series titles on PC — focused on **high native FPS, smooth 1% lows, lean CPU usage, and console-faithful visuals** with zero visual downgrades.
+
+> [!NOTE]
+> **Legal & Clean-Room Notice:** This repository and its release packages contain **zero original game files, game code, assets, saves, shader caches, or proprietary SDK DLLs**. You must supply your own legal copy of The Game. `reMono` is completely independent of Lost and its publishers, licensed under **GPL-3.0-or-later** — see [PROVENANCE.md](PROVENANCE.md).
+
+> [!IMPORTANT]
+> **Official Hosting Notice:** At this time, **there is no self-hosted Git server yet** — this project is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to keep the project maintained outside GitHub, the new address will be announced via **Fluxer.com (`Vednix#0650`)**.
+
+---
+
+## Highlights
+
+- **Native `reMono Launcher` (Rust + Tauri v2):**
+  - Clean desktop UI with **Simple / Advanced** modes, automatic OS language detection (**English** default worldwide, **Português BR** on Portuguese Windows), and live auto-sync with the in-game `F10` menu.
+  - **3-Tier Shader & PSO Pre-Compiler** (`Basic` / `Recommended` / `Complete`, up to ~349k PSOs) with pause/resume, RAM batch-size profiles (`8–16 GB` up to `64 GB+`), and automatic driver/build update detection.
+  - **1-Click SHA-256 Verified Runtimes:** Direct3D 12 Agility SDK, SDL3, NVIDIA DLSS / Ray Reconstruction / DLSS 5 Neural Rendering (`dlss-nr` for RTX 50 and `dlss-nr-compat` for RTX 20/30/40), Streamline, MFG-Unlocker, AMD FidelityFX, and Intel XeSS.
+  - **Saves & Checkpoints Manager:** Instant checkpoints with inline renaming, separate Checkpoint & Game Save timestamps, automatic exit backups (last 20), safe "New Save (Reset)" with mandatory backup, and portable `.zip` import/export (save + configs).
+  - **Controls & Mods:** Native PS5 DualSense / PS4 DualShock 4 HID support (adaptive triggers, USB haptics, light bar, touchpad), Xbox/PC keyboard+mouse remapping, and GitHub-backed Mod Manager with fork override support.
+- **Redesigned In-Game Overlays (`F9` & `F10`):**
+  - **`F9` Performance HUD** (`Off → Mini Top Strip → Compact → Summary → Detailed`): GPU vendor badge (`NVIDIA` / `AMD` / `INTEL`), Frame Generation output + native FPS readout (`108 FPS (54)`), `CPU Game | PC` clarity, configurable `GB` / `MB` memory units, and per-pool VRAM breakdown.
+  - **`F10` Compact Settings Overlay:** 9 top tabs (including **live `DualSense` controls** with zero restart), fast zero-lag mouse support with click-to-open dropdown option pickers, keyboard Left/Right stepping, `UNTESTED` tags, and language synced automatically from the Launcher.
+- **In-Memory CPU & D3D12 Optimizations (`LARP_REMONO_*`):**
+  - Never modifies any executable on disk. Includes verified TEB TLS inlining, UMA cache-flush/NT-store removal, TTAS lock upgrades, AVX2 sparse job helpers, async blended pipeline compilation, configurable RAM PSO preloading, and console-faithful shadow & reflection fixes.
+
+---
+
+## Quick Installation (New Users)
+
+1. **Download** the **Full package** (`reMono-vX.Y.Z-win64-full.zip`) from the latest **[Releases](https://github.com/Vednix/reMono/releases)** page.
+   - The **`-full.zip`** archive includes everything needed to launch cleanly on any Windows 10/11 PC (`reMono.exe`, `reMono-Launcher.exe`, `WebView2Loader.dll`, MinGW GCC runtime DLLs, `sunset.rgb`, `shader-replace/`, and documentation).
+2. **Extract** it into a new writable folder **outside** your game folder (example: `C:\Games\reMono`).
+3. **Run `reMono-Launcher.exe`**.
+4. In the welcome wizard, select your **Game Folder** (the folder containing `MicrosoftGame.config`).
+5. Open **PC Setup → Runtimes** and click **Install All Missing** (downloads official signed SDK DLLs such as Direct3D 12 Agility SDK, SDL3, and DLSS/FSR/XeSS with SHA-256 verification).
+6. Open **Shaders & Updates** and compile at least **Basic** (fast, ~3–8 min) or **Recommended** (best smoothness across the city).
+7. Go to **Home**, choose your preset (or click **Recommended for your PC**), and hit **Play**!
+
+### How to Update reMono
+- **Automatic (Recommended):** Open `reMono-Launcher.exe`. When a new release is published, a banner appears on **Home** and a badge appears in the titlebar. Open **Shaders & Updates → Download & Update (SHA-256)** — the launcher automatically downloads the lightweight **`-update.zip`** package (`reMono-vX.Y.Z-win64-update.zip`, containing only modified files), verifies `SHA256SUMS.txt`, updates itself and `reMono.exe`, and restarts automatically. Your **saves, shader cache, mods, and settings are preserved**.
+- **Manual:** Download `reMono-vX.Y.Z-win64-update.zip` (or `-full.zip` if migrating from an older folder) and extract it over your existing reMono folder while the game and launcher are closed. Your `data/`, `cache/`, `mods/`, `dlss/`, `save-slots/`, and `launcher-config.json` remain untouched.
+
+---
+
+## Benchmarks (Reference PC — Console-Faithful 100% Quality)
+
+**Test System:** AMD Ryzen 7 5700X (8C/16T stock, no OC/PBO) · NVIDIA GeForce RTX 5070 Ti 16 GB (ReBAR ON) · 64 GB DDR4-3200 · Windows 11.  
+**Settings:** Xbox Series X profile (`6236 MB` streaming), Hardware Ray Tracing ON, **Frame Generation OFF**, **100% Draw / Crowd / Traffic**, live post-load PresentMon ETW gameplay capture.
+
+### Open-World Gameplay (PresentMon ETW — Native FPS, FG OFF)
+
+| Build | Resolution & Upscaling | Avg FPS | 1% Low | 0.1% Low | P99 Frame Time | Worst Frame | Frames >50 ms | CPU Avg | VRAM Avg |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Prior Community Ref | `1440p` DLSS Quality (`960p → 1440p`) | `28.16 FPS` | `14.63 FPS` | — | `60.6 ms` | — | `4.36%` | — | — |
+| **`reMono` v1.1 (CPU Core)** | **`4K` DLSS Quality (`1440p → 4K`)** | `28.88 FPS` | `14.73 FPS` | `9.40 FPS` | `57.5 ms` | `228.1 ms` | `3.55%` | `90.9%` | `12.6 GB` |
+| **`reMono` v1.1 (+ ReBAR Direct Slab)** | **`4K` DLSS Quality (`1440p → 4K`)** | **`31.15 FPS`** | **`15.26 FPS`** | **`10.43 FPS`** | **`56.1 ms`** | **`115.4 ms`** | **`2.31%`** | **`79.9%`** | **`11.5 GB`** |
+
+*Even running at higher `1440p → 4K` output, `reMono` with ReBAR Direct Slab cut worst-frame hitches in half, lowered frames >50 ms by 35%, reduced CPU load by 11 percentage points, and saved ~1.1 GB of VRAM compared to CPU-only staging.*
+
+---
+
+## Requirements
+
+- **OS:** Windows 10 or Windows 11 (64-bit).
+- **CPU:** x86-64-v3 with AVX2 (6+ cores / 12+ threads recommended).
+- **GPU:** Direct3D 12 Shader Model 6.6 + DXR GPU (NVIDIA GeForce RTX 12–16 GB recommended for Series X 1440p/4K; 8 GB+ for Series S).
+- **RAM:** 32 GB recommended (16 GB supported using *Conservative* shader batch size and *Drawn* RAM PSO preload).
+
+## In-Game Hotkeys
+
+| Hotkey | Action |
+|---|---|
+| `F10` | Open compact Settings, Live DualSense & Keyboard/Mouse Overlay |
+| `F9` | Cycle Performance HUD (`Off → Mini Top Strip → Compact → Summary → Detailed`) |
+| `F7` | Toggle First-Person Camera |
+| `F8` | Cycle Vehicle Auto-Center Camera (`Auto` / `Off` / `On`) |
+| `F6` | Lock / Unlock Mouse Cursor |
+| `F5` | Toggle On-Foot Control Layer |
+| `[` / `]` | Adjust Mouse Aim Sensitivity Live |
+| `Alt + Enter` | Toggle Borderless Fullscreen / Windowed |
+
+---
+
+## Build from Source
+
+Requires Rust (`x86_64-pc-windows-gnu` or MSVC), Node.js 20+, and x64 `dxc.exe`.
+
+```powershell
+# Portable x86-64-v3 Fat-LTO engine build (runs on any AVX2 CPU)
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+cargo build --release -p larp
+
+# Native desktop launcher
+cd launcher
+npm install
+npm run build
+cd src-tauri
+cargo build --release
+```
+
+---
+
+## License & Attribution
+
+`reMono` is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
+
+For repository safety and compliance, direct names and URLs of prior community compatibility layers are intentionally omitted here. We sincerely apologize to those authors and deeply appreciate every open-source GPL-3.0 contributor whose foundational work made this project possible. See [PROVENANCE.md](PROVENANCE.md) for provenance details.

@@ -1,0 +1,1946 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
+
+import { createInitialState, esc, fmtEta, fmtNum, nowTime } from './state'
+import './style.css'
+import type {
+  BindingsPayload,
+  Bootstrap,
+  CacheRepairReport,
+  CacheVerifyReport,
+  ExportZipReply,
+  ImportZipReply,
+  LogFilter,
+  LogLine,
+  ModProgress,
+  ModsPayload,
+  PhaseInfo,
+  ProcessStatus,
+  QuickSaveReply,
+  RestoreSlotReply,
+  RuntimePackage,
+  RuntimeProgress,
+  SaveKindFilter,
+  SaveSlotsPayload,
+  SaveSource,
+  SaveZipInfo,
+  SettingsSubTab,
+  SetupCheck,
+  SetupSubTab,
+  ShaderCacheStatus,
+  ShaderProgressEvent,
+  ShaderTier,
+  Tab,
+  UpdateInfo,
+  UpdateProgress,
+  Values,
+} from './types'
+import { renderApp, renderSaveCardsHtml } from './views'
+
+const state = createInitialState()
+const root = document.getElementById('app')!
+root.removeAttribute('style')
+document.body.removeAttribute('style')
+const appWindow = getCurrentWindow()
+
+let toastTimer: number | null = null
+let saveConfigTimer: number | null = null
+
+function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
+  // Update bottom dock status in-place (zero DOM rebuild on every tab!)
+  const dockEl = document.getElementById('dock-status-text')
+  if (dockEl && sp.active) {
+    const pct = sp.total > 0 ? Math.round((sp.done / sp.total) * 100) : 0
+    const txt = `${sp.phaseTitle} (${pct}% · ETA ${fmtEta(sp.etaSeconds)})`
+    dockEl.textContent = txt
+    dockEl.title = txt
+  }
+  // If user is on another tab, we already patched the dock cleanly — no full re-render needed!
+  if (state.tab !== 'shaders') return true
+  const box = document.getElementById('shader-prog-box')
+  if (!box) return false
+  const adv = state.config?.launch.uiMode === 'advanced'
+  const pct = sp.total > 0 ? Math.min(100, Math.round((sp.done / sp.total) * 100)) : 0
+  const indet = Boolean(sp.active && sp.total === 0)
+  const titleEl = document.getElementById('shader-prog-title')
+  const pctEl = document.getElementById('shader-prog-pct')
+  const fillEl = document.getElementById('shader-prog-fill')
+  const metaEl = document.getElementById('shader-prog-meta')
+  const errEl = document.getElementById('shader-prog-error')
+  if (titleEl) titleEl.textContent = sp.phaseTitle
+  if (pctEl) pctEl.textContent = indet ? 'Lendo...' : `${pct}%`
+  if (fillEl) {
+    fillEl.style.width = `${pct}%`
+    fillEl.classList.toggle('indeterminate', indet)
+  }
+  if (metaEl) {
+    metaEl.innerHTML =
+      `<span>Progresso: ${fmtNum(sp.done)} / ${fmtNum(sp.total)}</span>` +
+      `<span>Novos: ${fmtNum(sp.made)}</span>` +
+      `<span>Cache: ${fmtNum(sp.cached)}</span>` +
+      `<span title="Combinações previstas não utilizadas pelo driver da GPU — comportamento normal">${adv ? 'Falhas' : 'Ignorados'}: ${fmtNum(sp.failed)}</span>` +
+      `<span>Velocidade: ${sp.ratePerSec.toFixed(1)}/s</span>` +
+      `<span>Restante (ETA): ${fmtEta(sp.etaSeconds)}</span>`
+  }
+  if (errEl) {
+    errEl.textContent = sp.error ?? ''
+    errEl.style.display = sp.error ? 'block' : 'none'
+  }
+  // Live-update "Efeitos Prontos p/ GPU" without rescanning disk or rebuilding the page!
+  const gpuCountEl = document.getElementById('live-gpu-effects-count')
+  const gpuSubEl = document.getElementById('live-gpu-effects-sub')
+  if (gpuCountEl && sp.stage === 'warm') {
+    const base = state.shaderBaseBlobs ?? state.shaderCache?.blobCount ?? 0
+    const liveEst = Math.max(base + sp.made, sp.cached + sp.made)
+    gpuCountEl.textContent = fmtNum(liveEst)
+    if (gpuSubEl && sp.made > 0) {
+      gpuSubEl.textContent = `+${fmtNum(sp.made)} novos nesta sessão`
+    }
+  }
+  return true
+}
+
+function patchConsoleLogsDom(added: { source: string; text: string; category: 'game' | 'shaders'; timestamp: string }[]): void {
+  if (!state.consoleOpen) {
+    const lbl = document.getElementById('console-toggle-label')
+    if (lbl) lbl.textContent = `Console${state.consoleUnread > 0 ? ` (${state.consoleUnread})` : ''}`
+    return
+  }
+  const body = document.getElementById('console-body')
+  if (!body) return
+  const frag = document.createDocumentFragment()
+  for (const l of added) {
+    if (state.consoleFilter !== 'all' && l.category !== state.consoleFilter) continue
+    const div = document.createElement('div')
+    div.className = 'log-line'
+    div.innerHTML = `<span class="log-ts">${esc(l.timestamp)}</span><span class="log-src ${esc(l.source)}">[${esc(l.source)}]</span><span>${esc(l.text)}</span>`
+    frag.appendChild(div)
+  }
+  if (frag.childNodes.length > 0) {
+    body.appendChild(frag)
+    while (body.childNodes.length > 500 && body.firstChild) {
+      body.removeChild(body.firstChild)
+    }
+    if (state.consoleAutoScroll) {
+      body.scrollTop = body.scrollHeight
+    }
+  }
+}
+
+function render(): void {
+  const main = root.querySelector('.main-scroll')
+  const prevScroll = main ? main.scrollTop : 0
+  root.innerHTML = renderApp(state)
+  const newMain = root.querySelector('.main-scroll')
+  if (newMain && prevScroll > 0) {
+    newMain.scrollTop = prevScroll
+  }
+  if (state.consoleOpen && state.consoleAutoScroll) {
+    const body = document.getElementById('console-body')
+    if (body) body.scrollTop = body.scrollHeight
+  }
+}
+
+function showToast(text: string, error = false): void {
+  state.toast = { text, error }
+  render()
+  if (toastTimer != null) window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => {
+    state.toast = null
+    render()
+  }, 4500)
+}
+
+function scheduleSaveConfig(): void {
+  if (!state.config) return
+  if (saveConfigTimer != null) window.clearTimeout(saveConfigTimer)
+  saveConfigTimer = window.setTimeout(() => {
+    if (!state.config) return
+    void invoke('save_config', { config: state.config }).catch((err) => {
+      showToast(`Erro ao salvar configuração: ${err}`, true)
+    })
+  }, 120)
+}
+
+async function persistConfigNow(): Promise<void> {
+  if (!state.config) return
+  if (saveConfigTimer != null) {
+    window.clearTimeout(saveConfigTimer)
+    saveConfigTimer = null
+  }
+  await invoke('save_config', { config: state.config })
+}
+
+async function syncSettingsFromDisk(notify = false): Promise<void> {
+  if (!state.config) return
+  try {
+    const mtime = await invoke<number>('settings_mtime', { dataDir: state.config.paths.dataDir })
+    if (mtime === 0 || mtime === state.lastSettingsMtime) return
+    const loaded = await invoke<Values>('load_settings', { dataDir: state.config.paths.dataDir })
+    const changed = JSON.stringify(loaded) !== JSON.stringify(state.settings)
+    state.lastSettingsMtime = mtime
+    if (changed) {
+      state.settings = loaded
+      if (notify) showToast('Configurações sincronizadas com settings.ini (F10).')
+      render()
+    }
+  } catch {
+    // Ignore transient reads while file is being written
+  }
+}
+
+async function saveSetting(key: string, value: string): Promise<void> {
+  if (!state.config) return
+  const previous = state.settings
+  const next: Values = { ...state.settings }
+  if (value === 'default') {
+    delete next[key]
+  } else {
+    next[key] = value
+  }
+  state.settings = next
+  render()
+  try {
+    state.settings = await invoke<Values>('save_settings', {
+      dataDir: state.config.paths.dataDir,
+      changes: { [key]: value },
+    })
+    state.lastSettingsMtime = await invoke<number>('settings_mtime', {
+      dataDir: state.config.paths.dataDir,
+    }).catch(() => state.lastSettingsMtime)
+  } catch (err) {
+    if (state.settings === next) state.settings = previous
+    showToast(`Erro ao gravar settings.ini: ${err}`, true)
+  }
+  render()
+}
+
+async function saveSettingsBatch(changes: Values): Promise<void> {
+  if (!state.config) return
+  try {
+    state.settings = await invoke<Values>('save_settings', {
+      dataDir: state.config.paths.dataDir,
+      changes,
+    })
+    state.lastSettingsMtime = await invoke<number>('settings_mtime', {
+      dataDir: state.config.paths.dataDir,
+    }).catch(() => state.lastSettingsMtime)
+  } catch (err) {
+    showToast(`Erro ao gravar settings.ini: ${err}`, true)
+  }
+}
+
+function mapKeyboardCodeToToken(ev: KeyboardEvent): string | null {
+  const code = ev.code
+  if (code === 'Escape') return 'Esc'
+  if (code === 'Space') return 'Space'
+  if (code === 'Enter' || code === 'NumpadEnter') return 'Enter'
+  if (code === 'Backspace') return 'Backspace'
+  if (code === 'Tab') return 'Tab'
+  if (code === 'CapsLock') return 'CapsLock'
+  if (code === 'ShiftLeft') return 'LShift'
+  if (code === 'ShiftRight') return 'RShift'
+  if (code === 'ControlLeft') return 'LCtrl'
+  if (code === 'ControlRight') return 'RCtrl'
+  if (code === 'AltLeft') return 'LAlt'
+  if (code === 'AltRight') return 'RAlt'
+  if (code === 'ArrowUp') return 'Up'
+  if (code === 'ArrowDown') return 'Down'
+  if (code === 'ArrowLeft') return 'Left'
+  if (code === 'ArrowRight') return 'Right'
+  if (code === 'PageUp') return 'PageUp'
+  if (code === 'PageDown') return 'PageDown'
+  if (code === 'Home') return 'Home'
+  if (code === 'End') return 'End'
+  if (code === 'Insert') return 'Insert'
+  if (code === 'Delete') return 'Delete'
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3)
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5)
+  if (/^Numpad[0-9]$/.test(code)) return `Num${code.slice(6)}`
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code
+  return null
+}
+
+function mapMouseButtonToToken(button: number): string | null {
+  switch (button) {
+    case 0: return 'Mouse1'
+    case 2: return 'Mouse2'
+    case 1: return 'Mouse3'
+    case 3: return 'Mouse4'
+    case 4: return 'Mouse5'
+    default: return null
+  }
+}
+
+async function commitCapturedToken(token: string): Promise<void> {
+  const cap = state.capturingBind
+  state.capturingBind = null
+  if (!cap || !state.bindings || !state.config) {
+    render()
+    return
+  }
+  const existing = state.bindings.bindings.keys[cap.action] ?? []
+  const next = cap.append
+    ? existing.includes(token)
+      ? existing
+      : [...existing, token]
+    : [token]
+  state.bindings.bindings.keys[cap.action] = next
+  try {
+    state.bindings = await invoke<BindingsPayload>('save_bindings', {
+      bindingsPath: state.config.paths.bindings,
+      gameDir: state.config.paths.gameDir,
+      bindings: state.bindings.bindings,
+    })
+    showToast(`Tecla "${token}" vinculada a ${cap.action}.`)
+  } catch (err) {
+    showToast(`Tecla não suportada: ${err}`, true)
+  }
+  render()
+}
+
+async function refreshShaderCache(silent = false): Promise<void> {
+  if (!state.config) return
+  try {
+    state.shaderCache = await invoke<ShaderCacheStatus>('shader_cache_status', {
+      cacheDir: state.config.paths.cacheDir,
+    })
+  } catch (err) {
+    if (!silent) showToast(`Erro ao ler cache de shaders: ${err}`, true)
+  }
+  render()
+}
+
+async function refreshShaderCacheQuick(): Promise<void> {
+  if (!state.config) return
+  try {
+    state.shaderCache = await invoke<ShaderCacheStatus>('shader_cache_quick', {
+      cacheDir: state.config.paths.cacheDir,
+    })
+  } catch {
+    // Keep existing snapshot on transient error
+  }
+  render()
+}
+
+async function refreshRuntimes(): Promise<void> {
+  if (!state.config) return
+  try {
+    state.runtimes = await invoke<RuntimePackage[]>('runtime_status', {
+      larpExe: state.config.paths.larpExe,
+    })
+  } catch (err) {
+    showToast(`Erro ao verificar runtimes: ${err}`, true)
+  }
+  render()
+}
+
+async function refreshPcChecks(): Promise<void> {
+  if (!state.config) return
+  state.checkingPc = true
+  render()
+  try {
+    state.pcChecks = await invoke<SetupCheck[]>('pc_checks', {
+      config: state.config,
+      console: state.config.launch.console,
+      texture: state.settings['texture_detail'] ?? 'default',
+    })
+  } catch (err) {
+    showToast(`Erro ao verificar PC Setup: ${err}`, true)
+  } finally {
+    state.checkingPc = false
+    render()
+  }
+}
+
+async function refreshMods(): Promise<void> {
+  if (!state.config) return
+  try {
+    state.mods = await invoke<ModsPayload>('list_mods', { config: state.config })
+  } catch (err) {
+    showToast(`Erro ao listar mods: ${err}`, true)
+  }
+  render()
+}
+
+async function refreshBindings(): Promise<void> {
+  if (!state.config) return
+  try {
+    state.bindings = await invoke<BindingsPayload>('load_bindings', {
+      bindingsPath: state.config.paths.bindings,
+      gameDir: state.config.paths.gameDir,
+    })
+  } catch (err) {
+    showToast(`Erro ao ler bindings.ini: ${err}`, true)
+  }
+  render()
+}
+
+async function refreshSaves(extra?: string): Promise<void> {
+  if (!state.config) return
+  try {
+    state.saveSlots = await invoke<SaveSlotsPayload>('list_save_slots', {
+      dataDir: state.config.paths.dataDir,
+    })
+    state.importableSaves = await invoke<SaveSource[]>('find_saves', {
+      dataDir: state.config.paths.dataDir,
+      extra: extra ?? null,
+    })
+  } catch (err) {
+    showToast(`Erro ao listar saves: ${err}`, true)
+  }
+  render()
+}
+
+async function checkUpdates(silent = false): Promise<void> {
+  if (!state.config || state.checkingUpdate) return
+  state.checkingUpdate = true
+  state.updateCheckError = null
+  render()
+  try {
+    state.updateInfo = await invoke<UpdateInfo>('check_update', {
+      gitUrl: state.config.community.gitUrl,
+    })
+    state.updateCheckError = null
+  } catch (err) {
+    state.updateCheckError = String(err)
+    if (!silent) {
+      showToast(`Falha ao verificar atualizações: ${err}`, true)
+    }
+  } finally {
+    state.checkingUpdate = false
+    render()
+  }
+}
+
+async function applyPcFix(checkId: string): Promise<void> {
+  if (!state.config) return
+  if (checkId === 'driver') {
+    await invoke('open_link', { name: 'nvidia-driver' }).catch(() => {})
+    return
+  }
+  if (checkId === 'gpu') {
+    await invoke('open_link', { name: 'upstream-releases' }).catch(() => {})
+    return
+  }
+  if (checkId === 'preset') {
+    state.config.launch.console = 'series-s'
+    await persistConfigNow()
+    const vram = state.hardware?.vramBytes ?? 0
+    if (vram > 0 && vram < 7 * 1073741824) {
+      await saveSetting('texture_detail', '2 levels down')
+      if (state.settings['texture_detail'] !== '2 levels down') return
+    }
+    showToast('Perfil ajustado para Series S conforme recomendado para sua VRAM.')
+    await refreshPcChecks()
+    return
+  }
+  try {
+    const msg = await invoke<string>('pc_fix', { config: state.config, id: checkId })
+    showToast(msg)
+    await refreshPcChecks()
+  } catch (err) {
+    showToast(String(err), true)
+  }
+}
+
+async function handleClick(el: HTMLElement): Promise<void> {
+  const action = el.dataset.action
+  if (!action || !state.config) return
+  const value = el.dataset.value ?? ''
+  const id = el.dataset.id ?? ''
+  const key = el.dataset.key ?? ''
+
+  switch (action) {
+    case 'win-min':
+      await appWindow.minimize()
+      return
+    case 'win-max':
+      await appWindow.toggleMaximize()
+      return
+    case 'win-close':
+      await appWindow.close()
+      return
+    case 'toggle-console':
+      state.consoleOpen = !state.consoleOpen
+      if (state.consoleOpen) state.consoleUnread = 0
+      render()
+      return
+    case 'console-filter':
+      state.consoleFilter = value as LogFilter
+      render()
+      return
+    case 'copy-logs':
+      try {
+        const text = state.logs.map((l) => `${l.timestamp} [${l.source}] ${l.text}`).join('\n')
+        await navigator.clipboard.writeText(text)
+        showToast('Logs copiados para a área de transferência.')
+      } catch {
+        showToast('Não foi possível copiar os logs.', true)
+      }
+      return
+    case 'clear-logs':
+      state.logs = []
+      state.consoleUnread = 0
+      render()
+      return
+    case 'open-logs':
+      await invoke('open_logs').catch((e) => showToast(String(e), true))
+      return
+
+    case 'tab':
+      state.tab = value as Tab
+      render()
+      if (state.tab === 'shaders') void refreshShaderCacheQuick()
+      if (state.tab === 'controls') void refreshBindings()
+      if (state.tab === 'mods') void refreshMods()
+      if (state.tab === 'setup') {
+        void refreshPcChecks()
+        void refreshRuntimes()
+      }
+      if (state.tab === 'saves') {
+        void refreshSaves()
+      }
+      return
+    case 'goto-runtimes':
+      state.tab = 'setup'
+      state.setupSub = 'runtimes'
+      render()
+      void refreshRuntimes()
+      return
+    case 'goto-remono-opts':
+      state.tab = 'settings'
+      state.settingsSub = 'otimizacoes'
+      render()
+      return
+    case 'setup-sub':
+      state.setupSub = value as SetupSubTab
+      render()
+      return
+    case 'settings-sub':
+      state.settingsSub = value as SettingsSubTab
+      render()
+      return
+
+    case 'open-fluxer':
+      await invoke('open_custom_url', { url: state.config.community.fluxerUrl }).catch((e) =>
+        showToast(String(e), true),
+      )
+      return
+    case 'open-git':
+      await invoke('open_custom_url', { url: state.config.community.gitUrl }).catch((e) =>
+        showToast(String(e), true),
+      )
+      return
+    case 'open-url':
+      await invoke('open_custom_url', { url: value }).catch((e) => showToast(String(e), true))
+      return
+
+    case 'finish-welcome':
+      state.config.launch.firstBootDone = true
+      await persistConfigNow()
+      if (!state.shaderCache) {
+        await refreshShaderCache()
+      }
+      if (state.shaderCache && !state.shaderCache.hasMinimumShaders) {
+        state.tab = 'shaders'
+        render()
+        showToast('Passo obrigatório: clique em "Iniciar Compilação" no topo para preparar os shaders antes de jogar.')
+      } else {
+        render()
+        showToast('Preferências iniciais salvas!')
+      }
+      return
+
+    case 'launch-console':
+      state.config.launch.console = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-preload':
+      state.config.launch.preloadNoDepth = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-shader-warm-profile':
+      state.config.launch.shaderWarmProfile = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-priority':
+      state.config.launch.processPriority = value
+      state.config.launch.highPriority = value === 'high'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-ps-driver':
+      state.config.launch.psDriverMode = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-ds-triggers':
+      state.config.launch.dsTriggersMode = value
+      state.config.launch.dsTriggers = value !== 'off'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-ds-strength':
+      state.config.launch.dsTriggerStrength = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-ds-rumble':
+      state.config.launch.dsTriggerRumble = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-ds-haptics':
+      state.config.launch.dsHapticsMode = value
+      state.config.launch.dsHaptics = value !== 'off'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-ds-touchpad':
+      state.config.launch.dsTouchpad = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-perf-mode':
+      state.config.launch.perfOverlayMode = value
+      state.config.launch.perfOverlay = value !== 'off'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-perf-corner':
+      state.config.launch.perfOverlayCorner = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-perf-mem-unit':
+      state.config.launch.perfMemUnit = value === 'mb' ? 'mb' : 'gb'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-rebar-direct':
+      state.config.launch.rebarDirectMode = value === 'on' || value === 'off' ? value : 'auto'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'toggle-remono-opt': {
+      const overrides = (state.config.launch.remonoOptOverrides ??= {})
+      const currentlyOn = overrides[key] !== false
+      if (currentlyOn) {
+        overrides[key] = false
+      } else {
+        delete overrides[key]
+      }
+      scheduleSaveConfig()
+      render()
+      return
+    }
+    case 'reset-remono-opts':
+      state.config.launch.rebarDirectMode = 'auto'
+      state.config.launch.remonoOptOverrides = {}
+      scheduleSaveConfig()
+      showToast(
+        state.config.launch.language?.toLowerCase().startsWith('en')
+          ? 'reMono Optimizations restored to defaults (ReBAR Auto + 22/22 active).'
+          : 'reMono Otimizações restauradas para o padrão (ReBAR Auto + 22/22 ativas).',
+      )
+      render()
+      return
+    case 'launch-rt':
+      state.config.launch.rt = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'apply-rt-preset': {
+      if (value === 'off') {
+        state.config.launch.rt = 'off'
+        await persistConfigNow()
+        showToast('Ray Tracing DESATIVADO (RT OFF · Máximo FPS). Interiores e iluminação global ficarão mais escuros.')
+      } else if (value === 'light') {
+        state.config.launch.rt = 'hardware'
+        await persistConfigNow()
+        await saveSettingsBatch({
+          ray_reconstruction: 'off',
+          bvh_quality: 'low',
+          rt_directional_shadows: 'low',
+          rt_local_shadows: 'low',
+          rt_dynamic_shadows: 'off',
+          rt_lod_light_shadows: 'off',
+          global_illumination_quality: 'low',
+        })
+        showToast('Ray Tracing LEVE (Performance) aplicado — mantém iluminação global DXR com menor custo na GPU.')
+      } else if (value === 'rr') {
+        state.config.launch.rt = 'hardware'
+        await persistConfigNow()
+        await saveSettingsBatch({
+          ray_reconstruction: 'on',
+          bvh_quality: 'default',
+          rt_directional_shadows: 'default',
+          rt_local_shadows: 'default',
+          rt_dynamic_shadows: 'default',
+          rt_lod_light_shadows: 'default',
+          global_illumination_quality: 'default',
+        })
+        const rrOk = state.runtimes.find((r) => r.id === 'dlss-rr')?.status === 'Verified'
+        showToast(
+          rrOk
+            ? 'Ray Tracing Console + DLSS Ray Reconstruction aplicado!'
+            : 'Ray Tracing + Ray Reconstruction ativado (instale NVIDIA DLSS Ray Reconstruction em PC Setup → Runtimes).',
+        )
+      } else {
+        state.config.launch.rt = 'hardware'
+        await persistConfigNow()
+        await saveSettingsBatch({
+          ray_reconstruction: 'default',
+          bvh_quality: 'default',
+          rt_directional_shadows: 'default',
+          rt_local_shadows: 'default',
+          rt_dynamic_shadows: 'default',
+          rt_lod_light_shadows: 'default',
+          global_illumination_quality: 'default',
+        })
+        showToast('Ray Tracing PADRÃO (Console · Recomendado) aplicado!')
+      }
+      render()
+      return
+    }
+    case 'launch-lang':
+      state.config.launch.language = value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-ui-mode':
+      state.config.launch.uiMode = value === 'advanced' ? 'advanced' : 'simple'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'apply-preset': {
+      const hw = state.hardware
+      const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+      const isNvidia = (hw?.gpu ?? '').toLowerCase().includes('nvidia')
+      const upscaler = isNvidia ? 'dlss' : 'fsr'
+      if (value === 'recommended') {
+        if (vramGb >= 11.5) {
+          state.config.launch.console = 'series-x'
+        } else {
+          state.config.launch.console = 'series-s'
+        }
+        state.config.launch.streamBudget = null
+        state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
+        state.config.launch.lazyPipelines = false
+        await persistConfigNow()
+        await saveSettingsBatch({
+          upscaler,
+          upscaler_mode: 'quality',
+          frame_rate: '60',
+        })
+        showToast('Preset Recomendado aplicado para o seu hardware (60 FPS)!')
+      } else if (value === 'series-x') {
+        state.config.launch.console = 'series-x'
+        state.config.launch.streamBudget = null
+        state.config.launch.lazyPipelines = false
+        await persistConfigNow()
+        await saveSettingsBatch({
+          upscaler,
+          upscaler_mode: 'quality',
+          frame_rate: '60',
+        })
+        showToast('Preset Qualidade Series X (60 FPS) aplicado!')
+      } else if (value === 'series-s-fps') {
+        state.config.launch.console = 'series-s'
+        state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
+        state.config.launch.lazyPipelines = false
+        await persistConfigNow()
+        await saveSettingsBatch({
+          upscaler,
+          upscaler_mode: 'quality',
+          frame_rate: '60',
+        })
+        showToast(`Preset Mais FPS — Series S (Stream Budget ${state.config.launch.streamBudget ? '8000 MB' : 'automático'} · 60 FPS) aplicado!`)
+      }
+      render()
+      return
+    }
+    case 'start-bind-capture': {
+      const append = el.dataset.append === '1'
+      if (state.capturingBind?.action === key && state.capturingBind.append === append) {
+        state.capturingBind = null
+      } else {
+        state.capturingBind = { action: key, append }
+      }
+      render()
+      return
+    }
+    case 'remove-bind-token': {
+      if (!state.bindings) return
+      const cur = state.bindings.bindings.keys[key] ?? []
+      state.bindings.bindings.keys[key] = cur.filter((tok) => tok !== value)
+      try {
+        state.bindings = await invoke<BindingsPayload>('save_bindings', {
+          bindingsPath: state.config.paths.bindings,
+          gameDir: state.config.paths.gameDir,
+          bindings: state.bindings.bindings,
+        })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'launch-toggle': {
+      const launch = state.config.launch as unknown as Record<string, unknown>
+      if (typeof launch[key] === 'boolean') {
+        launch[key] = !launch[key]
+        if (key === 'diagnosticCapture' && !state.config.launch.diagnosticCapture) {
+          state.config.launch.diagnosticPresentmon = false
+        }
+        scheduleSaveConfig()
+        render()
+      }
+      return
+    }
+    case 'toggle-presentmon': {
+      const next = !state.config.launch.diagnosticPresentmon
+      if (next) {
+        state.config.launch.diagnosticCapture = true
+        state.config.launch.diagnosticPresentmon = true
+        scheduleSaveConfig()
+        render()
+        showToast('PresentMon ETW ativado: ao clicar em Jogar será solicitada permissão de Administrador (UAC), com impacto estimado de ~1–2% CPU.')
+      } else {
+        state.config.launch.diagnosticPresentmon = false
+        scheduleSaveConfig()
+        render()
+      }
+      return
+    }
+
+    case 'setting-display_mode':
+      await saveSetting('display_mode', value)
+      return
+    case 'setting-hdr':
+      await saveSetting('hdr', value)
+      return
+    case 'setting-upscaler':
+      await saveSetting('upscaler', value)
+      return
+    case 'setting-neural_rendering':
+      await saveSetting('neural_rendering', value)
+      return
+    case 'setting-neural_rendering_scale':
+      await saveSetting('neural_rendering_scale', value)
+      return
+    case 'setting-frame_generation':
+      await saveSetting('frame_generation', value)
+      return
+    case 'setting-frame_generator':
+      await saveSetting('frame_generator', value)
+      return
+    case 'setting-frame_rate':
+      await saveSetting('frame_rate', value)
+      return
+
+    case 'play-game':
+      try {
+        await persistConfigNow()
+        await invoke('start_process', {
+          config: state.config,
+          kind: 'play',
+          changes: state.settings,
+        })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    case 'stop-game':
+      await invoke('stop_process').catch((e) => showToast(String(e), true))
+      return
+    case 'launch-coop':
+      try {
+        await invoke('launch_coop', { config: state.config })
+        showToast('Iniciando 4PlayersCoop (larp-coop.exe)...')
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+
+    case 'select-tier':
+      state.shaderTier = value as ShaderTier
+      render()
+      return
+    case 'refresh-shaders':
+      await refreshShaderCache()
+      showToast('Status do cache atualizado.')
+      return
+    case 'open-cache':
+      await invoke('open_folder', { path: state.config.paths.cacheDir }).catch((e) =>
+        showToast(String(e), true),
+      )
+      return
+    case 'verify-cache':
+      try {
+        state.verifyReport = await invoke<CacheVerifyReport>('verify_shader_cache', {
+          cacheDir: state.config.paths.cacheDir,
+        })
+        showToast('Verificação de integridade concluída!')
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    case 'repair-cache':
+      try {
+        const rep = await invoke<CacheRepairReport>('repair_shader_cache', {
+          cacheDir: state.config.paths.cacheDir,
+        })
+        state.verifyReport = null
+        showToast(
+          `Cache limpo: ${rep.removedCorruptDxils} shaders e ${rep.removedCorruptBlobs} PSOs corrompidos/temporários removidos.`,
+        )
+        await refreshShaderCache()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    case 'reset-shader-progress':
+      try {
+        await invoke('reset_shader_progress', { cacheDir: state.config.paths.cacheDir })
+        showToast('Ponto de progresso reiniciado (blobs já compilados foram preservados).')
+        await refreshShaderCache()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    case 'show-phases':
+      if (state.phasesInfo.length === 0) {
+        state.phasesInfo = await invoke<PhaseInfo[]>('shader_phases_info').catch(() => [])
+      }
+      state.showPhasesModal = true
+      render()
+      return
+    case 'show-faq':
+      state.showFaqModal = true
+      render()
+      return
+    case 'close-modals':
+      state.showPhasesModal = false
+      state.showFaqModal = false
+      state.showResetSaveModal = false
+      render()
+      return
+    case 'zip-logs':
+      try {
+        const zipPath = await invoke<string>('zip_logs', { config: state.config })
+        showToast(`Logs compactados em ${zipPath}`)
+      } catch (err) {
+        showToast(`Erro ao compactar logs: ${err}`, true)
+      }
+      return
+    case 'start-shaders':
+      try {
+        await persistConfigNow()
+        await invoke('start_shader_compile', {
+          config: state.config,
+          tier: state.shaderTier,
+          jobs: state.shaderJobs,
+          forceRetranslate: state.forceRetranslate,
+        })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    case 'stop-shaders':
+      await invoke('stop_shader_compile').catch((e) => showToast(String(e), true))
+      return
+
+    case 'check-update':
+      await checkUpdates(false)
+      return
+    case 'save-remono-repo': {
+      const inp = document.getElementById('remono-git-url-input') as HTMLInputElement | null
+      const url = (inp?.value ?? '').trim()
+      if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) {
+        showToast('Informe uma URL válida começando com https:// (ex: https://github.com/usuario/reMono).', true)
+        return
+      }
+      state.config.community.gitUrl = url
+      await persistConfigNow()
+      state.updateInfo = null
+      showToast('Repositório Git salvo — consultando releases...')
+      void checkUpdates(false)
+      return
+    }
+    case 'reset-remono-repo':
+      state.config.community.gitUrl = 'https://github.com/Vednix/reMono'
+      await persistConfigNow()
+      state.updateInfo = null
+      showToast('Repositório restaurado para o padrão — consultando releases...')
+      void checkUpdates(false)
+      return
+    case 'install-update':
+      try {
+        await invoke('install_update', {
+          larpExe: state.config.paths.larpExe,
+          gitUrl: state.config.community.gitUrl,
+        })
+      } catch (err) {
+        showToast(`Erro na atualização: ${err}`, true)
+      }
+      return
+
+    case 'sync-mods':
+      try {
+        state.mods = await invoke<ModsPayload>('sync_mods_registry', { config: state.config })
+        showToast('Fontes remotas sincronizadas com sucesso!')
+        render()
+      } catch (err) {
+        showToast(`Não foi possível sincronizar registry remoto: ${err}`, true)
+      }
+      return
+    case 'open-mods-folder':
+      if (state.mods) {
+        await invoke('open_folder', { path: state.mods.modsDir }).catch((e) =>
+          showToast(String(e), true),
+        )
+      }
+      return
+    case 'toggle-guide':
+      state.expandedGuides[id] = !state.expandedGuides[id]
+      render()
+      return
+    case 'install-mod':
+      try {
+        state.modProgress[id] = { id, stage: 'fetch', message: 'Consultando repositório...' }
+        render()
+        state.mods = await invoke<ModsPayload>('install_mod', { config: state.config, id })
+        delete state.modProgress[id]
+        showToast('Mod instalado com sucesso!')
+      } catch (err) {
+        delete state.modProgress[id]
+        showToast(`Erro ao instalar mod: ${err}`, true)
+      }
+      render()
+      return
+    case 'toggle-curated-mod': {
+      const mod = state.mods?.curated.find((m) => m.id === key)
+      if (!mod) return
+      try {
+        state.mods = await invoke<ModsPayload>('toggle_curated_mod', {
+          config: state.config,
+          id: key,
+          enable: !mod.enabled,
+        })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'toggle-local-mod': {
+      const f = state.mods?.localFiles.find((x) => x.name === key)
+      if (!f) return
+      try {
+        state.mods = await invoke<ModsPayload>('toggle_local_mod', {
+          config: state.config,
+          filename: key,
+          enable: !f.enabled,
+        })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'uninstall-mod':
+      try {
+        state.mods = await invoke<ModsPayload>('uninstall_mod', { config: state.config, id })
+        showToast('Mod removido.')
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    case 'save-mod-repo': {
+      const draft = (state.repoDrafts[id] ?? '').trim()
+      if (!draft) return
+      state.config.modRepoOverrides[id] = draft
+      await persistConfigNow()
+      await refreshMods()
+      showToast('Fork personalizado salvo!')
+      return
+    }
+    case 'reset-mod-repo':
+      delete state.config.modRepoOverrides[id]
+      delete state.repoDrafts[id]
+      await persistConfigNow()
+      await refreshMods()
+      showToast('Repositório restaurado para o padrão.')
+      return
+
+    case 'recheck-pc':
+      await refreshPcChecks()
+      return
+    case 'pc-fix': {
+      const check = state.pcChecks.find((c) => c.id === id)
+      if (!check) return
+      if (check.admin) {
+        state.pendingUac = {
+          checkId: check.id,
+          title: check.title,
+          detail: check.detail,
+          reboot: check.reboot,
+        }
+        render()
+      } else {
+        await applyPcFix(check.id)
+      }
+      return
+    }
+    case 'uac-cancel':
+      state.pendingUac = null
+      render()
+      return
+    case 'uac-confirm': {
+      const pending = state.pendingUac
+      state.pendingUac = null
+      render()
+      if (pending) await applyPcFix(pending.checkId)
+      return
+    }
+
+    case 'refresh-runtimes':
+      await refreshRuntimes()
+      return
+    case 'install-all-runtimes':
+      try {
+        state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {
+          larpExe: state.config.paths.larpExe,
+          id: null,
+        })
+        showToast('Todos os runtimes faltantes foram instalados e verificados (SHA-256)!')
+      } catch (err) {
+        showToast(`Erro ao instalar runtimes: ${err}`, true)
+      }
+      state.runtimeProgress = {}
+      render()
+      return
+    case 'install-runtime':
+      try {
+        state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {
+          larpExe: state.config.paths.larpExe,
+          id,
+        })
+        showToast('Runtime instalado e verificado (SHA-256)!')
+      } catch (err) {
+        showToast(`Erro ao instalar runtime: ${err}`, true)
+      }
+      delete state.runtimeProgress[id]
+      render()
+      return
+    case 'import-runtime': {
+      const picked = await openDialog({ multiple: true })
+      if (!picked) return
+      const files = Array.isArray(picked) ? picked : [picked]
+      try {
+        state.runtimes = await invoke<RuntimePackage[]>('import_runtime', {
+          larpExe: state.config.paths.larpExe,
+          id,
+          files,
+        })
+        showToast('Arquivos importados e verificados!')
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      delete state.runtimeProgress[id]
+      render()
+      return
+    }
+
+    case 'bind-prompts':
+      if (!state.bindings) return
+      state.bindings.bindings.prompts = value
+      state.bindings = await invoke<BindingsPayload>('save_bindings', {
+        bindingsPath: state.config.paths.bindings,
+        gameDir: state.config.paths.gameDir,
+        bindings: state.bindings.bindings,
+      })
+      render()
+      return
+    case 'bind-autocenter':
+      if (!state.bindings) return
+      state.bindings.bindings.vehicleAutoCenter = value
+      state.bindings = await invoke<BindingsPayload>('save_bindings', {
+        bindingsPath: state.config.paths.bindings,
+        gameDir: state.config.paths.gameDir,
+        bindings: state.bindings.bindings,
+      })
+      render()
+      return
+    case 'bind-sprint':
+      if (!state.bindings) return
+      state.bindings.bindings.sprintMode = value
+      state.bindings = await invoke<BindingsPayload>('save_bindings', {
+        bindingsPath: state.config.paths.bindings,
+        gameDir: state.config.paths.gameDir,
+        bindings: state.bindings.bindings,
+      })
+      render()
+      return
+    case 'bind-toggle': {
+      if (!state.bindings) return
+      const b = state.bindings.bindings as unknown as Record<string, unknown>
+      if (typeof b[key] === 'boolean') {
+        b[key] = !b[key]
+        state.bindings = await invoke<BindingsPayload>('save_bindings', {
+          bindingsPath: state.config.paths.bindings,
+          gameDir: state.config.paths.gameDir,
+          bindings: state.bindings.bindings,
+        })
+        render()
+      }
+      return
+    }
+    case 'reset-bindings':
+      state.bindings = await invoke<BindingsPayload>('reset_bindings', {
+        bindingsPath: state.config.paths.bindings,
+        gameDir: state.config.paths.gameDir,
+      })
+      showToast('Controles restaurados para o padrão.')
+      render()
+      return
+
+    case 'quick-checkpoint':
+      try {
+        await persistConfigNow()
+        const res = await invoke<QuickSaveReply>('quick_checkpoint_save', {
+          config: state.config,
+        })
+        state.saveSlots = res.payload
+        showToast(`Checkpoint "${res.slotName}" salvo (save + configurações)!`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    case 'reset-active-save':
+      state.showResetSaveModal = true
+      render()
+      return
+    case 'confirm-reset-active-save':
+      state.showResetSaveModal = false
+      try {
+        await persistConfigNow()
+        const res = await invoke<QuickSaveReply>('reset_active_save', {
+          config: state.config,
+        })
+        state.saveSlots = res.payload
+        showToast(
+          res.slotName
+            ? `Save ativo zerado! Backup automático salvo em "${res.slotName}".`
+            : 'Save ativo zerado para iniciar do zero!',
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    case 'restore-latest-checkpoint': {
+      const latest =
+        state.saveSlots?.slots.find((slot) => !slot.name.startsWith('_auto_backup')) ??
+        state.saveSlots?.slots[0]
+      if (!latest) {
+        showToast('Nenhum checkpoint encontrado ainda.', true)
+        return
+      }
+      if (latest.hasConfig) {
+        state.pendingSaveAction = {
+          kind: 'restore-latest',
+          title: `Restaurar "${latest.name}"`,
+          slotName: latest.name,
+          configFiles: ['settings.ini', 'bindings.ini', 'launcher-config.json'],
+          includeConfig: false,
+        }
+        render()
+        return
+      }
+      try {
+        const res = await invoke<QuickSaveReply>('restore_latest_checkpoint', {
+          config: state.config,
+          restoreConfig: false,
+        })
+        state.saveSlots = res.payload
+        showToast(`Checkpoint "${res.slotName}" restaurado (backup automático salvo).`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'export-save-zip': {
+      const slotName = id || null
+      const defaultName = slotName ? `reMono-save-${slotName}.zip` : 'reMono-save-atual.zip'
+      const outZip = await saveDialog({
+        defaultPath: defaultName,
+        filters: [{ name: 'Arquivo ZIP', extensions: ['zip'] }],
+      })
+      if (!outZip) return
+      try {
+        await persistConfigNow()
+        const rep = await invoke<ExportZipReply>('export_save_zip', {
+          config: state.config,
+          slotName,
+          outZip,
+        })
+        const cfgNote =
+          rep.configFiles.length > 0 ? ` + config (${rep.configFiles.join(', ')})` : ''
+        showToast(`Save exportado (${rep.saveFiles} arq${cfgNote}) em ${outZip}`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'import-save-zip': {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: 'Arquivo ZIP de Save', extensions: ['zip'] }],
+      })
+      if (typeof picked !== 'string') return
+      try {
+        const info = await invoke<SaveZipInfo>('inspect_save_zip', { zipPath: picked })
+        if (info.hasConfig) {
+          state.pendingSaveAction = {
+            kind: 'import-zip',
+            title: 'Importar Save + Configurações (.zip)',
+            zipPath: picked,
+            saveFiles: info.saveFiles,
+            configFiles: info.configFiles,
+            includeConfig: false,
+          }
+          render()
+          return
+        }
+        const res = await invoke<ImportZipReply>('import_save_zip', {
+          config: state.config,
+          zipPath: picked,
+          restoreConfig: false,
+        })
+        state.saveSlots = res.payload
+        showToast(`Save importado (${res.files} arquivo(s)) com backup automático do save anterior!`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'toggle-pending-save-config':
+      if (state.pendingSaveAction) {
+        state.pendingSaveAction.includeConfig = !state.pendingSaveAction.includeConfig
+        render()
+      }
+      return
+    case 'cancel-pending-save':
+      state.pendingSaveAction = null
+      render()
+      return
+    case 'confirm-pending-save': {
+      const act = state.pendingSaveAction
+      state.pendingSaveAction = null
+      if (!act) {
+        render()
+        return
+      }
+      try {
+        let restoredConfigs: string[] = []
+        if (act.kind === 'restore-slot' && act.slotName) {
+          const res = await invoke<RestoreSlotReply>('restore_save_slot', {
+            config: state.config,
+            name: act.slotName,
+            restoreConfig: act.includeConfig,
+          })
+          state.saveSlots = res.payload
+          restoredConfigs = res.restoredConfigs
+          const cfgMsg = restoredConfigs.length > 0 ? ` + configs (${restoredConfigs.join(', ')})` : ''
+          showToast(`Slot "${act.slotName}" restaurado${cfgMsg}!`)
+        } else if (act.kind === 'restore-latest') {
+          const res = await invoke<QuickSaveReply>('restore_latest_checkpoint', {
+            config: state.config,
+            restoreConfig: act.includeConfig,
+          })
+          state.saveSlots = res.payload
+          restoredConfigs = res.restoredConfigs
+          const cfgMsg = restoredConfigs.length > 0 ? ` + configs (${restoredConfigs.join(', ')})` : ''
+          showToast(`Checkpoint "${res.slotName}" restaurado${cfgMsg}!`)
+        } else if (act.kind === 'import-zip' && act.zipPath) {
+          const res = await invoke<ImportZipReply>('import_save_zip', {
+            config: state.config,
+            zipPath: act.zipPath,
+            restoreConfig: act.includeConfig,
+          })
+          state.saveSlots = res.payload
+          restoredConfigs = res.restoredConfigs
+          const cfgMsg = restoredConfigs.length > 0 ? ` + configs (${restoredConfigs.join(', ')})` : ''
+          showToast(`Save importado (${res.files} arq${cfgMsg})!`)
+        }
+        if (restoredConfigs.length > 0) {
+          const boot = await invoke<Bootstrap>('bootstrap')
+          state.config = boot.config
+          state.settings = await invoke<Values>('load_settings', {
+            dataDir: state.config.paths.dataDir,
+          }).catch(() => state.settings)
+          if (state.bindings) {
+            state.bindings = await invoke<BindingsPayload>('load_bindings', {
+              bindingsPath: state.config.paths.bindings,
+              gameDir: state.config.paths.gameDir,
+            }).catch(() => state.bindings)
+          }
+        }
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'save-filter':
+      state.saveFilter = value as SaveKindFilter
+      render()
+      return
+    case 'start-rename-slot':
+      state.renamingSlot = id
+      state.renameDraft = id
+      render()
+      window.setTimeout(() => {
+        const inp = document.getElementById('rename-slot-input') as HTMLInputElement | null
+        if (inp) {
+          inp.focus()
+          inp.select()
+        }
+      }, 0)
+      return
+    case 'cancel-rename-slot':
+      state.renamingSlot = null
+      state.renameDraft = ''
+      render()
+      return
+    case 'commit-rename-slot': {
+      const inp = document.getElementById('rename-slot-input') as HTMLInputElement | null
+      const newName = (inp?.value ?? state.renameDraft).trim()
+      if (!newName || newName === id) {
+        state.renamingSlot = null
+        state.renameDraft = ''
+        render()
+        return
+      }
+      try {
+        state.saveSlots = await invoke<SaveSlotsPayload>('rename_save_slot', {
+          dataDir: state.config.paths.dataDir,
+          oldName: id,
+          newName,
+        })
+        state.renamingSlot = null
+        state.renameDraft = ''
+        showToast(`Slot renomeado para "${newName}".`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'export-settings-bundle': {
+      const outZip = await saveDialog({
+        defaultPath: 'reMono-configuracoes.zip',
+        filters: [{ name: 'Pacote de Configurações ZIP', extensions: ['zip'] }],
+      })
+      if (!outZip) return
+      try {
+        await persistConfigNow()
+        const files = await invoke<string[]>('export_settings_bundle', {
+          config: state.config,
+          outZip,
+        })
+        showToast(`Configurações exportadas (${files.join(', ')}) em ${outZip}`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'import-settings-bundle': {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [{ name: 'Configurações reMono', extensions: ['zip', 'ini', 'json'] }],
+      })
+      if (typeof picked !== 'string') return
+      try {
+        const applied = await invoke<string[]>('import_settings_bundle', {
+          config: state.config,
+          inputPath: picked,
+        })
+        const boot = await invoke<Bootstrap>('bootstrap')
+        state.config = boot.config
+        state.settings = await invoke<Values>('load_settings', {
+          dataDir: state.config.paths.dataDir,
+        }).catch(() => state.settings)
+        showToast(`Configurações importadas (${applied.join(', ')}) com sucesso!`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'backup-slot': {
+      const input = document.getElementById('new-slot-name') as HTMLInputElement | null
+      const name = input?.value.trim() || `backup-${new Date().toISOString().slice(0, 10)}`
+      try {
+        await persistConfigNow()
+        state.saveSlots = await invoke<SaveSlotsPayload>('backup_save_slot', {
+          config: state.config,
+          name,
+        })
+        if (input) input.value = ''
+        showToast(`Backup "${name}" criado (save + configurações)!`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'restore-slot': {
+      const slot = state.saveSlots?.slots.find((sl) => sl.name === id)
+      if (slot?.hasConfig) {
+        state.pendingSaveAction = {
+          kind: 'restore-slot',
+          title: `Restaurar "${id}"`,
+          slotName: id,
+          configFiles: ['settings.ini', 'bindings.ini', 'launcher-config.json'],
+          includeConfig: false,
+        }
+        render()
+        return
+      }
+      try {
+        const res = await invoke<RestoreSlotReply>('restore_save_slot', {
+          config: state.config,
+          name: id,
+          restoreConfig: false,
+        })
+        state.saveSlots = res.payload
+        showToast(`Slot "${id}" restaurado (backup automático do anterior salvo).`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'delete-slot':
+      try {
+        state.saveSlots = await invoke<SaveSlotsPayload>('delete_save_slot', {
+          dataDir: state.config.paths.dataDir,
+          name: id,
+        })
+        showToast(`Slot "${id}" excluído.`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    case 'open-saves-folder':
+      if (state.saveSlots) {
+        await invoke('open_folder', { path: state.saveSlots.activeSavesDir }).catch((e) =>
+          showToast(String(e), true),
+        )
+      }
+      return
+    case 'browse-import-saves': {
+      const picked = await openDialog({ directory: true })
+      if (typeof picked === 'string') {
+        await refreshSaves(picked)
+      }
+      return
+    }
+    case 'import-saves':
+      try {
+        const msg = await invoke<string>('import_saves', {
+          source: value,
+          dataDir: state.config.paths.dataDir,
+        })
+        showToast(msg)
+        await refreshSaves()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+
+    case 'browse-path': {
+      const isDir = el.dataset.dir === '1'
+      const picked = await openDialog({
+        directory: isDir,
+        filters: isDir ? undefined : [{ name: 'Executable', extensions: ['exe'] }],
+      })
+      if (typeof picked === 'string') {
+        const paths = state.config.paths as unknown as Record<string, string>
+        paths[key] = picked
+        await persistConfigNow()
+        render()
+        if (key === 'cacheDir') void refreshShaderCache()
+        if (key === 'larpExe') void refreshRuntimes()
+      }
+      return
+    }
+    case 'reset-community':
+      state.config.community = {
+        fluxerUrl: 'https://fluxer.gg',
+        gitUrl: 'https://github.com/Vednix/reMono',
+        modsRegistryUrl: 'https://raw.githubusercontent.com/Vednix/reMono/main/mods-registry.json',
+      }
+      await persistConfigNow()
+      showToast('Links da comunidade restaurados para o padrão.')
+      render()
+      return
+  }
+}
+
+async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<void> {
+  const action = el.dataset.action
+  if (!action || !state.config) return
+  const key = el.dataset.key ?? ''
+  const id = el.dataset.id ?? ''
+
+  switch (action) {
+    case 'launch-resolution':
+      state.config.launch.resolution = el.value
+      scheduleSaveConfig()
+      render()
+      return
+    case 'launch-select': {
+      const launch = state.config.launch as unknown as Record<string, unknown>
+      launch[key] = el.value
+      scheduleSaveConfig()
+      return
+    }
+    case 'launch-subrender':
+      state.config.launch.subrenderWorkers = Number(el.value) || 8
+      scheduleSaveConfig()
+      return
+    case 'launch-auto-backup-count': {
+      const n = Math.max(0, Math.min(100, Number(el.value) || 0))
+      state.config.launch.autoSaveBackupCount = n
+      scheduleSaveConfig()
+      showToast(
+        n === 0
+          ? 'Backup automático ao fechar o jogo desativado.'
+          : `Backup automático configurado para manter os últimos ${n} saves.`,
+      )
+      render()
+      return
+    }
+    case 'launch-stream-budget':
+    case 'launch-card-budget':
+    case 'launch-ram-target': {
+      const field = action === 'launch-card-budget' ? 'cardBudget' : action === 'launch-ram-target' ? 'ramTargetMb' : 'streamBudget'
+      const n = el.value.trim() === '' ? null : Number(el.value)
+      if ((el instanceof HTMLInputElement && !el.validity.valid) || (n !== null && (!Number.isSafeInteger(n) || n <= 0))) {
+        el.value = String(state.config.launch[field] ?? '')
+        showToast('Informe um número inteiro positivo em MiB ou deixe em branco.', true)
+        return
+      }
+      state.config.launch[field] = n
+      scheduleSaveConfig()
+      return
+    }
+    case 'shader-jobs':
+      state.shaderJobs = el.value ? Number(el.value) : null
+      return
+    case 'toggle-force-retranslate':
+      if (el instanceof HTMLInputElement) {
+        state.forceRetranslate = el.checked
+      }
+      return
+    case 'launch-haptics-gain':
+      state.config.launch.hapticsGainDb = el.value === '' ? null : Number(el.value)
+      scheduleSaveConfig()
+      return
+    case 'bind-num': {
+      if (!state.bindings) return
+      const n = Number(el.value)
+      if (!Number.isFinite(n) || n <= 0) return
+      const b = state.bindings.bindings as unknown as Record<string, unknown>
+      b[key] = n
+      try {
+        state.bindings = await invoke<BindingsPayload>('save_bindings', {
+          bindingsPath: state.config.paths.bindings,
+          gameDir: state.config.paths.gameDir,
+          bindings: state.bindings.bindings,
+        })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'bind-key': {
+      if (!state.bindings) return
+      const tokens = el.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s.toLowerCase() !== 'none')
+      state.bindings.bindings.keys[key] = tokens
+      try {
+        state.bindings = await invoke<BindingsPayload>('save_bindings', {
+          bindingsPath: state.config.paths.bindings,
+          gameDir: state.config.paths.gameDir,
+          bindings: state.bindings.bindings,
+        })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'setting-upscaler_mode':
+      await saveSetting('upscaler_mode', el.value)
+      return
+    case 'setting-any':
+      await saveSetting(key, el.value)
+      return
+    case 'mod-repo-input':
+      state.repoDrafts[id] = el.value
+      return
+    case 'path-input': {
+      const paths = state.config.paths as unknown as Record<string, string>
+      paths[key] = el.value.trim()
+      scheduleSaveConfig()
+      return
+    }
+    case 'community-input': {
+      const comm = state.config.community as unknown as Record<string, string>
+      comm[key] = el.value.trim()
+      scheduleSaveConfig()
+      return
+    }
+  }
+}
+
+root.addEventListener('click', (ev) => {
+  if (state.capturingBind) return
+  const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]')
+  if (!target) return
+  if (target.tagName === 'SELECT' || target.tagName === 'INPUT') return
+  void handleClick(target)
+})
+
+// Global interactive keybind capture listeners (Keyboard + Mouse1..5 + Scroll Wheel).
+window.addEventListener(
+  'keydown',
+  (ev) => {
+    if (!state.capturingBind) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (ev.code === 'Escape') {
+      state.capturingBind = null
+      render()
+      showToast('Captura de tecla cancelada.')
+      return
+    }
+    const token = mapKeyboardCodeToToken(ev)
+    if (token) {
+      void commitCapturedToken(token)
+    } else {
+      showToast(`Tecla "${ev.code}" não suportada pelo jogo.`, true)
+    }
+  },
+  true,
+)
+
+window.addEventListener(
+  'mousedown',
+  (ev) => {
+    if (!state.capturingBind) return
+    const target = ev.target as HTMLElement | null
+    // Clicking the active capture button itself cancels capture cleanly
+    if (target?.closest('[data-action="start-bind-capture"]')) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      state.capturingBind = null
+      render()
+      return
+    }
+    ev.preventDefault()
+    ev.stopPropagation()
+    const token = mapMouseButtonToToken(ev.button)
+    if (token) {
+      void commitCapturedToken(token)
+    }
+  },
+  true,
+)
+
+window.addEventListener(
+  'contextmenu',
+  (ev) => {
+    if (state.capturingBind) {
+      ev.preventDefault()
+      ev.stopPropagation()
+    }
+  },
+  true,
+)
+
+window.addEventListener(
+  'wheel',
+  (ev) => {
+    if (!state.capturingBind) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (ev.deltaY === 0) return
+    void commitCapturedToken(ev.deltaY < 0 ? 'WheelUp' : 'WheelDown')
+  },
+  { capture: true, passive: false },
+)
+
+root.addEventListener('change', (ev) => {
+  const target = ev.target as HTMLElement | null
+  if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement) {
+    void handleChange(target)
+  }
+})
+
+root.addEventListener('input', (ev) => {
+  const target = ev.target as HTMLElement | null
+  if (!(target instanceof HTMLInputElement)) return
+  if (target.dataset.action === 'mod-repo-input') {
+    const id = target.dataset.id ?? ''
+    if (id) state.repoDrafts[id] = target.value
+  } else if (target.dataset.action === 'save-search') {
+    state.saveSearch = target.value
+    const listEl = document.getElementById('save-cards-list')
+    if (listEl) listEl.innerHTML = renderSaveCardsHtml(state)
+  } else if (target.id === 'rename-slot-input') {
+    state.renameDraft = target.value
+  }
+})
+
+root.addEventListener('keydown', (ev) => {
+  const target = ev.target as HTMLElement | null
+  if (target instanceof HTMLInputElement && target.id === 'rename-slot-input') {
+    if (ev.key === 'Enter' && state.renamingSlot) {
+      ev.preventDefault()
+      const btn = root.querySelector<HTMLElement>(
+        `[data-action="commit-rename-slot"][data-id="${CSS.escape(state.renamingSlot)}"]`,
+      )
+      if (btn) void handleClick(btn)
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      state.renamingSlot = null
+      state.renameDraft = ''
+      render()
+    }
+  }
+})
+
+async function init(): Promise<void> {
+  const boot = await invoke<Bootstrap>('bootstrap')
+  state.boot = boot
+  state.config = boot.config
+  state.definitions = boot.definitions
+  state.hardware = boot.hardware
+  state.settings = boot.settings
+  state.lastSettingsMtime = boot.settingsMtime
+  state.shaderCache = boot.shaderCache
+
+  // First paint immediately shows hardware, settings, and live shader gate (< 50 ms).
+  render()
+
+  await listen<ProcessStatus>('process-status', (ev) => {
+    const wasActive = Boolean(state.processStatus?.active)
+    state.processStatus = ev.payload
+    render()
+    if (wasActive && !ev.payload.active) {
+      // Immediately pull any changes made in-game via F10 when the game closes!
+      void syncSettingsFromDisk(true)
+      void refreshShaderCache(true)
+    }
+  })
+
+  // Lightweight idle settings.ini auto-sync every 15s (single stat() call = ~0% CPU, paused while playing)
+  window.setInterval(() => {
+    if (!state.config || state.processStatus?.active || state.shaderProgress?.active || state.capturingBind) {
+      return
+    }
+    void syncSettingsFromDisk(true)
+  }, 15_000)
+
+  await listen<LogLine[]>('process-log', (ev) => {
+    const ts = nowTime()
+    const added: { source: string; text: string; category: 'game' | 'shaders'; timestamp: string }[] = []
+    for (const line of ev.payload) {
+      const item = {
+        source: line.source,
+        text: line.text,
+        category: (line.source === 'shaders' ? 'shaders' : 'game') as 'game' | 'shaders',
+        timestamp: ts,
+      }
+      state.logs.push(item)
+      added.push(item)
+    }
+    if (state.logs.length > 1500) {
+      state.logs = state.logs.slice(-1000)
+    }
+    if (!state.consoleOpen) {
+      state.consoleUnread += ev.payload.length
+    }
+    patchConsoleLogsDom(added)
+  })
+
+  await listen<ShaderProgressEvent>('shader-progress', (ev) => {
+    const wasActive = Boolean(state.shaderProgress?.active)
+    if (!wasActive && ev.payload.active) {
+      state.shaderBaseBlobs = state.shaderCache?.blobCount ?? 0
+    }
+    state.shaderProgress = ev.payload
+    if (!ev.payload.active) {
+      state.shaderBaseBlobs = null
+      void refreshShaderCache(true)
+      render()
+      return
+    }
+    // Only do a full DOM render when compilation starts/transitions cleanly;
+    // every progress tick patches the DOM in-place so scroll/hover/clicks stay 60 FPS smooth!
+    if (!wasActive || !patchShaderProgressDom(ev.payload)) {
+      render()
+    }
+  })
+
+  await listen<RuntimeProgress>('runtime-progress', (ev) => {
+    state.runtimeProgress[ev.payload.id] = ev.payload
+    render()
+  })
+
+  await listen<ModProgress>('mod-progress', (ev) => {
+    state.modProgress[ev.payload.id] = ev.payload
+    render()
+  })
+
+  await listen<UpdateProgress>('update-progress', (ev) => {
+    state.updateProgress = ev.payload
+    render()
+  })
+
+  await listen<string>('saves-updated', () => {
+    void refreshSaves()
+  })
+
+  // Non-blocking background hydration: exact shader stats (if needed or silent refresh),
+  // runtimes, mods, PC Setup checks, and automatic GitHub release check.
+  void refreshShaderCache(true)
+  void refreshRuntimes()
+  void refreshMods()
+  void refreshPcChecks()
+  void checkUpdates(true)
+}
+
+void init().catch((err) => {
+  root.innerHTML = `<div style="padding:24px;color:#fb7185;font-family:monospace">Erro fatal ao iniciar reMono Launcher: ${String(err)}</div>`
+})

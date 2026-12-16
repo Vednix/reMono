@@ -1,0 +1,391 @@
+export type Values = Record<string, string>
+export type Lang = 'pt-BR' | 'en'
+export type Tab = 'home' | 'shaders' | 'controls' | 'mods' | 'setup' | 'settings' | 'saves' | 'credits'
+export type SetupSubTab = 'pc' | 'runtimes'
+export type SettingsSubTab = 'principais' | 'upscaling' | 'otimizacoes' | 'desempenho' | 'avancado'
+export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ShaderTier = 'basic' | 'recommended' | 'complete'
+export type LogFilter = 'all' | 'game' | 'shaders'
+export type SaveKindFilter = 'all' | 'checkpoint' | 'auto' | 'manual'
+
+export interface Paths {
+  gameDir: string
+  larpExe: string
+  dataDir: string
+  cacheDir: string
+  bindings: string
+  shaderReplace: string
+}
+
+export interface CommunityConfig {
+  fluxerUrl: string
+  gitUrl: string
+  modsRegistryUrl: string
+}
+
+export interface LaunchOptions {
+  console: string
+  resolution: string
+  skipIntro: boolean
+  loadingArt: boolean
+  streamBudget: number | null
+  cardBudget: number | null
+  ramTargetMb: number | null
+  dlssPreset: string
+  dlssInt8: string
+  rt: string
+  mipBias: number | null
+  subrenderWorkers: number
+  lazyPipelines: boolean
+  preloadNoDepth: string
+  shaderWarmProfile: string
+  highPriority: boolean
+  processPriority: string
+  perfOverlay: boolean
+  perfOverlayMode: string
+  perfOverlayCorner: string
+  perfMemUnit: string
+  overlayTheme: string
+  oneQueue: boolean
+  heapScatter: boolean
+  sendAsPrepared: boolean
+  rebarDirectMode: 'auto' | 'on' | 'off' | string
+  remonoOptOverrides: Record<string, boolean>
+  noMods: boolean
+  ultrawide: boolean
+  allowTearing: boolean
+  vsync: boolean
+  asyncCompute: boolean
+  audioAsync: boolean
+  weatherFix: boolean
+  psDriverMode: string
+  dsTriggersMode: string
+  dsTriggers: boolean
+  dsTriggerStrength: string
+  dsTriggerRumble: string
+  dsLightbar: string
+  dsHapticsMode: string
+  dsHaptics: boolean
+  hapticsGainDb: number | null
+  dsTouchpad: string
+  dstorageCacheGb: number | null
+  useMfgUnlocker: boolean
+  mfgUnlocker: string
+  keepGameplayLogs: boolean
+  diagnosticCapture: boolean
+  diagnosticPresentmon: boolean
+  firstBootDone: boolean
+  language: string
+  uiMode: 'simple' | 'advanced' | string
+  autoSaveBackupCount: number
+}
+
+export interface Theme {
+  preset: string
+  colors: Values
+}
+
+export interface Config {
+  paths: Paths
+  launch: LaunchOptions
+  theme: Theme
+  community: CommunityConfig
+  modRepoOverrides: Record<string, string>
+}
+
+export interface Definition {
+  key: string
+  label: string
+  description: string
+  choices: string[]
+  defaultDetail: string | null
+  advanced: boolean
+  launchOnly: boolean
+}
+
+export interface Bootstrap {
+  appVersion: string
+  baseDir: string
+  config: Config
+  configPath: string
+  defaultLaunch: LaunchOptions
+  definitions: Definition[]
+  notice: string | null
+  hardware: Hardware
+  settings: Values
+  settingsMtime: number
+  shaderCache: ShaderCacheStatus
+}
+
+export interface Hardware {
+  gpu: string | null
+  vramBytes: number | null
+  cpuName: string | null
+  logicalCores: number
+  totalRamBytes: number | null
+  availRamBytes: number | null
+  os: string
+  osBuild: number
+  recommendedPreload: string
+  rebarRecommended: boolean
+}
+
+export interface ProcessStatus {
+  kind: ProcessKind
+  active: boolean
+  message: string
+  done: number | null
+  total: number | null
+  failed: boolean
+}
+
+export interface LogLine {
+  source: string
+  text: string
+}
+
+export interface StoredLogLine extends LogLine {
+  category: 'game' | 'shaders'
+  timestamp: string
+}
+
+export interface RuntimePackage {
+  id: string
+  title: string
+  detail: string
+  folder: string
+  status: 'Verified' | 'Installed' | 'Missing'
+  missing: string[]
+  mismatched: string[]
+}
+
+export interface RuntimeProgress {
+  id: string
+  message: string
+  bytes: number
+  total: number | null
+}
+
+export interface UpdateInfo {
+  currentVersion: string
+  latestVersion: string
+  hasPublishedRelease: boolean
+  isPrerelease: boolean
+  updateAvailable: boolean
+  releaseName: string
+  releaseUrl: string
+  notes: string
+  assetName: string | null
+  assetKind: string
+  assetUrl: string | null
+  assetSize: number | null
+  checksumsUrl: string | null
+  source: string
+}
+
+export interface UpdateProgress {
+  stage: string
+  message: string
+  bytes: number
+  total: number | null
+}
+
+export interface CompilerCheckpoint {
+  tier: ShaderTier
+  stage: string
+  done: number
+  total: number
+  made: number
+  cached: number
+  failed: number
+  completed: boolean
+}
+
+export interface ShaderCacheStatus {
+  dxilCount: number
+  dxilBytes: number
+  blobCount: number
+  blobBytes: number
+  listedPipelines: number
+  drawnPipelines: number
+  hasMinimumShaders: boolean
+  stage1Ready: boolean
+  predictorAvailable: boolean
+  cacheOutdated: boolean
+  outdatedReason: string | null
+  checkpoint: CompilerCheckpoint | null
+  statsExact: boolean
+}
+
+export interface ShaderProgressEvent {
+  active: boolean
+  tier: ShaderTier
+  stage: string
+  phaseTitle: string
+  done: number
+  total: number
+  made: number
+  cached: number
+  failed: number
+  ratePerSec: number
+  etaSeconds: number | null
+  finished: boolean
+  error: string | null
+}
+
+export interface CacheRepairReport {
+  scannedDxils: number
+  removedCorruptDxils: number
+  scannedBlobs: number
+  removedCorruptBlobs: number
+  freedBytes: number
+}
+
+export interface CacheVerifyReport {
+  totalShaders: number
+  corruptShaders: number
+  totalBlobs: number
+  corruptBlobs: number
+  listedPipelines: number
+  drawnPipelines: number
+  totalBytes: number
+  tempLeftovers: number
+}
+
+export interface PhaseInfo {
+  phase: number
+  tier: string
+  title: string
+  approxCount: string
+  description: string
+}
+
+export interface ModGuide {
+  hotkey: string
+  ptBr: string
+  en: string
+}
+
+export interface ModEntry {
+  id: string
+  name: string
+  category: string
+  descriptionPt: string
+  descriptionEn: string
+  defaultRepo: string
+  remoteDefaultRepo: string | null
+  customRepo: string | null
+  effectiveRepo: string
+  installed: boolean
+  enabled: boolean
+  installedVersion: string | null
+  installedFiles: string[]
+  isCoopBundle: boolean
+  coopLauncherReady: boolean
+  guide: ModGuide
+}
+
+export interface LocalModFile {
+  name: string
+  enabled: boolean
+  sizeBytes: number
+}
+
+export interface ModsPayload {
+  modsDir: string
+  curated: ModEntry[]
+  localFiles: LocalModFile[]
+  registrySynced: boolean
+}
+
+export interface ModProgress {
+  id: string
+  stage: string
+  message: string
+}
+
+export interface SetupCheck {
+  id: string
+  title: string
+  status: 'ok' | 'warn' | 'bad' | 'info'
+  detail: string
+  fix: string | null
+  admin: boolean
+  reboot: boolean
+}
+
+export interface SaveSource {
+  dataDir: string
+  label: string
+  slots: number
+  newest: number
+}
+
+export interface SaveSlot {
+  name: string
+  path: string
+  files: number
+  sizeBytes: number
+  modifiedEpoch: number
+  createdEpoch: number
+  gameSaveEpoch: number
+  kind: 'checkpoint' | 'auto' | 'manual' | string
+  hasConfig: boolean
+}
+
+export interface SaveSlotsPayload {
+  activeSavesDir: string
+  activeFiles: number
+  activeBytes: number
+  activeModifiedEpoch: number
+  slots: SaveSlot[]
+}
+
+export interface RestoreSlotReply {
+  restoredConfigs: string[]
+  payload: SaveSlotsPayload
+}
+
+export interface QuickSaveReply {
+  slotName: string
+  restoredConfigs: string[]
+  payload: SaveSlotsPayload
+}
+
+export interface ExportZipReply {
+  saveFiles: number
+  configFiles: string[]
+}
+
+export interface SaveZipInfo {
+  saveFiles: number
+  hasConfig: boolean
+  configFiles: string[]
+}
+
+export interface ImportZipReply {
+  files: number
+  restoredConfigs: string[]
+  payload: SaveSlotsPayload
+}
+
+export interface Bindings {
+  sensitivity: number
+  nativeAim: boolean
+  aimSensitivity: number
+  invertY: boolean
+  menuMouse: boolean
+  prompts: string
+  keyboardDriving: boolean
+  vehicleAutoCenter: string
+  nativeActions: boolean
+  wheelWeaponSwitch: boolean
+  sprintMode: string
+  keys: Record<string, string[]>
+}
+
+export interface BindingsPayload {
+  path: string
+  exists: boolean
+  bindings: Bindings
+}

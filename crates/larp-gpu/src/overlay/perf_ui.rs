@@ -1,0 +1,507 @@
+//! Modern reMono F9 Performance Overlay renderer (Neon Sunset Glass cards)
+//! for Compact, Summary, and Detailed modes, with continuous resolution-aware
+//! scaling and zero-allocation-free-present background worker rendering.
+
+use super::FloatingPicture;
+use super::canvas::{Align, Canvas, Face};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfTone {
+    Normal,
+    Accent,
+    Ok,
+    Warn,
+    Muted,
+    Rgb([u8; 3]),
+}
+
+impl PerfTone {
+    fn rgb(self) -> [u8; 3] {
+        match self {
+            PerfTone::Normal => [241, 245, 249],
+            PerfTone::Accent => [56, 189, 248],
+            PerfTone::Ok => [52, 211, 153],
+            PerfTone::Warn => [251, 191, 36],
+            PerfTone::Muted => [148, 163, 184],
+            PerfTone::Rgb(c) => c,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerfRow {
+    pub label: String,
+    pub value: String,
+    pub label_tone: PerfTone,
+    pub value_tone: PerfTone,
+    /// Optional inline progress meter beneath this row (fraction `0..1`, fill color).
+    pub bar: Option<(f32, [u8; 3])>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackedBar {
+    pub parts: Vec<(f32, [u8; 3])>,
+    pub mark: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+}
+
+impl GpuVendor {
+    pub fn from_pci_id(vendor_id: u32) -> Option<Self> {
+        match vendor_id {
+            0x10de => Some(Self::Nvidia),
+            0x1002 | 0x1022 => Some(Self::Amd),
+            0x8086 => Some(Self::Intel),
+            _ => None,
+        }
+    }
+
+    /// Vendor badge styling: `(label, accent_rgb, text_rgb)`.
+    fn style(self) -> (&'static str, [u8; 3], [u8; 3]) {
+        match self {
+            Self::Nvidia => ("NVIDIA", [118, 185, 0], [220, 252, 165]),
+            Self::Amd => ("AMD", [237, 28, 36], [254, 202, 202]),
+            Self::Intel => ("INTEL", [0, 113, 197], [186, 230, 253]),
+        }
+    }
+}
+
+/// Complete telemetry snapshot for a Neon Sunset Glass F9 card (Compact / Summary / Detailed).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerfView {
+    pub compact: bool,
+    pub gpu_vendor: Option<GpuVendor>,
+    pub badge_text: String,
+    /// Primary big FPS readout (FG output FPS when Frame Generation is active, else native FPS).
+    pub fps_text: String,
+    /// Smaller distinct-color native FPS in parentheses beside `FPS` when FG is active, e.g. `"(54)"`.
+    pub native_fps_text: Option<String>,
+    pub frametime_text: String,
+    pub fg_pill: Option<String>,
+    pub render_line: Option<String>,
+    /// Frametime graph bars: `(height 0..1, is_hitch)`. Empty in Compact mode.
+    pub graph: Vec<(f32, bool)>,
+    pub rows: Vec<PerfRow>,
+    pub vram_stack: Option<StackedBar>,
+    pub pool_rows: Vec<PerfRow>,
+}
+
+/// Continuous resolution-aware scale for the compact F9 card, respecting `panel_scale` (75..200%).
+pub fn perf_scale(output_w: u32, output_h: u32, panel_percent: u32, design_w: f32, design_h: f32) -> f32 {
+    let base = (output_h as f32 / 1280.0) * (panel_percent as f32 / 100.0);
+    let max_w = (output_w as f32 * 0.25) / design_w.max(1.0);
+    let max_h = (output_h as f32 * 0.72) / design_h.max(1.0);
+    base.clamp(0.58, 2.05).min(max_w).min(max_h).max(0.45)
+}
+
+pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percent: u32) -> FloatingPicture {
+    const BG_DARK: [u8; 3] = [10, 15, 27];
+    const WELL_BG: [u8; 3] = [7, 11, 20];
+    const ROW_TRACK: [u8; 3] = [26, 36, 58];
+    const CYAN: [u8; 3] = [56, 189, 248];
+    const PINK: [u8; 3] = [244, 114, 182];
+    const FG: [u8; 3] = [241, 245, 249];
+    const FG_MUTED: [u8; 3] = [148, 163, 184];
+    const FG_SUBTLE: [u8; 3] = [100, 116, 139];
+    const OK: [u8; 3] = [52, 211, 153];
+    const WARN: [u8; 3] = [251, 191, 36];
+    const BORDER: [u8; 3] = [148, 163, 184];
+
+    let design_w: f32 = if view.compact { 238.0 } else { 274.0 };
+    let pad = 10.0;
+
+    // Precompute compact vertical layout height in virtual units.
+    let mut y: f32 = 2.5; // top gradient bar
+    let header_y = y + 6.0;
+    y = header_y + 19.0; // header brand + GPU + version badges
+    let hero_y = y + 3.0;
+    y = hero_y + if view.fg_pill.is_some() { 34.0 } else { 30.0 };
+    let render_y = if view.render_line.is_some() {
+        let at = y + 2.0;
+        y = at + 15.0;
+        Some(at)
+    } else {
+        None
+    };
+    let graph_y = if !view.graph.is_empty() {
+        let at = y + 4.0;
+        y = at + 26.0;
+        Some(at)
+    } else {
+        None
+    };
+    let div_y = y + 4.5;
+    y = div_y + 6.5;
+
+    let row_step = if view.compact { 16.0 } else { 15.0 };
+    let rows_y = y;
+    for r in &view.rows {
+        y += row_step;
+        if r.bar.is_some() {
+            y += 4.5;
+        }
+    }
+
+    let stack_y = if view.vram_stack.is_some() {
+        let at = y + 4.0;
+        y = at + 9.0;
+        Some(at)
+    } else {
+        None
+    };
+    let pools_y = y;
+    for _ in &view.pool_rows {
+        y += 17.5;
+    }
+    let design_h = (y + 8.0).max(86.0);
+
+    let k = perf_scale(output_w, output_h, panel_percent, design_w, design_h);
+    let pw = (design_w * k).round().max(1.0) as u32;
+    let ph = (design_h * k).round().max(1.0) as u32;
+
+    let mut c = Canvas::new(pw, ph);
+    c.k = k;
+
+    let r_outer = 9.0 * k;
+    // Glass card background + subtle Neon Sunset corner accents
+    c.fill_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r_outer, BG_DARK, 0.91);
+    c.radial_glow(pw as f32 * 0.92, 0.0, 115.0 * k, PINK, 0.13, r_outer);
+    c.radial_glow(pw as f32 * 0.06, ph as f32, 115.0 * k, CYAN, 0.09, r_outer);
+    c.fill_gradient_h(5.0 * k, 0.5 * k, pw as f32 - 10.0 * k, 2.2 * k, CYAN, PINK, 0.98);
+
+    // 1. Header row: reMono (left) + [GPU badge] [version badge] (right, side-by-side)
+    let w_re = c.text_ui(Face::Ui, pad * k, header_y * k, 11.5 * k, 800, FG, 1.0, Align::Left, "re");
+    c.text_ui(Face::Ui, pad * k + (w_re - 4.0).max(0.0), header_y * k, 11.5 * k, 800, CYAN, 1.0, Align::Left, "Mono");
+
+    let ver_w = (Canvas::measure(Face::Ui, 8.2 * k, 700, &view.badge_text).0 / k + 10.0).max(52.0);
+    let ver_x = design_w - pad - ver_w;
+    c.pill(
+        ver_x * k,
+        (header_y - 0.5) * k,
+        ver_w * k,
+        15.0 * k,
+        PINK,
+        0.16,
+        PINK,
+        0.65,
+        [251, 207, 232],
+        8.2 * k,
+        700,
+        &view.badge_text,
+    );
+
+    if let Some(vendor) = view.gpu_vendor {
+        let (v_lbl, v_accent, v_txt) = vendor.style();
+        let gw = (Canvas::measure(Face::Ui, 8.2 * k, 800, v_lbl).0 / k + 10.0).max(34.0);
+        let gx = ver_x - 4.0 - gw;
+        c.pill(
+            gx * k,
+            (header_y - 0.5) * k,
+            gw * k,
+            15.0 * k,
+            v_accent,
+            0.22,
+            v_accent,
+            0.82,
+            v_txt,
+            8.2 * k,
+            800,
+            v_lbl,
+        );
+    }
+
+    // 2. Hero FPS + Frametime + optional FG pill
+    let w_fps = c.text_ui(
+        Face::Names,
+        pad * k,
+        (hero_y - 2.0) * k,
+        27.0 * k,
+        700,
+        FG,
+        1.0,
+        Align::Left,
+        &view.fps_text,
+    );
+    let w_unit = c.text_ui(
+        Face::Ui,
+        pad * k + w_fps + 4.0 * k,
+        (hero_y + 11.5) * k,
+        10.0 * k,
+        700,
+        FG_MUTED,
+        1.0,
+        Align::Left,
+        "FPS",
+    );
+    if let Some(native) = &view.native_fps_text {
+        c.text_ui(
+            Face::Names,
+            pad * k + w_fps + 4.0 * k + w_unit + 4.0 * k,
+            (hero_y + 7.5) * k,
+            13.5 * k,
+            700,
+            CYAN,
+            1.0,
+            Align::Left,
+            native,
+        );
+    }
+
+    c.text_ui(
+        Face::Names,
+        (design_w - pad) * k,
+        (hero_y + 0.5) * k,
+        13.5 * k,
+        600,
+        CYAN,
+        1.0,
+        Align::Right,
+        &view.frametime_text,
+    );
+
+    if let Some(fg) = &view.fg_pill {
+        let fg_w = (Canvas::measure(Face::Ui, 8.5 * k, 700, fg).0 / k + 12.0).max(46.0);
+        c.pill(
+            (design_w - pad - fg_w) * k,
+            (hero_y + 17.0) * k,
+            fg_w * k,
+            15.0 * k,
+            OK,
+            0.16,
+            OK,
+            0.65,
+            [167, 243, 208],
+            8.5 * k,
+            700,
+            fg,
+        );
+    }
+
+    // 3. Optional Render pipeline line (`Render 1707x960 > 2560x1440`)
+    if let (Some(ry), Some(line)) = (render_y, &view.render_line) {
+        let rw = c.text_ui(Face::Ui, pad * k, ry * k, 9.8 * k, 700, FG_SUBTLE, 1.0, Align::Left, "Render");
+        let fit = Canvas::fit_text(Face::Names, 10.2 * k, 600, line, (design_w - pad * 2.0) * k - rw - 6.0 * k);
+        c.text_ui(Face::Names, (design_w - pad) * k, (ry - 0.3) * k, 10.2 * k, 600, FG, 1.0, Align::Right, &fit);
+    }
+
+    // 4. Optional Frametime bar graph (integer device-pixel pitch so every bar stays distinct)
+    if let Some(gy) = graph_y {
+        let gw = design_w - pad * 2.0;
+        let gh = 24.0;
+        c.fill_rounded_rect(pad * k, gy * k, gw * k, gh * k, 5.0 * k, WELL_BG, 0.88);
+        c.stroke_rounded_rect(pad * k, gy * k, gw * k, gh * k, 5.0 * k, 0.8 * k, BORDER, BORDER, 0.16);
+        let inner_px = ((gw - 6.0) * k).floor().max(1.0);
+        let gap_px = (1.0 * k).round().max(1.0);
+        let bar_px = (1.8 * k).round().max(1.0);
+        let step_px = bar_px + gap_px;
+        let max_bars = (inner_px / step_px).floor() as usize;
+        let shown = view.graph.len().min(max_bars);
+        let start = view.graph.len().saturating_sub(shown);
+        let right_px = ((pad + gw - 3.0) * k).floor();
+        let bottom_px = ((gy + gh - 2.5) * k).floor();
+        let max_bh_px = ((gh - 5.0) * k).max(2.0);
+        let mut bx_px = right_px - shown as f32 * step_px;
+        for &(frac, hitch) in &view.graph[start..] {
+            let bh_px = (frac.clamp(0.0, 1.0) * max_bh_px).round().max(if frac > 0.0 { 2.0 } else { 0.0 });
+            let col = if hitch { WARN } else { CYAN };
+            c.fill_rect(bx_px, bottom_px - bh_px, bar_px, bh_px, col, 0.92);
+            bx_px += step_px;
+        }
+    }
+
+    // Divider
+    c.fill_rect(pad * k, div_y * k, (design_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.18);
+
+    // 5. Key/value telemetry rows
+    let mut cur_y = rows_y;
+    for row in &view.rows {
+        let lbl_fit = Canvas::fit_text(Face::Ui, 10.2 * k, 600, &row.label, (design_w * 0.50) * k);
+        c.text_ui(
+            Face::Ui,
+            pad * k,
+            cur_y * k,
+            10.2 * k,
+            600,
+            row.label_tone.rgb(),
+            1.0,
+            Align::Left,
+            &lbl_fit,
+        );
+        let val_fit = Canvas::fit_text(Face::Names, 10.8 * k, 600, &row.value, (design_w * 0.50) * k);
+        c.text_ui(
+            Face::Names,
+            (design_w - pad) * k,
+            (cur_y - 0.3) * k,
+            10.8 * k,
+            600,
+            row.value_tone.rgb(),
+            1.0,
+            Align::Right,
+            &val_fit,
+        );
+        cur_y += row_step;
+        if let Some((frac, col)) = row.bar {
+            let bw = design_w - pad * 2.0;
+            c.fill_rounded_rect(pad * k, (cur_y - 2.5) * k, bw * k, 2.5 * k, 1.2 * k, ROW_TRACK, 0.90);
+            let fw = bw * frac.clamp(0.0, 1.0);
+            if fw > 0.5 {
+                c.fill_rounded_rect(pad * k, (cur_y - 2.5) * k, fw * k, 2.5 * k, 1.2 * k, col, 0.95);
+            }
+            cur_y += 4.5;
+        }
+    }
+
+    // 6. Detailed stacked VRAM bar + per-pool breakdown
+    if let (Some(sy), Some(stack)) = (stack_y, &view.vram_stack) {
+        let bw = design_w - pad * 2.0;
+        c.fill_rounded_rect(pad * k, sy * k, bw * k, 4.2 * k, 2.0 * k, ROW_TRACK, 0.92);
+        let mut sx = pad;
+        for &(frac, col) in &stack.parts {
+            let seg = (bw * frac.clamp(0.0, 1.0)).min((pad + bw - sx).max(0.0));
+            if seg > 0.5 {
+                c.fill_rect(sx * k, sy * k, seg * k, 4.2 * k, col, 0.95);
+                sx += seg;
+            }
+        }
+        if let Some(mark) = stack.mark {
+            let mx = pad + bw * mark.clamp(0.0, 1.0);
+            c.fill_rect(mx * k, (sy - 1.2) * k, 1.4 * k, 6.6 * k, FG, 0.95);
+        }
+    }
+
+    let mut py = pools_y;
+    for row in &view.pool_rows {
+        let lbl_fit = Canvas::fit_text(Face::Ui, 9.8 * k, 600, &row.label, (design_w * 0.62) * k);
+        c.text_ui(
+            Face::Ui,
+            pad * k,
+            py * k,
+            9.8 * k,
+            600,
+            row.label_tone.rgb(),
+            1.0,
+            Align::Left,
+            &lbl_fit,
+        );
+        c.text_ui(
+            Face::Names,
+            (design_w - pad) * k,
+            (py - 0.3) * k,
+            10.2 * k,
+            600,
+            row.value_tone.rgb(),
+            1.0,
+            Align::Right,
+            &row.value,
+        );
+        if let Some((frac, col)) = row.bar {
+            let bw = design_w - pad * 2.0;
+            c.fill_rounded_rect(pad * k, (py + 12.2) * k, bw * k, 2.2 * k, 1.1 * k, ROW_TRACK, 0.90);
+            let fw = bw * frac.clamp(0.0, 1.0);
+            if fw > 0.5 {
+                c.fill_rounded_rect(pad * k, (py + 12.2) * k, fw * k, 2.2 * k, 1.1 * k, col, 0.92);
+            }
+        }
+        py += 17.5;
+    }
+
+    // Crisp outer glass border
+    c.stroke_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r_outer, (1.1 * k).max(1.0), BORDER, BORDER, 0.25);
+
+    c.into_floating()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_cards_render_cleanly_across_resolutions() {
+        let compact = PerfView {
+            compact: true,
+            gpu_vendor: Some(GpuVendor::Nvidia),
+            badge_text: "REMONO-X 1.0.51".into(),
+            fps_text: "108".into(),
+            native_fps_text: Some("(54)".into()),
+            frametime_text: "18.5 ms".into(),
+            fg_pill: Some("FG 2x".into()),
+            render_line: Some("2560x1440 > 3840x2160".into()),
+            graph: Vec::new(),
+            rows: vec![
+                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None },
+                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "GPU".into(), value: "88%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "CPU".into(), value: "66% | Thr 89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None },
+            ],
+            vram_stack: None,
+            pool_rows: Vec::new(),
+        };
+        let summary = PerfView {
+            compact: false,
+            gpu_vendor: Some(GpuVendor::Nvidia),
+            badge_text: "REMONO-X 1.0.51".into(),
+            fps_text: "108".into(),
+            native_fps_text: Some("(54)".into()),
+            frametime_text: "18.5 ms".into(),
+            fg_pill: Some("FG 2x".into()),
+            render_line: Some("2560x1440 > 3840x2160".into()),
+            graph: (0..90).map(|i| (0.45 + ((i * 19) % 35) as f32 / 100.0, i == 31 || i == 67)).collect(),
+            rows: vec![
+                PerfRow { label: "Gameplay".into(), value: "00:05:01".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None },
+                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "0.1% Low".into(), value: "27 FPS  37.0 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "Longest Frame".into(), value: "18 FPS  54.1 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Muted, bar: None },
+                PerfRow { label: "GPU".into(), value: "88%  1.42 MB/f".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "CPU".into(), value: "66% Game | 71% PC".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "Busiest Thread".into(), value: "89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None },
+                PerfRow { label: "RAM Private".into(), value: "8.9 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "Stream Pool".into(), value: "4.7 / 6.1 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.77, [56, 189, 248])) },
+                PerfRow { label: "VRAM Used".into(), value: "10.0 / 14.6 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.69, [244, 114, 182])) },
+                PerfRow { label: "Pipelines".into(), value: "97364".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+            ],
+            vram_stack: Some(StackedBar {
+                parts: vec![(0.28, [245, 158, 11]), (0.20, [96, 165, 250]), (0.14, [74, 222, 128]), (0.09, [248, 113, 113])],
+                mark: Some(0.92),
+            }),
+            pool_rows: vec![
+                PerfRow { label: "Texture Objects".into(), value: "2.4 GB".into(), label_tone: PerfTone::Rgb([245, 158, 11]), value_tone: PerfTone::Normal, bar: Some((0.28, [245, 158, 11])) },
+                PerfRow { label: "Streamed Textures".into(), value: "1.8 GB".into(), label_tone: PerfTone::Rgb([96, 165, 250]), value_tone: PerfTone::Normal, bar: Some((0.20, [96, 165, 250])) },
+                PerfRow { label: "Ray Tracing".into(), value: "612 MB".into(), label_tone: PerfTone::Rgb([248, 113, 113]), value_tone: PerfTone::Normal, bar: Some((0.09, [248, 113, 113])) },
+            ],
+        };
+
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let pc = render(&compact, w, h, 100);
+            let ps = render(&summary, w, h, 100);
+            assert!(pc.width <= w / 3 && pc.height < h / 2);
+            assert!(ps.width <= w / 3 && ps.height < h);
+            if let Ok(dir) = std::env::var("REMONO_OVERLAY_PREVIEW")
+                && (w, h) == (2560, 1440)
+            {
+                for (name, pic) in [("f9-compact-1440p.ppm", &pc), ("f9-detailed-1440p.ppm", &ps)] {
+                    let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+                    for p in &pic.pixels {
+                        let bg = [44u16, 78, 108];
+                        for (ch, b) in p[..3].iter().zip(bg) {
+                            ppm.push(ch.saturating_add((b * u16::from(255 - p[3]) / 255) as u8));
+                        }
+                    }
+                    std::fs::write(std::path::Path::new(&dir).join(name), ppm).unwrap();
+                }
+            }
+        }
+        // Verify AMD / Intel / None GPU vendor badges render cleanly too.
+        for vendor in [Some(GpuVendor::Amd), Some(GpuVendor::Intel), None] {
+            let mut v = compact.clone();
+            v.gpu_vendor = vendor;
+            let pic = render(&v, 2560, 1440, 100);
+            assert!(pic.width > 0 && pic.height > 0);
+        }
+    }
+}

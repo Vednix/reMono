@@ -1,0 +1,910 @@
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    sync::{OnceLock, RwLock},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::settings::{self, DEFAULT, SETTINGS};
+
+pub const DEFAULT_FLUXER_URL: &str = "https://fluxer.gg";
+pub const DEFAULT_GIT_URL: &str = "https://github.com/Vednix/reMono";
+
+/// Maps a Windows LANGID to a supported initial launcher language.
+/// Primary language 0x16 (`LANG_PORTUGUESE`) selects `"pt-BR"`; all other locales default to `"en"`.
+pub fn language_from_win_lang_id(lang_id: u16) -> &'static str {
+    if (lang_id & 0x3ff) == 0x16 {
+        "pt-BR"
+    } else {
+        "en"
+    }
+}
+
+/// Auto-detects the initial UI language from the OS locale (English default for non-Portuguese PCs).
+pub fn detect_system_language() -> &'static str {
+    #[cfg(windows)]
+    {
+        let lang_id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+        return language_from_win_lang_id(lang_id);
+    }
+    #[cfg(not(windows))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = env::var(key) {
+                if val.to_ascii_lowercase().starts_with("pt") {
+                    return "pt-BR";
+                }
+            }
+        }
+        "en"
+    }
+}
+
+/// All curated `LARP_REMONO_*` optimization flags managed by the reMono Optimizations tab.
+pub const REMONO_OPT_KEYS: &[&str] = &[
+    // CPU In-Memory Micro-Optimizations
+    "LARP_REMONO_INLINE_TLS",
+    "LARP_REMONO_NO_CLWB",
+    "LARP_REMONO_AUDIO_NO_NTSTORE",
+    "LARP_REMONO_NTSTORE_MEMSET",
+    "LARP_REMONO_NO_REDUNDANT_MFENCE",
+    "LARP_REMONO_TTAS_SPINLOCK",
+    "LARP_REMONO_TEST_BEFORE_LOCK_AND",
+    "LARP_REMONO_COALESCE_LOCK_BITSET",
+    "LARP_REMONO_LOCAL_XCHG_MOV",
+    "LARP_REMONO_DAG_AVX2_SPARSE",
+    "LARP_REMONO_INLINE_HELPERS",
+    "LARP_REMONO_SCARLETT_W3",
+    "LARP_REMONO_SCARLETT_W4",
+    "LARP_REMONO_SIMD_VIEWFINISH",
+    "LARP_REMONO_FAST_MATBIND",
+    // D3D12 Draw, Streaming & Anti-Stutter Engine
+    "LARP_REMONO_DRAW_FAST",
+    "LARP_REMONO_DRAW_FAST2",
+    "LARP_REMONO_OBJECT_DIRECT_SLAB",
+    "LARP_REMONO_BATCH_GPU_DETILE",
+    "LARP_REMONO_BURST_TEX_PREMAKE",
+    "LARP_REMONO_MIPS_BUDGET",
+    "LARP_REMONO_HEAPFEED_FAST",
+];
+
+pub const THEME_TOKENS: &[&str] = &[
+    "bg",
+    "bg-elevated",
+    "surface",
+    "surface-hover",
+    "border",
+    "border-strong",
+    "fg",
+    "fg-muted",
+    "fg-subtle",
+    "accent",
+    "accent-fg",
+    "ok",
+    "warn",
+    "danger",
+];
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Paths {
+    pub game_dir: PathBuf,
+    pub larp_exe: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub bindings: PathBuf,
+    pub shader_replace: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CommunityConfig {
+    pub fluxer_url: String,
+    pub git_url: String,
+    pub mods_registry_url: String,
+}
+
+impl Default for CommunityConfig {
+    fn default() -> Self {
+        Self {
+            fluxer_url: DEFAULT_FLUXER_URL.to_owned(),
+            git_url: DEFAULT_GIT_URL.to_owned(),
+            mods_registry_url: "https://raw.githubusercontent.com/Vednix/reMono/main/mods-registry.json".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LaunchOptions {
+    pub console: String,
+    pub resolution: String,
+    pub skip_intro: bool,
+    pub loading_art: bool,
+    pub stream_budget: Option<u64>,
+    pub card_budget: Option<u64>,
+    /// Process resident memory warning threshold; never blocks an allocation.
+    pub ram_target_mb: Option<u64>,
+    pub dlss_preset: String,
+    pub dlss_int8: String,
+    pub rt: String,
+    pub mip_bias: Option<f32>,
+    pub subrender_workers: u8,
+    pub lazy_pipelines: bool,
+    /// Controls how many graphics_no_depth PSOs are preloaded into RAM at startup:
+    /// "off" | "drawn" | "auto" | "all" | "force".
+    pub preload_no_depth: String,
+    /// RAM / batch-size profile for offline shader pre-compilation (`warm-pipelines`):
+    /// "auto" | "conservative" | "balanced" | "aggressive" | "max".
+    pub shader_warm_profile: String,
+    /// Legacy bool kept for backwards compatibility; `process_priority` is authoritative.
+    pub high_priority: bool,
+    /// Windows process priority: "normal" (default, safest for FG/audio/Parsec) | "above-normal" | "high".
+    pub process_priority: String,
+    pub perf_overlay: bool,
+    /// "off" | "mini-larp" | "mini-remono" | "summary" | "full"
+    pub perf_overlay_mode: String,
+    /// "right" | "left"
+    pub perf_overlay_corner: String,
+    /// Memory display unit on the F9 HUD: "gb" (default: >=1024 MB shows as 1.0 GB) | "mb" (always megabytes).
+    pub perf_mem_unit: String,
+    /// "remono" | "larp" | "ember" | ...
+    pub overlay_theme: String,
+    pub one_queue: bool,
+    pub heap_scatter: bool,
+    pub send_as_prepared: bool,
+    /// ReBAR Direct Slab acceleration (`LARP_HEAP_DIRECT` + `LARP_OBJECT_DIRECT` + slab):
+    /// `"auto"` (active automatically on GPUs with >= 12 GB VRAM) | `"on"` | `"off"`.
+    pub rebar_direct_mode: String,
+    /// Per-optimization overrides for `LARP_REMONO_*` keys (`false` explicitly disables a flag with `=0`).
+    /// Empty map = all reMono default-ON optimizations enabled.
+    pub remono_opt_overrides: BTreeMap<String, bool>,
+    pub no_mods: bool,
+    pub ultrawide: bool,
+    pub allow_tearing: bool,
+    pub vsync: bool,
+    pub async_compute: bool,
+    pub audio_async: bool,
+    pub weather_fix: bool,
+    /// PlayStation controller driver mode: "hid" (native PS4/PS5) | "sdl" (LARP_DS_SDL=1) | "off" (LARP_DUALSENSE=0).
+    pub ps_driver_mode: String,
+    /// DualSense adaptive trigger mode: "auto" | "on" | "off" | "test" | "demo".
+    pub ds_triggers_mode: String,
+    pub ds_triggers: bool,
+    pub ds_trigger_strength: String,
+    /// "default" | "wall"
+    pub ds_trigger_rumble: String,
+    pub ds_lightbar: String,
+    /// "auto" | "on" | "off"
+    pub ds_haptics_mode: String,
+    pub ds_haptics: bool,
+    pub haptics_gain_db: Option<i8>,
+    /// "auto" | "split" | "map" | "off"
+    pub ds_touchpad: String,
+    pub dstorage_cache_gb: Option<u64>,
+    pub use_mfg_unlocker: bool,
+    pub mfg_unlocker: PathBuf,
+    pub keep_gameplay_logs: bool,
+    /// Advanced per-session diagnostics (LARP_STREAM_TIMING=1 + profile.json + metrics.csv RAM/CPU 1 Hz).
+    /// Zero Admin/UAC required; ~0.5–1.5% CPU overhead.
+    pub diagnostic_capture: bool,
+    /// Optional PresentMon ETW per-frame CSV capture beside diagnostic_capture.
+    /// Requires Windows Administrator (UAC) and PresentMon.exe; ~1–2% CPU overhead.
+    pub diagnostic_presentmon: bool,
+    pub first_boot_done: bool,
+    pub language: String,
+    /// Launcher interface mode: "simple" (clean presets & plain explanations) | "advanced" (all engine knobs).
+    pub ui_mode: String,
+    /// Number of automatic save backups retained when closing the game (0 = disabled, default = 20).
+    pub auto_save_backup_count: u32,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            console: "series-x".into(),
+            resolution: "2560x1440".into(),
+            skip_intro: true,
+            loading_art: true,
+            stream_budget: None,
+            card_budget: None,
+            ram_target_mb: None,
+            dlss_preset: DEFAULT.into(),
+            dlss_int8: "off".into(),
+            rt: "hardware".into(),
+            mip_bias: None,
+            subrender_workers: 8,
+            lazy_pipelines: false,
+            preload_no_depth: "auto".into(),
+            shader_warm_profile: "auto".into(),
+            high_priority: false,
+            process_priority: "normal".into(),
+            perf_overlay: false,
+            perf_overlay_mode: "off".into(),
+            perf_overlay_corner: "right".into(),
+            perf_mem_unit: "gb".into(),
+            overlay_theme: "larp".into(),
+            one_queue: true,
+            heap_scatter: true,
+            send_as_prepared: false,
+            rebar_direct_mode: "auto".into(),
+            remono_opt_overrides: BTreeMap::new(),
+            no_mods: false,
+            ultrawide: false,
+            allow_tearing: true,
+            vsync: false,
+            async_compute: false,
+            audio_async: true,
+            weather_fix: false,
+            ps_driver_mode: "hid".into(),
+            ds_triggers_mode: "auto".into(),
+            ds_triggers: true,
+            ds_trigger_strength: "strong".into(),
+            ds_trigger_rumble: "default".into(),
+            ds_lightbar: "dynamic".into(),
+            ds_haptics_mode: "auto".into(),
+            ds_haptics: true,
+            haptics_gain_db: None,
+            ds_touchpad: "auto".into(),
+            dstorage_cache_gb: None,
+            use_mfg_unlocker: true,
+            mfg_unlocker: PathBuf::new(),
+            keep_gameplay_logs: true,
+            diagnostic_capture: false,
+            diagnostic_presentmon: false,
+            first_boot_done: false,
+            language: detect_system_language().into(),
+            ui_mode: "simple".into(),
+            auto_save_backup_count: 20,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Theme {
+    pub preset: String,
+    pub colors: settings::Values,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            preset: "remono".into(),
+            colors: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Config {
+    pub paths: Paths,
+    pub launch: LaunchOptions,
+    pub theme: Theme,
+    pub community: CommunityConfig,
+    /// User-overridden GitHub repo URLs per mod id (e.g. "vise" -> "https://github.com/fork/VISE").
+    /// Empty/missing entries automatically follow the default or remote manifest URL.
+    pub mod_repo_overrides: BTreeMap<String, String>,
+}
+
+fn read_game_dir_txt(dir: &Path) -> Option<PathBuf> {
+    let txt = fs::read_to_string(dir.join("game-dir.txt")).ok()?;
+    let line = txt.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(line);
+    resolve_game_exe(&candidate).is_some().then_some(candidate)
+}
+
+impl Config {
+    pub fn initial(base: &Path) -> Self {
+        let from_env = |key| {
+            env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let cwd = env::current_dir().ok();
+        let launcher = env::current_exe().ok();
+        let beside = launcher.as_deref().and_then(Path::parent);
+        let game_dir = from_env("LARP_GAME_DIR")
+            .or_else(|| {
+                [Some(base), beside, cwd.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(read_game_dir_txt)
+            })
+            .or_else(|| {
+                [cwd.as_deref(), beside, beside.and_then(Path::parent), beside.and_then(Path::parent).and_then(Path::parent)]
+                    .into_iter()
+                    .flatten()
+                    .find(|dir| resolve_game_exe(dir).is_some())
+                    .map(Path::to_owned)
+            })
+            .unwrap_or_default();
+        let larp_exe = [beside, Some(base), cwd.as_deref(), Some(game_dir.as_path())]
+            .into_iter()
+            .flatten()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .flat_map(|dir| {
+                [
+                    dir.join("reMono.exe"),
+                    dir.join("bin").join("reMono.exe"),
+                    dir.join("larp.exe"),
+                    dir.join("bin").join("larp.exe"),
+                ]
+            })
+            .find(|file| file.is_file())
+            .unwrap_or_default();
+        let bindings = from_env("LARP_MNK_BINDINGS").unwrap_or_else(|| {
+            [base.join("bindings.ini"), game_dir.join("bindings.ini")]
+                .into_iter()
+                .find(|f| f.is_absolute() && f.is_file())
+                .unwrap_or_default()
+        });
+        let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| base.join("data"));
+        let shader_replace = from_env("LARP_SHADER_REPLACE").unwrap_or_else(|| {
+            let local = base.join("shader-replace");
+            if local.is_dir() { local } else { PathBuf::new() }
+        });
+        let hw = crate::hardware::detect();
+        let mut launch = LaunchOptions::default();
+        launch.preload_no_depth = hw.recommended_preload;
+        let cfg = Self {
+            paths: Paths {
+                game_dir,
+                larp_exe,
+                data_dir,
+                bindings,
+                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                shader_replace,
+            },
+            launch,
+            ..Self::default()
+        };
+        remember_title_id_from_game_dir(&cfg.paths.game_dir);
+        cfg
+    }
+
+    pub fn load(base: &Path) -> Result<Self> {
+        let path = base.join("launcher-config.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let mut config: Self = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("Reading {}", path.display()))?;
+                let beside = env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_owned));
+                let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                if config.paths.game_dir.as_os_str().is_empty()
+                    && let Some(found) = read_game_dir_txt(base).or_else(|| beside.as_deref().and_then(read_game_dir_txt))
+                {
+                    config.paths.game_dir = found;
+                    dirty = true;
+                }
+                let clamped = config.launch.subrender_workers.clamp(5, 8);
+                if clamped != config.launch.subrender_workers {
+                    config.launch.subrender_workers = clamped;
+                    dirty = true;
+                }
+                remember_title_id_from_game_dir(&config.paths.game_dir);
+                if dirty {
+                    let _ = config.save(base);
+                }
+                Ok(config)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial(base)),
+            Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, base: &Path) -> Result<()> {
+        self.validate()?;
+        remember_title_id_from_game_dir(&self.paths.game_dir);
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let options = &self.launch;
+        ensure!(
+            matches!(options.console.as_str(), "series-x" | "series-s"),
+            "Choose a console profile (series-x or series-s)"
+        );
+        ensure!(
+            options.resolution == DEFAULT
+                || SETTINGS.iter().any(|def| {
+                    def.key == "resolution"
+                        && def
+                            .choices
+                            .iter()
+                            .any(|choice| choice.text == options.resolution)
+                }),
+            "Choose a supported resolution"
+        );
+        ensure!(
+            matches!(
+                options.dlss_preset.as_str(),
+                "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
+            ),
+            "Choose a supported DLSS preset"
+        );
+        ensure!(
+            matches!(
+                options.dlss_int8.as_str(),
+                "off"
+                    | "auto-precision"
+                    | "auto-performance"
+                    | "m-int8"
+                    | "m-perf"
+                    | "l-int8"
+                    | "l-perf"
+            ),
+            "Choose a supported DLSS INT8 mode"
+        );
+        ensure!(
+            matches!(options.rt.as_str(), "hardware" | "off"),
+            "Choose a ray tracing mode"
+        );
+        ensure!(
+            matches!(
+                options.preload_no_depth.as_str(),
+                "off" | "drawn" | "auto" | "all" | "force"
+            ),
+            "Choose a valid RAM PSO preload mode"
+        );
+        ensure!(
+            matches!(
+                options.shader_warm_profile.as_str(),
+                "auto" | "conservative" | "balanced" | "aggressive" | "max"
+            ),
+            "Choose a valid shader pre-compilation RAM/batch profile"
+        );
+        ensure!(
+            matches!(
+                options.process_priority.as_str(),
+                "normal" | "above-normal" | "high"
+            ),
+            "Choose a valid Windows process priority"
+        );
+        ensure!(
+            matches!(options.ps_driver_mode.as_str(), "hid" | "sdl" | "off"),
+            "Choose a valid PlayStation controller driver mode"
+        );
+        ensure!(
+            matches!(
+                options.ds_triggers_mode.as_str(),
+                "auto" | "on" | "off" | "test" | "demo"
+            ),
+            "Choose a valid DualSense trigger mode"
+        );
+        ensure!(
+            matches!(options.ds_trigger_rumble.as_str(), "default" | "wall"),
+            "Choose a valid trigger rumble mode"
+        );
+        ensure!(
+            matches!(options.ds_haptics_mode.as_str(), "auto" | "on" | "off"),
+            "Choose a valid DualSense haptics mode"
+        );
+        ensure!(
+            options.haptics_gain_db.is_none_or(|db| (-24..=24).contains(&db)),
+            "Haptics gain must be between -24 and +24 dB"
+        );
+        ensure!(
+            matches!(options.ds_touchpad.as_str(), "auto" | "split" | "map" | "off"),
+            "Choose a valid touchpad mode"
+        );
+        ensure!(
+            matches!(
+                options.perf_overlay_mode.as_str(),
+                "off" | "mini" | "mini-larp" | "mini-remono" | "mini-reMono" | "summary" | "full"
+            ),
+            "Choose a valid F9 HUD mode"
+        );
+        ensure!(
+            matches!(options.perf_overlay_corner.as_str(), "right" | "left"),
+            "Choose a valid F9 HUD corner"
+        );
+        ensure!(
+            matches!(options.perf_mem_unit.as_str(), "gb" | "mb"),
+            "Choose a valid F9 memory unit"
+        );
+        ensure!(
+            matches!(options.rebar_direct_mode.as_str(), "auto" | "on" | "off"),
+            "Choose a valid ReBAR Direct Slab mode"
+        );
+        for key in options.remono_opt_overrides.keys() {
+            ensure!(
+                REMONO_OPT_KEYS.contains(&key.as_str()),
+                "Unknown reMono optimization key: {key}"
+            );
+        }
+        ensure!(
+            matches!(options.overlay_theme.as_str(), "remono" | "larp" | "ember" | "obsidian" | "paper" | "zinc" | "chalk" | "ink"),
+            "Choose a valid overlay theme"
+        );
+        ensure!(
+            options.auto_save_backup_count <= 100,
+            "Auto save backup retention must be between 0 and 100"
+        );
+        ensure!(
+            options.mip_bias.is_none_or(f32::is_finite),
+            "Mip bias must be a finite number"
+        );
+        ensure!(
+            (5..=8).contains(&options.subrender_workers),
+            "Subrender workers must be between 5 and 8"
+        );
+        for (label, value) in [
+            ("Stream budget", options.stream_budget),
+            ("Card budget", options.card_budget),
+            ("RAM goal", options.ram_target_mb),
+        ] {
+            ensure!(
+                value.is_none_or(|amount| (1..=(u64::MAX >> 20)).contains(&amount)),
+                "{label} must be a positive number of MB"
+            );
+        }
+        ensure!(
+            options
+                .dstorage_cache_gb
+                .is_none_or(|amount| amount <= (u64::MAX >> 30)),
+            "DirectStorage cache cap is too large"
+        );
+        ensure!(
+            matches!(
+                self.theme.preset.as_str(),
+                "remono" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
+            ),
+            "Unknown theme"
+        );
+        for (key, value) in &self.theme.colors {
+            let digits = value.strip_prefix('#').unwrap_or("");
+            ensure!(
+                THEME_TOKENS.contains(&key.as_str())
+                    && digits.len() == 6
+                    && digits.bytes().all(|digit| digit.is_ascii_hexdigit()),
+                "Invalid theme color {key}"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn absolute(path: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "Choose an absolute path");
+    Ok(path.to_owned())
+}
+
+fn is_in_source_tree(path: &Path) -> bool {
+    path.ancestors().any(|dir| dir.join(".larp-root").is_file())
+}
+
+pub fn writable_dir(path: &Path) -> Result<PathBuf> {
+    let path = absolute(path)?;
+    let parent = path
+        .ancestors()
+        .find(|dir| dir.exists())
+        .context("This drive does not exist")?;
+    let resolved = parent.canonicalize()?;
+    ensure!(resolved.is_dir(), "{} is a file", parent.display());
+    ensure!(
+        !is_in_source_tree(&resolved),
+        "Choose a folder outside the reMono source tree"
+    );
+    Ok(path)
+}
+
+static ACTIVE_TITLE_ID: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+pub fn is_hex_title_id(name: &str) -> bool {
+    name.len() == 8 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extracts `<Executable Name="..." />` from a GDK `MicrosoftGame.config` manifest
+/// so the launcher never hardcodes any title executable filename.
+pub fn parse_game_exe_from_manifest(xml: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find("<executable") {
+        let abs = offset + pos;
+        let tail = &xml[abs..];
+        let tag_end = tail.find('>')?;
+        let tag = &tail[..tag_end];
+        let tag_lower = tag.to_ascii_lowercase();
+        if let Some(n_pos) = tag_lower.find("name=") {
+            let after = tag[n_pos + 5..].trim_start();
+            let quote = after.bytes().next()?;
+            if quote == b'"' || quote == b'\'' {
+                let inner = &after[1..];
+                if let Some(end) = inner.find(quote as char) {
+                    let name = inner[..end].trim();
+                    if !name.is_empty() && name.to_ascii_lowercase().ends_with(".exe") {
+                        return Some(name.to_owned());
+                    }
+                }
+            }
+        }
+        offset = abs + tag_end + 1;
+    }
+    None
+}
+
+/// Resolves the title executable inside `game_dir` from `MicrosoftGame.config`.
+pub fn resolve_game_exe(game_dir: &Path) -> Option<PathBuf> {
+    if game_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let xml = fs::read_to_string(game_dir.join("MicrosoftGame.config")).ok()?;
+    let exe_name = parse_game_exe_from_manifest(&xml)?;
+    let exe = game_dir.join(exe_name);
+    exe.is_file().then_some(exe)
+}
+
+#[cfg(test)]
+pub fn write_test_game_dir(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("MicrosoftGame.config"),
+        "<Game><TitleId>1234ABCD</TitleId><ExecutableList><Executable Name=\"test_title.exe\" /></ExecutableList></Game>",
+    )
+    .unwrap();
+    let exe = dir.join("test_title.exe");
+    fs::write(&exe, b"mz").unwrap();
+    exe
+}
+
+/// Extracts `<TitleId>XXXXXXXX</TitleId>` from a GDK `MicrosoftGame.config` manifest,
+/// matching the exact uppercase 8-hex format used by `reMono.exe` at runtime.
+pub fn parse_title_id_from_manifest(xml: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let start_tag = lower.find("<titleid")?;
+    let open_end = lower[start_tag..].find('>')? + start_tag + 1;
+    let close_rel = lower[open_end..].find("</titleid>")?;
+    let raw = xml[open_end..open_end + close_rel].trim();
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    let parsed = u32::from_str_radix(hex, 16).ok()?;
+    (parsed != 0).then(|| format!("{parsed:08X}"))
+}
+
+/// Reads `MicrosoftGame.config` inside `game_dir` and caches the active Title ID in memory.
+pub fn remember_title_id_from_game_dir(game_dir: &Path) -> Option<String> {
+    if game_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let manifest = fs::read_to_string(game_dir.join("MicrosoftGame.config")).ok()?;
+    let id = parse_title_id_from_manifest(&manifest)?;
+    let lock = ACTIVE_TITLE_ID.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(id.clone());
+    }
+    Some(id)
+}
+
+/// Discovers an existing 8-hex Title ID folder inside `data_dir` (preferring folders that
+/// already hold `saves`, `settings.ini`, `storage`, or `crashes.log`).
+pub fn discover_title_id_in_data(data_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(data_dir).ok()?;
+    let mut best: Option<(u8, String)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_hex_title_id(name) {
+            continue;
+        }
+        let mut score = 0u8;
+        if p.join("saves").is_dir() {
+            score += 4;
+        }
+        if p.join("settings.ini").is_file() {
+            score += 3;
+        }
+        if p.join("storage").is_dir() {
+            score += 2;
+        }
+        if p.join("crashes.log").is_file() {
+            score += 1;
+        }
+        let upper = name.to_ascii_uppercase();
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, upper));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Resolves the active Title ID directory name without hardcoding any title-specific ID:
+/// 1. Existing 8-hex title folder inside `data_dir` (preserves per-folder/test isolation).
+/// 2. Cached Title ID parsed from `<game_dir>/MicrosoftGame.config` (clean install before first run).
+/// 3. Neutral `"00000000"` fallback (matches `reMono.exe` when no manifest is present).
+pub fn resolve_title_id(data_dir: &Path) -> String {
+    if let Some(found) = discover_title_id_in_data(data_dir) {
+        return found;
+    }
+    if let Some(lock) = ACTIVE_TITLE_ID.get()
+        && let Ok(guard) = lock.read()
+        && let Some(cached) = guard.as_deref()
+    {
+        return cached.to_owned();
+    }
+    "00000000".to_owned()
+}
+
+pub fn title_data_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(resolve_title_id(data_dir))
+}
+
+pub fn data_dir(path: &Path) -> Result<PathBuf> {
+    let dir = writable_dir(path)?;
+    if let Some(id) = discover_title_id_in_data(&dir) {
+        writable_dir(&dir.join(id))?;
+    }
+    Ok(dir)
+}
+
+pub fn is_launcher_exe(path: &Path) -> bool {
+    let by_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("reMono-Launcher.exe")
+                || n.eq_ignore_ascii_case("remono-launcher.exe")
+                || n.eq_ignore_ascii_case("larp-launcher.exe")
+        });
+    if by_name {
+        return true;
+    }
+    if let (Ok(given), Ok(current)) = (
+        path.canonicalize(),
+        std::env::current_exe().and_then(|p| p.canonicalize()),
+    ) {
+        return given == current;
+    }
+    false
+}
+
+pub fn validate_path(key: &str, path: &Path) -> Result<()> {
+    match key {
+        "gameDir" => {
+            let abs = absolute(path)?;
+            ensure!(
+                resolve_game_exe(&abs).is_some(),
+                "Select the folder containing MicrosoftGame.config and the title executable"
+            );
+            remember_title_id_from_game_dir(&abs);
+        }
+        "larpExe" => {
+            ensure!(
+                absolute(path)?.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+                "Select the reMono executable (reMono.exe)"
+            );
+            ensure!(
+                !is_launcher_exe(path),
+                "That is the launcher itself (reMono-Launcher.exe). Select reMono.exe instead."
+            );
+        }
+        "dataDir" => {
+            data_dir(path)?;
+        }
+        "cacheDir" => {
+            writable_dir(path)?;
+        }
+        "shaderReplace" => {
+            ensure!(
+                path.as_os_str().is_empty() || absolute(path)?.is_dir(),
+                "Select a shader replacement folder"
+            );
+        }
+        "bindings" | "mfgUnlocker" => {
+            let ext = if key == "bindings" { "ini" } else { "dll" };
+            ensure!(
+                path.as_os_str().is_empty()
+                    || (absolute(path)?.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|given| given.eq_ignore_ascii_case(ext))),
+                "Select an existing .{ext} file"
+            );
+        }
+        _ => anyhow::bail!("Unknown path field"),
+    }
+    Ok(())
+}
+
+pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
+    if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
+        && let Some(dir) = beside
+    {
+        for name in ["reMono.exe", "larp.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                paths.larp_exe = candidate;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_config_json_returns_clear_error_for_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("launcher-config.json"), b"{corrupt json").unwrap();
+        assert!(Config::load(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn launcher_exe_cannot_be_selected_as_core_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_launcher = tmp.path().join("reMono-Launcher.exe");
+        fs::write(&fake_launcher, b"mz").unwrap();
+        assert!(validate_path("larpExe", &fake_launcher).is_err());
+
+        let core_exe = tmp.path().join("reMono.exe");
+        fs::write(&core_exe, b"mz").unwrap();
+        assert!(validate_path("larpExe", &core_exe).is_ok());
+    }
+
+    #[test]
+    fn missing_game_exe_and_invalid_launch_options_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(validate_path("gameDir", tmp.path()).is_err());
+        write_test_game_dir(tmp.path());
+        assert!(validate_path("gameDir", tmp.path()).is_ok());
+
+        let mut cfg = Config::default();
+        cfg.launch.shader_warm_profile = "invalid-tier".into();
+        assert!(cfg.validate().is_err());
+        cfg.launch.shader_warm_profile = "balanced".into();
+        cfg.launch.resolution = "9999x9999".into();
+        assert!(cfg.validate().is_err());
+        cfg.launch.resolution = "3840x2160".into();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn system_language_defaults_to_english_outside_portuguese() {
+        assert_eq!(language_from_win_lang_id(0x0416), "pt-BR"); // pt-BR
+        assert_eq!(language_from_win_lang_id(0x0816), "pt-BR"); // pt-PT
+        assert_eq!(language_from_win_lang_id(0x0409), "en");    // en-US
+        assert_eq!(language_from_win_lang_id(0x0809), "en");    // en-GB
+        assert_eq!(language_from_win_lang_id(0x040A), "en");    // es-ES
+        assert_eq!(language_from_win_lang_id(0x0411), "en");    // ja-JP
+    }
+
+    #[test]
+    fn title_id_resolves_dynamically_from_manifest_and_data_dir() {
+        let xml = r#"<Game configVersion="1"><TitleId>1a2b3c4d</TitleId></Game>"#;
+        assert_eq!(parse_title_id_from_manifest(xml).as_deref(), Some("1A2B3C4D"));
+        assert_eq!(parse_title_id_from_manifest("<Game><TitleId>00000000</TitleId></Game>"), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(data.join("CAFEBABE").join("saves")).unwrap();
+        assert_eq!(resolve_title_id(&data), "CAFEBABE");
+        assert_eq!(title_data_dir(&data), data.join("CAFEBABE"));
+    }
+}

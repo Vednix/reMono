@@ -1,0 +1,3288 @@
+import remonoBannerUrl from './assets/remono-banner.png'
+import remonoIconUrl from './assets/remono-icon.png'
+import { ICONS } from './icons'
+import { t } from './i18n'
+import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from './state'
+import type { ModEntry, SetupCheck, ShaderTier, Tab } from './types'
+
+const UPSCALERS = ['default', 'off', 'dlss', 'fsr', 'xess']
+const FG_MODES = ['default', 'off', '2x', '3x', '4x']
+const FG_GENS = ['default', 'dlss', 'fsr', 'xess']
+const FPS_CAPS = ['default', '20', '30', '40', '60']
+
+function threadOptions(logicalCores: number): number[] {
+  const max = Math.max(4, logicalCores || 8)
+  const base = [2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64]
+  const list = base.filter((n) => n <= max)
+  if (!list.includes(max)) list.push(max)
+  return list
+}
+const PRELOAD_MODES: { id: string; label: string; hintPt: string; hintEn: string }[] = [
+  { id: 'off', label: 'Off', hintPt: 'Menor RAM (~0 MB extra)', hintEn: 'Lowest RAM (~0 MB)' },
+  { id: 'drawn', label: 'Drawn', hintPt: 'Leve (16 GB RAM)', hintEn: 'Light (16 GB RAM)' },
+  { id: 'auto', label: 'Auto', hintPt: 'Equilibrado (24–32 GB)', hintEn: 'Balanced (24–32 GB)' },
+  { id: 'all', label: 'All', hintPt: 'Zero stutter (32–64 GB)', hintEn: 'Zero stutter (32–64 GB)' },
+  { id: 'force', label: 'Force', hintPt: 'Máximo (64 GB+)', hintEn: 'Maximum (64 GB+)' },
+]
+const WARM_RAM_PROFILES: { id: string; label: string; hintPt: string; hintEn: string }[] = [
+  { id: 'auto', label: 'Auto', hintPt: 'Ajusta os lotes automaticamente conforme a RAM do PC', hintEn: 'Auto-sizes batches for your RAM' },
+  { id: 'conservative', label: '8–16 GB (Lotes 512)', hintPt: 'Menor pico de RAM (lotes de 512 PSOs · mantém 4 GB livres)', hintEn: 'Lowest RAM peak (512 batches · 4 GB headroom)' },
+  { id: 'balanced', label: '16–32 GB (Lotes 2k)', hintPt: 'Equilibrado (lotes de 2.048 PSOs · mantém 3 GB livres)', hintEn: 'Balanced (2,048 batches · 3 GB headroom)' },
+  { id: 'aggressive', label: '32–64 GB (Lotes 8k)', hintPt: 'Rápido (lotes de 8.192 PSOs · mantém 2 GB livres)', hintEn: 'Fast (8,192 batches · 2 GB headroom)' },
+  { id: 'max', label: 'Máximo (64 GB+)', hintPt: 'Lote único completo sem fatiamento (máxima velocidade)', hintEn: 'Single full batch (maximum speed)' },
+]
+const NR_SCALES = ['100%', '75%', '50%', '25%']
+
+function formatResolutionOption(r: string, lang: 'pt-BR' | 'en'): string {
+  if (r === 'default') return 'Auto / Monitor'
+  if (r === '2560x1440') {
+    return lang === 'en'
+      ? '2560×1440 · 1440p (Xbox Series S Native)'
+      : '2560×1440 · 1440p (Nativa Xbox Series S)'
+  }
+  if (r === '3840x2160') {
+    return lang === 'en'
+      ? '3840×2160 · 4K (Xbox Series X Native)'
+      : '3840×2160 · 4K (Nativa Xbox Series X)'
+  }
+  if (r === '1920x1080') return '1920×1080 · 1080p Full HD'
+  if (r === '1280x720') return '1280×720 · 720p HD'
+  return r.replace('x', '×')
+}
+
+function formatUpscalerModeOption(m: string, lang: 'pt-BR' | 'en'): string {
+  const key = m.trim().toLowerCase()
+  switch (key) {
+    case 'default':
+      return lang === 'en' ? 'Auto (50% · Performance)' : 'Auto (50% · Performance)'
+    case 'native':
+      return lang === 'en' ? 'Native (100% · No Upscale)' : 'Native (100% · Sem Upscale)'
+    case 'ultra-quality':
+    case 'ultra quality':
+      return 'Ultra Quality (77%)'
+    case 'quality':
+      return 'Quality (67%)'
+    case 'balanced':
+      return 'Balanced (58%)'
+    case 'performance':
+      return 'Performance (50%)'
+    case 'ultra-performance':
+    case 'ultra performance':
+      return 'Ultra Performance (33%)'
+    default:
+      return m
+        .split(/[\s-]+/)
+        .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+        .join(' ')
+  }
+}
+
+function estimateRenderResolution(
+  outputRes: string,
+  upscaler: string,
+  mode: string,
+  seriesS: boolean,
+  lang: 'pt-BR' | 'en',
+): string {
+  const effectiveMode = seriesS && mode === 'native' ? 'quality' : mode
+  let scale = 0.5
+  if (upscaler === 'off') {
+    scale = 1.0
+  } else {
+    switch (effectiveMode.trim().toLowerCase()) {
+      case 'native':
+        scale = 1.0
+        break
+      case 'ultra-quality':
+      case 'ultra quality':
+        scale = 0.77
+        break
+      case 'quality':
+        scale = 2 / 3
+        break
+      case 'balanced':
+        scale = 0.58
+        break
+      case 'performance':
+      case 'default':
+        scale = 0.5
+        break
+      case 'ultra-performance':
+      case 'ultra performance':
+        scale = 1 / 3
+        break
+      default:
+        scale = 0.67
+        break
+    }
+  }
+  const match = /^(\d+)x(\d+)$/i.exec(outputRes.trim())
+  if (!match) {
+    const pct = Math.round(scale * 100)
+    return lang === 'en' ? `Render: ${pct}% → Auto Output` : `Render: ${pct}% → Saída Auto`
+  }
+  const ow = Number(match[1])
+  const oh = Number(match[2])
+  const rw = Math.round((ow * scale) / 2) * 2
+  const rh = Math.round((oh * scale) / 2) * 2
+  if (scale >= 0.999) {
+    return `Render: ${ow}×${oh} (100% Native)`
+  }
+  return `Render: ${rw}×${rh} → ${ow}×${oh}`
+}
+
+function recommendedNrRuntimeId(gpuName: string): 'dlss-nr' | 'dlss-nr-compat' {
+  return /rtx\s*50\d\d/i.test(gpuName) ? 'dlss-nr' : 'dlss-nr-compat'
+}
+
+interface RemonoOptMeta {
+  key: string
+  group: 'cpu' | 'd3d12'
+  titlePt: string
+  titleEn: string
+  descPt: string
+  descEn: string
+}
+
+const REMONO_OPT_CATALOG: RemonoOptMeta[] = [
+  // CPU In-Memory Micro-Optimizations (15)
+  {
+    key: 'LARP_REMONO_INLINE_TLS',
+    group: 'cpu',
+    titlePt: 'TLS Inline 100% (Win32 TEB)',
+    titleEn: '100% Static TLS Inlining (Win32 TEB)',
+    descPt: 'Elimina chamadas indiretas de TLS alocando slots nativos verificados na TEB do Windows (0 thunks).',
+    descEn: 'Eliminates indirect TLS thunks by allocating verified native Win32 TEB slots (0 thunks remaining).',
+  },
+  {
+    key: 'LARP_REMONO_NO_CLWB',
+    group: 'cpu',
+    titlePt: 'Desativar Flushes CLWB de Console',
+    titleEn: 'Bypass Console UMA CLWB Flushes',
+    descPt: 'Evita descarte desnecessário de cache L1/L2 para a RAM herdado da memória unificada de console.',
+    descEn: 'Avoids redundant CPU cache-line writeback loops inherited from console unified memory.',
+  },
+  {
+    key: 'LARP_REMONO_AUDIO_NO_NTSTORE',
+    group: 'cpu',
+    titlePt: 'Áudio L1-Cached (Sem NT-Store)',
+    titleEn: 'L1-Cached Audio Vector Stores',
+    descPt: 'Converte escritas não-temporais do mixer de áudio em lojas vetoriais em cache L1.',
+    descEn: 'Converts short non-temporal audio mixer streaming stores into L1-cached vector stores.',
+  },
+  {
+    key: 'LARP_REMONO_NTSTORE_MEMSET',
+    group: 'cpu',
+    titlePt: 'Memset Vetorial em Cache (Sem sfence)',
+    titleEn: 'Cached Vector Memset (No sfence)',
+    descPt: 'Troca loops curtos de memset não-temporal + sfence por escritas normais em cache L1.',
+    descEn: 'Replaces short non-temporal memset + sfence loops with fast cached vector writes.',
+  },
+  {
+    key: 'LARP_REMONO_NO_REDUNDANT_MFENCE',
+    group: 'cpu',
+    titlePt: 'Remover Barreiras mfence Redundantes',
+    titleEn: 'Remove Redundant x86-64 TSO Fences',
+    descPt: 'Remove barreiras mfence/sfence já serializadas por instruções lock adjacentes em x86-64.',
+    descEn: 'Removes redundant mfence/sfence instructions already serialized by adjacent atomic locks.',
+  },
+  {
+    key: 'LARP_REMONO_TTAS_SPINLOCK',
+    group: 'cpu',
+    titlePt: 'Spinlocks TTAS com Pause',
+    titleEn: 'Test-and-Test-and-Set Spinlocks',
+    descPt: 'Reduz contenção de barramento em locks quentes lendo antes de tentar lock atômico.',
+    descEn: 'Reduces multi-core cache-line bouncing on hot spinlocks using read-first TTAS + pause.',
+  },
+  {
+    key: 'LARP_REMONO_TEST_BEFORE_LOCK_AND',
+    group: 'cpu',
+    titlePt: 'Leitura Prévia em Bitmasks Atômicas',
+    titleEn: 'Read-Before-Lock Atomic Bitmasks',
+    descPt: 'Pula escritas atômicas globais quando o bit desejado já está no estado final.',
+    descEn: 'Skips expensive global atomic writes when the target bitmask state is already satisfied.',
+  },
+  {
+    key: 'LARP_REMONO_COALESCE_LOCK_BITSET',
+    group: 'cpu',
+    titlePt: 'Coalescência de Bitsets Atômicos',
+    titleEn: 'Coalesced Atomic Bitset Updates',
+    descPt: 'Agrupa múltiplas atualizações de bits em uma única operação atômica por lote.',
+    descEn: 'Combines consecutive atomic bitset updates into fewer locked memory operations.',
+  },
+  {
+    key: 'LARP_REMONO_LOCAL_XCHG_MOV',
+    group: 'cpu',
+    titlePt: 'Simplificar xchg Local de Pilha',
+    titleEn: 'Stack-Local xchg -> mov Simplification',
+    descPt: 'Remove prefixos de lock desnecessários em variáveis estritamente locais à thread.',
+    descEn: 'Replaces unnecessary locked exchanges on thread-local stack slots with plain moves.',
+  },
+  {
+    key: 'LARP_REMONO_DAG_AVX2_SPARSE',
+    group: 'cpu',
+    titlePt: 'Escalonador DAG Esparso em AVX2',
+    titleEn: 'AVX2 Sparse Job DAG Loop',
+    descPt: 'Acelera varredura de dependências esparsas dos job workers usando instruções AVX2.',
+    descEn: 'Accelerates sparse dependency scans in job worker queues using AVX2 vector ops.',
+  },
+  {
+    key: 'LARP_REMONO_INLINE_HELPERS',
+    group: 'cpu',
+    titlePt: 'Inlining de Funções Auxiliares Quentes',
+    titleEn: 'Inline Hot Leaf Engine Helpers',
+    descPt: 'Faz inline em memória de pequenas funções folha chamadas milhões de vezes por segundo.',
+    descEn: 'Inlines tiny frequently-called leaf helpers in memory to eliminate call/ret overhead.',
+  },
+  {
+    key: 'LARP_REMONO_SCARLETT_W3',
+    group: 'cpu',
+    titlePt: 'Otimizações de Job Workers (Onda 3)',
+    titleEn: 'Hot Job Worker Loops (Wave 3)',
+    descPt: 'Reduz custo de CPU nos laços mais quentes de geometria e visibilidade em áreas densas.',
+    descEn: 'Trims CPU cycles inside dense-city geometry and visibility job worker loops.',
+  },
+  {
+    key: 'LARP_REMONO_SCARLETT_W4',
+    group: 'cpu',
+    titlePt: 'Otimizações de Job Workers (Onda 4)',
+    titleEn: 'Hot Job Worker Loops (Wave 4)',
+    descPt: 'Otimizações complementares de despacho e preparação nas threads de trabalho.',
+    descEn: 'Additional dispatch and preparation cycle reductions across worker threads.',
+  },
+  {
+    key: 'LARP_REMONO_SIMD_VIEWFINISH',
+    group: 'cpu',
+    titlePt: 'Busca de Views em SSE2 (SwissTable)',
+    titleEn: 'SSE2 SwissTable View Lookup',
+    descPt: 'Acelera finalização e busca de descriptors de view com sondagem SIMD SSE2.',
+    descEn: 'Speeds up descriptor view lookups and completion via SSE2 SwissTable probing.',
+  },
+  {
+    key: 'LARP_REMONO_FAST_MATBIND',
+    group: 'cpu',
+    titlePt: 'Bind Rápido de Materiais',
+    titleEn: 'Fast Asymmetric Material Binding',
+    descPt: 'Evita locks no caminho quente de vinculação de materiais usando sincronização assimétrica.',
+    descEn: 'Eliminates hot-path locks on material binding with asymmetric write-buffer fencing.',
+  },
+  // D3D12 Draw, Streaming & Anti-Stutter Engine (7)
+  {
+    key: 'LARP_REMONO_DRAW_FAST',
+    group: 'd3d12',
+    titlePt: 'Caminho Rápido de Draw (SSE4.2 CRC32C)',
+    titleEn: 'Fast Draw Path (SSE4.2 CRC32C)',
+    descPt: 'Acelera hashing de estado de pipeline e reduz custo por draw call na CPU.',
+    descEn: 'Uses hardware SSE4.2 CRC32C state hashing to cut per-draw CPU preparation cost.',
+  },
+  {
+    key: 'LARP_REMONO_DRAW_FAST2',
+    group: 'd3d12',
+    titlePt: 'TablePlan Pré-calculado & Sombras Zero-Arc',
+    titleEn: 'Precomputed TablePlan & Zero-Arc Shadows',
+    descPt: 'Elimina alocações e contagem atômica de referências em sombras indiretas.',
+    descEn: 'Eliminates per-draw reference-count bounces and precomputes root table plans.',
+  },
+  {
+    key: 'LARP_REMONO_OBJECT_DIRECT_SLAB',
+    group: 'd3d12',
+    titlePt: 'Pool Slab 16 MiB GPU_UPLOAD (ReBAR)',
+    titleEn: '16 MiB GPU_UPLOAD Direct Slab Pool',
+    descPt: 'Sub-aloca objetos diretos em blocos de 16 MiB na VRAM, eliminando travadas de alocação síncrona.',
+    descEn: 'Sub-allocates direct GPU_UPLOAD objects in 16 MiB slabs to eliminate synchronous allocation hitches.',
+  },
+  {
+    key: 'LARP_REMONO_BATCH_GPU_DETILE',
+    group: 'd3d12',
+    titlePt: 'Detile de Texturas em Lote na GPU',
+    titleEn: 'Batched GPU Texture Detiling',
+    descPt: 'Agrupa conversões de layout de texturas na GPU reduzindo overhead de submissão.',
+    descEn: 'Batches texture detiling dispatches on the GPU to lower command submission overhead.',
+  },
+  {
+    key: 'LARP_REMONO_BURST_TEX_PREMAKE',
+    group: 'd3d12',
+    titlePt: 'Pré-criação em Rajada de Texturas',
+    titleEn: 'Burst Texture Pre-Creation',
+    descPt: 'Prepara recursos de textura em lotes durante movimentação rápida pela cidade.',
+    descEn: 'Pre-creates incoming streaming texture resources in batches during fast travel.',
+  },
+  {
+    key: 'LARP_REMONO_MIPS_BUDGET',
+    group: 'd3d12',
+    titlePt: 'Orçamento Adaptativo de Mip Streaming',
+    titleEn: 'Adaptive Mip Streaming Budget',
+    descPt: 'Fatia promoções de mip por submissão para suavizar picos de 1% low ao dirigir rápido.',
+    descEn: 'Slices mip promotions per submission to smooth out 1% low spikes during fast driving.',
+  },
+  {
+    key: 'LARP_REMONO_HEAPFEED_FAST',
+    group: 'd3d12',
+    titlePt: 'HeapFeed Sem Alocações (SmallVec)',
+    titleEn: 'Zero-Alloc HeapFeed Intervals',
+    descPt: 'Remove alocações de heap na mesclagem de intervalos de upload de memória da GPU.',
+    descEn: 'Avoids heap allocations when coalescing GPU memory upload intervals every frame.',
+  },
+]
+
+function rebarDirectActive(s: AppState): { mode: 'auto' | 'on' | 'off'; active: boolean; vramGb: number } {
+  const raw = s.config?.launch.rebarDirectMode ?? 'auto'
+  const mode: 'auto' | 'on' | 'off' = raw === 'on' || raw === 'off' ? raw : 'auto'
+  const vramGb = s.hardware?.vramBytes ? Math.round(s.hardware.vramBytes / 1073741824) : 0
+  const rec = s.hardware?.rebarRecommended ?? vramGb >= 12
+  const active = mode === 'on' || (mode === 'auto' && rec)
+  return { mode, active, vramGb }
+}
+
+function countEnabledRemonoOpts(s: AppState, group?: 'cpu' | 'd3d12'): { on: number; total: number } {
+  const overrides = s.config?.launch.remonoOptOverrides ?? {}
+  const list = group ? REMONO_OPT_CATALOG.filter((o) => o.group === group) : REMONO_OPT_CATALOG
+  const on = list.filter((o) => overrides[o.key] !== false).length
+  return { on, total: list.length }
+}
+
+function segButtons(action: string, current: string, items: { value: string; label: string }[]): string {
+  return `<div class="seg">${items
+    .map(
+      (i) =>
+        `<button type="button" class="${current === i.value ? 'active' : ''}" data-action="${action}" data-value="${esc(i.value)}">${esc(i.label)}</button>`,
+    )
+    .join('')}</div>`
+}
+
+function toggleBtn(action: string, on: boolean, key = ''): string {
+  return `<button type="button" class="toggle ${on ? 'on' : ''}" data-action="${action}" ${key ? `data-key="${esc(key)}"` : ''} aria-pressed="${on}"></button>`
+}
+
+function isAdvanced(s: AppState): boolean {
+  return s.config?.launch.uiMode === 'advanced'
+}
+
+type RtPreset = 'off' | 'light' | 'console' | 'rr' | 'custom'
+
+function detectRtPreset(s: AppState): RtPreset {
+  const cfg = s.config!
+  if (cfg.launch.rt === 'off') return 'off'
+  const bvh = s.settings['bvh_quality'] ?? 'default'
+  const rtd = s.settings['rt_directional_shadows'] ?? 'default'
+  const rtl = s.settings['rt_local_shadows'] ?? 'default'
+  const rtm = s.settings['rt_dynamic_shadows'] ?? 'default'
+  const rtf = s.settings['rt_lod_light_shadows'] ?? 'default'
+  const gi = s.settings['global_illumination_quality'] ?? 'default'
+  const rr = s.settings['ray_reconstruction'] ?? 'default'
+  if (bvh === 'low' && rtd === 'low' && rtl === 'low' && gi === 'low' && rr !== 'on') {
+    return 'light'
+  }
+  const allDefault = [bvh, rtd, rtl, rtm, rtf, gi].every((v) => v === 'default')
+  if (allDefault && rr === 'on') return 'rr'
+  if (allDefault && rr !== 'on') return 'console'
+  return 'custom'
+}
+
+function renderRtPresetRow(s: AppState): string {
+  const lang = getLang(s)
+  const preset = detectRtPreset(s)
+  const rrOk = s.runtimes.find((r) => r.id === 'dlss-rr')?.status === 'Verified'
+  const badgeCls = preset === 'off' ? 'warn' : preset === 'rr' && !rrOk ? 'warn' : 'ok'
+  const badgeTxt =
+    preset === 'off'
+      ? 'RT OFF · Experimental'
+      : preset === 'light'
+        ? lang === 'en' ? 'RT Light · Experimental' : 'RT Leve · Experimental'
+        : preset === 'rr'
+          ? rrOk
+            ? 'RT ON · Ray Recon'
+            : lang === 'en' ? 'RT ON · Missing nvngx_dlssd.dll' : 'RT ON · Falta nvngx_dlssd.dll'
+          : preset === 'console'
+            ? lang === 'en' ? 'RT ON · Console Default' : 'RT ON · Padrão Console'
+            : lang === 'en' ? 'RT ON · Custom' : 'RT ON · Personalizado'
+  const hint =
+    preset === 'off'
+      ? lang === 'en'
+        ? '<strong>Experimental (unvalidated):</strong> disables DXR/BVH hardware acceleration (higher FPS on weak GPUs or RT OFF testing, but interiors and global illumination may look darker because the game engine relies on RTGI).'
+        : '<strong>Experimental (não validado):</strong> desliga aceleração DXR/BVH (máximo FPS em GPUs fracas ou testes RT OFF, mas interiores e iluminação global ficam mais escuros pois a engine do jogo depende de RTGI).'
+      : preset === 'light'
+        ? lang === 'en'
+          ? '<strong>Experimental (in testing):</strong> keeps DXR global illumination active while lowering BVH, GI, and RT shadows for extra FPS — may need visual tuning.'
+          : '<strong>Experimental (em validação):</strong> mantém a iluminação global DXR ativa, mas reduz BVH, GI e sombras RT para tentar ganhar FPS — pode exigir ajustes visuais.'
+        : preset === 'rr'
+          ? lang === 'en'
+            ? 'Console-standard Ray Tracing + NVIDIA DLSS Ray Reconstruction denoiser (cleaner shadows and reflections on GeForce RTX).'
+            : 'Ray Tracing padrão do console + denoiser DLSS Ray Reconstruction (NVIDIA RTX — sombras e reflexos mais limpos).'
+          : lang === 'en'
+            ? '<strong>Recommended default:</strong> original Xbox Series X|S hardware DXR quality (validated 1:1 fidelity).'
+            : '<strong>Padrão recomendado:</strong> qualidade original do Xbox Series X|S via Hardware DXR (fidelidade 1:1 testada).'
+
+  return `
+    <div class="setting-row">
+      <div class="setting-info">
+        <div class="setting-label">
+          Ray Tracing (RT)
+          <span class="pill ${badgeCls}">${badgeTxt}</span>
+        </div>
+        <div class="setting-desc">${hint}</div>
+      </div>
+      <div class="setting-ctrl">
+        ${segButtons('apply-rt-preset', preset, [
+          { value: 'off', label: 'RT Off (Exp.)' },
+          { value: 'light', label: lang === 'en' ? 'RT Light (Exp.)' : 'RT Leve (Exp.)' },
+          { value: 'console', label: lang === 'en' ? 'RT Console (Default)' : 'RT Console (Padrão)' },
+          { value: 'rr', label: 'RT + Ray Recon' },
+        ])}
+      </div>
+    </div>
+  `
+}
+
+function renderTitlebar(s: AppState): string {
+  const lang = getLang(s)
+  const ver = s.boot?.appVersion ?? '1.1.0-pre.5'
+  const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
+  const adv = isAdvanced(s)
+  const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
+  return `
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="titlebar-brand">
+        <img class="brand-icon-img" src="${remonoIconUrl}" alt="reMono">
+        <div class="brand-name">re<span>Mono</span></div>
+        <span class="version-pill">v${esc(ver)}</span>
+        ${
+          upd
+            ? `<button type="button" class="update-pill-btn" data-action="tab" data-value="shaders" title="${lang === 'en' ? 'Update available — click to open Shaders & Updates' : 'Atualização disponível — clique para abrir Shaders & Updates'}">&#8593; v${esc(upd.latestVersion)}</button>`
+            : ''
+        }
+      </div>
+      <div class="titlebar-controls">
+        <div class="mode-switch" title="${adv ? 'Mostrando opções avançadas do motor' : 'Interface simplificada com presets recomendados'}">
+          <button type="button" class="${!adv ? 'active' : ''}" data-action="launch-ui-mode" data-value="simple">${lang === 'en' ? 'Simple' : 'Simples'}</button>
+          <button type="button" class="${adv ? 'active' : ''}" data-action="launch-ui-mode" data-value="advanced">${lang === 'en' ? 'Advanced' : 'Avançado'}</button>
+        </div>
+        <button type="button" class="win-btn console-toggle ${s.consoleOpen ? 'active' : ''}" data-action="toggle-console" title="${esc(t(lang, 'title.console'))}">
+          ${busy ? '<span class="pulse-dot"></span>' : ''}
+          <span>&gt;_</span>
+          <span id="console-toggle-label">Console${s.consoleUnread > 0 && !s.consoleOpen ? ` (${s.consoleUnread})` : ''}</span>
+        </button>
+        <button type="button" class="win-btn" data-action="win-min" title="Minimizar">${ICONS.min}</button>
+        <button type="button" class="win-btn" data-action="win-max" title="Maximizar">${ICONS.max}</button>
+        <button type="button" class="win-btn close" data-action="win-close" title="Fechar">${ICONS.close}</button>
+      </div>
+    </header>
+  `
+}
+
+function renderTopNav(s: AppState): string {
+  const lang = getLang(s)
+  const warnCount = s.pcChecks.filter((c) => c.status === 'warn' || c.status === 'bad').length
+  const missingRt = s.runtimes.filter((r) => r.status === 'Missing' && r.id !== 'dlss-nr' && r.id !== 'dlss-nr-compat').length
+  const setupBadge = warnCount + missingRt
+  const needShaders = s.shaderCache != null && (!s.shaderCache.hasMinimumShaders || s.shaderCache.cacheOutdated)
+  const updateAvail = Boolean(s.updateInfo?.updateAvailable)
+
+  const nav: { id: Tab; icon: string; label: string; badge?: string; info?: boolean }[] = [
+    { id: 'home', icon: ICONS.home, label: t(lang, 'nav.home') },
+    {
+      id: 'shaders',
+      icon: ICONS.shaders,
+      label: t(lang, 'nav.shaders'),
+      badge: needShaders ? '!' : updateAvail ? 'NEW' : undefined,
+      info: !needShaders && updateAvail,
+    },
+    { id: 'saves', icon: ICONS.saves, label: lang === 'en' ? 'Saves' : 'Saves' },
+    { id: 'settings', icon: ICONS.settings, label: t(lang, 'nav.settings') },
+    { id: 'controls', icon: ICONS.controls, label: t(lang, 'nav.controls') },
+    { id: 'mods', icon: ICONS.mods, label: t(lang, 'nav.mods') },
+    {
+      id: 'setup',
+      icon: ICONS.setup,
+      label: lang === 'en' ? 'PC Setup' : 'PC Setup',
+      badge: setupBadge > 0 ? String(setupBadge) : undefined,
+    },
+    { id: 'credits', icon: ICONS.credits, label: t(lang, 'nav.credits') },
+  ]
+
+  return `
+    <nav class="topnav" aria-label="Main navigation">
+      <div class="topnav-tabs">
+        ${nav
+          .map(
+            (item) => `
+          <button type="button" class="topnav-item ${s.tab === item.id ? 'active' : ''}" data-action="tab" data-value="${item.id}">
+            ${item.icon}
+            <span>${esc(item.label)}</span>
+            ${item.badge ? `<span class="nav-badge ${item.info ? 'info' : ''}">${esc(item.badge)}</span>` : ''}
+          </button>
+        `,
+          )
+          .join('')}
+      </div>
+      <div class="topnav-links">
+        <button type="button" class="topnav-link fluxer" data-action="open-fluxer" title="${esc(t(lang, 'nav.fluxer'))}">
+          ${ICONS.fluxer}
+          <span>Fluxer</span>
+        </button>
+        <button type="button" class="topnav-link" data-action="open-git" title="${esc(t(lang, 'nav.git'))}">
+          ${ICONS.git}
+          <span>GitHub</span>
+        </button>
+      </div>
+    </nav>
+  `
+}
+
+function renderHome(s: AppState): string {
+  const lang = getLang(s)
+  const cfg = s.config!
+  const hw = s.hardware
+  const needShaders = s.shaderCache != null && !s.shaderCache.hasMinimumShaders
+
+  const upscaler = s.settings['upscaler'] ?? 'default'
+  const upscalerMode = s.settings['upscaler_mode'] ?? 'default'
+  const RESOLUTIONS = ['default', ...[...(s.definitions.find(d => d.key === 'resolution')?.choices ?? [])].reverse()]
+  const UPSCALER_MODES = ['default', ...(s.definitions.find(d => d.key === 'upscaler_mode')?.choices ?? [])]
+  const seriesS = cfg.launch.console === 'series-s'
+  const fg = s.settings['frame_generation'] ?? 'default'
+  const fgGen = s.settings['frame_generator'] ?? 'default'
+  const fpsCap = s.settings['frame_rate'] ?? 'default'
+  const nrMode = s.settings['neural_rendering'] ?? 'off'
+  const nrScale = s.settings['neural_rendering_scale'] ?? '100%'
+  const nrRuntimeOk = s.runtimes.some((r) => (r.id === 'dlss-nr' || r.id === 'dlss-nr-compat') && r.status === 'Verified')
+  const recNrId = recommendedNrRuntimeId(hw?.gpu ?? '')
+  const nrProg = s.runtimeProgress[recNrId] ?? s.runtimeProgress['dlss-nr'] ?? s.runtimeProgress['dlss-nr-compat']
+  const renderEst = estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, seriesS, lang)
+  const updateBanner = s.updateInfo?.updateAvailable ? s.updateInfo : null
+
+  const streamlineOk = s.runtimes.find((r) => r.id === 'streamline')?.status === 'Verified'
+  const mfgOk = s.runtimes.find((r) => r.id === 'mfg')?.status === 'Verified'
+  const showFgWarn = (fg === '2x' || fg === '3x' || fg === '4x') && (fgGen === 'dlss' || fgGen === 'default') && (!streamlineOk || !mfgOk)
+
+  const ramTotal = hw?.totalRamBytes ? `${Math.round(hw.totalRamBytes / 1073741824)} GB` : '--'
+  const ramAvail = hw?.availRamBytes ? `${(hw.availRamBytes / 1073741824).toFixed(1)} GB livre` : ''
+  const vram = hw?.vramBytes ? `${Math.round(hw.vramBytes / 1073741824)} GB VRAM` : ''
+  const preloadSelected = cfg.launch.preloadNoDepth || 'auto'
+  const preloadRec = hw?.recommendedPreload ?? 'auto'
+  const preloadInfo = PRELOAD_MODES.find((p) => p.id === preloadSelected)
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>${esc(t(lang, 'home.title'))}</h1>
+        <p>${esc(t(lang, 'home.subtitle'))}</p>
+      </div>
+      <div class="header-actions">
+        <span class="pill info">${cfg.launch.console === 'series-x' ? 'Xbox Series X' : 'Xbox Series S'}</span>
+        <span class="pill ${cfg.launch.rt === 'off' ? 'warn' : 'ok'}">${cfg.launch.rt === 'off' ? 'RT: OFF' : 'RT: ON'}</span>
+        <span class="pill ${cfg.launch.keepGameplayLogs ? 'ok' : ''}">${cfg.launch.keepGameplayLogs ? (lang === 'en' ? 'Logs: ON' : 'Logs: Ativados') : (lang === 'en' ? 'Logs: RAM only' : 'Logs: Só RAM')}</span>
+      </div>
+    </div>
+
+    <div class="hw-grid">
+      <div class="hw-chip">
+        <div class="k">CPU</div>
+        <div class="v" title="${esc(hw?.cpuName ?? '')}">${esc(hw?.cpuName ?? 'Detectando...')}</div>
+        <div class="s">${hw ? `${hw.logicalCores} threads` : ''}</div>
+      </div>
+      <div class="hw-chip">
+        <div class="k">GPU</div>
+        <div class="v" title="${esc(hw?.gpu ?? '')}">${esc(hw?.gpu ?? 'Detectando...')}</div>
+        <div class="s">${esc(vram)}</div>
+      </div>
+      <div class="hw-chip">
+        <div class="k">Memória RAM</div>
+        <div class="v">${esc(ramTotal)}</div>
+        <div class="s">${esc(ramAvail)} · Rec: ${esc(preloadRec.toUpperCase())}</div>
+      </div>
+      <div class="hw-chip">
+        <div class="k">${isAdvanced(s) ? (lang === 'en' ? 'Local Cache' : 'Cache Local') : (lang === 'en' ? 'Ready Shaders' : 'Gráficos Prontos')}</div>
+        <div class="v">${
+          s.shaderCache && !s.shaderCache.statsExact && s.shaderCache.hasMinimumShaders
+            ? `<span style="color:var(--ok)">${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
+            : isAdvanced(s)
+              ? `${fmtNum(s.shaderCache?.dxilCount)} Shaders · ${fmtNum(s.shaderCache?.blobCount)} PSOs`
+              : `${fmtNum(s.shaderCache?.blobCount)} ${lang === 'en' ? 'GPU effects' : 'efeitos GPU'}`
+        }</div>
+        <div class="s">${
+          s.shaderCache && !s.shaderCache.statsExact && s.shaderCache.hasMinimumShaders
+            ? (lang === 'en' ? 'Updating count...' : 'Atualizando contagem...')
+            : fmtBytes((s.shaderCache?.dxilBytes ?? 0) + (s.shaderCache?.blobBytes ?? 0))
+        }</div>
+      </div>
+    </div>
+
+    ${
+      updateBanner
+        ? `
+      <div class="banner info">
+        <div>
+          <h3>${lang === 'en' ? `New reMono update available: v${esc(updateBanner.latestVersion)}` : `Nova atualização disponível: reMono v${esc(updateBanner.latestVersion)}`}</h3>
+          <p>${lang === 'en' ? 'Verified SHA-256 update ready in Shaders & Updates. Your saves, shaders, and settings are preserved automatically.' : 'Atualização verificada por SHA-256 pronta em Shaders & Updates. Seus saves, shaders e configurações são preservados automaticamente.'}</p>
+        </div>
+        <button type="button" class="btn primary" data-action="tab" data-value="shaders">${lang === 'en' ? 'Open Updates' : 'Abrir Atualizações'}</button>
+      </div>
+    `
+        : ''
+    }
+
+    ${
+      needShaders
+        ? `
+      <div class="banner warn">
+        <div>
+          <h3>${esc(t(lang, 'home.shaderGateTitle'))}</h3>
+          <p>${esc(t(lang, 'home.shaderGateDesc'))}</p>
+        </div>
+        <button type="button" class="btn primary" data-action="tab" data-value="shaders">${esc(t(lang, 'home.shaderGateBtn'))}</button>
+      </div>
+    `
+        : s.shaderCache?.cacheOutdated
+          ? `
+      <div class="banner warn">
+        <div>
+          <h3>Atualização de shaders recomendada</h3>
+          <p>${esc(s.shaderCache.outdatedReason ?? 'O driver de vídeo ou o reMono foi atualizado. Recomendamos atualizar o cache de shaders para evitar travamentos.')}</p>
+        </div>
+        <button type="button" class="btn warn" data-action="tab" data-value="shaders">Ir para Shaders</button>
+      </div>
+    `
+          : ''
+    }
+
+    ${
+      showFgWarn
+        ? `
+      <div class="banner warn">
+        <div>
+          <h3>${esc(t(lang, 'home.fgWarningTitle'))}</h3>
+          <p>${esc(t(lang, 'home.fgWarningDesc'))}</p>
+        </div>
+        <button type="button" class="btn warn" data-action="goto-runtimes">${esc(t(lang, 'home.fgWarningBtn'))}</button>
+      </div>
+    `
+        : ''
+    }
+
+    <div class="preset-grid">
+      <button type="button" class="preset-card" data-action="apply-preset" data-value="recommended">
+        <div class="preset-tag">1 Clique · Auto Hardware</div>
+        <strong>Recomendado p/ seu PC</strong>
+        <span>Ajusta perfil, RAM preload e 60 FPS automaticamente conforme sua GPU e memória.</span>
+      </button>
+      <button type="button" class="preset-card" data-action="apply-preset" data-value="series-x">
+        <div class="preset-tag">Fidelidade Máxima</div>
+        <strong>Qualidade Series X (60 FPS)</strong>
+        <span>Visual completo de console com upscaling Quality e limite destravado para 60 FPS.</span>
+      </button>
+      <button type="button" class="preset-card" data-action="apply-preset" data-value="series-s-fps">
+        <div class="preset-tag">Mais Fluidez</div>
+        <strong>Mais FPS · Series S</strong>
+        <span>Limite de 60 FPS. Solicita 8000 MB de streaming em placas com pelo menos 10 GB de VRAM.</span>
+      </button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>${esc(t(lang, 'home.quickSettings'))}</span>
+        <button type="button" class="btn sm" data-action="tab" data-value="settings">${lang === 'en' ? 'All Settings →' : 'Todas as Configurações →'}</button>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${esc(t(lang, 'home.console'))}</div>
+          <div class="setting-desc">${esc(t(lang, 'home.consoleDesc'))}</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-console', cfg.launch.console, [
+            { value: 'series-x', label: 'Series X' },
+            { value: 'series-s', label: 'Series S' },
+          ])}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${lang === 'en' ? 'reMono loading artwork' : 'Tela de carregamento reMono'}</div>
+          <div class="setting-desc">${lang === 'en' ? 'Shows local sunset.rgb artwork and shader loading progress while the game starts.' : 'Exibe a arte local sunset.rgb e o progresso de shaders enquanto o jogo inicia.'}</div>
+        </div>
+        <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.loadingArt, 'loadingArt')}</div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${esc(t(lang, 'home.resolution'))}</div>
+          <div class="setting-desc">${esc(t(lang, 'home.resolutionDesc'))}</div>
+        </div>
+        <div class="setting-ctrl">
+          <select data-action="launch-resolution">
+            ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang))}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${esc(t(lang, 'home.upscaler'))}
+            <span class="pill info render-est-pill">${esc(renderEst)}</span>
+          </div>
+          <div class="setting-desc">${esc(t(lang, 'home.upscalerDesc'))}</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons(
+            'setting-upscaler',
+            upscaler,
+            UPSCALERS.map((u) => ({ value: u, label: u === 'default' ? 'Auto' : u === 'off' ? 'Off' : u === 'xess' ? 'XeSS' : u.toUpperCase() })),
+          )}
+          <select data-action="setting-upscaler_mode">
+            ${UPSCALER_MODES.filter(m => !seriesS || m !== 'native').map((m) => `<option value="${esc(m)}" ${(seriesS && upscalerMode === 'native' ? 'quality' : upscalerMode) === m ? 'selected' : ''}>${esc(formatUpscalerModeOption(m, lang))}</option>`).join('')}
+          </select>
+          ${seriesS && upscalerMode === 'native' ? `<span class="pill warn">${lang === 'en' ? 'Series S uses Quality instead of Native' : 'Series S usa Quality no lugar de Native'}</span>` : ''}
+        </div>
+      </div>
+
+      ${renderRtPresetRow(s)}
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            DLSS 5 · Neural Rendering
+            <span class="pill ${nrMode === 'on' ? (nrRuntimeOk ? 'ok' : 'warn') : nrRuntimeOk ? 'info' : ''}">${
+              nrMode === 'on'
+                ? nrRuntimeOk
+                  ? `${lang === 'en' ? 'Active' : 'Ativo'} · ${esc(nrScale)}`
+                  : lang === 'en' ? 'Runtime Missing' : 'Falta Runtime DLSS 5'
+                : nrRuntimeOk
+                  ? lang === 'en' ? 'Ready · Off' : 'Pronto · Off'
+                  : lang === 'en' ? 'Optional · Not Installed' : 'Opcional · Não Instalado'
+            }</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? `Neural Rendering (DLSS 5) pass over the final frame (live toggle in F10). Uses <strong>dlss-nr</strong> on RTX 50 or <strong>dlss-nr-compat</strong> on RTX 20/30/40.`
+              : `Renderização Neural DLSS 5 sobre o quadro final (alternável ao vivo no F10). Usa <strong>dlss-nr</strong> na RTX 50 ou <strong>dlss-nr-compat</strong> nas RTX 20/30/40.`
+          }${nrProg ? ` <strong style="color:var(--accent)">${esc(nrProg.message)}${nrProg.total ? ` (${fmtBytes(nrProg.bytes)} / ${fmtBytes(nrProg.total)})` : ''}</strong>` : ''}</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
+            { value: 'off', label: 'Off' },
+            { value: 'on', label: 'On' },
+          ])}
+          ${segButtons(
+            'setting-neural_rendering_scale',
+            nrScale,
+            NR_SCALES.map((sc) => ({ value: sc, label: sc })),
+          )}
+          ${
+            !nrRuntimeOk
+              ? `<button type="button" class="btn sm primary" data-action="install-runtime" data-id="${esc(recNrId)}" ${nrProg ? 'disabled' : ''}>${nrProg ? (lang === 'en' ? 'Installing...' : 'Instalando...') : lang === 'en' ? 'Install DLSS 5' : 'Instalar DLSS 5'}</button>`
+              : ''
+          }
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${esc(t(lang, 'home.fg'))}</div>
+          <div class="setting-desc">${esc(t(lang, 'home.fgDesc'))}</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons(
+            'setting-frame_generation',
+            fg,
+            FG_MODES.map((m) => ({ value: m, label: m === 'default' ? 'Auto' : m.toUpperCase() })),
+          )}
+          ${segButtons(
+            'setting-frame_generator',
+            fgGen,
+            FG_GENS.map((g) => ({ value: g, label: g === 'default' ? 'Auto' : g.toUpperCase() })),
+          )}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${esc(t(lang, 'home.fpsCap'))}
+            <span class="pill ${fpsCap === '60' ? 'ok' : 'warn'}">${lang === 'en' ? 'Cap' : 'Limite'}: ${fpsCap === 'default' ? '30' : esc(fpsCap)} FPS</span>
+          </div>
+          <div class="setting-desc"><strong>Console (30)</strong> mantém a trava padrão do Xbox (30 FPS). Escolha <strong>60</strong> para jogar fluido no PC (sincroniza automaticamente com o menu F10).</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons(
+            'setting-frame_rate',
+            fpsCap,
+            FPS_CAPS.map((f) => ({ value: f, label: f === 'default' ? 'Console (30)' : f })),
+          )}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'reMono Optimizations · ReBAR Direct Slab' : 'reMono Otimizações · ReBAR Direct Slab'}
+            ${(() => {
+              const rb = rebarDirectActive(s)
+              const counts = countEnabledRemonoOpts(s)
+              return `<span class="pill ${rb.active ? 'ok' : ''}">${
+                rb.active
+                  ? lang === 'en'
+                    ? `Active (${rb.mode === 'auto' ? 'Auto' : 'Forced'}) · ${counts.on}/${counts.total}`
+                    : `Ativo (${rb.mode === 'auto' ? 'Auto' : 'Forçado'}) · ${counts.on}/${counts.total}`
+                  : lang === 'en'
+                    ? `Off (${rb.mode === 'auto' ? 'GPU < 12 GB' : 'Manual'}) · ${counts.on}/${counts.total}`
+                    : `Off (${rb.mode === 'auto' ? 'GPU < 12 GB' : 'Manual'}) · ${counts.on}/${counts.total}`
+              }</span>`
+            })()}
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Writes GPU buffers directly over Resizable BAR (16 MiB slab pool) for higher FPS, lower CPU load, and lower VRAM usage on 12 GB+ GPUs. Falls back safely if ReBAR is unavailable.'
+              : 'Escreve buffers direto na VRAM via Resizable BAR (pool slab de 16 MiB) para mais FPS, menos uso de CPU e menos VRAM em GPUs de 12 GB+. Faz fallback seguro caso o PC não tenha ReBAR.'
+          }</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-rebar-direct', rebarDirectActive(s).mode, [
+            { value: 'auto', label: 'Auto' },
+            { value: 'on', label: 'On' },
+            { value: 'off', label: 'Off' },
+          ])}
+          <button type="button" class="btn sm" data-action="goto-remono-opts">${lang === 'en' ? 'All Optimizations →' : 'Todas Otimizações →'}</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${esc(t(lang, 'home.ramPreload'))}
+            <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(preloadRec.toUpperCase())}</span>
+          </div>
+          <div class="setting-desc">
+            ${esc(t(lang, 'home.ramPreloadDesc'))}
+            ${preloadInfo ? ` <strong>(${esc(lang === 'en' ? preloadInfo.hintEn : preloadInfo.hintPt)})</strong>` : ''}
+          </div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons(
+            'launch-preload',
+            preloadSelected,
+            PRELOAD_MODES.map((p) => ({ value: p.id, label: p.label })),
+          )}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            Modo Rápido (Lazy Pipelines)
+            <span class="pill ${cfg.launch.lazyPipelines ? 'warn' : 'ok'}">${cfg.launch.lazyPipelines ? 'Ativo (compila jogando)' : 'Desligado (Recomendado)'}</span>
+          </div>
+          <div class="setting-desc">Use apenas se quiser pular o carregamento inicial. Depois de compilar <strong>Básico</strong> ou <strong>Recomendado</strong>, deixe <strong>Desligado</strong> para evitar travamentos e áreas sem carregar ao dirigir rápido.</div>
+        </div>
+        <div class="setting-ctrl">
+          ${toggleBtn('launch-toggle', cfg.launch.lazyPipelines, 'lazyPipelines')}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${esc(t(lang, 'home.f9Hud'))}</div>
+          <div class="setting-desc">${lang === 'en' ? 'F9 cycles through four views. Summary shows memory budgets and pipelines. Detailed adds individual memory pools.' : 'F9 alterna entre quatro modos. Resumo mostra os orçamentos de memória e os pipelines. Detalhado inclui o uso por objeto.'}</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-perf-mode', cfg.launch.perfOverlayMode === 'mini-reMono' ? 'mini-remono' : cfg.launch.perfOverlayMode, [
+            { value: 'off', label: 'Off' },
+            { value: 'mini-larp', label: 'Mini LARP' },
+            { value: 'mini-remono', label: lang === 'en' ? 'Compact' : 'Compacto' },
+            { value: 'summary', label: lang === 'en' ? 'Summary' : 'Resumo' },
+            { value: 'full', label: lang === 'en' ? 'Detailed' : 'Detalhado' },
+          ])}
+          ${segButtons('launch-perf-corner', cfg.launch.perfOverlayCorner, [
+            { value: 'left', label: lang === 'en' ? 'Left' : 'Esq.' },
+            { value: 'right', label: lang === 'en' ? 'Right' : 'Dir.' },
+          ])}
+          ${segButtons('launch-perf-mem-unit', cfg.launch.perfMemUnit || 'gb', [
+            { value: 'gb', label: 'GB' },
+            { value: 'mb', label: 'MB' },
+          ])}
+        </div>
+      </div>
+
+      ${
+        isAdvanced(s)
+          ? `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">Prioridade do Processo (Windows)</div>
+          <div class="setting-desc">Normal é o mais seguro para Frame Gen, áudio e Parsec. Use Acima do Normal se deixar apps pesados no fundo.</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-priority', cfg.launch.processPriority || 'normal', [
+            { value: 'normal', label: 'Normal (Padrão)' },
+            { value: 'above-normal', label: 'Acima do Normal' },
+            { value: 'high', label: 'Alta' },
+          ])}
+        </div>
+      </div>
+      `
+          : ''
+      }
+    </div>
+  `
+}
+
+function renderShadersTab(s: AppState): string {
+  const lang = getLang(s)
+  const adv = isAdvanced(s)
+  const sc = s.shaderCache
+  const prog = s.shaderProgress
+  const compiling = Boolean(prog?.active)
+  const pct = prog && prog.total > 0 ? Math.min(100, Math.round((prog.done / prog.total) * 100)) : 0
+
+  const tiers: { id: ShaderTier; shortName: string; title: string; count: string; desc: string }[] = [
+    {
+      id: 'basic',
+      shortName: lang === 'en' ? 'Basic' : 'Rápido',
+      title: lang === 'en' ? 'Basic (Fast · Required)' : 'Rápido (Obrigatório)',
+      count: adv ? '~102k – 112k PSOs (Fases 0–1)' : lang === 'en' ? 'Fast · ~3–8 min' : 'Rápido · ~3 a 8 min',
+      desc:
+        lang === 'en'
+          ? 'Minimum required to launch. May briefly compile new effects when entering unseen city areas.'
+          : adv
+            ? 'Traduz shaders base + aquece pipelines observados e quads (~112k). Mínimo obrigatório para abrir o jogo.'
+            : 'O mínimo necessário para abrir o jogo. Pode dar pequenas travadinhas ao entrar em bairros novos pela primeira vez.',
+    },
+    {
+      id: 'recommended',
+      shortName: lang === 'en' ? 'Recommended' : 'Recomendado',
+      title: lang === 'en' ? 'Recommended (Balanced)' : 'Recomendado (Equilibrado)',
+      count: adv ? '~240k – 260k PSOs (Fases 0–5)' : lang === 'en' ? 'Best Balance · Smooth City' : 'Melhor Equilíbrio · Cidade Lisa',
+      desc:
+        lang === 'en'
+          ? 'Pre-builds most city districts, vehicles, lights, and shadows upfront for smooth high-speed driving.'
+          : adv
+            ? 'Inclui base, quads, padrões Mesh/Vertex+Pixel e SGD5 previstos (227k+ registros + variantes) sem atrasar o boot.'
+            : 'Prepara a maior parte dos cenários, carros, luzes e sombras antes de jogar. Ideal para dirigir rápido sem engasgos.',
+    },
+    {
+      id: 'complete',
+      shortName: lang === 'en' ? 'Complete' : 'Completo',
+      title: lang === 'en' ? 'Complete (Max Smoothness)' : 'Completo (Máxima Fluidez)',
+      count: adv ? '~307k – 349k PSOs (10 Fases)' : lang === 'en' ? 'Full Map Coverage' : 'Cobertura Máxima do Mapa',
+      desc:
+        lang === 'en'
+          ? 'Pre-builds virtually every shader combination across the entire map once to eliminate in-game hitches.'
+          : adv
+            ? 'Compila todas as 10 fases previstas (273k+ registros + variantes quad) em cache/pipelines/blobs para zero stutter.'
+            : 'Prepara praticamente todos os efeitos gráficos do mapa inteiro (leva mais tempo uma única vez, mas deixa o jogo o mais liso possível).',
+    },
+  ]
+
+  const u = s.updateInfo
+  const up = s.updateProgress
+  const threadsList = threadOptions(s.hardware?.logicalCores ?? 16)
+  const indet = Boolean(prog?.active && prog.total === 0)
+  const vr = s.verifyReport
+  const selectedTierObj = tiers.find((x) => x.id === s.shaderTier) ?? tiers[1]
+  const needInitial = sc != null && !sc.hasMinimumShaders
+  const actionBannerNeeds = needInitial || Boolean(sc?.cacheOutdated)
+  const appVer = s.boot?.appVersion ?? '1.1.0-pre.3'
+  const countingNow = Boolean(sc && sc.hasMinimumShaders && !sc.statsExact)
+
+  const actionTitle = compiling
+    ? lang === 'en'
+      ? 'Compiling shaders...'
+      : 'Compilação em andamento...'
+    : needInitial
+      ? lang === 'en'
+        ? 'Initial shader compilation required'
+        : 'Compilação inicial obrigatória'
+      : sc?.cacheOutdated
+        ? lang === 'en'
+          ? 'Shader cache update recommended'
+          : 'Atualização do cache recomendada'
+        : lang === 'en'
+          ? 'Shader cache ready'
+          : 'Cache pronto para jogar'
+
+  const actionDesc = sc?.cacheOutdated
+    ? esc(
+        sc.outdatedReason ??
+          (lang === 'en'
+            ? 'GPU driver or reMono version changed — compatible files are reused automatically.'
+            : 'Driver da GPU ou versão do reMono atualizados — arquivos compatíveis são reaproveitados automaticamente.'),
+      )
+    : needInitial
+      ? lang === 'en'
+        ? 'Pick a level below and click Start Compilation. The Play button unlocks automatically once complete.'
+        : 'Escolha o nível abaixo e clique no botão ao lado. O botão Jogar libera automaticamente ao concluir.'
+      : sc?.checkpoint && !compiling
+        ? lang === 'en'
+          ? `Last run: <strong>${esc(sc.checkpoint.tier)}</strong> (${fmtNum(sc.checkpoint.done)} / ${fmtNum(sc.checkpoint.total)} · ${sc.checkpoint.completed ? 'Completed' : 'Paused'}). Existing files are skipped automatically.`
+          : `Último preparo: <strong>${esc(sc.checkpoint.tier)}</strong> (${fmtNum(sc.checkpoint.done)} / ${fmtNum(sc.checkpoint.total)} · ${sc.checkpoint.completed ? 'Concluído' : 'Pausado'}). Arquivos já prontos são pulados automaticamente.`
+        : lang === 'en'
+          ? 'Select a level below to expand your cache anytime. Existing compiled files are skipped automatically.'
+          : 'Escolha um nível abaixo para expandir o cache quando quiser. Arquivos já prontos são pulados automaticamente.'
+
+  const compileBtnLabel =
+    lang === 'en'
+      ? `Compile · ${selectedTierObj.shortName}`
+      : `Compilar · ${selectedTierObj.shortName}`
+
+  const updateTitle = s.checkingUpdate && !u
+    ? lang === 'en'
+      ? 'Checking GitHub releases...'
+      : 'Consultando releases no GitHub...'
+    : !u
+      ? s.updateCheckError
+        ? lang === 'en'
+          ? 'Could not reach GitHub right now'
+          : 'Não foi possível consultar o GitHub agora'
+        : lang === 'en'
+          ? 'Waiting for GitHub check'
+          : 'Aguardando consulta ao GitHub'
+      : !u.hasPublishedRelease
+        ? lang === 'en'
+          ? 'No GitHub release published yet'
+          : 'Nenhuma release publicada no GitHub ainda'
+        : esc(u.releaseName)
+
+  const updateBadge = s.checkingUpdate && !u
+    ? `<span class="pill info">${lang === 'en' ? 'Checking...' : 'Verificando...'}</span>`
+    : u?.hasPublishedRelease
+      ? `<span class="pill ${u.updateAvailable ? 'ok' : 'info'}">GitHub: v${esc(u.latestVersion)}${u.isPrerelease ? ' · Pre-release' : ''}</span>`
+      : u
+        ? `<span class="pill">${lang === 'en' ? 'No releases' : 'Sem releases'}</span>`
+        : s.updateCheckError
+          ? `<span class="pill warn">Offline</span>`
+          : ''
+
+  const updatePkgInfo = u?.assetName
+    ? `${
+        u.assetKind === 'update'
+          ? lang === 'en'
+            ? 'Update package'
+            : 'Pacote Update'
+          : lang === 'en'
+            ? 'Full package'
+            : 'Pacote Full'
+      }: ${u.assetName}${u.assetSize ? ` (${fmtBytes(u.assetSize)})` : ''}`
+    : ''
+  const updateSub = u?.updateAvailable
+    ? lang === 'en'
+      ? `New version available with SHA-256 verification.${updatePkgInfo ? ` ${updatePkgInfo}` : ''}`
+      : `Nova versão pronta para download verificado por SHA-256.${updatePkgInfo ? ` ${updatePkgInfo}` : ''}`
+    : u?.hasPublishedRelease
+      ? lang === 'en'
+        ? 'Your local build is up to date with the latest published release.'
+        : 'Sua build local já está igual ou mais recente que a última release publicada.'
+      : s.updateCheckError
+        ? lang === 'en'
+          ? 'Automatic startup check failed — click Check Updates to retry.'
+          : 'A verificação automática falhou — clique em Verificar Atualizações para tentar novamente.'
+        : lang === 'en'
+          ? 'Checked automatically on startup. You can also check manually or point to a custom fork below.'
+          : 'Verificado automaticamente ao abrir o launcher. Você também pode checar manualmente ou trocar o repositório abaixo.'
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>${esc(t(lang, 'shaders.title'))}</h1>
+        <p>${adv ? esc(t(lang, 'shaders.subtitle')) : lang === 'en' ? 'Prepare shaders for your GPU once to eliminate in-game stutters.' : 'Prepare os gráficos do jogo para a sua placa de vídeo uma única vez e jogue sem engasgos.'}</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn sm" data-action="refresh-shaders">${esc(t(lang, 'shaders.refresh'))}</button>
+        <button type="button" class="btn sm" data-action="show-faq">FAQ</button>
+      </div>
+    </div>
+
+    <div class="shader-action-bar ${actionBannerNeeds ? 'needs-action' : ''}">
+      <div class="shader-action-top">
+        <div style="min-width:0;flex:1">
+          <strong style="font-size:15px">${actionTitle}</strong>
+          <div style="font-size:12.5px;color:var(--fg-muted);margin-top:4px">${actionDesc}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          ${
+            compiling
+              ? `<button type="button" class="btn danger play-cta" data-action="stop-shaders">${esc(t(lang, 'shaders.pauseCompile'))}</button>`
+              : `<button type="button" class="btn primary play-cta" data-action="start-shaders">${esc(compileBtnLabel)}</button>`
+          }
+        </div>
+      </div>
+
+      ${
+        prog
+          ? `
+        <div id="shader-prog-box" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+          <div style="display:flex;justify-content:space-between;font-weight:700;font-size:13px">
+            <span id="shader-prog-title">${esc(prog.phaseTitle)}</span>
+            <span id="shader-prog-pct" style="font-family:var(--font-mono);color:var(--accent)">${indet ? (lang === 'en' ? 'Reading...' : 'Lendo...') : `${pct}%`}</span>
+          </div>
+          <div class="progress-track"><div id="shader-prog-fill" class="progress-fill ${indet ? 'indeterminate' : ''}" style="width:${pct}%"></div></div>
+          <div class="progress-meta" id="shader-prog-meta">
+            <span>Progresso: ${fmtNum(prog.done)} / ${fmtNum(prog.total)}</span>
+            <span>Novos: ${fmtNum(prog.made)}</span>
+            <span>Cache: ${fmtNum(prog.cached)}</span>
+            <span title="Combinações previstas não utilizadas pelo driver da GPU — comportamento normal">${adv ? 'Falhas' : 'Ignorados'}: ${fmtNum(prog.failed)}</span>
+            <span>Velocidade: ${prog.ratePerSec.toFixed(1)}/s</span>
+            <span>Restante (ETA): ${fmtEta(prog.etaSeconds)}</span>
+          </div>
+          <div id="shader-prog-error" style="margin-top:8px;color:var(--danger);font-size:12.5px;display:${prog.error ? 'block' : 'none'}">${prog.error ? esc(prog.error) : ''}</div>
+        </div>
+      `
+          : ''
+      }
+    </div>
+
+    <div class="hw-grid">
+      <div class="hw-chip">
+        <div class="k">${adv ? 'Shaders Base (DXIL)' : lang === 'en' ? 'Base Shaders' : 'Gráficos Base'}</div>
+        <div class="v">${countingNow ? '...' : fmtNum(sc?.dxilCount)}</div>
+        <div class="s">${countingNow ? (lang === 'en' ? 'Counting files...' : 'Contando arquivos...') : fmtBytes(sc?.dxilBytes)}</div>
+      </div>
+      <div class="hw-chip">
+        <div class="k">${adv ? 'Pipelines (.blob)' : lang === 'en' ? 'GPU Effects (.blob)' : 'Efeitos GPU (.blob)'}</div>
+        <div class="v" id="live-gpu-effects-count">${countingNow ? '...' : fmtNum(sc?.blobCount)}</div>
+        <div class="s" id="live-gpu-effects-sub">${countingNow ? (lang === 'en' ? 'Counting files...' : 'Contando arquivos...') : `${fmtBytes(sc?.blobBytes)} ${lang === 'en' ? 'on disk' : 'em disco'}`}</div>
+      </div>
+      ${
+        adv
+          ? `
+      <div class="hw-chip">
+        <div class="k">${lang === 'en' ? 'Boot Catalog' : 'Catálogo de Boot'}</div>
+        <div class="v">${fmtNum(sc?.listedPipelines)}</div>
+        <div class="s">${lang === 'en' ? 'Drawn' : 'Jogados'}: ${fmtNum(sc?.drawnPipelines)}</div>
+      </div>
+      `
+          : ''
+      }
+      <div class="hw-chip">
+        <div class="k">${lang === 'en' ? 'Status' : 'Situação'}</div>
+        <div class="v">${
+          needInitial
+            ? `<span style="color:var(--warn)">${lang === 'en' ? 'Pending' : 'Pendente'}</span>`
+            : sc?.cacheOutdated
+              ? `<span style="color:var(--warn)">${lang === 'en' ? 'Update suggested' : 'Atualizar'}</span>`
+              : `<span style="color:var(--ok)">${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
+        }</div>
+        <div class="s">${
+          needInitial
+            ? (lang === 'en' ? 'Initial build required' : 'Preparo inicial obrigatório')
+            : sc?.cacheOutdated
+              ? (lang === 'en' ? 'Driver or version changed' : 'Driver ou versão mudou')
+              : (lang === 'en' ? 'Up to date' : 'Atualizado')
+        }</div>
+      </div>
+    </div>
+
+    ${
+      vr
+        ? `
+      <div class="banner ${vr.corruptShaders + vr.corruptBlobs + vr.tempLeftovers > 0 ? 'warn' : 'ok'}">
+        <div>
+          <h3>${lang === 'en' ? 'Cache Integrity Check' : 'Verificação de Integridade do Cache'}</h3>
+          <p>
+            <strong>${fmtNum(vr.totalShaders)}</strong> ${lang === 'en' ? 'base shaders' : 'gráficos base'} · <strong>${fmtNum(vr.totalBlobs)}</strong> ${lang === 'en' ? 'GPU effects' : 'efeitos GPU'} (${fmtBytes(vr.totalBytes)}) ·
+            ${lang === 'en' ? 'Corrupt' : 'Corrompidos'}: <strong>${vr.corruptShaders + vr.corruptBlobs}</strong> · ${lang === 'en' ? 'Temp (.part/.tmp)' : 'Temporários (.part/.tmp)'}: <strong>${vr.tempLeftovers}</strong>
+          </p>
+        </div>
+        ${
+          vr.corruptShaders + vr.corruptBlobs + vr.tempLeftovers > 0
+            ? `<button type="button" class="btn warn sm" data-action="repair-cache">${lang === 'en' ? 'Clean Now' : 'Limpar Agora'}</button>`
+            : `<span class="pill ok">${lang === 'en' ? '100% Healthy' : '100% Saudável'}</span>`
+        }
+      </div>
+    `
+        : ''
+    }
+
+    <div class="card">
+      <div class="card-title">
+        <span>${lang === 'en' ? 'Compilation Depth' : 'Nível de Preparação'}</span>
+        ${
+          adv
+            ? `
+        <div style="display:flex;align-items:center;gap:10px;text-transform:none;font-weight:600;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--fg-muted)" title="Por padrão o launcher pula a Etapa 1 automaticamente quando os shaders base já estão prontos.">
+            <input type="checkbox" data-action="toggle-force-retranslate" ${s.forceRetranslate ? 'checked' : ''}>
+            ${lang === 'en' ? 'Force Stage 1 retranslation' : 'Forçar retradução base (Etapa 1)'}
+          </label>
+          <span>Threads (CPU: ${s.hardware?.logicalCores ?? 8}):</span>
+          <select data-action="shader-jobs">
+            <option value="" ${s.shaderJobs == null ? 'selected' : ''}>Auto (${s.hardware?.logicalCores ?? 8})</option>
+            ${threadsList.map((n) => `<option value="${n}" ${s.shaderJobs === n ? 'selected' : ''}>${n}</option>`).join('')}
+          </select>
+        </div>
+        `
+            : ''
+        }
+      </div>
+
+      <div class="tier-grid">
+        ${tiers
+          .map(
+            (tier) => `
+          <div class="tier-card ${s.shaderTier === tier.id ? 'selected' : ''}" data-action="select-tier" data-value="${tier.id}">
+            <h3>${esc(tier.title)}</h3>
+            <div class="tier-count">${esc(tier.count)}</div>
+            <p>${esc(tier.desc)}</p>
+          </div>
+        `,
+          )
+          .join('')}
+      </div>
+
+      <div class="setting-row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+        <div class="setting-info">
+          <div class="setting-label">${lang === 'en' ? 'Pre-compilation RAM / Batch Size' : 'Uso de RAM / Lotes na Pré-Compilação'}</div>
+          <div class="setting-desc">
+            ${lang === 'en' ? 'Controls batch size during shader pre-compilation to avoid RAM spikes on 16–32 GB systems.' : 'Controla o tamanho de cada lote ao pré-compilar shaders, evitando picos altos de memória em PCs com 16–32 GB de RAM.'}
+            <strong>(${esc(lang === 'en' ? (WARM_RAM_PROFILES.find((w) => w.id === (s.config?.launch.shaderWarmProfile || 'auto'))?.hintEn ?? '') : (WARM_RAM_PROFILES.find((w) => w.id === (s.config?.launch.shaderWarmProfile || 'auto'))?.hintPt ?? ''))})</strong>
+          </div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons(
+            'launch-shader-warm-profile',
+            s.config?.launch.shaderWarmProfile || 'auto',
+            WARM_RAM_PROFILES.map((w) => ({ value: w.id, label: w.label })),
+          )}
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>${lang === 'en' ? 'Cache Maintenance & Diagnostics' : 'Manutenção do Cache &amp; Diagnóstico'}</span>
+        <button type="button" class="btn sm" data-action="open-cache">${esc(t(lang, 'shaders.openCache'))}</button>
+      </div>
+      <div class="maint-grid">
+        <div class="maint-item">
+          <div>
+            <h4>${lang === 'en' ? 'Verify Integrity' : 'Verificar Integridade'}</h4>
+            <p>${lang === 'en' ? 'Scans the disk cache for corrupt or incomplete files.' : 'Confere se há algum arquivo corrompido ou incompleto no cache salvo em disco.'}</p>
+          </div>
+          <button type="button" class="btn sm" data-action="verify-cache" ${compiling ? 'disabled' : ''}>${lang === 'en' ? 'Verify Cache' : 'Verificar Cache'}</button>
+        </div>
+        <div class="maint-item">
+          <div>
+            <h4>${lang === 'en' ? 'Repair Corrupt Files' : 'Reparar Corrompidos'}</h4>
+            <p>${lang === 'en' ? 'Removes only damaged files while keeping all valid shaders.' : 'Remove apenas arquivos danificados preservando todo o restante já compilado.'}</p>
+          </div>
+          <button type="button" class="btn sm" data-action="repair-cache" ${compiling ? 'disabled' : ''}>${esc(t(lang, 'shaders.repair'))}</button>
+        </div>
+        <div class="maint-item">
+          <div>
+            <h4>${lang === 'en' ? 'Pack Logs (.zip)' : 'Compactar Logs (.zip)'}</h4>
+            <p>${lang === 'en' ? 'Creates a ZIP archive with recent logs for troubleshooting.' : 'Gera um arquivo ZIP com os logs recentes para compartilhar em caso de suporte.'}</p>
+          </div>
+          <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Pack Logs' : 'Compactar Logs'}</button>
+        </div>
+        ${
+          adv
+            ? `
+        <div class="maint-item">
+          <div>
+            <h4>${lang === 'en' ? '10-Phase Map' : 'Mapa das 10 Fases'}</h4>
+            <p>${lang === 'en' ? 'Technical breakdown of all 10 predicted shader catalog phases.' : 'Detalhamento técnico das 10 fases do catálogo previsto (Básico, Recomendado e Completo).'}</p>
+          </div>
+          <button type="button" class="btn sm" data-action="show-phases">${lang === 'en' ? 'View 10 Phases' : 'Ver 10 Fases'}</button>
+        </div>
+        <div class="maint-item">
+          <div>
+            <h4>${lang === 'en' ? 'Clear Progress Marker' : 'Limpar Marcador de Progresso'}</h4>
+            <p>${lang === 'en' ? 'Removes only remono-compiler-state.json without deleting compiled shaders.' : 'Remove apenas o arquivo de status visual (remono-compiler-state.json) sem apagar nenhum shader compilado.'}</p>
+          </div>
+          <button type="button" class="btn sm" data-action="reset-shader-progress" ${compiling ? 'disabled' : ''}>${lang === 'en' ? 'Clear Marker' : 'Limpar Marcador'}</button>
+        </div>
+        `
+            : ''
+        }
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>${esc(t(lang, 'shaders.updatesTitle'))}</span>
+        <span class="pill info">${lang === 'en' ? 'Installed' : 'Instalada'}: v${esc(appVer)}</span>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-weight:700">
+            <span>${updateTitle}</span>
+            ${updateBadge}
+          </div>
+          <div style="font-size:12px;color:var(--fg-muted);margin-top:3px">${updateSub}</div>
+          ${up ? `<div style="margin-top:6px;font-size:12px;color:var(--accent)">${esc(up.message)} ${up.total ? `(${fmtBytes(up.bytes)} / ${fmtBytes(up.total)})` : ''}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn" data-action="check-update" ${s.checkingUpdate ? 'disabled' : ''}>${s.checkingUpdate ? (lang === 'en' ? 'Checking...' : 'Consultando...') : esc(t(lang, 'shaders.checkUpdate'))}</button>
+          ${
+            u?.updateAvailable
+              ? `<button type="button" class="btn primary" data-action="install-update">${esc(t(lang, 'shaders.installUpdate'))}</button>`
+              : ''
+          }
+        </div>
+      </div>
+      <div class="mod-repo-bar" style="margin-top:12px">
+        <span style="font-size:11.5px;color:var(--fg-muted);font-weight:700">${lang === 'en' ? 'Git Repository / Fork:' : 'Repositório / Fork Git:'}</span>
+        <input type="text" class="mono" id="remono-git-url-input" value="${esc(s.config?.community.gitUrl ?? '')}" placeholder="https://github.com/Vednix/reMono">
+        <button type="button" class="btn sm" data-action="save-remono-repo">${lang === 'en' ? 'Save' : 'Salvar'}</button>
+        ${
+          s.config?.community.gitUrl && s.config.community.gitUrl !== 'https://github.com/Vednix/reMono'
+            ? `<button type="button" class="btn sm warn" data-action="reset-remono-repo">${lang === 'en' ? 'Reset Default' : 'Padrão'}</button>`
+            : ''
+        }
+      </div>
+      ${u?.notes ? `<div class="mod-guide" style="margin-top:12px;max-height:140px;overflow-y:auto">${esc(u.notes)}</div>` : ''}
+    </div>
+  `
+}
+
+function renderModCard(s: AppState, mod: ModEntry): string {
+  const lang = getLang(s)
+  const prog = s.modProgress[mod.id]
+  const guideOpen = Boolean(s.expandedGuides[mod.id])
+  const draft = s.repoDrafts[mod.id] ?? mod.effectiveRepo
+  const sourceBadge = mod.customRepo
+    ? `<span class="pill warn">${lang === 'en' ? 'Custom Fork' : 'Fork Personalizado'}</span>`
+    : mod.remoteDefaultRepo && mod.remoteDefaultRepo !== mod.defaultRepo
+      ? `<span class="pill info">${lang === 'en' ? 'Registry Synced' : 'Sincronizado do Registry'}</span>`
+      : `<span class="pill">${lang === 'en' ? 'Default Source' : 'Fonte Padrão'}</span>`
+
+  return `
+    <div class="mod-card">
+      <div class="mod-head">
+        <div style="min-width:0">
+          <div class="mod-title">
+            <h3>${esc(mod.name)}</h3>
+            <span class="pill info">${esc(mod.category)}</span>
+            ${
+              mod.installed
+                ? `<span class="pill ok">${lang === 'en' ? 'Installed' : 'Instalado'}${mod.installedVersion ? ` · ${esc(mod.installedVersion)}` : ''}</span>`
+                : `<span class="pill">${lang === 'en' ? 'Not installed' : 'Não instalado'}</span>`
+            }
+            ${sourceBadge}
+          </div>
+          <p class="mod-desc">${esc(lang === 'en' ? mod.descriptionEn : mod.descriptionPt)}</p>
+        </div>
+        <div class="mod-actions">
+          ${
+            mod.isCoopBundle && mod.coopLauncherReady
+              ? `<button type="button" class="btn neon sm" data-action="launch-coop">${ICONS.play} ${esc(t(lang, 'dock.playCoop'))}</button>`
+              : ''
+          }
+          <button type="button" class="btn primary sm" data-action="install-mod" data-id="${esc(mod.id)}" ${prog ? 'disabled' : ''}>
+            ${prog ? esc(prog.stage === 'download' ? 'Baixando...' : 'Buscando...') : mod.installed ? (lang === 'en' ? 'Update / Reinstall' : 'Atualizar') : lang === 'en' ? 'Install' : 'Instalar'}
+          </button>
+          ${
+            mod.installed
+              ? `
+            ${!mod.isCoopBundle ? toggleBtn('toggle-curated-mod', mod.enabled, mod.id) : ''}
+            <button type="button" class="btn danger sm" data-action="uninstall-mod" data-id="${esc(mod.id)}">${lang === 'en' ? 'Remove' : 'Remover'}</button>
+          `
+              : ''
+          }
+          <button type="button" class="btn sm" data-action="toggle-guide" data-id="${esc(mod.id)}">
+            ${guideOpen ? (lang === 'en' ? 'Hide Guide' : 'Ocultar Guia') : lang === 'en' ? 'Quick Guide' : 'Guia Rápido'}
+          </button>
+        </div>
+      </div>
+
+      ${prog ? `<div style="margin-top:8px;font-size:12px;color:var(--accent)">${esc(prog.message)}</div>` : ''}
+
+      <div class="mod-repo-bar">
+        <span style="font-size:11.5px;color:var(--fg-muted);font-weight:700">Git / Fork URL:</span>
+        <input type="text" class="mono" value="${esc(draft)}" data-action="mod-repo-input" data-id="${esc(mod.id)}" placeholder="${esc(mod.defaultRepo)}">
+        <button type="button" class="btn sm" data-action="save-mod-repo" data-id="${esc(mod.id)}">${lang === 'en' ? 'Save Fork' : 'Salvar Fork'}</button>
+        ${
+          mod.customRepo
+            ? `<button type="button" class="btn sm warn" data-action="reset-mod-repo" data-id="${esc(mod.id)}">${lang === 'en' ? 'Reset Default' : 'Voltar ao Padrão'}</button>`
+            : ''
+        }
+        <button type="button" class="btn sm" data-action="open-url" data-value="${esc(mod.effectiveRepo)}">Abrir</button>
+      </div>
+
+      ${
+        guideOpen
+          ? `
+        <div class="mod-guide">
+          <div class="hotkey">Tecla / Hotkey: ${esc(mod.guide.hotkey)}</div>
+          <div>${esc(lang === 'en' ? mod.guide.en : mod.guide.ptBr)}</div>
+        </div>
+      `
+          : ''
+      }
+    </div>
+  `
+}
+
+function renderModsTab(s: AppState): string {
+  const lang = getLang(s)
+  const payload = s.mods
+  const cfg = s.config!
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>${esc(t(lang, 'mods.title'))}</h1>
+        <p>${esc(t(lang, 'mods.subtitle'))}</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn sm" data-action="sync-mods">${esc(t(lang, 'mods.sync'))}</button>
+        <button type="button" class="btn sm" data-action="open-mods-folder">${esc(t(lang, 'mods.openFolder'))}</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${esc(t(lang, 'mods.disableAll'))}</div>
+          <div class="setting-desc">${lang === 'en' ? 'Temporarily skips loading all DLL/ASI mods on next launch without uninstalling them.' : 'Pula temporariamente o carregamento de todas as DLLs/ASIs ao iniciar o jogo sem precisar desinstalar.'}</div>
+        </div>
+        <div class="setting-ctrl">
+          ${toggleBtn('launch-toggle', cfg.launch.noMods, 'noMods')}
+        </div>
+      </div>
+    </div>
+
+    ${payload ? payload.curated.map((m) => renderModCard(s, m)).join('') : '<div class="card">Carregando catálogo de mods...</div>'}
+
+    <div class="card">
+      <div class="card-title">
+        <span>${esc(t(lang, 'mods.localTitle'))}</span>
+        <span class="pill">${payload?.localFiles.length ?? 0} arquivo(s)</span>
+      </div>
+      ${
+        payload && payload.localFiles.length > 0
+          ? payload.localFiles
+              .map(
+                (f) => `
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label" style="font-family:var(--font-mono);font-size:12.5px">
+                ${esc(f.name)}
+                <span class="pill ${f.enabled ? 'ok' : ''}">${f.enabled ? 'Ativo' : 'Desativado'}</span>
+              </div>
+              <div class="setting-desc">${fmtBytes(f.sizeBytes)}</div>
+            </div>
+            <div class="setting-ctrl">
+              ${toggleBtn('toggle-local-mod', f.enabled, f.name)}
+            </div>
+          </div>
+        `,
+              )
+              .join('')
+          : `<div style="font-size:12.5px;color:var(--fg-muted)">Nenhum arquivo .dll ou .asi encontrado em <span style="font-family:var(--font-mono)">${esc(payload?.modsDir ?? 'mods/')}</span>.</div>`
+      }
+    </div>
+  `
+}
+
+function renderCheckRow(c: SetupCheck, lang: 'pt-BR' | 'en'): string {
+  const pillCls = c.status === 'ok' ? 'ok' : c.status === 'bad' ? 'bad' : c.status === 'warn' ? 'warn' : 'info'
+  const pillLbl = c.status === 'ok' ? 'OK' : c.status === 'bad' ? 'Crítico' : c.status === 'warn' ? 'Atenção' : 'Info'
+  return `
+    <div class="setting-row">
+      <div class="setting-info">
+        <div class="setting-label">
+          ${esc(c.title)}
+          <span class="pill ${pillCls}">${pillLbl}</span>
+          ${c.admin && c.fix ? `<span class="pill uac">🛡 ${lang === 'en' ? 'Requires Admin (UAC)' : 'Requer Admin (UAC)'}</span>` : ''}
+          ${c.reboot && c.fix ? `<span class="pill">${lang === 'en' ? 'Restart PC' : 'Reiniciar PC'}</span>` : ''}
+        </div>
+        <div class="setting-desc">${esc(c.detail)}</div>
+      </div>
+      <div class="setting-ctrl">
+        ${
+          c.fix
+            ? `<button type="button" class="btn sm ${c.admin ? 'warn' : 'primary'}" data-action="pc-fix" data-id="${esc(c.id)}">${esc(c.fix)}</button>`
+            : ''
+        }
+      </div>
+    </div>
+  `
+}
+
+function renderSetupTab(s: AppState): string {
+  const lang = getLang(s)
+  const pcAlerts = s.pcChecks.filter((c) => c.status === 'warn' || c.status === 'bad').length
+  const requiredRuntimes = s.runtimes.filter((r) => r.id !== 'dlss-nr' && r.id !== 'dlss-nr-compat')
+  const verifiedReq = requiredRuntimes.filter((r) => r.status === 'Verified').length
+  const missingReq = requiredRuntimes.filter((r) => r.status === 'Missing').length
+  const gpuName = s.hardware?.gpu ?? ''
+  const isRtx50 = /\brtx\s*50\d{2}\b|blackwell/i.test(gpuName)
+  const isRtxLegacy = /\brtx\s*[234]0\d{2}\b|\brtx\s*a\d{3,4}\b|\bada\b/i.test(gpuName)
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>${esc(t(lang, 'setup.title'))}</h1>
+        <p>${esc(t(lang, 'setup.subtitle'))}</p>
+      </div>
+      <div class="header-actions">
+        ${
+          s.setupSub === 'pc'
+            ? `<button type="button" class="btn sm" data-action="recheck-pc" ${s.checkingPc ? 'disabled' : ''}>${s.checkingPc ? 'Verificando...' : esc(t(lang, 'setup.recheck'))}</button>`
+            : `
+          <button type="button" class="btn sm" data-action="refresh-runtimes">${esc(t(lang, 'setup.recheck'))}</button>
+          ${missingReq > 0 ? `<button type="button" class="btn primary sm" data-action="install-all-runtimes">${esc(t(lang, 'setup.installAll'))} (${missingReq})</button>` : ''}
+        `
+        }
+      </div>
+    </div>
+
+    <div class="subtabs">
+      <button type="button" class="subtab ${s.setupSub === 'pc' ? 'active' : ''}" data-action="setup-sub" data-value="pc">
+        <span>${esc(t(lang, 'setup.tabPc'))}</span>
+        ${pcAlerts > 0 ? `<span class="subtab-badge">${pcAlerts}</span>` : `<span class="subtab-badge ok">OK</span>`}
+      </button>
+      <button type="button" class="subtab ${s.setupSub === 'runtimes' ? 'active' : ''}" data-action="setup-sub" data-value="runtimes">
+        <span>${esc(t(lang, 'setup.tabRuntimes'))}</span>
+        ${missingReq > 0 ? `<span class="subtab-badge">${missingReq}</span>` : `<span class="subtab-badge ok">${verifiedReq}/${requiredRuntimes.length}</span>`}
+      </button>
+    </div>
+
+    ${
+      s.setupSub === 'pc'
+        ? `
+      <div class="banner info">
+        <div>
+          <h3>Transparência de Permissões (UAC)</h3>
+          <p>Nenhuma alteração no sistema é feita sem seu aviso. Itens marcados com <strong>🛡 Requer Admin (UAC)</strong> exibem uma confirmação detalhada antes de solicitar elevação do Windows.</p>
+        </div>
+      </div>
+      <div class="card">
+        ${s.pcChecks.length > 0 ? s.pcChecks.map((c) => renderCheckRow(c, lang)).join('') : '<div style="color:var(--fg-muted)">Executando diagnóstico do sistema...</div>'}
+      </div>
+    `
+        : `
+      <div class="banner info">
+        <div>
+          <h3>Sobre os dois pacotes opcionais de DLSS 5 Neural Rendering</h3>
+          <p>Eles ficam em <strong>pastas separadas</strong> (<code>dlss\\nvngx_dlssnr.dll</code> para RTX 50 assinada pela NVIDIA e <code>dlss-nr-compat\\nvngx_dlssnr.dll</code> para RTX 20/30/40 via openNR). Mesmo se você instalar ambos, <strong>eles nunca se sobrescrevem nem entram em conflito</strong> — o reMono escolhe automaticamente o correto para sua GPU${gpuName ? ` (<strong>${esc(gpuName)}</strong>)` : ''}.</p>
+        </div>
+      </div>
+      <div class="card">
+        ${s.runtimes
+          .map((rt) => {
+            const p = s.runtimeProgress[rt.id]
+            const isOptionalNr = rt.id === 'dlss-nr' || rt.id === 'dlss-nr-compat'
+            const statusCls = rt.status === 'Verified' ? 'ok' : rt.status === 'Installed' ? 'warn' : isOptionalNr ? '' : 'bad'
+            const statusLbl = rt.status === 'Verified' ? 'SHA-256 OK' : rt.status === 'Installed' ? 'Hash diferente' : isOptionalNr ? 'Opcional' : 'Ausente'
+            let nrHint = ''
+            let mutedInstall = false
+            if (rt.id === 'dlss-nr') {
+              if (isRtx50) nrHint = `<span class="pill info">Recomendado p/ sua RTX 50</span>`
+              else if (isRtxLegacy) {
+                nrHint = `<span class="pill">Só RTX 50 (use openNR abaixo)</span>`
+                mutedInstall = true
+              }
+            } else if (rt.id === 'dlss-nr-compat') {
+              if (isRtxLegacy) nrHint = `<span class="pill info">Recomendado p/ sua RTX 20/30/40</span>`
+              else if (isRtx50) {
+                nrHint = `<span class="pill">Só RTX 20/30/40 (não precisa na RTX 50)</span>`
+                mutedInstall = true
+              }
+            }
+            return `
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-label">
+                  ${esc(rt.title)}
+                  <span class="pill ${statusCls}">${statusLbl}</span>
+                  ${nrHint}
+                  <span class="pill" style="font-family:var(--font-mono)">${esc(rt.folder || '.\\')}</span>
+                </div>
+                <div class="setting-desc">${esc(rt.detail)}</div>
+                ${rt.missing.length ? `<div class="setting-desc" style="color:${isOptionalNr ? 'var(--fg-muted)' : 'var(--warn)'}">Faltando: ${esc(rt.missing.join(', '))}</div>` : ''}
+                ${rt.mismatched.length ? `<div class="setting-desc" style="color:var(--warn)">Arquivo com hash diferente da versão oficial: ${esc(rt.mismatched.join(', '))}</div>` : ''}
+                ${p ? `<div class="setting-desc" style="color:var(--accent)">${esc(p.message)} ${p.total ? `(${fmtBytes(p.bytes)} / ${fmtBytes(p.total)})` : ''}</div>` : ''}
+              </div>
+              <div class="setting-ctrl">
+                ${
+                  rt.status !== 'Verified'
+                    ? `<button type="button" class="btn ${mutedInstall ? '' : 'primary'} sm" data-action="install-runtime" data-id="${esc(rt.id)}" ${p ? 'disabled' : ''}>${rt.status === 'Installed' ? 'Atualizar' : 'Instalar'}</button>`
+                    : ''
+                }
+                <button type="button" class="btn sm" data-action="import-runtime" data-id="${esc(rt.id)}">Importar</button>
+              </div>
+            </div>
+          `
+          })
+          .join('')}
+      </div>
+    `
+    }
+  `
+}
+
+function renderControlsTab(s: AppState): string {
+  const cfg = s.config!
+  const b = s.bindings?.bindings
+
+  const keyGroups: { title: string; keys: [string, string][] }[] = [
+    {
+      title: 'Movimento & Câmera',
+      keys: [
+        ['MoveUp', 'Frente'],
+        ['MoveDown', 'Trás'],
+        ['MoveLeft', 'Esquerda'],
+        ['MoveRight', 'Direita'],
+        ['Sprint', 'Correr (extra)'],
+        ['Dive', 'Mergulhar / Agachar'],
+        ['LookUp', 'Olhar Cima'],
+        ['LookDown', 'Olhar Baixo'],
+        ['LookLeft', 'Olhar Esq.'],
+        ['LookRight', 'Olhar Dir.'],
+      ],
+    },
+    {
+      title: 'Combate & Ações Principais',
+      keys: [
+        ['RT', 'Atirar / Acelerar (RT)'],
+        ['LT', 'Mirar / Frear (LT)'],
+        ['A', 'Correr / Aceitar (A/✕)'],
+        ['B', 'Recarregar / Voltar (B/○)'],
+        ['X', 'Pular / Escalar (X/□)'],
+        ['Y', 'Entrar Veículo (Y/△)'],
+        ['LB', 'Roda de Armas (LB/L1)'],
+        ['RB', 'Cobertura (RB/R1)'],
+        ['LS', 'Furtivo / Buzina (L3)'],
+        ['RS', 'Olhar Trás (R3)'],
+        ['QuickThrow', 'Arremesso Rápido'],
+        ['SwitchShoulder', 'Trocar Ombro'],
+        ['Focus', 'Habilidade / Foco'],
+      ],
+    },
+    {
+      title: 'Veículos & Aeronaves',
+      keys: [
+        ['Handbrake', 'Freio de Mão'],
+        ['VehicleAim', 'Mirar no Veículo'],
+        ['Headlights', 'Faróis'],
+        ['AircraftYawLeft', 'Leme Esq. (Aeronave)'],
+        ['AircraftYawRight', 'Leme Dir. (Aeronave)'],
+        ['RightStickMouse', 'Mouse no Analógico Dir.'],
+      ],
+    },
+    {
+      title: 'Menus & D-Pad',
+      keys: [
+        ['Menu', 'Pause / Menu'],
+        ['View', 'Câmera / Mapa (View)'],
+        ['DpadUp', 'D-Pad Cima (Celular)'],
+        ['DpadDown', 'D-Pad Baixo'],
+        ['DpadLeft', 'D-Pad Esquerda'],
+        ['DpadRight', 'D-Pad Direita / Interagir'],
+      ],
+    },
+  ]
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>Controles — Xbox, PS4, PS5 &amp; Teclado/Mouse</h1>
+        <p>Configure recursos nativos do DualSense (PS5), DualShock 4 (PS4), controles Xbox e todas as teclas do PC.</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn sm" data-action="reset-bindings">Restaurar Teclas Padrão</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Perfil Geral &amp; Ícones de Botões na Tela</span></div>
+      ${
+        b
+          ? `
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">Ícones de Botões (Prompts)</div>
+            <div class="setting-desc">Define quais ícones aparecem na interface do jogo (Auto alterna entre Teclado, Xbox e PlayStation automaticamente).</div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons('bind-prompts', b.prompts, [
+              { value: 'auto', label: 'Auto' },
+              { value: 'keys', label: 'Teclado / Mouse' },
+              { value: 'xbox', label: 'Xbox' },
+              { value: 'playstation', label: 'PS4 / PS5' },
+            ])}
+          </div>
+        </div>
+      `
+          : ''
+      }
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">Modo de Leitura PlayStation (DualShock 4 / DualSense)</div>
+          <div class="setting-desc">HID Nativo ativa gatilhos adaptativos, haptics, touchpad e lightbar via USB ou Bluetooth (controles Xbox usam XInput/SDL automaticamente).</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-ps-driver', cfg.launch.psDriverMode || 'hid', [
+            { value: 'hid', label: 'HID Nativo (Recomendado)' },
+            { value: 'sdl', label: 'Via SDL3' },
+            { value: 'off', label: 'Desligar HID (XInput)' },
+          ])}
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>PlayStation 5 DualSense &amp; PlayStation 4 DualShock</span></div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">Gatilhos Adaptativos (PS5)</div>
+          <div class="setting-desc">Cria resistência realista nos gatilhos L2/R2 ao acelerar carros e disparar armas no DualSense. <strong>Auto</strong> liga sozinho no PS5 e não interfere em controles Xbox.</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons(
+            'launch-ds-triggers',
+            cfg.launch.dsTriggersMode || 'auto',
+            isAdvanced(s)
+              ? [
+                  { value: 'auto', label: 'Auto' },
+                  { value: 'on', label: 'Forçar On' },
+                  { value: 'off', label: 'Off' },
+                  { value: 'test', label: 'Teste Forte' },
+                  { value: 'demo', label: 'Demo PS5' },
+                ]
+              : [
+                  { value: 'auto', label: 'Auto (Recomendado)' },
+                  { value: 'on', label: 'Sempre Ligado' },
+                  { value: 'off', label: 'Desligado' },
+                ],
+          )}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">Força &amp; Sensação dos Gatilhos</div>
+          <div class="setting-desc">Quão pesados os gatilhos L2/R2 ficam no DualSense. <strong>Rumble Padrão</strong> = resistência progressiva + vibração; <strong>Wall</strong> = trava seca firme estilo gatilho mecânico.</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-ds-strength', cfg.launch.dsTriggerStrength || 'strong', [
+            { value: 'off', label: 'Off' },
+            { value: 'weak', label: 'Fraco' },
+            { value: 'medium', label: 'Médio' },
+            { value: 'strong', label: 'Forte' },
+          ])}
+          ${segButtons('launch-ds-rumble', cfg.launch.dsTriggerRumble || 'default', [
+            { value: 'default', label: 'Rumble Padrão' },
+            { value: 'wall', label: 'Wall (Trava)' },
+          ])}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">Vibração HD / Haptics (PS5 USB)</div>
+          <div class="setting-desc">Transmite impactos, motor do carro e passos em alta definição pelos atuadores do DualSense (requer controle conectado via cabo USB com áudio do controle ativo no Windows).</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-ds-haptics', cfg.launch.dsHapticsMode || 'auto', [
+            { value: 'auto', label: 'Auto' },
+            { value: 'on', label: 'Forçar On' },
+            { value: 'off', label: 'Off' },
+          ])}
+          ${
+            isAdvanced(s)
+              ? `
+          <select data-action="launch-haptics-gain">
+            <option value="" ${cfg.launch.hapticsGainDb == null ? 'selected' : ''}>Ganho: Auto</option>
+            ${[-12, -6, -3, 0, 3, 6, 12].map((db) => `<option value="${db}" ${cfg.launch.hapticsGainDb === db ? 'selected' : ''}>${db > 0 ? `+${db}` : db} dB</option>`).join('')}
+          </select>
+          `
+              : ''
+          }
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">Touchpad Capacitivo (PS4 / PS5)</div>
+          <div class="setting-desc"><strong>Auto</strong> = arrastar/dar zoom no mapa + deslizar para D-Pad; <strong>Split</strong> = clicar lado esquerdo abre View/Mapa e direito abre Menu; <strong>Só Mapa</strong> = apenas navegação no mapa.</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('launch-ds-touchpad', cfg.launch.dsTouchpad || 'auto', [
+            { value: 'auto', label: 'Auto (Mapa + Swipes)' },
+            { value: 'split', label: 'Split (Esq/Dir)' },
+            { value: 'map', label: 'Só Mapa' },
+            { value: 'off', label: 'Off' },
+          ])}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">Barra de Luz / Lightbar (PS4 &amp; PS5)</div>
+          <div class="setting-desc">Cor da LED do controle (<strong>Dinâmica</strong> pisca azul/vermelho com a polícia e acompanha o personagem).</div>
+        </div>
+        <div class="setting-ctrl">
+          <select data-action="launch-select" data-key="dsLightbar">
+            ${[
+              ['dynamic', 'Dinâmica (do jogo)'],
+              ['off', 'Desligada'],
+              ['#38bdf8', 'reMono Cyan'],
+              ['#f472b6', 'Neon Magenta'],
+              ['blue', 'Azul'],
+              ['red', 'Vermelho'],
+              ['green', 'Verde'],
+              ['purple', 'Roxo'],
+              ['white', 'Branco'],
+            ]
+              .map(([v, lbl]) => `<option value="${v}" ${cfg.launch.dsLightbar === v ? 'selected' : ''}>${lbl}</option>`)
+              .join('')}
+          </select>
+        </div>
+      </div>
+    </div>
+
+    ${
+      b
+        ? `
+      <div class="card">
+        <div class="card-title">
+          <span>Teclado &amp; Mouse (bindings.ini)</span>
+          <span class="pill" style="font-family:var(--font-mono)">${esc(s.bindings?.path ?? '')}</span>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Mira Nativa 1:1 (NativeAim)</div><div class="setting-desc">Movimento direto de mouse sem aceleração de analógico.</div></div>
+          <div class="setting-ctrl">${toggleBtn('bind-toggle', b.nativeAim, 'nativeAim')}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Sensibilidade (Câmera / Mira 1:1)</div><div class="setting-desc">Ajuste fino (no jogo, use [ e ] para ajustar a mira ao vivo).</div></div>
+          <div class="setting-ctrl">
+            <span style="font-size:12px;color:var(--fg-muted)">Cam:</span>
+            <input type="number" step="0.005" style="width:82px" value="${b.sensitivity}" data-action="bind-num" data-key="sensitivity">
+            <span style="font-size:12px;color:var(--fg-muted)">Mira:</span>
+            <input type="number" step="0.0001" style="width:88px" value="${b.aimSensitivity}" data-action="bind-num" data-key="aimSensitivity">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Inverter Eixo Y / Mouse nos Menus / Scroll de Armas</div><div class="setting-desc">Preferências gerais de mouse e ações nativas PC.</div></div>
+          <div class="setting-ctrl">
+            <span style="font-size:11.5px;color:var(--fg-muted)">Inv Y:</span>${toggleBtn('bind-toggle', b.invertY, 'invertY')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">Menus:</span>${toggleBtn('bind-toggle', b.menuMouse, 'menuMouse')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">Scroll:</span>${toggleBtn('bind-toggle', b.wheelWeaponSwitch, 'wheelWeaponSwitch')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">Nativo:</span>${toggleBtn('bind-toggle', b.nativeActions, 'nativeActions')}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Direção por Teclado &amp; Auto-Centro de Veículo</div><div class="setting-desc">Curva suave no WASD e retorno automático da câmera ao dirigir (F8 no jogo).</div></div>
+          <div class="setting-ctrl">
+            ${toggleBtn('bind-toggle', b.keyboardDriving, 'keyboardDriving')}
+            ${segButtons('bind-autocenter', b.vehicleAutoCenter, [
+              { value: 'auto', label: 'Auto' },
+              { value: 'off', label: 'Off' },
+              { value: 'on', label: 'On' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Modo de Corrida (SprintMode)</div><div class="setting-desc">Como o botão de correr funciona no teclado.</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('bind-sprint', b.sprintMode, [
+              { value: 'tap', label: 'Tap' },
+              { value: 'hold', label: 'Hold' },
+              { value: 'click', label: 'Click' },
+              { value: 'holda', label: 'Hold A' },
+            ])}
+          </div>
+        </div>
+      </div>
+
+      ${keyGroups
+        .map(
+          (grp) => `
+        <div class="card">
+          <div class="card-title">
+            <span>${esc(grp.title)}</span>
+            <span style="font-size:11px;text-transform:none;font-weight:500">Clique em <strong>Capturar</strong> (ou <strong>+</strong>) e pressione qualquer tecla, botão do mouse (Mouse1–5) ou scroll</span>
+          </div>
+          <div class="keybind-grid">
+            ${grp.keys
+              .map(([k, lbl]) => {
+                const list = b.keys[k] ?? []
+                const isCapReplace = s.capturingBind?.action === k && !s.capturingBind.append
+                const isCapAppend = s.capturingBind?.action === k && s.capturingBind.append
+                return `
+              <div class="keybind-cell">
+                <span>${esc(lbl)}</span>
+                <div class="keybind-capture">
+                  ${list
+                    .map(
+                      (tok) => `
+                    <span class="key-chip">
+                      ${esc(tok)}
+                      <button type="button" class="key-chip-rm" title="Remover ${esc(tok)}" data-action="remove-bind-token" data-key="${esc(k)}" data-value="${esc(tok)}">&times;</button>
+                    </span>
+                  `,
+                    )
+                    .join('')}
+                  <button type="button" class="key-capture-btn ${isCapReplace ? 'listening' : ''}" data-action="start-bind-capture" data-key="${esc(k)}" data-append="0">
+                    ${isCapReplace ? 'Pressione tecla / mouse... (Esc)' : list.length > 0 ? 'Trocar' : 'Capturar'}
+                  </button>
+                  ${
+                    list.length > 0 && !isCapReplace
+                      ? `<button type="button" class="key-capture-btn ${isCapAppend ? 'listening' : ''}" data-action="start-bind-capture" data-key="${esc(k)}" data-append="1" title="Adicionar tecla secundária">${isCapAppend ? 'Pressione...' : '+'}</button>`
+                      : ''
+                  }
+                </div>
+              </div>
+            `
+              })
+              .join('')}
+          </div>
+        </div>
+      `,
+        )
+        .join('')}
+    `
+        : '<div class="card">Carregando bindings.ini...</div>'
+    }
+  `
+}
+
+function renderSettingsTab(s: AppState): string {
+  const lang = getLang(s)
+  const cfg = s.config!
+  const hw = s.hardware
+  const RESOLUTIONS = ['default', ...[...(s.definitions.find((d) => d.key === 'resolution')?.choices ?? [])].reverse()]
+  const UPSCALER_MODES = ['default', ...(s.definitions.find((d) => d.key === 'upscaler_mode')?.choices ?? [])]
+  const seriesS = cfg.launch.console === 'series-s'
+  const upscaler = s.settings['upscaler'] ?? 'default'
+  const upscalerMode = s.settings['upscaler_mode'] ?? 'default'
+  const fg = s.settings['frame_generation'] ?? 'default'
+  const fgGen = s.settings['frame_generator'] ?? 'default'
+  const fpsCap = s.settings['frame_rate'] ?? 'default'
+  const nrMode = s.settings['neural_rendering'] ?? 'off'
+  const nrScale = s.settings['neural_rendering_scale'] ?? '100%'
+  const displayMode = s.settings['display_mode'] ?? 'default'
+  const hdrMode = s.settings['hdr'] ?? 'default'
+  const preloadSelected = cfg.launch.preloadNoDepth || 'auto'
+  const preloadRec = hw?.recommendedPreload ?? 'auto'
+
+  const defByKey = (k: string) => s.definitions.find((d) => d.key === k)
+  const renderDefRow = (d: (typeof s.definitions)[number], customLabel?: string, customDesc?: string) => {
+    const cur = s.settings[d.key] ?? 'default'
+    return `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${esc(customLabel ?? d.label)}</div>
+          <div class="setting-desc">${esc(customDesc ?? d.description)}${d.defaultDetail ? ` (Padrão: ${esc(d.defaultDetail)})` : ''}</div>
+        </div>
+        <div class="setting-ctrl">
+          <select data-action="setting-any" data-key="${esc(d.key)}">
+            <option value="default" ${cur === 'default' ? 'selected' : ''}>Padrão</option>
+            ${d.choices.map((c) => `<option value="${esc(c)}" ${cur === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+    `
+  }
+  const renderDefList = (defs: typeof s.definitions) => defs.map((d) => renderDefRow(d)).join('')
+
+  let body = ''
+  if (s.settingsSub === 'principais') {
+    const worldEntries: [string, string, string][] = [
+      ['draw_scale', 'Distância de Renderização (Draw Distance)', 'Controla a distância de objetos, vegetação e nível de detalhe do mapa (100% = fiel ao console).'],
+      ['traffic_density', 'Densidade de Trânsito (Veículos)', 'Ajusta ao vivo a quantidade de carros nas ruas e estacionados (100% = padrão console).'],
+      ['crowd_density', 'Densidade de Multidão (Pedestres)', 'Ajusta ao vivo a população de pedestres nas calçadas e praias (100% = padrão console).'],
+      ['texture_detail', 'Detalhe das Texturas', 'Deixe em Full para fidelidade máxima ou reduza 1–2 níveis em placas com 6–8 GB de VRAM.'],
+      ['first_person', 'Câmera em Primeira Pessoa', 'Ativa visão em primeira pessoa a pé e dirigindo (tecla F7 alterna ao vivo).'],
+      ['first_person_fov', 'Campo de Visão (FOV 1ª Pessoa)', 'Ângulo horizontal em graus da câmera em primeira pessoa (70° a 120°).'],
+    ]
+    const worldHtml = worldEntries
+      .map(([k, lbl, desc]) => {
+        const d = defByKey(k)
+        return d ? renderDefRow(d, lbl, desc) : ''
+      })
+      .join('')
+
+    const handledInOtherTabs = new Set([
+      'resolution',
+      'display_mode',
+      'hdr',
+      'frame_rate',
+      'upscaler',
+      'upscaler_mode',
+      'upscaler_sharpening',
+      'upscaler_sharpener',
+      'ray_reconstruction',
+      'neural_rendering',
+      'neural_rendering_scale',
+      'frame_generation',
+      'frame_generator',
+      'reflex',
+      'frame_warp',
+      'panel_scale',
+      ...worldEntries.map(([k]) => k),
+    ])
+    const postDefs = s.definitions.filter((d) => !d.launchOnly && !d.advanced && !handledInOtherTabs.has(d.key))
+
+    body = `
+      <div class="card">
+        <div class="card-title"><span>Tela, Resolução &amp; Console</span></div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Perfil de Console</div><div class="setting-desc">Series X entrega qualidade máxima; Series S economiza VRAM/CPU.</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-console', cfg.launch.console, [
+              { value: 'series-x', label: 'Xbox Series X' },
+              { value: 'series-s', label: 'Xbox Series S' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Resolução de Saída</div><div class="setting-desc">Define a resolução real da janela/tela (LARP_RESOLUTION).</div></div>
+          <div class="setting-ctrl">
+            <select data-action="launch-resolution">
+              ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang))}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Modo de Tela (Fullscreen / Janela)</div><div class="setting-desc">Tela Cheia sem Bordas usa Direct Flip com Alt+Tab instantâneo (Alt+Enter alterna no jogo).</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('setting-display_mode', displayMode, [
+              { value: 'default', label: 'Padrão (Tela Cheia)' },
+              { value: 'borderless', label: 'Tela Cheia (Borderless)' },
+              { value: 'windowed', label: 'Janela' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">HDR10</div><div class="setting-desc">Saída BT.2020 PQ (requer HDR ativado no Windows; volta para SDR se o monitor não suportar).</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('setting-hdr', hdrMode, [
+              { value: 'default', label: 'Padrão (Off)' },
+              { value: 'off', label: 'Off' },
+              { value: 'on', label: 'On (HDR10)' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Limite de FPS</div><div class="setting-desc"><strong>Console (30)</strong> mantém a trava do Xbox; <strong>60</strong> destrava para 60 FPS no PC.</div></div>
+          <div class="setting-ctrl">
+            ${segButtons(
+              'setting-frame_rate',
+              fpsCap,
+              FPS_CAPS.map((f) => ({ value: f, label: f === 'default' ? 'Console (30)' : f })),
+            )}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">VSync · Allow Tearing (VRR) · Ultrawide</div><div class="setting-desc">Deixe VSync OFF + Tearing ON para menor latência em monitores G-Sync/FreeSync.</div></div>
+          <div class="setting-ctrl">
+            <span style="font-size:11.5px;color:var(--fg-muted)">VSync:</span>${toggleBtn('launch-toggle', cfg.launch.vsync, 'vsync')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">Tearing:</span>${toggleBtn('launch-toggle', cfg.launch.allowTearing, 'allowTearing')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">Ultrawide:</span>${toggleBtn('launch-toggle', cfg.launch.ultrawide, 'ultrawide')}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Ray Tracing, Mundo, Distância de Renderização &amp; População</span></div>
+        ${renderRtPresetRow(s)}
+        ${worldHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Efeitos de Câmera &amp; Pós-Processamento</span></div>
+        ${renderDefList(postDefs)}
+      </div>
+    `
+  } else if (s.settingsSub === 'upscaling') {
+    const upExtra = ['upscaler_sharpening', 'upscaler_sharpener', 'ray_reconstruction', 'reflex']
+      .map((k) => defByKey(k))
+      .filter((d): d is NonNullable<typeof d> => Boolean(d))
+    body = `
+      <div class="card">
+        <div class="card-title"><span>Super Resolução (DLSS · FSR · XeSS)</span></div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Upscaler & Quality' : 'Upscaler & Qualidade'}
+              <span class="pill info render-est-pill">${esc(estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, seriesS, lang))}</span>
+            </div>
+            <div class="setting-desc">${lang === 'en' ? 'DLSS is recommended on GeForce RTX; Quality balances sharpness and FPS.' : 'DLSS é recomendado em GeForce RTX; Quality oferece a melhor relação entre nitidez e FPS.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons(
+              'setting-upscaler',
+              upscaler,
+              UPSCALERS.map((u) => ({ value: u, label: u === 'default' ? 'Auto' : u === 'off' ? 'Off' : u === 'xess' ? 'XeSS' : u.toUpperCase() })),
+            )}
+            <select data-action="setting-upscaler_mode">
+              ${UPSCALER_MODES.filter((m) => !seriesS || m !== 'native')
+                .map((m) => `<option value="${esc(m)}" ${(seriesS && upscalerMode === 'native' ? 'quality' : upscalerMode) === m ? 'selected' : ''}>${esc(formatUpscalerModeOption(m, lang))}</option>`)
+                .join('')}
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Preset DLSS</div><div class="setting-desc">Modelo interno do DLSS (K = Transformer estável, M = mais recente).</div></div>
+          <div class="setting-ctrl">
+            <select data-action="launch-select" data-key="dlssPreset">
+              ${['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'].map((p) => `<option value="${p}" ${cfg.launch.dlssPreset === p ? 'selected' : ''}>${p}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        ${renderDefList(upExtra)}
+        ${
+          isAdvanced(s)
+            ? `
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">DLSS INT8 (RTX 20/30)</div><div class="setting-desc">Aceleração INT8 em placas Turing/Ampere via dlssg_for_sm86.</div></div>
+          <div class="setting-ctrl">
+            <select data-action="launch-select" data-key="dlssInt8">
+              ${['off', 'auto-precision', 'auto-performance', 'm-int8', 'm-perf', 'l-int8', 'l-perf'].map((p) => `<option value="${p}" ${cfg.launch.dlssInt8 === p ? 'selected' : ''}>${p}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        `
+            : ''
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>DLSS 5 Neural Rendering, Frame Generation &amp; Ray Tracing</span></div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5)</div><div class="setting-desc">Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
+              { value: 'off', label: 'Off' },
+              { value: 'on', label: 'On' },
+            ])}
+            ${segButtons(
+              'setting-neural_rendering_scale',
+              nrScale,
+              NR_SCALES.map((sc) => ({ value: sc, label: sc })),
+            )}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Frame Generation &amp; Gerador</div><div class="setting-desc">DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.</div></div>
+          <div class="setting-ctrl">
+            ${segButtons(
+              'setting-frame_generation',
+              fg,
+              FG_MODES.map((m) => ({ value: m, label: m === 'default' ? 'Auto' : m.toUpperCase() })),
+            )}
+            ${segButtons(
+              'setting-frame_generator',
+              fgGen,
+              FG_GENS.map((g) => ({ value: g, label: g === 'default' ? 'Auto' : g.toUpperCase() })),
+            )}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Built-in MFG-Unlocker</div><div class="setting-desc">Desbloqueia DLSS FG 2×–4× via Streamline em GeForce RTX 20/30/40/50.</div></div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.useMfgUnlocker, 'useMfgUnlocker')}</div>
+        </div>
+        ${renderRtPresetRow(s)}
+      </div>
+    `
+  } else if (s.settingsSub === 'otimizacoes') {
+    const rb = rebarDirectActive(s)
+    const cpuCounts = countEnabledRemonoOpts(s, 'cpu')
+    const d3dCounts = countEnabledRemonoOpts(s, 'd3d12')
+    const allCounts = countEnabledRemonoOpts(s)
+    const overrides = cfg.launch.remonoOptOverrides ?? {}
+    const gpuLabel = hw?.gpu ? `${hw.gpu}${rb.vramGb ? ` (${rb.vramGb} GB VRAM)` : ''}` : lang === 'en' ? 'GPU not detected' : 'GPU não detectada'
+
+    const renderOptRows = (group: 'cpu' | 'd3d12') =>
+      REMONO_OPT_CATALOG.filter((o) => o.group === group)
+        .map((o) => {
+          const isOn = overrides[o.key] !== false
+          return `
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-label">
+                  ${esc(lang === 'en' ? o.titleEn : o.titlePt)}
+                  <span class="opt-code">${esc(o.key)}</span>
+                </div>
+                <div class="setting-desc">${esc(lang === 'en' ? o.descEn : o.descPt)}</div>
+              </div>
+              <div class="setting-ctrl">${toggleBtn('toggle-remono-opt', isOn, o.key)}</div>
+            </div>
+          `
+        })
+        .join('')
+
+    body = `
+      <div class="banner info">
+        <div>
+          <h3>${lang === 'en' ? 'reMono Exclusive Engine Optimizations' : 'Otimizações Exclusivas do Motor reMono'}</h3>
+          <p>${
+            lang === 'en'
+              ? 'Every optimization runs <strong>strictly in memory at launch</strong> (zero game files are ever altered on disk) with 0% visual downgrade. Disable individual flags in Advanced Mode only for troubleshooting or A/B testing.'
+              : 'Todas as otimizações rodam <strong>estritamente em memória ao abrir o jogo</strong> (nenhum arquivo do jogo é alterado no disco) com 0% de perda visual. Desative chaves individuais no Modo Avançado apenas para testes ou diagnóstico.'
+          }</p>
+        </div>
+        <button type="button" class="btn sm" data-action="reset-remono-opts">${lang === 'en' ? 'Restore reMono Defaults' : 'Restaurar Padrão reMono'}</button>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>${lang === 'en' ? 'ReBAR Direct Slab Acceleration (GPU ≥ 12 GB)' : 'Aceleração ReBAR Direct Slab (GPU ≥ 12 GB)'}</span>
+          <span class="pill ${rb.active ? 'ok' : ''}">${
+            rb.active
+              ? lang === 'en'
+                ? 'ACTIVE'
+                : 'ATIVO'
+              : lang === 'en'
+                ? 'INACTIVE'
+                : 'DESATIVADO'
+          }</span>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Direct GPU Upload Slab (LARP_HEAP_DIRECT + LARP_OBJECT_DIRECT)' : 'Upload Direto via ReBAR Slab (LARP_HEAP_DIRECT + LARP_OBJECT_DIRECT)'}
+              <span class="pill info">+2.3 FPS · -11% CPU · -1.1 GB VRAM</span>
+            </div>
+            <div class="setting-desc">
+              ${
+                lang === 'en'
+                  ? `Detected hardware: <strong>${esc(gpuLabel)}</strong>. In <strong>Auto</strong>, reMono enables Direct GPU Upload automatically on 12 GB+ GPUs and keeps it off on 6–10 GB cards to protect VRAM headroom. If your PC lacks BIOS Resizable BAR or Windows GPU Upload Heaps, the engine automatically falls back to the standard copy queue.`
+                  : `Hardware detectado: <strong>${esc(gpuLabel)}</strong>. Em <strong>Auto</strong>, o reMono ativa automaticamente em GPUs de 12 GB+ e mantém desligado em placas de 6–10 GB para preservar folga de VRAM. Se o PC não tiver Resizable BAR na BIOS ou suporte a GPU Upload Heaps no Windows, a engine faz fallback automático sem erros.`
+              }
+            </div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-rebar-direct', rb.mode, [
+              { value: 'auto', label: lang === 'en' ? 'Auto (Recommended)' : 'Auto (Recomendado)' },
+              { value: 'on', label: lang === 'en' ? 'Force On' : 'Forçar Ligado' },
+              { value: 'off', label: lang === 'en' ? 'Off' : 'Desligado' },
+            ])}
+          </div>
+        </div>
+      </div>
+
+      <div class="opt-summary-grid">
+        <div class="opt-summary-card">
+          <div class="opt-summary-head">
+            <strong>${lang === 'en' ? 'CPU In-Memory Patches' : 'CPU em Memória'}</strong>
+            <span class="pill ${cpuCounts.on === cpuCounts.total ? 'ok' : 'warn'}">${cpuCounts.on}/${cpuCounts.total}</span>
+          </div>
+          <p>${lang === 'en' ? '100% inline TLS, no UMA CLWB/NT-stores, TTAS spinlocks, AVX2 sparse DAG & hot leaf helpers.' : 'TLS 100% inline, sem flushes CLWB/NT-store de console, spinlocks TTAS, AVX2 DAG e helpers quentes.'}</p>
+        </div>
+        <div class="opt-summary-card">
+          <div class="opt-summary-head">
+            <strong>${lang === 'en' ? 'D3D12 & Anti-Stutter' : 'D3D12 & Anti-Stutter'}</strong>
+            <span class="pill ${d3dCounts.on === d3dCounts.total ? 'ok' : 'warn'}">${d3dCounts.on}/${d3dCounts.total}</span>
+          </div>
+          <p>${lang === 'en' ? 'SSE4.2 draw fast-path, 16 MiB GPU_UPLOAD slab, batched GPU detiling, and adaptive mip budgets.' : 'Caminho rápido SSE4.2 de draws, slab 16 MiB GPU_UPLOAD, detile em lote na GPU e orçamento de mips.'}</p>
+        </div>
+        <div class="opt-summary-card">
+          <div class="opt-summary-head">
+            <strong>${lang === 'en' ? 'Clean-Room Safety' : 'Integridade do Jogo'}</strong>
+            <span class="pill ok">0% Visual Loss</span>
+          </div>
+          <p>${lang === 'en' ? `${allCounts.on}/${allCounts.total} optimizations active. Original game executable on disk is never modified.` : `${allCounts.on}/${allCounts.total} otimizações ativas. O executável original do jogo no disco nunca é alterado.`}</p>
+        </div>
+      </div>
+
+      ${
+        isAdvanced(s)
+          ? `
+        <div class="card">
+          <div class="card-title">
+            <span>${lang === 'en' ? 'CPU In-Memory Micro-Optimizations (15)' : 'Micro-Otimizações de CPU em Memória (15)'}</span>
+            <span class="pill info">${lang === 'en' ? 'Advanced Mode' : 'Modo Avançado'}</span>
+          </div>
+          ${renderOptRows('cpu')}
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <span>${lang === 'en' ? 'D3D12 Draw, Streaming & Anti-Stutter (7)' : 'Motor D3D12, Streaming & Anti-Stutter (7)'}</span>
+            <span class="pill info">${lang === 'en' ? 'Advanced Mode' : 'Modo Avançado'}</span>
+          </div>
+          ${renderOptRows('d3d12')}
+        </div>
+      `
+          : `
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">${lang === 'en' ? `Individual Flag Controls (${allCounts.total} LARP_REMONO_* flags)` : `Controle Individual de Flags (${allCounts.total} chaves LARP_REMONO_*)`}</div>
+              <div class="setting-desc">${lang === 'en' ? 'All validated optimizations are already enabled automatically. Switch to Advanced Mode if you want to toggle individual engine optimizations for A/B testing.' : 'Todas as otimizações validadas já vêm ligadas automaticamente. Ative o Modo Avançado se quiser ligar/desligar chaves individualmente para testes A/B.'}</div>
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="btn sm primary" data-action="launch-ui-mode" data-value="advanced">${lang === 'en' ? 'Switch to Advanced Mode' : 'Ativar Modo Avançado'}</button>
+            </div>
+          </div>
+        </div>
+      `
+      }
+    `
+  } else if (s.settingsSub === 'desempenho') {
+    const panelScaleDef = defByKey('panel_scale')
+    body = `
+      <div class="card">
+        <div class="card-title"><span>Memória, Pipelines &amp; HUD F9</span></div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">Pré-carregamento de PSOs na RAM <span class="pill info">Recomendado: ${esc(preloadRec.toUpperCase())}</span></div>
+            <div class="setting-desc">Carrega pipelines graphics_no_depth na RAM ao abrir o jogo para eliminar travamentos de sombras.</div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons(
+              'launch-preload',
+              preloadSelected,
+              PRELOAD_MODES.map((p) => ({ value: p.id, label: p.label })),
+            )}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Modo Rápido (Lazy Pipelines)</div><div class="setting-desc">Deixe <strong>Desligado</strong> após pré-compilar shaders para evitar travamentos e áreas sem carregar ao dirigir rápido.</div></div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.lazyPipelines, 'lazyPipelines')}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Prioridade do Processo (Windows)</div><div class="setting-desc">Normal é o mais seguro para Frame Generation, áudio e Parsec.</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-priority', cfg.launch.processPriority || 'normal', [
+              { value: 'normal', label: 'Normal' },
+              { value: 'above-normal', label: 'Acima do Normal' },
+              { value: 'high', label: 'Alta' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">HUD de Desempenho (F9)</div><div class="setting-desc">Define o modo inicial e canto da tela (F9 alterna ao vivo durante o jogo).</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-perf-mode', cfg.launch.perfOverlayMode === 'mini-reMono' ? 'mini-remono' : cfg.launch.perfOverlayMode, [
+              { value: 'off', label: 'Off' },
+              { value: 'mini-larp', label: 'Mini LARP' },
+              { value: 'mini-remono', label: lang === 'en' ? 'Compact' : 'Compacto' },
+              { value: 'summary', label: lang === 'en' ? 'Summary' : 'Resumo' },
+              { value: 'full', label: lang === 'en' ? 'Detailed' : 'Detalhado' },
+            ])}
+            ${segButtons('launch-perf-corner', cfg.launch.perfOverlayCorner, [
+              { value: 'left', label: lang === 'en' ? 'Left' : 'Esq.' },
+              { value: 'right', label: lang === 'en' ? 'Right' : 'Dir.' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'F9 HUD Memory Unit (RAM / VRAM)' : 'Unidade de Memória no HUD F9 (RAM / VRAM)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'GB (Default) displays values ≥ 1024 MB as 1.0 GB; MB shows exact megabytes (e.g. 1024 MB).' : 'GB (Padrão) exibe valores ≥ 1024 MB como 1.0 GB; MB exibe em megabytes totais (ex.: 1024 MB).'}</div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-perf-mem-unit', cfg.launch.perfMemUnit || 'gb', [
+              { value: 'gb', label: lang === 'en' ? 'GB (Default · ≥1024 MB)' : 'GB (Padrão · ≥1024 MB)' },
+              { value: 'mb', label: lang === 'en' ? 'MB (Total Megabytes)' : 'MB (Megabytes Totais)' },
+            ])}
+          </div>
+        </div>
+        ${panelScaleDef ? renderDefRow(panelScaleDef, 'Tamanho do HUD F9', 'Escala o texto e o painel de métricas do F9 (75% a 200%).') : ''}
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Áudio DSP Assíncrono (LARP_AUDIO_ASYNC)</div><div class="setting-desc">Mantém decodificação Opus e DSP/Reverb em threads dedicadas fora da thread principal.</div></div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.audioAsync, 'audioAsync')}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Logs de Gameplay &amp; Diagnóstico para Melhorias</span>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn sm" data-action="zip-logs">Compactar Logs (.zip)</button>
+            <button type="button" class="btn sm" data-action="open-logs">Abrir Pasta Logs</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              Manter arquivos .log das gameplays
+              <span class="pill ok">~0% impacto · Sem Admin</span>
+            </div>
+            <div class="setting-desc">Salva <code>logs/sessions/*.log</code> com resumo a cada 5s (FPS, draws, tempo de preparo, coordenadas e velocidade) para depuração de erros.</div>
+          </div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.keepGameplayLogs, 'keepGameplayLogs')}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Advanced Diagnostics Capture' : 'Coleta Avançada de Diagnóstico (para otimizações)'}
+              <span class="pill info">${lang === 'en' ? '~0.5–1.5% CPU (<0.3 FPS) · No Admin' : '~0,5–1,5% CPU (&lt;0,3 FPS) · Sem Admin'}</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Creates a structured <code>logs/sessions/session-*/</code> folder with <code>LARP_STREAM_TIMING=1</code> (streaming/mips/heap/GPU stalls in <code>game.log</code>), <code>profile.json</code> (hardware + config), and <code>metrics.csv</code> (RAM/CPU 1 Hz).'
+                : 'Cria pasta estruturada <code>logs/sessions/session-*/</code> com <code>LARP_STREAM_TIMING=1</code> (stalls de streaming/mips/heap/GPU no <code>game.log</code>), <code>profile.json</code> (hardware + config) e <code>metrics.csv</code> (RAM/CPU 1 Hz).'
+            }</div>
+          </div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.diagnosticCapture, 'diagnosticCapture')}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'PresentMon ETW Per-Frame Capture (frames.csv)' : 'Captura quadro-a-quadro PresentMon ETW (frames.csv)'}
+              <span class="pill uac">${lang === 'en' ? '🛡 Requires Admin (UAC)' : '🛡 Requer Admin (UAC)'}</span>
+              <span class="pill warn">${lang === 'en' ? '~1–2% CPU (~0.5–1 FPS)' : '~1–2% CPU (~0,5–1 FPS)'}</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Records per-frame ETW frametimes into the session folder for exact 1% low and P99 analysis. Requires <strong>Advanced Diagnostics</strong> enabled and <code>PresentMon.exe</code> beside the launcher (or in <code>tools/</code>).'
+                : 'Grava frametime real quadro-a-quadro dentro da pasta da sessão para calcular 1% low e P99 exatos. Requer <strong>Coleta Avançada</strong> ligada e <code>PresentMon.exe</code> na pasta do launcher (ou <code>tools/</code>).'
+            }</div>
+          </div>
+          <div class="setting-ctrl">${toggleBtn('toggle-presentmon', cfg.launch.diagnosticPresentmon, 'diagnosticPresentmon')}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Inicialização &amp; Idioma</span></div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Idioma / Language</div><div class="setting-desc">Idioma da interface do reMono Launcher.</div></div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-lang', cfg.launch.language, [
+              { value: 'pt-BR', label: 'Português (BR)' },
+              { value: 'en', label: 'English' },
+            ])}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'reMono loading artwork (sunset.rgb)' : 'Tela de carregamento reMono (sunset.rgb)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Displays the local sunset.rgb artwork and shader loading progress during startup.' : 'Exibe a arte local sunset.rgb e o progresso de carregamento de shaders ao abrir o jogo.'}</div>
+          </div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.loadingArt, 'loadingArt')}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Automatic save backup on game exit' : 'Backup automático do save ao fechar o jogo'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Automatically saves a backup (plus settings/controls) whenever the game closes and your save changed. Manual and renamed checkpoints are never deleted.' : 'Cria backup automático (junto com suas configurações/controles) sempre que o jogo fecha e o save mudou. Checkpoints manuais ou renomeados nunca são apagados.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            <select data-action="launch-auto-backup-count">
+              ${[0, 5, 10, 20, 50]
+                .map((n) => {
+                  const lbl =
+                    n === 0
+                      ? lang === 'en'
+                        ? 'Off'
+                        : 'Desativado'
+                      : n === 20
+                        ? lang === 'en'
+                          ? 'Keep last 20 (Default)'
+                          : 'Manter últimos 20 (Padrão)'
+                        : lang === 'en'
+                          ? `Keep last ${n}`
+                          : `Manter últimos ${n}`
+                  return `<option value="${n}" ${(cfg.launch.autoSaveBackupCount ?? 20) === n ? 'selected' : ''}>${lbl}</option>`
+                })
+                .join('')}
+            </select>
+          </div>
+        </div>
+      </div>
+    `
+  } else {
+    const extraDefs = s.definitions.filter((d) => !d.launchOnly && d.advanced)
+    body = `
+      <div class="card">
+        <div class="card-title"><span>Motor reMono &amp; Orçamentos de Memória</span></div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Motor D3D12: One Queue · Heap Scatter · Send As Prepared</div><div class="setting-desc">Otimizações internas de submissão D3D12 (padrão recomendado: OneQ ON, Scatter ON).</div></div>
+          <div class="setting-ctrl">
+            <span style="font-size:11.5px;color:var(--fg-muted)">OneQ:</span>${toggleBtn('launch-toggle', cfg.launch.oneQueue, 'oneQueue')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">Scatter:</span>${toggleBtn('launch-toggle', cfg.launch.heapScatter, 'heapScatter')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">SendPrep:</span>${toggleBtn('launch-toggle', cfg.launch.sendAsPrepared, 'sendAsPrepared')}
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Subrender Workers &amp; Stream Budget (MB)</div><div class="setting-desc">Tradução paralela (5–8). Em branco = automático (${cfg.launch.console === 'series-s' ? 3977 : 6236} MB nativo).</div></div>
+          <div class="setting-ctrl">
+            <select data-action="launch-subrender">
+              ${[5, 6, 7, 8].map((n) => `<option value="${n}" ${cfg.launch.subrenderWorkers === n ? 'selected' : ''}>${n} workers</option>`).join('')}
+            </select>
+            <input type="number" style="width:110px" placeholder="Auto" min="1" value="${cfg.launch.streamBudget ?? ''}" data-action="launch-stream-budget">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">Orçamento de VRAM (MiB) &amp; Meta de RAM privada (MiB)</div><div class="setting-desc">VRAM orienta o streaming; Meta de RAM apenas destaca em amarelo no F9 (monitoramento).</div></div>
+          <div class="setting-ctrl">
+            <span style="font-size:11.5px;color:var(--fg-muted)">VRAM:</span>
+            <input type="number" style="width:96px" placeholder="Auto" min="1" value="${cfg.launch.cardBudget ?? ''}" data-action="launch-card-budget">
+            <span style="font-size:11.5px;color:var(--fg-muted)">RAM:</span>
+            <input type="number" style="width:96px" placeholder="—" min="1" value="${cfg.launch.ramTargetMb ?? ''}" data-action="launch-ram-target">
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Caminhos do Jogo e Cache</span></div>
+        ${(
+          [
+            ['gameDir', 'Pasta do Jogo (MicrosoftGame.config)', true],
+            ['larpExe', 'Executável Principal (reMono.exe)', false],
+            ['dataDir', 'Pasta de Dados & Saves (data/)', true],
+            ['cacheDir', 'Pasta de Cache de Shaders (cache/)', true],
+            ['shaderReplace', 'Pasta shader-replace (opcional)', true],
+          ] as const
+        )
+          .map(
+            ([key, label, isDir]) => `
+          <div class="setting-row">
+            <div class="setting-info"><div class="setting-label">${esc(label)}</div></div>
+            <div class="path-row">
+              <input type="text" class="mono" value="${esc(cfg.paths[key])}" data-action="path-input" data-key="${key}">
+              <button type="button" class="btn sm" data-action="browse-path" data-key="${key}" data-dir="${isDir ? '1' : '0'}">Procurar</button>
+            </div>
+          </div>
+        `,
+          )
+          .join('')}
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Links da Comunidade &amp; Servidor Git</span>
+          <button type="button" class="btn sm" data-action="reset-community">Restaurar Padrões</button>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">URL do Fluxer</div><div class="setting-desc">Link aberto pelo botão "Fluxer" na barra superior.</div></div>
+          <div class="path-row"><input type="text" class="mono" value="${esc(cfg.community.fluxerUrl)}" data-action="community-input" data-key="fluxerUrl"></div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">URL do GitHub / Servidor Git</div><div class="setting-desc">Usado pelo botão GitHub na barra superior e pelo atualizador automático.</div></div>
+          <div class="path-row"><input type="text" class="mono" value="${esc(cfg.community.gitUrl)}" data-action="community-input" data-key="gitUrl"></div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">URL do Registry Remoto de Mods</div><div class="setting-desc">Manifesto JSON usado pelo botão "Sincronizar Fontes" para atualizar URLs de forks automaticamente.</div></div>
+          <div class="path-row"><input type="text" class="mono" value="${esc(cfg.community.modsRegistryUrl)}" data-action="community-input" data-key="modsRegistryUrl"></div>
+        </div>
+      </div>
+
+      ${
+        isAdvanced(s) && extraDefs.length
+          ? `<div class="card"><div class="card-title"><span>Opções Experimentais do Motor ([untested])</span><span class="pill warn">Modo Avançado</span></div>${renderDefList(extraDefs)}</div>`
+          : `<div class="card"><div class="setting-row"><div class="setting-info"><div class="setting-label">Opções Experimentais do Motor (${extraDefs.length} ajustes internos)</div><div class="setting-desc">Ocultas no Modo Simples para manter a interface limpa. Ative o Modo Avançado para editá-las.</div></div><div class="setting-ctrl"><button type="button" class="btn sm" data-action="launch-ui-mode" data-value="advanced">Ativar Modo Avançado</button></div></div></div>`
+      }
+    `
+  }
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>${esc(t(lang, 'settings.title'))}</h1>
+        <p>${esc(t(lang, 'settings.subtitle'))}</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn sm" data-action="tab" data-value="saves">Gerenciar Saves &amp; Exportar →</button>
+      </div>
+    </div>
+    <div class="subtabs">
+      <button type="button" class="subtab ${s.settingsSub === 'principais' ? 'active' : ''}" data-action="settings-sub" data-value="principais">${lang === 'en' ? 'Main (Video & World)' : 'Principais (Vídeo & Mundo)'}</button>
+      <button type="button" class="subtab ${s.settingsSub === 'upscaling' ? 'active' : ''}" data-action="settings-sub" data-value="upscaling">${lang === 'en' ? 'Upscaling, DLSS 5 & FG' : 'Upscaling, DLSS 5 & FG'}</button>
+      <button type="button" class="subtab ${s.settingsSub === 'otimizacoes' ? 'active' : ''}" data-action="settings-sub" data-value="otimizacoes">
+        <span>${lang === 'en' ? 'reMono Optimizations' : 'reMono Otimizações'}</span>
+        <span class="subtab-badge ok">${rebarDirectActive(s).active ? 'ReBAR' : `${countEnabledRemonoOpts(s).on}/${countEnabledRemonoOpts(s).total}`}</span>
+      </button>
+      <button type="button" class="subtab ${s.settingsSub === 'desempenho' ? 'active' : ''}" data-action="settings-sub" data-value="desempenho">${lang === 'en' ? 'Performance, HUD & Logs' : 'Desempenho, HUD & Logs'}</button>
+      <button type="button" class="subtab ${s.settingsSub === 'avancado' ? 'active' : ''}" data-action="settings-sub" data-value="avancado">${lang === 'en' ? 'Advanced & Paths' : 'Avançado & Caminhos'}</button>
+    </div>
+    ${body}
+  `
+}
+
+export function renderSaveCardsHtml(s: AppState): string {
+  const lang = getLang(s)
+  const slots = s.saveSlots?.slots ?? []
+  const query = s.saveSearch.trim().toLowerCase()
+  const filtered = slots.filter((slot) => {
+    if (s.saveFilter !== 'all' && slot.kind !== s.saveFilter) return false
+    if (query && !slot.name.toLowerCase().includes(query)) return false
+    return true
+  })
+
+  if (slots.length === 0) {
+    return `<div class="save-empty">${
+      lang === 'en'
+        ? 'No saved backups yet. Click <strong>+ Save Checkpoint Now</strong> above to create your first snapshot.'
+        : 'Nenhum backup salvo ainda. Clique em <strong>+ Salvar Checkpoint Agora</strong> acima para criar seu primeiro ponto.'
+    }</div>`
+  }
+
+  if (filtered.length === 0) {
+    return `<div class="save-empty">${
+      lang === 'en'
+        ? 'No backups match the current filter or search term.'
+        : 'Nenhum backup corresponde ao filtro ou termo de busca atual.'
+    }</div>`
+  }
+
+  return `<div class="save-cards-grid">${filtered
+    .map((slot) => {
+      const kind = slot.kind === 'checkpoint' || slot.kind === 'auto' ? slot.kind : 'manual'
+      const kindLabel =
+        kind === 'checkpoint'
+          ? 'Checkpoint'
+          : kind === 'auto'
+            ? slot.name.startsWith('_auto_backup')
+              ? lang === 'en'
+                ? 'Safety Auto'
+                : 'Segurança Auto'
+              : lang === 'en'
+                ? 'Auto Exit'
+                : 'Auto (Saída)'
+            : 'Manual'
+      const kindPillClass = kind === 'checkpoint' ? 'info' : kind === 'auto' ? 'warn' : 'ok'
+      const isRenaming = s.renamingSlot === slot.name
+      const createdStr = fmtEpoch(slot.createdEpoch || slot.modifiedEpoch)
+      const gameSaveStr = fmtEpoch(slot.gameSaveEpoch || slot.modifiedEpoch)
+
+      return `
+      <div class="save-card kind-${kind}">
+        <div class="save-card-top">
+          <div class="save-card-badges">
+            <span class="pill ${kindPillClass}">${kindLabel}</span>
+            ${slot.hasConfig ? `<span class="pill ok" title="${lang === 'en' ? 'Includes settings.ini, bindings.ini & launcher config' : 'Inclui settings.ini, bindings.ini e config do launcher'}">Config ✓</span>` : ''}
+          </div>
+          <span class="save-card-size" title="${slot.files} ${lang === 'en' ? 'files' : 'arquivos'}">${fmtBytes(slot.sizeBytes)}</span>
+        </div>
+
+        ${
+          isRenaming
+            ? `
+          <div class="save-rename-block">
+            <input type="text" id="rename-slot-input" value="${esc(s.renameDraft)}" maxlength="64" placeholder="${lang === 'en' ? 'New slot name' : 'Novo nome do checkpoint'}">
+            <div class="save-rename-btns">
+              <button type="button" class="btn sm primary" data-action="commit-rename-slot" data-id="${esc(slot.name)}">${lang === 'en' ? 'Save' : 'Salvar'}</button>
+              <button type="button" class="btn sm" data-action="cancel-rename-slot">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>
+            </div>
+          </div>
+        `
+            : `
+          <div class="save-card-title-row">
+            <div class="save-card-title">${esc(slot.name)}</div>
+            <button type="button" class="save-edit-btn" data-action="start-rename-slot" data-id="${esc(slot.name)}" title="${lang === 'en' ? 'Rename' : 'Renomear'}">&#9998;</button>
+          </div>
+        `
+        }
+
+        <div class="save-dates-stack">
+          <div class="save-date-line primary">
+            <span>${lang === 'en' ? 'Checkpoint:' : 'Checkpoint:'}</span>
+            <strong>${esc(createdStr)}</strong>
+          </div>
+          <div class="save-date-line muted">
+            <span>${lang === 'en' ? 'Game save:' : 'Save do jogo:'}</span>
+            <span>${esc(gameSaveStr)}</span>
+          </div>
+        </div>
+
+        <div class="save-card-actions-bar">
+          <button type="button" class="btn sm save-restore-btn" data-action="restore-slot" data-id="${esc(slot.name)}">${lang === 'en' ? 'Restore' : 'Restaurar'}</button>
+          <button type="button" class="btn sm save-zip-btn" data-action="export-save-zip" data-id="${esc(slot.name)}">ZIP</button>
+          <button type="button" class="btn sm save-del-btn" data-action="delete-slot" data-id="${esc(slot.name)}" title="${lang === 'en' ? 'Delete backup' : 'Excluir backup'}">&#10005;</button>
+        </div>
+      </div>
+    `
+    })
+    .join('')}</div>`
+}
+
+function renderSavesTab(s: AppState): string {
+  const lang = getLang(s)
+  const cfg = s.config!
+  const ss = s.saveSlots
+  const slots = ss?.slots ?? []
+  const latestManual = slots.find((slot) => !slot.name.startsWith('_auto_backup')) ?? slots[0]
+  const autoCount = cfg.launch.autoSaveBackupCount ?? 20
+
+  const countAll = slots.length
+  const countCk = slots.filter((sl) => sl.kind === 'checkpoint').length
+  const countAuto = slots.filter((sl) => sl.kind === 'auto').length
+  const countManual = slots.filter((sl) => sl.kind !== 'checkpoint' && sl.kind !== 'auto').length
+
+  return `
+    <div class="save-hero-split">
+      <div class="save-active-card">
+        <div class="save-active-head">
+          <span class="save-kicker">${lang === 'en' ? 'ACTIVE SAVE · IN USE' : 'SAVE ATIVO · EM USO'}</span>
+          <span class="pill ok">${fmtNum(ss?.activeFiles)} ${lang === 'en' ? 'files' : 'arquivos'} · ${fmtBytes(ss?.activeBytes)}</span>
+        </div>
+        <div class="save-active-body">
+          <div class="save-active-title">${lang === 'en' ? 'Current Game Progress' : 'Progresso Atual do Jogo'}</div>
+          <div class="save-active-sub">
+            ${lang === 'en' ? 'Latest in-game save:' : 'Último save gravado no jogo:'}
+            <strong>${ss?.activeModifiedEpoch ? esc(fmtEpoch(ss.activeModifiedEpoch)) : '—'}</strong>
+          </div>
+          <div class="save-autobackup-inline">
+            <span>${lang === 'en' ? 'Auto-backup on exit:' : 'Auto-backup ao sair:'}</span>
+            <select data-action="launch-auto-backup-count">
+              ${[0, 5, 10, 20, 50]
+                .map((n) => {
+                  const lbl = n === 0 ? (lang === 'en' ? 'Off' : 'Desligado') : `${lang === 'en' ? 'Last' : 'Últimos'} ${n}`
+                  return `<option value="${n}" ${autoCount === n ? 'selected' : ''}>${lbl}</option>`
+                })
+                .join('')}
+            </select>
+          </div>
+        </div>
+        <div class="save-hero-actions">
+          <button type="button" class="btn sunset" data-action="quick-checkpoint">
+            + ${lang === 'en' ? 'Save Checkpoint Now' : 'Salvar Checkpoint Agora'}
+          </button>
+          <button type="button" class="btn glass" data-action="restore-latest-checkpoint" ${latestManual ? '' : 'disabled'}>
+            ${lang === 'en' ? 'Restore Latest' : 'Restaurar Último'}
+          </button>
+          <button type="button" class="btn danger-ghost" data-action="reset-active-save" ${(ss?.activeFiles ?? 0) > 0 ? '' : 'disabled'}>
+            ${lang === 'en' ? 'New Save (Reset)' : 'Novo Save (Zerar)'}
+          </button>
+        </div>
+      </div>
+
+      <div class="save-export-card">
+        <div class="save-export-head">
+          <span class="save-export-kicker">${lang === 'en' ? 'EXPORT & MIGRATE' : 'EXPORTAR & MIGRAR'}</span>
+          <button type="button" class="save-link-btn" data-action="import-settings-bundle">${lang === 'en' ? 'Restore Configs' : 'Restaurar Configs'}</button>
+        </div>
+        <div class="save-tile-grid">
+          <button type="button" class="save-tile" data-action="export-save-zip">
+            <strong>${lang === 'en' ? 'Export Save' : 'Exportar Save'}</strong>
+            <span>${lang === 'en' ? '.zip archive (+ configs)' : 'Arquivo .zip (+ configs)'}</span>
+          </button>
+          <button type="button" class="save-tile" data-action="import-save-zip">
+            <strong>${lang === 'en' ? 'Import Save' : 'Importar Save'}</strong>
+            <span>${lang === 'en' ? 'ZIP archive' : 'Arquivo .zip'}</span>
+          </button>
+          <button type="button" class="save-tile" data-action="export-settings-bundle">
+            <strong>${lang === 'en' ? 'Backup Configs' : 'Backup Configs'}</strong>
+            <span>settings + binds</span>
+          </button>
+          <button type="button" class="save-tile" data-action="open-saves-folder">
+            <strong>${lang === 'en' ? 'Open Folder' : 'Abrir Pasta'}</strong>
+            <span>Explorer</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="save-toolbar-bar">
+      <div class="save-filter-pills">
+        ${(
+          [
+            ['all', lang === 'en' ? `All (${countAll})` : `Todos (${countAll})`],
+            ['checkpoint', `Checkpoints (${countCk})`],
+            ['auto', `Auto (${countAuto})`],
+            ['manual', lang === 'en' ? `Manual (${countManual})` : `Manuais (${countManual})`],
+          ] as const
+        )
+          .map(
+            ([val, label]) =>
+              `<button type="button" class="save-filter-pill ${s.saveFilter === val ? 'active' : ''}" data-action="save-filter" data-value="${val}">${label}</button>`,
+          )
+          .join('')}
+      </div>
+      <div class="save-toolbar-right">
+        <input type="text" id="save-search-input" class="save-search-input" data-action="save-search" value="${esc(s.saveSearch)}" placeholder="${lang === 'en' ? 'Filter by name...' : 'Filtrar por nome...'}">
+        <div class="save-named-inline">
+          <input type="text" id="new-slot-name" placeholder="${lang === 'en' ? 'Named backup...' : 'Backup nomeado...'}">
+          <button type="button" class="btn sm primary" data-action="backup-slot">+ ${lang === 'en' ? 'Create' : 'Criar'}</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="save-cards-list">
+      ${renderSaveCardsHtml(s)}
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-title">
+        <span>${lang === 'en' ? 'Import From Other Local Installations' : 'Importar de Outras Instalações Locais'}</span>
+        <button type="button" class="btn sm" data-action="browse-import-saves">${lang === 'en' ? 'Browse Folder...' : 'Procurar Pasta...'}</button>
+      </div>
+      ${
+        s.importableSaves.length > 0
+          ? s.importableSaves
+              .map(
+                (src) => `
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">${esc(src.label)} <span class="pill ok">${src.slots} ${lang === 'en' ? 'file(s)' : 'arquivo(s)'}</span></div>
+              <div class="setting-desc" style="font-family:var(--font-mono)">${esc(src.dataDir)}</div>
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="btn sm" data-action="import-saves" data-value="${esc(src.dataDir)}">${lang === 'en' ? 'Import' : 'Importar'}</button>
+            </div>
+          </div>
+        `,
+              )
+              .join('')
+          : `<div style="font-size:12.5px;color:var(--fg-muted)">${
+              lang === 'en'
+                ? 'No other local save folders detected automatically. Click "Browse Folder..." to choose any data/ directory.'
+                : 'Nenhuma outra instalação com saves encontrada automaticamente. Clique em "Procurar Pasta..." para escolher qualquer pasta data/.'
+            }</div>`
+      }
+    </div>
+  `
+}
+
+function renderCreditsTab(s: AppState): string {
+  const lang = getLang(s)
+  return `
+    <div class="page-header">
+      <div>
+        <h1>${esc(t(lang, 'credits.title'))}</h1>
+        <p>${esc(t(lang, 'credits.subtitle'))}</p>
+      </div>
+    </div>
+
+    <div class="credits-hero">
+      <img src="${remonoBannerUrl}" alt="reMono — High-FPS DX12 Engine & Launcher">
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>reMono Project · GPL-3.0-or-later</span></div>
+      <p style="margin:0 0 10px;color:#cbd5e1">
+        ${
+          lang === 'en'
+            ? '<strong>reMono</strong> is an independent, high-performance DirectX 12 translation runtime and launcher designed to run The Game on PC at console-faithful visual quality while pushing toward native 60 FPS — combining in-memory CPU optimizations, stutter-free shader pre-compilation, shadow fixes, and a standalone Rust + Tauri v2 launcher.'
+            : '<strong>reMono</strong> é uma distribuição independente de alta performance em DirectX 12 focada em rodar O Jogo no PC em qualidade fiel de console rumo aos 60 FPS nativos — unindo otimizações de CPU em memória, compilação assíncrona sem stuttering, correções de sombras e um launcher nativo independente em Rust + Tauri v2.'
+        }
+      </p>
+      <p style="margin:0;color:var(--fg-muted);font-size:12.5px">
+        ${
+          lang === 'en'
+            ? 'Zero game binaries, proprietary assets, cryptographic keys, or copyrighted material from Lost are distributed by this project. Full source code and attribution are maintained under GNU GPL-3.0-or-later (see <code>PROVENANCE.md</code>).'
+            : 'Nenhum binário de jogo, ativo proprietário, chave ou conteúdo protegido da Perdi é distribuído por este projeto. Todo o código-fonte e atribuição são mantidos sob GNU GPL-3.0-or-later (veja <code>PROVENANCE.md</code>).'
+        }
+      </p>
+      <div class="hosting-notice">
+        ${
+          lang === 'en'
+            ? '<strong>Official Hosting Notice:</strong> At this time there is no self-hosted Git server yet — this project is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to continue maintaining the project outside GitHub, users will be informed via <strong>Fluxer.com (Vednix#0650)</strong>.'
+            : '<strong>Aviso de Hospedagem Oficial:</strong> No momento ainda não há um servidor Git próprio hospedado — este projeto está hospedado exclusivamente no GitHub. Caso um servidor Git próprio seja aberto no futuro para continuar mantendo o projeto fora da plataforma atual, todos serão informados através do <strong>Fluxer.com (Vednix#0650)</strong>.'
+        }
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>${lang === 'en' ? 'Open-Source Foundations & Attribution' : 'Bases Open-Source & Atribuição'}</span></div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Prior Community Open-Source Contributors (GPL-3.0)' : 'Contribuidores Open-Source Anteriores da Comunidade (GPL-3.0)'}</div>
+            <div class="setting-desc">
+              ${
+                lang === 'en'
+                  ? 'reMono builds upon the hard work of earlier open-source DirectX 12 translation layers, shader translator improvements, and async pipeline forks. We sincerely apologize for omitting direct repository names and URLs here — this precaution is strictly to keep the repository safe and compliant while honoring GPL-3.0 provenance.'
+                  : 'O reMono combina e evolui o trabalho de projetos open-source anteriores da comunidade (camada DX12, tradutor de shaders e pipelines assíncronos). Pedimos sinceras desculpas por omitir nomes e links diretos de repositórios anteriores — fazemos isso estritamente por segurança do repositório, preservando o crédito comunitário sob GPL-3.0.'
+              }
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">reMono (Vednix)</div>
+            <div class="setting-desc">
+              ${
+                lang === 'en'
+                  ? 'In-memory CPU performance optimizations, 3-tier shader pre-compiler (~349k PSOs), 4-mode F9 HUD, Save & Config Checkpoint Manager, and native Tauri v2 Launcher.'
+                  : 'Otimizações de CPU em memória, compilador de shaders em 3 níveis (~349k PSOs), HUD F9 em 4 modos, Gerenciador de Saves & Configs e Launcher nativo em Tauri v2.'
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>${lang === 'en' ? 'Community Mods & SDKs' : 'Mods & SDKs da Comunidade'}</span></div>
+        <div class="setting-row"><div class="setting-info"><div class="setting-label">VISE (letilav0) &amp; ViceHook (0x000NULL)</div><div class="setting-desc">${lang === 'en' ? 'Community mod menus and coordinate / teleport utilities.' : 'Mod menus da comunidade e utilitários de teleporte / coordenadas.'}</div></div></div>
+        <div class="setting-row"><div class="setting-info"><div class="setting-label">4PlayersCoop (vyksav)</div><div class="setting-desc">${lang === 'en' ? '2–4 player cooperative mode with Dynamic Shared Camera.' : 'Modo cooperativo para 2–4 jogadores com Câmera Dinâmica Compartilhada.'}</div></div></div>
+        <div class="setting-row"><div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Runtimes & Frameworks' : 'SDKs & Ferramentas'}</div><div class="setting-desc">Rust, Tauri v2, SDL3, Direct3D 12 Agility SDK, NVIDIA DLSS/Streamline, MFG-Unlocker (dashdogy), dlssg_for_sm86 (sdli1995), AMD FidelityFX, Intel XeSS.</div></div></div>
+      </div>
+    </div>
+  `
+}
+
+function renderConsoleDrawer(s: AppState): string {
+  const filtered = s.logs.filter((l) => {
+    if (s.consoleFilter === 'all') return true
+    return l.category === s.consoleFilter
+  })
+  return `
+    <section class="console-drawer ${s.consoleOpen ? '' : 'hidden'}">
+      <div class="console-bar">
+        <div style="display:flex;align-items:center;gap:8px">
+          <strong style="font-size:12px;font-family:var(--font-mono);color:var(--accent)">&gt;_ Console ao Vivo</strong>
+          ${segButtons('console-filter', s.consoleFilter, [
+            { value: 'all', label: 'Todos' },
+            { value: 'game', label: 'Jogo' },
+            { value: 'shaders', label: 'Shaders' },
+          ])}
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" class="btn sm" data-action="zip-logs">ZIP Logs</button>
+          <button type="button" class="btn sm" data-action="copy-logs">Copiar</button>
+          <button type="button" class="btn sm" data-action="clear-logs">Limpar</button>
+          <button type="button" class="btn sm" data-action="open-logs">Abrir Pasta Logs</button>
+          <button type="button" class="btn sm" data-action="toggle-console">Ocultar</button>
+        </div>
+      </div>
+      <div class="console-body" id="console-body">
+        ${
+          filtered.length > 0
+            ? filtered
+                .slice(-500)
+                .map(
+                  (l) => `<div class="log-line"><span class="log-ts">${esc(l.timestamp)}</span><span class="log-src ${esc(l.source)}">[${esc(l.source)}]</span><span>${esc(l.text)}</span></div>`,
+                )
+                .join('')
+            : '<div style="color:var(--fg-subtle)">Nenhuma saída ainda. Inicie o jogo ou a compilação de shaders para acompanhar os logs ao vivo aqui.</div>'
+        }
+      </div>
+    </section>
+  `
+}
+
+function renderDock(s: AppState): string {
+  const lang = getLang(s)
+  const gameRunning = Boolean(s.processStatus?.active)
+  const compiling = Boolean(s.shaderProgress?.active)
+  const checkingCache = s.shaderCache == null
+  const needShaders = s.shaderCache != null && (!s.shaderCache.hasMinimumShaders || s.shaderCache.cacheOutdated) && !s.allowBypassShaderGate
+  const coopReady = Boolean(s.mods?.curated.find((m) => m.id === '4playerscoop')?.coopLauncherReady)
+
+  let dotCls = ''
+  let statusText = t(lang, 'dock.ready')
+  if (gameRunning) {
+    dotCls = 'busy'
+    statusText = s.processStatus?.message || t(lang, 'dock.running')
+  } else if (compiling) {
+    dotCls = 'busy'
+    const sp = s.shaderProgress!
+    const pct = sp.total > 0 ? Math.round((sp.done / sp.total) * 100) : 0
+    statusText = `${sp.phaseTitle} (${pct}% · ETA ${fmtEta(sp.etaSeconds)})`
+  } else if (s.processStatus?.failed) {
+    dotCls = 'bad'
+    statusText = s.processStatus.message
+  } else if (checkingCache) {
+    dotCls = 'busy'
+    statusText = lang === 'en' ? 'Checking shader cache...' : 'Verificando cache de shaders...'
+  } else if (needShaders) {
+    dotCls = 'warn'
+    statusText = lang === 'en' ? 'Compile at least Basic shaders before first launch' : 'Compile pelo menos os shaders Básicos antes de jogar'
+  } else if (s.shaderCache) {
+    statusText = !s.shaderCache.statsExact
+      ? t(lang, 'dock.ready')
+      : isAdvanced(s)
+        ? `${t(lang, 'dock.ready')} · ${fmtNum(s.shaderCache.dxilCount)} Shaders · ${fmtNum(s.shaderCache.blobCount)} PSOs`
+        : `${t(lang, 'dock.ready')} · ${fmtNum(s.shaderCache.blobCount)} ${lang === 'en' ? 'GPU effects ready' : 'efeitos GPU prontos'}`
+  }
+
+  return `
+    <footer class="dock">
+      <div class="dock-status">
+        <span class="status-dot ${dotCls}"></span>
+        <span id="dock-status-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(statusText)}">${esc(statusText)}</span>
+      </div>
+      <div class="dock-actions">
+        ${
+          coopReady && !gameRunning && !compiling && !needShaders && !checkingCache
+            ? `<button type="button" class="btn neon" data-action="launch-coop">${ICONS.play} ${esc(t(lang, 'dock.playCoop'))}</button>`
+            : ''
+        }
+        ${
+          gameRunning
+            ? `<button type="button" class="btn danger play-cta" data-action="stop-game">${ICONS.stop} ${esc(t(lang, 'dock.stop'))}</button>`
+            : needShaders
+              ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${esc(t(lang, 'dock.needShaders'))}</button>`
+              : `<button type="button" class="btn sunset play-cta" data-action="play-game" ${compiling || checkingCache ? 'disabled' : ''}>${ICONS.play} ${checkingCache ? 'Verificando...' : esc(t(lang, 'dock.play'))}</button>`
+        }
+      </div>
+    </footer>
+  `
+}
+
+function renderModals(s: AppState): string {
+  const lang = getLang(s)
+  if (s.pendingSaveAction) {
+    const act = s.pendingSaveAction
+    const isImport = act.kind === 'import-zip'
+    const cfgList = act.configFiles.length > 0 ? act.configFiles.join(', ') : 'settings.ini, bindings.ini, launcher-config.json'
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <h2 style="margin:0 0 6px">${esc(act.title)}</h2>
+          <p class="modal-sub">
+            ${
+              lang === 'en'
+                ? 'This backup also contains saved graphics/launcher settings. Choose what you would like to restore (an automatic safety backup of your current save is always created first).'
+                : 'Este backup também contém configurações salvas junto com o progresso. Escolha o que deseja restaurar (um backup automático de segurança do seu save atual é sempre criado antes).'
+            }
+          </p>
+
+          <label class="save-config-check locked">
+            <input type="checkbox" checked disabled>
+            <div>
+              <div style="font-weight:800;font-size:13px">${
+                isImport
+                  ? lang === 'en'
+                    ? `Restore Save Files (${act.saveFiles ?? 1} file(s))`
+                    : `Restaurar Arquivos do Save (${act.saveFiles ?? 1} arquivo(s))`
+                  : lang === 'en'
+                    ? `Restore Save Slot "${esc(act.slotName ?? '')}"`
+                    : `Restaurar Slot de Save "${esc(act.slotName ?? '')}"`
+              }</div>
+              <div style="font-size:12px;color:var(--fg-muted)">${
+                lang === 'en'
+                  ? 'Replaces active in-game saves safely after backing up your current progress.'
+                  : 'Substitui os saves ativos do jogo com segurança após fazer backup do progresso atual.'
+              }</div>
+            </div>
+          </label>
+
+          <label class="save-config-check ${act.includeConfig ? 'selected' : ''}" data-action="toggle-pending-save-config">
+            <input type="checkbox" ${act.includeConfig ? 'checked' : ''} tabindex="-1" style="pointer-events:none">
+            <div>
+              <div style="font-weight:800;font-size:13px">${
+                lang === 'en'
+                  ? 'Also restore bundled settings & controls'
+                  : 'Também restaurar configurações e controles salvos junto'
+              }</div>
+              <div style="font-size:12px;color:var(--fg-muted)">
+                ${lang === 'en' ? 'Includes:' : 'Inclui:'} <code>${esc(cfgList)}</code>
+                ${lang === 'en' ? '(local PC folder paths are preserved automatically).' : '(os caminhos locais do seu PC são preservados automaticamente).'}
+              </div>
+            </div>
+          </label>
+
+          <div class="modal-footer">
+            <button type="button" class="btn" data-action="cancel-pending-save">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>
+            <button type="button" class="btn primary" data-action="confirm-pending-save">
+              ${isImport ? (lang === 'en' ? 'Confirm Import' : 'Confirmar Importação') : lang === 'en' ? 'Confirm Restore' : 'Confirmar Restauração'}
+            </button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.pendingUac) {
+    const u = s.pendingUac
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <div style="display:flex;align-items:center;gap:10px;color:var(--warn);margin-bottom:8px">
+            <span style="width:24px;height:24px;display:inline-flex">${ICONS.shield}</span>
+            <h2 style="margin:0;color:var(--fg)">${esc(t(lang, 'uac.title'))}</h2>
+          </div>
+          <p class="modal-sub">Esta ação do PC Setup abrirá o prompt do Controle de Conta de Usuário (UAC) do Windows para aplicar uma configuração do sistema.</p>
+          <div class="card" style="margin-bottom:0">
+            <div style="font-weight:800;margin-bottom:4px">${esc(u.title)}</div>
+            <div style="font-size:12.5px;color:var(--fg-muted)">${esc(u.detail)}</div>
+            ${u.reboot ? `<div style="margin-top:8px;color:var(--warn);font-size:12px;font-weight:700">Aviso: Esta alteração exige reiniciar o Windows para entrar em vigor.</div>` : ''}
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" data-action="uac-cancel">${esc(t(lang, 'uac.cancel'))}</button>
+            <button type="button" class="btn warn" data-action="uac-confirm">${esc(t(lang, 'uac.confirm'))}</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.showResetSaveModal) {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <h2 style="margin-bottom:6px">${lang === 'en' ? 'Start a New Save from Scratch?' : 'Começar um Novo Save do Zero?'}</h2>
+          <p class="modal-sub">${
+            lang === 'en'
+              ? 'This will clear the active save folder so the game begins a brand-new playthrough.'
+              : 'Isso limpará a pasta de save ativo para que o jogo comece uma nova campanha do zero.'
+          }</p>
+          <div class="banner ok" style="margin-bottom:0">
+            <div>
+              <h3>${lang === 'en' ? 'Automatic Safety Backup Guaranteed' : 'Backup Automático de Segurança Garantido'}</h3>
+              <p>${
+                lang === 'en'
+                  ? 'Before clearing anything, reMono will automatically save your current progress as a checkpoint (<code>before-reset-...</code>). You can restore your old save anytime in 1 click.'
+                  : 'Antes de limpar qualquer arquivo, o reMono criará automaticamente um checkpoint de segurança (<code>before-reset-...</code>) com seu progresso atual. Você poderá restaurar seu save antigo em 1 clique quando quiser.'
+              }</p>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" data-action="close-modals">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>
+            <button type="button" class="btn warn" data-action="confirm-reset-active-save">${lang === 'en' ? 'Backup & Start New Save' : 'Fazer Backup e Zerar Save'}</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.showPhasesModal) {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal wide">
+          <h2>Mapa das 10 Fases de Compilação (~349.598 PSOs)</h2>
+          <p class="modal-sub">Cada nível na aba Shaders &amp; Updates cobre um conjunto cumulativo de fases do catálogo.</p>
+          <div class="card" style="margin-bottom:0">
+            ${s.phasesInfo
+              .map(
+                (p) => `
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-label">
+                    Fase ${p.phase} — ${esc(p.title)}
+                    <span class="pill ${p.tier === 'Básico' ? 'ok' : p.tier === 'Recomendado' ? 'info' : 'warn'}">${esc(p.tier)}</span>
+                    <span class="pill" style="font-family:var(--font-mono)">${esc(p.approxCount)}</span>
+                  </div>
+                  <div class="setting-desc">${esc(p.description)}</div>
+                </div>
+              </div>
+            `,
+              )
+              .join('')}
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn primary" data-action="close-modals">Fechar</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.showFaqModal) {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal wide">
+          <h2>Dúvidas Frequentes — Shaders &amp; Atualizações</h2>
+          <p class="modal-sub">Tudo o que você precisa saber sobre a preparação gráfica e atualizações do reMono.</p>
+          <div class="card" style="margin-bottom:0">
+            <div class="setting-row"><div class="setting-info"><div class="setting-label">Quando é preciso preparar os shaders novamente?</div><div class="setting-desc">Apenas quando você atualiza o driver da placa de vídeo, troca de GPU ou quando uma nova versão do reMono traz melhorias nos gráficos. Sempre que isso acontecer, o launcher detecta automaticamente e exibe um aviso aqui para você atualizar em 1 clique (arquivos compatíveis são reaproveitados).</div></div></div>
+            <div class="setting-row"><div class="setting-info"><div class="setting-label">Qual nível devo escolher: Rápido, Recomendado ou Completo?</div><div class="setting-desc"><strong>Rápido</strong> prepara o mínimo para abrir o jogo logo; <strong>Recomendado</strong> cobre a maior parte da cidade, carros e luzes com ótimo equilíbrio entre tempo e fluidez; <strong>Completo</strong> prepara o mapa inteiro uma única vez para máxima estabilidade.</div></div></div>
+            <div class="setting-row"><div class="setting-info"><div class="setting-label">Posso pausar a compilação e continuar outro dia?</div><div class="setting-desc">Sim! Tudo o que já foi preparado fica salvo em disco. Na próxima vez que clicar em Iniciar Compilação, o launcher pula automaticamente o que já está pronto e continua de onde parou.</div></div></div>
+            <div class="setting-row"><div class="setting-info"><div class="setting-label">E se eu apagar a pasta de cache ou mudar de repositório?</div><div class="setting-desc">Se a pasta de cache for apagada, o launcher detecta automaticamente e pede o preparo inicial antes de abrir o jogo. No card de Atualizações você também pode apontar o reMono para qualquer fork Git oficial ou personalizado.</div></div></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn primary" data-action="close-modals">Fechar</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.config && !s.config.launch.firstBootDone) {
+    const cfg = s.config
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px">
+            <img class="welcome-icon-img" src="${remonoIconUrl}" alt="reMono">
+            <div>
+              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.5')}</span></h2>
+              <p class="modal-sub" style="margin:2px 0 0">${esc(t(lang, 'welcome.subtitle'))}</p>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info"><div class="setting-label">Idioma / Language</div></div>
+            <div class="setting-ctrl">
+              ${segButtons('launch-lang', cfg.launch.language, [
+                { value: 'pt-BR', label: 'Português (BR)' },
+                { value: 'en', label: 'English' },
+              ])}
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Manter arquivos .log das gameplays? <span class="pill ok">~0% impacto · Sem Admin</span></div>
+              <div class="setting-desc">Salva resumo de FPS, coordenadas, velocidade e erros em <code>logs/sessions/</code>.</div>
+            </div>
+            <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.keepGameplayLogs, 'keepGameplayLogs')}</div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">${lang === 'en' ? 'Advanced Diagnostics Capture?' : 'Coleta Avançada de Diagnóstico?'} <span class="pill info">${lang === 'en' ? '~0.5–1.5% CPU · No Admin' : '~0,5–1,5% CPU · Sem Admin'}</span></div>
+              <div class="setting-desc">${
+                lang === 'en'
+                  ? 'Optional: records internal streaming timings (<code>LARP_STREAM_TIMING=1</code>), <code>profile.json</code>, and <code>metrics.csv</code> (RAM/CPU) to diagnose stutters.'
+                  : 'Opcional: grava tempos internos de streaming (<code>LARP_STREAM_TIMING=1</code>), <code>profile.json</code> e <code>metrics.csv</code> (RAM/CPU) para diagnosticar travadas e sugerir melhorias.'
+              }</div>
+            </div>
+            <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.diagnosticCapture, 'diagnosticCapture')}</div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">Pasta do Jogo (MicrosoftGame.config)</div>
+              <div class="setting-desc" style="font-family:var(--font-mono)">${cfg.paths.gameDir ? esc(cfg.paths.gameDir) : 'Não detectada ainda — selecione a pasta do jogo'}</div>
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="btn sm" data-action="browse-path" data-key="gameDir" data-dir="1">Selecionar</button>
+            </div>
+          </div>
+
+          <div class="banner info" style="margin-top:12px;margin-bottom:0">
+            <div>
+              <h3>Compilação inicial de shaders</h3>
+              <p>Na primeira execução sem cache, o reMono pedirá para compilar pelo menos os shaders Básicos (ou até o pacote Completo de ~349k) na aba <strong>Shaders & Updates</strong> para garantir fluidez máxima.</p>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn primary" data-action="finish-welcome">${esc(t(lang, 'welcome.save'))}</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  return ''
+}
+
+export function renderApp(s: AppState): string {
+  if (!s.config) {
+    return `<div style="display:grid;place-items:center;height:100%;color:var(--fg-muted)">Iniciando reMono Launcher...</div>`
+  }
+
+  let page = ''
+  switch (s.tab) {
+    case 'home':
+      page = renderHome(s)
+      break
+    case 'shaders':
+      page = renderShadersTab(s)
+      break
+    case 'controls':
+      page = renderControlsTab(s)
+      break
+    case 'mods':
+      page = renderModsTab(s)
+      break
+    case 'setup':
+      page = renderSetupTab(s)
+      break
+    case 'settings':
+      page = renderSettingsTab(s)
+      break
+    case 'saves':
+      page = renderSavesTab(s)
+      break
+    case 'credits':
+      page = renderCreditsTab(s)
+      break
+  }
+
+  return `
+    ${renderTitlebar(s)}
+    ${renderTopNav(s)}
+    <div class="workspace">
+      <main class="main-scroll">
+        <div class="page-wrap">${page}</div>
+      </main>
+      ${renderConsoleDrawer(s)}
+      ${renderDock(s)}
+    </div>
+    ${renderModals(s)}
+    ${s.toast ? `<div class="toast ${s.toast.error ? 'error' : ''}">${esc(s.toast.text)}</div>` : ''}
+  `
+}

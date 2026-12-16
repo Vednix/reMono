@@ -1,0 +1,8 @@
+Ultrawide Module Attribution
+============================
+
+reMono's built-in ultrawide aspect-ratio and HUD scaling module (`LARP_ULTRAWIDE=1`)
+is adapted under GPL-3.0-or-later from community ultrawide work.
+
+For privacy and repository safety reasons, direct upstream repository URLs are omitted here.
+We thank the original author and community contributors.

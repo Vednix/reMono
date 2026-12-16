@@ -1,0 +1,123 @@
+name: Bug or crash
+description: Something broke, crashed, looks wrong, or runs poorly in reMono.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Reports with **logs and system specs** get fixed much faster.
+
+        **Before you post:** update to the latest **reMono** release (Shaders & Updates → Check Updates) and run **PC Setup** in the launcher to fix common configuration issues (pagefile, NVIDIA profile, GPU selection).
+
+  - type: input
+    id: version
+    attributes:
+      label: reMono version
+      description: Shown in the top-left titlebar of reMono Launcher.
+      placeholder: v1.1.0-pre.4
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and VRAM
+      placeholder: RTX 4070 12 GB
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: GPU driver version
+      description: Shown in PC Setup or your GPU control panel.
+      placeholder: "572.xx"
+    validations:
+      required: true
+
+  - type: input
+    id: cpu-ram
+    attributes:
+      label: CPU and RAM
+      placeholder: Ryzen 7 5700X, 32 GB
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: console
+    attributes:
+      label: Console profile
+      options:
+        - Series S
+        - Series X
+    validations:
+      required: true
+
+  - type: input
+    id: settings
+    attributes:
+      label: Resolution, upscaler, RT mode and frame generation
+      placeholder: 2560x1440, DLSS Quality, RT Console, Frame Gen off
+    validations:
+      required: true
+
+  - type: dropdown
+    id: when
+    attributes:
+      label: When does it happen?
+      options:
+        - Preparing shaders
+        - Starting The Game / loading screen
+        - During gameplay
+        - In a cutscene
+        - In the launcher
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Describe what you expected, what happened instead, and any error message or exit code.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Load save
+        2. Drive through dense downtown area
+        3. Observe issue
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (required)
+      description: |
+        Use **Shaders & Updates → Pack Logs (.zip)** and drag the archive here (or attach `launcher.log` and `logs/sessions/`).
+      placeholder: Drop zipped logs here
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I am using the latest reMono version.
+          required: true
+        - label: I checked PC Setup and applied recommended fixes.
+          required: false
