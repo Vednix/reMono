@@ -7966,9 +7966,7 @@ impl Host {
                 PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
                 PreludeWork::TitleBarriers(batches) => {
                     let list7 = list7.expect("barrier interface for title barriers");
-                    for batch in batches {
-                        batch.record(list7);
-                    }
+                    crate::barriers::record_batches(list7, &batches);
                 }
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order
@@ -8680,13 +8678,9 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&drained.mirrors, crate::descriptor::host::By::Drain, false);
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain, true);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -9098,9 +9092,7 @@ impl Host {
         let slots = crate::texevents::slots_showing_batch(&handles);
         let slots_count = slots.len();
         crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain, true);
         let remade = slots_count;
         if let Some(drained) = drained_at {
             crate::mips::published(&publish_times, drained);
@@ -12642,9 +12634,8 @@ impl HostList {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         if self.has_dirty(DIRTY_BARRIER_BATCHES) {
-            for batch in self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                batch.record(&self.native7);
-            }
+            let batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
+            crate::barriers::record_batches(&self.native7, &batches);
         }
         if was == LAZY_CLOSED {
             self.close_native();

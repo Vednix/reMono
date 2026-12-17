@@ -217,7 +217,7 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
-fn enabled_by_default(name: &str) -> bool {
+pub(crate) fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off")

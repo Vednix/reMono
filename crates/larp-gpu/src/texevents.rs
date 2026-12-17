@@ -1006,22 +1006,23 @@ struct Registry {
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
-    fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+    fn show(&mut self, handle: u64, view: &View, found: &Found, position: Option<usize>) {
+        let (Ok((hosted, resolved)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
             self.forget_slot(handle);
             return;
         };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words, resolved: *resolved };
         // A mip change often rebinds the same slot at the same address.
         // Preserve the reverse index and its allocation in this common case.
         if let Some(old) = self.by_handle.get_mut(&handle)
             && old.address == at
             && let Some(slots) = self.by_address.get_mut(&at)
-            && let Some(at) = slots.iter().position(|(slot, _)| *slot == handle)
+            && let Some(at) = position.or_else(|| slots.iter().position(|(slot, _)| *slot == handle))
         {
+            debug_assert_eq!(slots[at].0, handle);
             *old = shown;
             let texture = &mut slots[at].1;
             if !Arc::ptr_eq(texture, hosted) {
@@ -2344,6 +2345,9 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    /// Actual SRV words after applying the entry's base, present levels
+    /// and minimum LOD clamp. These can change without a new record.
+    resolved: [u32; 10],
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -2430,8 +2434,16 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) enum HoldFor {
+    Draw,
+    Write,
+    Drain { same_key: bool, force_level_refresh: bool },
+}
+
 /// What [`hold`] decided for a making of a registry record.
 pub(crate) enum Hold {
+    /// The published descriptor is current. Leave both made keys intact.
+    Unchanged,
     /// The slot keeps showing what it shows.
     Keep,
     /// The slot is made from the record now, of what the registry had for
@@ -2617,21 +2629,23 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().get(&handle)
-        && h.key == key
-        && !h.due
-    {
-        if for_draw {
-            add(HELD_BINDS, 1);
+    let for_draw = matches!(reason, HoldFor::Draw);
+    let mut may_skip = matches!(reason, HoldFor::Drain { same_key: true, force_level_refresh: false });
+    if HOLDING.load(Relaxed) > 0 && let Some(h) = held().get(&handle) {
+        if h.key == key && !h.due {
+            if for_draw {
+                add(HELD_BINDS, 1);
+            }
+            return Hold::Keep;
         }
-        return Hold::Keep;
+        // A due flip or a hold for a different record still needs cleanup.
+        may_skip = false;
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    let Some((texture, found)) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let entry = r.entries.get(&address);
@@ -2639,17 +2653,23 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
-        let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
-            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+        let (showing, released, position) = match r.by_handle.get(&handle) {
+            Some(s) => {
+                let slot = r
+                    .by_address
+                    .get(&s.address)
+                    .and_then(|v| v.iter().enumerate().find(|(_, (h, _))| *h == handle));
+                (slot.map(|(_, (_, old))| (s, old)), false, slot.map(|(i, _)| i))
+            }
+            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true, None),
         };
-        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| &e.hosted) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
-                r.show(handle, view, &texture);
+                r.forget_slot(handle);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2657,7 +2677,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
         let class = match showing {
             None => SHOWED_NOTHING,
-            Some((_, old)) if Arc::ptr_eq(old, &new) => SHOWED_SAME,
+            Some((_, old)) if Arc::ptr_eq(old, new) => SHOWED_SAME,
             Some((s, _)) if !own && !same_mip_handle(s) => SHOWED_COPIED,
             Some((s, _)) if same_texture(&s.key, &s.view, &new_key, desc) => {
                 if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
@@ -2672,6 +2692,21 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        // Hosted::made is write-once. Compare the resolved words too:
+        // present may change before the forced refresh reaches this drain.
+        // An unready view still has work.
+        if may_skip
+            && class == SHOWED_SAME
+            && !released
+            && new.ready()
+            && let Some((shown, _)) = showing
+            && shown.address == address
+            && let Ok((_, words)) = &texture.texture
+            && shown.resolved == *words
+        {
+            return None;
+        }
+        let new = new.clone();
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2710,10 +2745,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
-            r.show(handle, view, &texture);
+            r.show(handle, view, &texture, position);
         }
-        (texture, Ok((new, class, early, keep, diag)))
-    });
+        Some((texture, Ok((new, class, early, keep, diag))))
+    }) else {
+        return Hold::Unchanged;
+    };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -4421,11 +4458,12 @@ pub(crate) fn take() -> Option<Drained> {
         }
     };
     add(DRAINS, 1);
-    // These are requests to remake the *current* record, not snapshots.
-    // Both lists are processed as By::Drain after all uploads, with no
-    // publication in between. Keep each slot's first request. Uploads,
-    // unbinds, mip exchanges and later due flips are independent events.
-    distinct_handles(&mut mirrors, Some(&mut remakes));
+    // A forced level refresh takes precedence over a mirror of the same slot.
+    if remakes.is_empty() {
+        distinct_handles(&mut mirrors, None);
+    } else {
+        distinct_handles(&mut remakes, Some(&mut mirrors));
+    }
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
@@ -5731,7 +5769,7 @@ mod registry_tests {
             desc[4] = level;
             let view = View::Placed(false, [0; 14], desc);
             let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
-            r.show(slot, &view, &found);
+            r.show(slot, &view, &found, None);
         };
         show(&mut registry, 1, 4096, 0, &first);
         show(&mut registry, 1, 4096, 1, &second);

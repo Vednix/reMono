@@ -312,8 +312,26 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// thins textures then.
 /// (upstream PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_wanted_with(heaps, taken, block, card_over, || {
+        crate::cardmem::figures().is_some_and(|f| f.over_budget())
+    })
+}
+
+fn compaction_wanted_with(
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    card_over: bool,
+    over_budget: impl FnOnce() -> bool,
+) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    if block == 0 || free < 2 * block {
+        return false;
+    }
+    if free >= block * COMPACT_SLACK_BLOCKS {
+        return card_over || free * 4 >= heaps;
+    }
+    card_over && over_budget()
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (upstream PR #5691.)

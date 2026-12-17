@@ -131,9 +131,8 @@ impl Figures {
         self.budget != 0 && self.used > self.budget
     }
 
-    /// Adapted from Testgithub-cpu's reMono #1377. Keep the nearest band
-    /// whole within the margin. Past the budget, allow both near-band
-    /// drops as in VGLALALA's reMono-rdna 9cd83d07, even without refusals.
+    /// Keep the nearest band whole within the margin. Past the budget, allow
+    /// both near-band drops even without refusals.
     fn pressure_floor(&self) -> u32 {
         if self.over_budget() {
             MOST_PRESSURE
@@ -504,9 +503,8 @@ fn texture_heap_room() -> u64 {
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
-// Adapted from readmet3xt-lab/Beer-by-Foxhound 8605958 (GPL-3.0-or-later).
-// Sample only for the periodic summary. Missing counters must not look like
-// zero headroom when a query is unsupported.
+// Sample host memory only for the periodic summary. Missing counters must not
+// look like zero headroom when a query is unsupported.
 #[cfg(windows)]
 fn host_memory_mb() -> [Option<u64>; 4] {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
