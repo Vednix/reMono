@@ -15,6 +15,8 @@ First stable release of the 1.1 line. It includes everything from `v1.1.0-pre.6`
 - **Fixed community links:** the Fluxer button always opens the official community page, and the mods registry always follows the update repository. The update repository is still set under **Shaders & Updates**, and the GitHub button opens it.
 - **Cache maintenance shows what it is doing:** Verify and Repair show progress while they run, are locked during a compile (with the reason), and report what they found or removed.
 - Removed the progress-marker reset from Cache Maintenance; it was a developer tool.
+- **Shader compile progress shows the phase** being compiled (for example, Phase 7 of 10) and the overview shows Compiling instead of Ready while it runs. Progress text follows the launcher's language. Fixed pipeline counts that no longer matched the catalog were removed, and the Quick level now says how long a first compile can take.
+- Pausing a compile after the shader translation step keeps the cache marked as current, so you can play and finish the rest later.
 - Bumped to `v1.1.0` for clean auto-updater parity with `reMono-v1.1.0-win64-update.zip`.
 
 ## `v1.1.0-pre.8` (Pre-Release)
