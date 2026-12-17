@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn lpt_mode_and_hoist_dep_parsing_defaults_and_opt_out() {
-        assert_eq!(parse_lpt_mode(None), LptMode::Dynamic);
+        assert_eq!(parse_lpt_mode(None), LptMode::Off);
         assert_eq!(parse_lpt_mode(Some("dynamic")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("dyn")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("auto")), LptMode::Dynamic);
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(parse_lpt_mode(Some("top6")), LptMode::TopN(6));
         assert_eq!(parse_lpt_mode(Some("10")), LptMode::TopN(10));
         assert_eq!(parse_lpt_mode(Some("99")), LptMode::TopN(32));
-        assert_eq!(parse_lpt_mode(Some("garbage")), LptMode::Dynamic);
+        assert_eq!(parse_lpt_mode(Some("garbage")), LptMode::Off);
 
         assert_eq!(parse_hoist_dep_mode(None), (true, 6, "cap6"));
         assert_eq!(parse_hoist_dep_mode(Some("cap6")), (true, 6, "cap6"));
@@ -1777,7 +1777,7 @@ enum LptMode {
 
 fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     let Some(val) = val else {
-        return LptMode::Dynamic;
+        return LptMode::Off;
     };
     let s = val.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -1789,7 +1789,7 @@ fn parse_lpt_mode(val: Option<&str>) -> LptMode {
         _ => match s.parse::<usize>() {
             Ok(0) => LptMode::Off,
             Ok(n) => LptMode::TopN(n.min(32)),
-            Err(_) => LptMode::Dynamic,
+            Err(_) => LptMode::Off,
         },
     }
 }
@@ -2638,12 +2638,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
 
 fn lighting_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_BOOST").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_LIGHTING_BOOST").ok().as_deref()))
 }
 
 fn parse_split_opt_in(value: Option<&str>) -> bool {
@@ -2680,10 +2675,7 @@ fn lighting_split_4way_enabled() -> bool {
 fn rt_phase_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_RT_PHASE_BOOST").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        );
+        let on = parse_split_opt_in(std::env::var("LARP_RT_PHASE_BOOST").ok().as_deref());
         tracing::info!("perf: critical-path priority boost for RT phase=78 (LARP_RT_PHASE_BOOST) on={on}");
         on
     })

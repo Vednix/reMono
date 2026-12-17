@@ -1096,6 +1096,57 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// Maximum grace period at `present()` for a close-racing CPU-gate memory value
+/// store before forcing held queue submissions. Zero overhead when no queue waits.
+const PRESENT_VALUE_GRACE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Non-blocking check for whether any waiting queue currently stands at an
+/// unmet [`Held::Value`]. Returns `None` if a queue lock is contested.
+fn probe_unmet_value_wait() -> Option<bool> {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return Some(false);
+    }
+    let waiting = WAITING.try_lock().ok()?;
+    for &q in waiting.iter() {
+        // SAFETY: a live queue; one is freed and taken off the list only with `WAITING` locked.
+        let held = unsafe { &(*(q as *const Queue)).held };
+        let guard = held.try_lock().ok()?;
+        if matches!(guard.front(), Some(Held::Value(wait)) if !wait.met()) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Gives a close-racing CPU write-back store up to `grace` to satisfy an unmet
+/// [`Held::Value`] at `present()`, draining cleanly before the forced fallback.
+fn wait_for_cpu_gate_at_present(grace: std::time::Duration) {
+    if probe_unmet_value_wait() == Some(false) {
+        return;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        match probe_unmet_value_wait() {
+            Some(false) => {
+                release_held(false, Releaser::Present);
+                if probe_unmet_value_wait() == Some(false) {
+                    return;
+                }
+            }
+            Some(true) | None => {}
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= grace {
+            return;
+        }
+        if elapsed < std::time::Duration::from_micros(250) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///
@@ -1122,6 +1173,7 @@ extern "system" fn present(
     if crate::host::late() {
         release_held(false, Releaser::Present);
     }
+    wait_for_cpu_gate_at_present(PRESENT_VALUE_GRACE);
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence or memory value: a wait is not kept across frames.
     //
@@ -1376,5 +1428,52 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue drops held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn present_cpu_gate_grace_waits_for_store_and_bounds_timeout() {
+        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let make_queue = || -> This {
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            // SAFETY: a live object of ours; slot 2 of its table is Release.
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+
+        // 1. Store arriving within the grace period drains cleanly without forcing.
+        let gate = std::sync::Arc::new(AtomicU64::new(0));
+        let q = make_queue();
+        let addr = std::ptr::from_ref(gate.as_ref()) as u64;
+        lock(&queue(q).held).push_back(Held::Value(crate::list::ValueWait::for_test(addr, 7, 42)));
+        mark_waiting(q);
+        let gate_bg = gate.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            gate_bg.store(42, Ordering::Release);
+        });
+        wait_for_cpu_gate_at_present(std::time::Duration::from_millis(50));
+        writer.join().unwrap();
+        assert!(lock(&queue(q).held).is_empty(), "satisfied CPU gate must drain cleanly");
+        assert_eq!(release_com(q), 0);
+
+        // 2. Unmet value exits promptly when grace expires without deadlocking.
+        let stuck = AtomicU64::new(0);
+        let q = make_queue();
+        lock(&queue(q).held).push_back(Held::Value(crate::list::ValueWait::for_test(
+            std::ptr::from_ref(&stuck) as u64,
+            7,
+            99,
+        )));
+        mark_waiting(q);
+        let t0 = std::time::Instant::now();
+        wait_for_cpu_gate_at_present(std::time::Duration::from_millis(3));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+        assert!(!lock(&queue(q).held).is_empty());
+        assert_eq!(release_com(q), 0);
     }
 }
