@@ -222,6 +222,7 @@ export interface ShaderProgressEvent {
   tier: ShaderTier
   stage: string
   phaseTitle: string
+  phase?: number | null
   done: number
   total: number
   made: number

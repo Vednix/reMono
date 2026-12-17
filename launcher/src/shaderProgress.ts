@@ -1,0 +1,77 @@
+import { esc, fmtEta, fmtNum } from './state'
+import type { ShaderProgressEvent, ShaderTier } from './types'
+
+type Lang = 'pt-BR' | 'en'
+
+// The ten catalog phases, in the order the compiler writes them (`catalog_predictor.rs`).
+const PHASES: [string, string][] = [
+  ['Observed gameplay pipelines', 'Pipelines observados na gameplay'],
+  ['Quad-mask variants', 'Variantes de quad-mask'],
+  ['Mesh-only (geometry and shadows)', 'Mesh-only (geometria e sombras)'],
+  ['Mesh + pixel', 'Mesh + pixel'],
+  ['Vertex + pixel', 'Vertex + pixel'],
+  ['Extra shaders and materials', 'Shaders e materiais extras'],
+  ['Predicted quad variants', 'Variantes de quad previstas'],
+  ['Unseen shader pairs', 'Pares de shaders não vistos'],
+  ['Unseen mesh-only', 'Mesh-only não vistos'],
+  ['Remaining combinations', 'Combinações restantes'],
+]
+
+export function tierName(tier: ShaderTier, lang: Lang): string {
+  const names: Record<ShaderTier, [string, string]> = {
+    basic: ['Quick', 'Rápido'],
+    recommended: ['Recommended', 'Recomendado'],
+    complete: ['Complete', 'Completo'],
+  }
+  return names[tier][lang === 'en' ? 0 : 1]
+}
+
+export function progressTitle(sp: ShaderProgressEvent, lang: Lang): string {
+  const en = lang === 'en'
+  const tier = tierName(sp.tier, lang)
+  switch (sp.stage) {
+    case 'preparing':
+      return en ? 'Checking the local cache...' : 'Verificando o cache local...'
+    case 'translate':
+      return en ? `Step 1 of 2 · Translating the game's shaders (${tier})` : `Passo 1 de 2 · Traduzindo os shaders do jogo (${tier})`
+    case 'catalog':
+      return en ? `Step 2 of 2 · Building the pipeline list (${tier})` : `Passo 2 de 2 · Montando a lista de pipelines (${tier})`
+    case 'warm': {
+      if (sp.phase && sp.phase >= 1 && sp.phase <= PHASES.length) {
+        const name = PHASES[sp.phase - 1][en ? 0 : 1]
+        return en
+          ? `Step 2 of 2 · Phase ${sp.phase} of ${PHASES.length}: ${name} (${tier})`
+          : `Passo 2 de 2 · Fase ${sp.phase} de ${PHASES.length}: ${name} (${tier})`
+      }
+      return en ? `Step 2 of 2 · Preparing pipelines for your GPU (${tier})` : `Passo 2 de 2 · Preparando pipelines para sua GPU (${tier})`
+    }
+    case 'done':
+      return en ? 'Shaders compiled and ready to play!' : 'Shaders compilados e prontos para jogar!'
+    case 'paused':
+      return en ? 'Compilation paused. Progress is saved; resume any time.' : 'Compilação pausada. O progresso foi salvo; retome quando quiser.'
+    case 'error':
+      return en ? 'Shader compilation failed' : 'Erro na compilação de shaders'
+    default:
+      return sp.phaseTitle
+  }
+}
+
+export function dockText(sp: ShaderProgressEvent, lang: Lang): string {
+  const pct = sp.total > 0 ? Math.round((sp.done / sp.total) * 100) : 0
+  return `${progressTitle(sp, lang)} (${pct}% · ETA ${fmtEta(sp.etaSeconds)})`
+}
+
+export function progressMeta(sp: ShaderProgressEvent, lang: Lang, adv: boolean): string {
+  const en = lang === 'en'
+  const skippedTip = en
+    ? 'Predicted combinations the GPU driver does not use. This is normal.'
+    : 'Combinações previstas não utilizadas pelo driver da GPU. É normal.'
+  return (
+    `<span>${en ? 'Progress' : 'Progresso'}: ${fmtNum(sp.done)} / ${fmtNum(sp.total)}</span>` +
+    `<span>${en ? 'New' : 'Novos'}: ${fmtNum(sp.made)}</span>` +
+    `<span>Cache: ${fmtNum(sp.cached)}</span>` +
+    `<span title="${esc(skippedTip)}">${adv ? (en ? 'Failed' : 'Falhas') : en ? 'Skipped' : 'Ignorados'}: ${fmtNum(sp.failed)}</span>` +
+    `<span>${en ? 'Speed' : 'Velocidade'}: ${sp.ratePerSec.toFixed(1)}/s</span>` +
+    `<span>${en ? 'Remaining (ETA)' : 'Restante (ETA)'}: ${fmtEta(sp.etaSeconds)}</span>`
+  )
+}

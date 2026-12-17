@@ -40,6 +40,7 @@ import type {
 } from './types'
 import { essentialRuntimeIdsForGpu, renderApp, renderSaveCardsHtml } from './views'
 import { runtimeMessage, currentRuntime } from './runtimeProgress'
+import { dockText, progressMeta, progressTitle } from './shaderProgress'
 
 const state = createInitialState()
 const root = document.getElementById('app')!
@@ -100,8 +101,7 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
   // Update bottom dock status in-place (zero DOM rebuild on every tab!)
   const dockEl = document.getElementById('dock-status-text')
   if (dockEl && sp.active) {
-    const pct = sp.total > 0 ? Math.round((sp.done / sp.total) * 100) : 0
-    const txt = `${sp.phaseTitle} (${pct}% · ETA ${fmtEta(sp.etaSeconds)})`
+    const txt = dockText(sp, getLang(state))
     dockEl.textContent = txt
     dockEl.title = txt
   }
@@ -117,20 +117,15 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
   const fillEl = document.getElementById('shader-prog-fill')
   const metaEl = document.getElementById('shader-prog-meta')
   const errEl = document.getElementById('shader-prog-error')
-  if (titleEl) titleEl.textContent = sp.phaseTitle
-  if (pctEl) pctEl.textContent = indet ? 'Lendo...' : `${pct}%`
+  const lang = getLang(state)
+  if (titleEl) titleEl.textContent = progressTitle(sp, lang)
+  if (pctEl) pctEl.textContent = indet ? (lang === 'en' ? 'Reading...' : 'Lendo...') : `${pct}%`
   if (fillEl) {
     fillEl.style.width = `${pct}%`
     fillEl.classList.toggle('indeterminate', indet)
   }
   if (metaEl) {
-    metaEl.innerHTML =
-      `<span>Progresso: ${fmtNum(sp.done)} / ${fmtNum(sp.total)}</span>` +
-      `<span>Novos: ${fmtNum(sp.made)}</span>` +
-      `<span>Cache: ${fmtNum(sp.cached)}</span>` +
-      `<span title="Combinações previstas não utilizadas pelo driver da GPU — comportamento normal">${adv ? 'Falhas' : 'Ignorados'}: ${fmtNum(sp.failed)}</span>` +
-      `<span>Velocidade: ${sp.ratePerSec.toFixed(1)}/s</span>` +
-      `<span>Restante (ETA): ${fmtEta(sp.etaSeconds)}</span>`
+    metaEl.innerHTML = progressMeta(sp, lang, adv)
   }
   if (errEl) {
     errEl.textContent = sp.error ?? ''

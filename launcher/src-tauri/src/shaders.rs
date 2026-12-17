@@ -17,20 +17,20 @@ use crate::{config::Config, process};
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ShaderTier {
-    /// Phase 0-1: Translate all game shaders + warm observed base & quad pipelines (~102k-112k).
+    /// Phases 0-1: translate the game's shaders and warm the observed and quad pipelines.
     Basic,
-    /// Phases 0-5: Base + quads + predicted Mesh/Vertex+Pixel + SGD5 extras (~284k).
+    /// Phases 0-5: base, quads, predicted mesh/vertex + pixel pairs and SGD5 extras.
     Recommended,
-    /// All 10 phases: Maximum ~349,598 predicted pipelines for zero in-game stuttering.
+    /// All 10 phases: every predicted pipeline, for the fewest in-game compiles.
     Complete,
 }
 
 impl ShaderTier {
     pub fn label_pt(self) -> &'static str {
         match self {
-            Self::Basic => "Básico (Rápido · ~102k–112k)",
-            Self::Recommended => "Recomendado (Equilibrado · ~284k)",
-            Self::Complete => "Completo / Extremo (~349.598 · 10 Fases)",
+            Self::Basic => "Rápido",
+            Self::Recommended => "Recomendado",
+            Self::Complete => "Completo",
         }
     }
 
@@ -277,6 +277,8 @@ pub struct ShaderProgressEvent {
     pub tier: ShaderTier,
     pub stage: String,
     pub phase_title: String,
+    /// The catalog phase being warmed (1 to 10), while warming.
+    pub phase: Option<u32>,
     pub done: u64,
     pub total: u64,
     pub made: u64,
@@ -679,8 +681,26 @@ pub fn phases_summary() -> Vec<PhaseInfo> {
         PhaseInfo { phase: 6, tier: "Completo", title: "Mesh + Pixel Expandido", approx_count: "~24k", description: "Variações secundárias de blend/depth para áreas novas do mapa." },
         PhaseInfo { phase: 7, tier: "Completo", title: "Vertex + Pixel Expandido", approx_count: "~18k", description: "Variantes raras de efeitos climáticos, água e pós-processamento." },
         PhaseInfo { phase: 8, tier: "Completo", title: "Compute & Ray Tracing Extras", approx_count: "~12k", description: "Dispatches de iluminação global, sombras RT e denoising." },
-        PhaseInfo { phase: 9, tier: "Completo", title: "Cobertura Total (~349.598)", approx_count: "~20k", description: "Padrões residuais para cobertura máxima de mapa sem compilação em jogo." },
+        PhaseInfo { phase: 9, tier: "Completo", title: "Cobertura Total ", approx_count: "~20k", description: "Padrões residuais para cobertura máxima de mapa sem compilação em jogo." },
     ]
+}
+
+/// The catalog phase (1-based) that `done` of `total` falls in, by the phases'
+/// record counts: the compiler takes the catalog in phase order.
+fn phase_at(weights: &[u64], done: u64, total: u64) -> Option<u32> {
+    let sum: u64 = weights.iter().sum();
+    if sum == 0 || total == 0 {
+        return None;
+    }
+    let reached = (done.min(total) as f64 / total as f64) * sum as f64;
+    let mut acc = 0u64;
+    for (i, w) in weights.iter().enumerate() {
+        acc += w;
+        if reached < acc as f64 {
+            return Some(i as u32 + 1);
+        }
+    }
+    Some(weights.len() as u32)
 }
 
 fn emit_console(app: &AppHandle, text: impl Into<String>) {
@@ -710,7 +730,7 @@ fn seed_catalog_for_tier(
     base: &Path,
     config: &Config,
     tier: ShaderTier,
-) -> Result<Option<PathBuf>> {
+) -> Result<(Option<PathBuf>, Vec<u64>)> {
     let pipes_dir = config.paths.cache_dir.join("pipelines");
     fs::create_dir_all(&pipes_dir)?;
 
@@ -748,8 +768,9 @@ fn seed_catalog_for_tier(
         anyhow::anyhow!("Falha ao gerar catálogo expandido ({}): {err}", tier.label_pt())
     })?;
 
+    let weights: Vec<u64> = report.phase_counts.iter().take(max_phase + 1).map(|&(_, n)| n as u64).collect();
     if report.pipelines_written > 0 && target_dir.join("created-pipelines.bin").is_file() {
-        return Ok(if use_separate_catalog { Some(target_dir) } else { None });
+        return Ok((if use_separate_catalog { Some(target_dir) } else { None }, weights));
     }
 
     // Fallback: if no catalog was generated and `created-pipelines.bin` is missing, try sibling cache copy.
@@ -773,7 +794,7 @@ fn seed_catalog_for_tier(
             }
         }
     }
-    Ok(None)
+    Ok((None, Vec::new()))
 }
 
 impl ShaderCompiler {
@@ -819,6 +840,7 @@ impl ShaderCompiler {
                 "shader-progress",
                 ShaderProgressEvent {
                     active: true,
+                    phase: None,
                     tier,
                     stage: "preparing".into(),
                     phase_title: "Verificando cache local e preparando compilação...".into(),
@@ -871,6 +893,7 @@ impl ShaderCompiler {
                         "shader-progress",
                         ShaderProgressEvent {
                             active: true,
+                            phase: None,
                             tier,
                             stage: "translate".into(),
                             phase_title: "Passo 1/2 — Traduzindo gráficos base do jogo...".into(),
@@ -948,6 +971,7 @@ impl ShaderCompiler {
                                         "shader-progress",
                                         ShaderProgressEvent {
                                             active: true,
+                                            phase: None,
                                             tier,
                                             stage: "translate".into(),
                                             phase_title: "Passo 1/2 — Traduzindo gráficos base do jogo...".into(),
@@ -983,6 +1007,7 @@ impl ShaderCompiler {
                         "prepare-shaders encerrou com erro"
                     );
                     write_stage1_stamp(cache_dir, &config.paths.game_dir);
+                    write_translator_stamp(cache_dir, exe);
                 } else {
                     emit_console(&app, "[reMono Shaders] Gráficos base já estão prontos — avançando direto para a otimização da GPU!");
                 }
@@ -992,6 +1017,7 @@ impl ShaderCompiler {
                     "shader-progress",
                     ShaderProgressEvent {
                         active: true,
+                        phase: None,
                         tier,
                         stage: "catalog".into(),
                         phase_title: format!("Preparando lista de efeitos para sua placa de vídeo ({})...", tier.label_pt()),
@@ -1006,7 +1032,7 @@ impl ShaderCompiler {
                         error: None,
                     },
                 );
-                let catalog_dir = seed_catalog_for_tier(&app, &base, &config, tier)?;
+                let (catalog_dir, phase_weights) = seed_catalog_for_tier(&app, &base, &config, tier)?;
                 if active.lock().unwrap().cancelled {
                     emit_console(&app, "[reMono Shaders] Pausado pelo usuário antes do aquecimento da GPU.");
                     return Ok(());
@@ -1128,6 +1154,7 @@ impl ShaderCompiler {
                                 "shader-progress",
                                 ShaderProgressEvent {
                                     active: true,
+                                    phase: phase_at(&phase_weights, last_done, last_total),
                                     tier,
                                     stage: "warm".into(),
                                     phase_title: format!("Otimizando gráficos para sua GPU ({})", tier.label_pt()),
@@ -1197,6 +1224,7 @@ impl ShaderCompiler {
                 "shader-progress",
                 ShaderProgressEvent {
                     active: false,
+                    phase: None,
                     tier,
                     stage: if err.is_some() {
                         "error"
@@ -1232,6 +1260,18 @@ impl ShaderCompiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phase_follows_the_catalog_order() {
+        let w = [100, 50, 0, 50];
+        assert_eq!(phase_at(&w, 0, 200), Some(1));
+        assert_eq!(phase_at(&w, 99, 200), Some(1));
+        assert_eq!(phase_at(&w, 100, 200), Some(2));
+        assert_eq!(phase_at(&w, 160, 200), Some(4));
+        assert_eq!(phase_at(&w, 200, 200), Some(4));
+        assert_eq!(phase_at(&[], 1, 2), None);
+        assert_eq!(phase_at(&w, 1, 0), None);
+    }
 
     #[test]
     fn quick_cache_status_persists_stats_and_detects_deletion_live() {

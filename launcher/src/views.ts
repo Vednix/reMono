@@ -2,6 +2,7 @@ import remonoBannerUrl from './assets/remono-banner.png'
 import remonoIconUrl from './assets/remono-icon.png'
 import { ICONS } from './icons'
 import { runtimeMessage } from './runtimeProgress'
+import { dockText, progressMeta, progressTitle } from './shaderProgress'
 import { t } from './i18n'
 import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from './state'
 import type { ModEntry, SetupCheck, ShaderTier, Tab } from './types'
@@ -1205,36 +1206,38 @@ function renderShadersTab(s: AppState): string {
       id: 'basic',
       shortName: lang === 'en' ? 'Basic' : 'Rápido',
       title: lang === 'en' ? 'Basic (Fast · Required)' : 'Rápido (Obrigatório)',
-      count: adv ? '~102k – 112k PSOs (Fases 0–1)' : lang === 'en' ? 'Fast · ~3–8 min' : 'Rápido · ~3 a 8 min',
+      count: adv
+        ? lang === 'en' ? 'Phases 1-2' : 'Fases 1-2'
+        : lang === 'en' ? 'First time: ~20-60 min' : '1ª vez: ~20 a 60 min',
       desc:
         lang === 'en'
           ? 'Minimum required to launch. May briefly compile new effects when entering unseen city areas.'
           : adv
-            ? 'Traduz shaders base + aquece pipelines observados e quads (~112k). Mínimo obrigatório para abrir o jogo.'
+            ? 'Traduz os shaders base e aquece os pipelines observados e as variantes de quad. Mínimo obrigatório para abrir o jogo.'
             : 'O mínimo necessário para abrir o jogo. Pode dar pequenas travadinhas ao entrar em bairros novos pela primeira vez.',
     },
     {
       id: 'recommended',
       shortName: lang === 'en' ? 'Recommended' : 'Recomendado',
       title: lang === 'en' ? 'Recommended (Balanced)' : 'Recomendado (Equilibrado)',
-      count: adv ? '~240k – 260k PSOs (Fases 0–5)' : lang === 'en' ? 'Best Balance · Smooth City' : 'Melhor Equilíbrio · Cidade Lisa',
+      count: adv ? (lang === 'en' ? 'Phases 1-6' : 'Fases 1-6') : lang === 'en' ? 'Best Balance · Smooth City' : 'Melhor Equilíbrio · Cidade Lisa',
       desc:
         lang === 'en'
           ? 'Pre-builds most city districts, vehicles, lights, and shadows upfront for smooth high-speed driving.'
           : adv
-            ? 'Inclui base, quads, padrões Mesh/Vertex+Pixel e SGD5 previstos (227k+ registros + variantes) sem atrasar o boot.'
+            ? 'Inclui base, quads, padrões Mesh/Vertex + Pixel e SGD5 previstos, sem atrasar o boot.'
             : 'Prepara a maior parte dos cenários, carros, luzes e sombras antes de jogar. Ideal para dirigir rápido sem engasgos.',
     },
     {
       id: 'complete',
       shortName: lang === 'en' ? 'Complete' : 'Completo',
       title: lang === 'en' ? 'Complete (Max Smoothness)' : 'Completo (Máxima Fluidez)',
-      count: adv ? '~307k – 349k PSOs (10 Fases)' : lang === 'en' ? 'Full Map Coverage' : 'Cobertura Máxima do Mapa',
+      count: adv ? (lang === 'en' ? 'Phases 1-10' : 'Fases 1-10') : lang === 'en' ? 'Full Map Coverage' : 'Cobertura Máxima do Mapa',
       desc:
         lang === 'en'
           ? 'Pre-builds virtually every shader combination across the entire map once to eliminate in-game hitches.'
           : adv
-            ? 'Compila todas as 10 fases previstas (273k+ registros + variantes quad) em cache/pipelines/blobs para zero stutter.'
+            ? 'Compila as 10 fases previstas em cache/pipelines/blobs, para o mínimo de compilação durante o jogo.'
             : 'Prepara praticamente todos os efeitos gráficos do mapa inteiro (leva mais tempo uma única vez, mas deixa o jogo o mais liso possível).',
     },
   ]
@@ -1389,18 +1392,11 @@ function renderShadersTab(s: AppState): string {
           ? `
         <div id="shader-prog-box" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
           <div style="display:flex;justify-content:space-between;font-weight:700;font-size:13px">
-            <span id="shader-prog-title">${esc(prog.phaseTitle)}</span>
+            <span id="shader-prog-title">${esc(progressTitle(prog, lang))}</span>
             <span id="shader-prog-pct" style="font-family:var(--font-mono);color:var(--accent)">${indet ? (lang === 'en' ? 'Reading...' : 'Lendo...') : `${pct}%`}</span>
           </div>
           <div class="progress-track"><div id="shader-prog-fill" class="progress-fill ${indet ? 'indeterminate' : ''}" style="width:${pct}%"></div></div>
-          <div class="progress-meta" id="shader-prog-meta">
-            <span>Progresso: ${fmtNum(prog.done)} / ${fmtNum(prog.total)}</span>
-            <span>Novos: ${fmtNum(prog.made)}</span>
-            <span>Cache: ${fmtNum(prog.cached)}</span>
-            <span title="Combinações previstas não utilizadas pelo driver da GPU — comportamento normal">${adv ? 'Falhas' : 'Ignorados'}: ${fmtNum(prog.failed)}</span>
-            <span>Velocidade: ${prog.ratePerSec.toFixed(1)}/s</span>
-            <span>Restante (ETA): ${fmtEta(prog.etaSeconds)}</span>
-          </div>
+          <div class="progress-meta" id="shader-prog-meta">${progressMeta(prog, lang, adv)}</div>
           <div id="shader-prog-error" style="margin-top:8px;color:var(--danger);font-size:12.5px;display:${prog.error ? 'block' : 'none'}">${prog.error ? esc(prog.error) : ''}</div>
         </div>
       `
@@ -1433,14 +1429,18 @@ function renderShadersTab(s: AppState): string {
       <div class="hw-chip">
         <div class="k">${lang === 'en' ? 'Status' : 'Situação'}</div>
         <div class="v">${
-          needInitial
+          compiling
+            ? `<span style="color:var(--accent)">${lang === 'en' ? 'Compiling' : 'Compilando'}</span>`
+            : needInitial
             ? `<span style="color:var(--warn)">${lang === 'en' ? 'Pending' : 'Pendente'}</span>`
             : sc?.cacheOutdated
               ? `<span style="color:var(--warn)">${lang === 'en' ? 'Update suggested' : 'Atualizar'}</span>`
               : `<span style="color:var(--ok)">${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
         }</div>
         <div class="s">${
-          needInitial
+          compiling
+            ? `${pct}% · ${lang === 'en' ? 'see progress above' : 'veja o progresso acima'}`
+            : needInitial
             ? (lang === 'en' ? 'Initial build required' : 'Preparo inicial obrigatório')
             : sc?.cacheOutdated
               ? (sc.outdatedReason === 'engine-updated' ? (lang === 'en' ? 'reMono updated' : 'reMono atualizado') : (lang === 'en' ? 'Driver or version changed' : 'Driver ou versão mudou'))
@@ -3369,8 +3369,8 @@ function renderCreditsTab(s: AppState): string {
             <div class="setting-desc">
               ${
                 lang === 'en'
-            ? 'In-memory CPU performance optimizations, 3-tier shader pre-compiler (~349k PSOs), 5-mode F9 HUD, Save & Config Checkpoint Manager, and native Tauri v2 Launcher.'
-            : 'Otimizações de CPU em memória, compilador de shaders em 3 níveis (~349k PSOs), HUD F9 em 5 modos, Gerenciador de Saves & Configs e Launcher nativo em Tauri v2.'
+            ? 'In-memory CPU performance optimizations, 3-tier shader pre-compiler, 5-mode F9 HUD, Save & Config Checkpoint Manager, and native Tauri v2 Launcher.'
+            : 'Otimizações de CPU em memória, compilador de shaders em 3 níveis, HUD F9 em 5 modos, Gerenciador de Saves & Configs e Launcher nativo em Tauri v2.'
               }
             </div>
           </div>
@@ -3444,7 +3444,7 @@ function renderDock(s: AppState): string {
     dotCls = 'busy'
     const sp = s.shaderProgress!
     const pct = sp.total > 0 ? Math.round((sp.done / sp.total) * 100) : 0
-    statusText = `${sp.phaseTitle} (${pct}% · ETA ${fmtEta(sp.etaSeconds)})`
+    statusText = dockText(sp, lang)
   } else if (s.processStatus?.failed) {
     dotCls = 'bad'
     statusText = s.processStatus.message
@@ -3607,7 +3607,7 @@ function renderModals(s: AppState): string {
     return `
       <div class="modal-backdrop">
         <div class="modal wide">
-          <h2>Mapa das 10 Fases de Compilação (~349.598 PSOs)</h2>
+          <h2>${lang === 'en' ? 'The 10 Compilation Phases' : 'Mapa das 10 Fases de Compilação'}</h2>
           <p class="modal-sub">Cada nível na aba Shaders &amp; Updates cobre um conjunto cumulativo de fases do catálogo.</p>
           <div class="card" style="margin-bottom:0">
             ${s.phasesInfo
