@@ -541,7 +541,7 @@ fn download(
     name: &str,
 ) -> Result<NamedTempFile> {
     if is_cancelled() {
-        bail!("Download cancelado pelo usuário.");
+        bail!("Download cancelled.");
     }
     let mut response = client
         .get(url)
@@ -550,7 +550,7 @@ fn download(
         .error_for_status()
         .with_context(|| format!("Downloading {name}"))?;
     if is_cancelled() {
-        bail!("Download cancelado pelo usuário.");
+        bail!("Download cancelled.");
     }
     let total = response.content_length();
     let limit = package.download_limit();
@@ -562,10 +562,10 @@ fn download(
     let mut buffer = vec![0u8; 64 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
-    progress(app, package, name, 0, total);
+    progress(app, package, &format!("Downloading {name}"), 0, total);
     loop {
         if is_cancelled() {
-            bail!("Download cancelado pelo usuário.");
+            bail!("Download cancelled.");
         }
         let read = response.read(&mut buffer)?;
         if read == 0 {
@@ -578,11 +578,11 @@ fn download(
         );
         file.write_all(&buffer[..read])?;
         if last.elapsed() >= Duration::from_millis(120) {
-            progress(app, package, name, bytes, total);
+            progress(app, package, &format!("Downloading {name}"), bytes, total);
             last = Instant::now();
         }
     }
-    progress(app, package, name, bytes, total);
+    progress(app, package, &format!("Downloading {name}"), bytes, total);
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
@@ -595,7 +595,7 @@ fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedT
     let mut bytes = 0u64;
     loop {
         if is_cancelled() {
-            bail!("Download cancelado pelo usuário.");
+            bail!("Download cancelled.");
         }
         let read = source.read(&mut buf)?;
         if read == 0 {
@@ -610,12 +610,12 @@ fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedT
         output.write_all(&buf[..read])?;
     }
     if is_cancelled() {
-        bail!("Download cancelado pelo usuário.");
+        bail!("Download cancelled.");
     }
     output.seek(SeekFrom::Start(0))?;
     verify(&hash(&mut output, limit)?, member.sha256, member.name)?;
     if is_cancelled() {
-        bail!("Download cancelado pelo usuário.");
+        bail!("Download cancelled.");
     }
     output.as_file().sync_all()?;
     Ok(output)
@@ -631,7 +631,7 @@ fn extract<'a>(
     archive_limit: u64,
 ) -> Result<Staged<'a>> {
     if is_cancelled() {
-        bail!("Download cancelado pelo usuário.");
+        bail!("Download cancelled.");
     }
     if let Some(pin) = pin {
         verify(&hash(&mut archive, archive_limit)?, pin, "the runtime archive")?;
@@ -642,7 +642,7 @@ fn extract<'a>(
         .iter()
         .map(|member| {
             if is_cancelled() {
-                bail!("Download cancelado pelo usuário.");
+                bail!("Download cancelled.");
             }
             let entry = archive
                 .by_name(member.in_archive)
@@ -688,9 +688,9 @@ fn install_one(
                 package,
                 &dir,
                 url,
-                "Downloading official archive",
+                &format!("{} (official archive)", package.title),
             )?;
-            progress(app, package, "Verifying archive files", 0, None);
+            progress(app, package, &format!("Verifying {}", package.title), 0, None);
             extract(file, &dir, package.members, pin, package.download_limit())?
         }
         Source::Files { base } => {
@@ -711,7 +711,7 @@ fn install_one(
             staged
         }
     };
-    progress(app, package, "Installing verified files", 0, None);
+    progress(app, package, &format!("Installing {}", package.title), 0, None);
     commit(&dir, staged)
 }
 
@@ -734,7 +734,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     let mut errors = Vec::new();
     for package in PACKAGES {
         if is_cancelled() {
-            bail!("Download cancelado pelo usuário.");
+            bail!("Download cancelled.");
         }
         if package.is_nr() {
             continue;
@@ -744,7 +744,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
             if is_cancelled() {
-                bail!("Download cancelado pelo usuário.");
+                bail!("Download cancelled.");
             }
             errors.push(format!("{}: {error:#}", package.title));
         }
@@ -766,7 +766,7 @@ pub fn install_selected(app: &AppHandle, root: &Path, ids: &[String]) -> Result<
     let mut errors = Vec::new();
     for id in ids {
         if is_cancelled() {
-            bail!("Download cancelado pelo usuário.");
+            bail!("Download cancelled.");
         }
         let package = lookup(id)?;
         let current = status(root, package);
@@ -774,7 +774,7 @@ pub fn install_selected(app: &AppHandle, root: &Path, ids: &[String]) -> Result<
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
             if is_cancelled() {
-                bail!("Download cancelado pelo usuário.");
+                bail!("Download cancelled.");
             }
             errors.push(format!("{}: {error:#}", package.title));
         }

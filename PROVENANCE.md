@@ -1,4 +1,4 @@
-# reMono — Code Provenance, Attribution & Clean-Room Compliance
+# reMono — Code Provenance & Attribution
 
 This document provides a technical breakdown of **original `reMono` engineering** versus **inherited and adapted GPL-3.0-or-later community contributions**.
 
@@ -12,11 +12,11 @@ This document provides a technical breakdown of **original `reMono` engineering*
 
 ---
 
-## 1. Clean-Room Compliance Statement
+## 1. Content Statement
 
-- **Zero copyrighted game files:** This repository and any future release packages contain **zero original game executables, game DLLs, game data/archives, encrypted keys, proprietary SDK binaries, saves, or compiled shader/DXIL caches**.
+- **No game files:** This repository and its release packages contain **no original game executables, game DLLs, game data/archives, encrypted keys, proprietary SDK binaries, saves, or shader caches**. You supply your own copy of the title.
 - **No disk modification of game binaries:** Every runtime optimization `reMono` applies is performed strictly **in memory at load time**. Original files of The Game on disk are never altered or redistributed.
-- **Replacement shaders:** All HLSL files under `shaders/replace/` are original or layer-adapted GPL-3.0-or-later source code.
+- **Replacement shaders:** `shaders/replace/` holds replacement HLSL (with `.views` and `.interface` files) for title programs whose translation is the wrong shape. As the folder's own `README.md` says, some were written by hand and others were made from the layer's own shader translation output and then edited. They are inherited from earlier community work and extended here, and are distributed under GPL-3.0-or-later. Release packages include them compiled, in a `shader-replace/` folder, built from this source. This project does not claim they are independently authored.
 - **Third-party runtimes:** Microsoft D3D12 Agility SDK, NVIDIA DLSS / Streamline, AMD FidelityFX, Intel XeSS, SDL3, and optional unlockers are **never committed** to this repository or bundled in release ZIPs; users fetch them directly from official/verified sources with pinned SHA-256 verification. Full release packages (`-win64-full.zip`) bundle only the minimal open-source/redistributable build-runtime stubs required to launch the executables (`WebView2Loader.dll` under the MIT license, and MinGW GCC runtime libraries `libstdc++-6.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll` under the GPL-3.0 GCC Runtime Library Exception).
 
 ---

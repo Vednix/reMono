@@ -9,7 +9,7 @@
 **reMono** is an independent, high-performance Windows x64 DirectX 12 compatibility layer and native desktop launcher for running Xbox Series titles on PC — focused on **high native FPS, smooth 1% lows, lean CPU usage, and console-faithful visuals** with zero visual downgrades.
 
 > [!NOTE]
-> **Legal & Clean-Room Notice:** This repository and its release packages contain **zero original game files, game code, assets, saves, shader caches, or proprietary SDK DLLs**. You must supply your own legal copy of The Game. `reMono` is completely independent of Lost and its publishers, licensed under **GPL-3.0-or-later** — see [PROVENANCE.md](PROVENANCE.md).
+> **Legal Notice:** This repository and its release packages contain **no original game files, game code, assets, saves, shader caches, or proprietary SDK DLLs**. You must supply your own legal copy of The Game. `reMono` is independent of Lost and its publishers and is licensed under **GPL-3.0-or-later**. Replacement shaders, their origin and the other inherited components are described in [PROVENANCE.md](PROVENANCE.md).
 
 > [!IMPORTANT]
 > **Official Hosting Notice:** At this time, **there is no self-hosted Git server yet** — this project is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to keep the project maintained outside GitHub, the new address will be announced via **Fluxer.com (`Vednix#0650`)**.

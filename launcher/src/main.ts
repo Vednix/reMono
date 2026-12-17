@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 
-import { createInitialState, esc, fmtBytes, fmtEta, fmtNum, nowTime } from './state'
+import { createInitialState, esc, fmtBytes, fmtEta, fmtNum, getLang, nowTime } from './state'
 import './style.css'
 import type {
   BindingsPayload,
@@ -51,7 +51,8 @@ let saveConfigTimer: number | null = null
 
 function patchRuntimeProgressDom(p: RuntimeProgress): boolean {
   const pct = p.total && p.total > 0 ? Math.min(100, Math.round((p.bytes / p.total) * 100)) : null
-  const metaText = p.total ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}` : p.bytes > 0 ? `${fmtBytes(p.bytes)} baixados` : 'Conectando...'
+  const en = getLang(state) === 'en'
+  const metaText = p.total ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}` : p.bytes > 0 ? `${fmtBytes(p.bytes)} ${en ? 'downloaded' : 'baixados'}` : en ? 'Connecting...' : 'Conectando...'
   let patched = false
 
   const idSel = CSS.escape(p.id)
@@ -62,12 +63,12 @@ function patchRuntimeProgressDom(p: RuntimeProgress): boolean {
   const badgeEl = document.querySelector(`[data-rt-badge="${idSel}"]`)
   if (msgEl && pctEl && fillEl && metaEl) {
     msgEl.textContent = p.message
-    pctEl.textContent = pct != null ? `${pct}%` : 'Em andamento...'
+    pctEl.textContent = pct != null ? `${pct}%` : en ? 'Working...' : 'Em andamento...'
     fillEl.style.width = `${pct ?? 100}%`
     fillEl.classList.toggle('indeterminate', pct == null)
     metaEl.textContent = metaText
     if (badgeEl) {
-      badgeEl.textContent = pct != null ? `Baixando ${pct}%` : 'Baixando...'
+      badgeEl.textContent = en ? (pct != null ? `Downloading ${pct}%` : 'Downloading...') : (pct != null ? `Baixando ${pct}%` : 'Baixando...')
     }
     patched = true
   }
@@ -1148,7 +1149,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'install-mod':
       try {
-        state.modProgress[id] = { id, stage: 'fetch', message: 'Consultando repositório...' }
+        state.modProgress[id] = { id, stage: 'fetch', message: getLang(state) === 'en' ? 'Checking repository...' : 'Consultando repositório...' }
         render()
         state.mods = await invoke<ModsPayload>('install_mod', { config: state.config, id })
         delete state.modProgress[id]
@@ -1287,7 +1288,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       state.downloadingRuntime = idsToInstall[0]
       state.cancellingRuntime = false
-      state.runtimeProgress[idsToInstall[0]] = { id: idsToInstall[0], message: 'Conectando...', bytes: 0, total: null }
+      state.runtimeProgress[idsToInstall[0]] = { id: idsToInstall[0], message: getLang(state) === 'en' ? 'Connecting...' : 'Conectando...', bytes: 0, total: null }
       render()
       try {
         state.runtimes = await invoke<RuntimePackage[]>('install_runtime_list', {
@@ -1310,7 +1311,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       if (state.downloadingRuntime) return
       state.downloadingRuntime = id
       state.cancellingRuntime = false
-      state.runtimeProgress[id] = { id, message: 'Conectando...', bytes: 0, total: null }
+      state.runtimeProgress[id] = { id, message: getLang(state) === 'en' ? 'Connecting...' : 'Conectando...', bytes: 0, total: null }
       render()
       try {
         state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {

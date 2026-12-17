@@ -14,6 +14,9 @@ All notable changes to **reMono** and **reMono Launcher** are documented in this
 - **Opt-In Subrender LPT / 4-Way Lighting & Phase-11 Splits (`apps/larp/src/subrender.rs`):** Full `LARP_REMONO_INLINE_TLS` v2 compatibility for 4-way lighting split and dynamic LPT (kept opt-in via `LARP_SUBRENDER_LPT`, `LARP_LIGHTING_SPLIT`, `LARP_P11_SPLIT` while 8C/16T tuning continues, delivering **0 frames > 50 ms**, **`23.71 FPS` 1% low**, **`46.4 ms` max frame**, and **`-247 MB` VRAM** out of the box at `1440p → 4K` DLSS Quality).
 
 ### Launcher (`reMono-Launcher.exe`)
+- **Downloads name what they install:** progress now reads `Downloading NVIDIA DLSS ... (official archive)`, `Verifying ...`, `Installing ...` instead of a generic message, including in the first-boot wizard.
+- **English by default in progress text:** the live download progress no longer overwrites the English screen with Portuguese-only text; `Download cancelled.` is English.
+- **Accurate provenance text:** `PROVENANCE.md` and `README.md` now state exactly where the replacement shaders come from instead of describing them as original. The launcher's integrity card is now labelled Game Integrity.
 - Bumped to `v1.1.0-pre.7` for clean auto-updater parity with `reMono-v1.1.0-pre.7-win64-update.zip`.
 
 ## `v1.1.0-pre.6` (Pre-Release)

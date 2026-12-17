@@ -2023,7 +2023,7 @@ function renderSetupTab(s: AppState): string {
                       <span class="rt-dl-pct" data-rt-prog-pct="${esc(rt.id)}">${pct != null ? `${pct}%` : (lang === 'en' ? 'Working...' : 'Em andamento...')}</span>
                     </div>
                     <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${pct == null ? 'indeterminate' : ''}" data-rt-prog-fill="${esc(rt.id)}" style="width:${pct ?? 100}%"></div></div>
-                    <div class="rt-dl-meta" data-rt-prog-meta="${esc(rt.id)}">${p && p.total ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}` : p && p.bytes > 0 ? `${fmtBytes(p.bytes)} baixados` : (lang === 'en' ? 'Connecting to official server...' : 'Conectando ao servidor oficial...')}</div>
+                    <div class="rt-dl-meta" data-rt-prog-meta="${esc(rt.id)}">${p && p.total ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.total)}` : p && p.bytes > 0 ? `${fmtBytes(p.bytes)} ${lang === 'en' ? 'downloaded' : 'baixados'}` : (lang === 'en' ? 'Connecting to official server...' : 'Conectando ao servidor oficial...')}</div>
                   </div>
                 `
                     : ''
@@ -2713,7 +2713,7 @@ function renderSettingsTab(s: AppState): string {
         </div>
         <div class="opt-summary-card">
           <div class="opt-summary-head">
-            <strong>${lang === 'en' ? 'Clean-Room Safety' : 'Integridade do Jogo'}</strong>
+            <strong>${lang === 'en' ? 'Game Integrity' : 'Integridade do Jogo'}</strong>
             <span class="pill ok">0% Visual Loss</span>
           </div>
           <p>${lang === 'en' ? `${allCounts.on}/${allCounts.total} optimizations active. Original game executable on disk is never modified.` : `${allCounts.on}/${allCounts.total} otimizações ativas. O executável original do jogo no disco nunca é alterado.`}</p>
