@@ -630,6 +630,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     for (key, &enabled) in &launch.remono_opt_overrides {
         if config::REMONO_OPT_KEYS.contains(&key.as_str()) {
+            // Numeric budget flags use their engine-tuned default (256) when enabled;
+            // only emit "0" to disable them so we never accidentally throttle them to 1 op.
+            if enabled && key == "LARP_REMONO_MIPS_BUDGET" {
+                continue;
+            }
             child.env(key, if enabled { "1" } else { "0" });
         }
     }

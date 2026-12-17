@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 use crate::{config::Config, process};
@@ -57,6 +58,9 @@ pub struct ShaderCacheStatus {
     pub predictor_available: bool,
     pub cache_outdated: bool,
     pub outdated_reason: Option<String>,
+    /// True when the outdated reason requires re-translating base DXIL shaders (Stage 1),
+    /// false when only GPU pipeline blobs (Stage 2) need refreshing.
+    pub cache_needs_retranslate: bool,
     pub checkpoint: Option<CompilerCheckpoint>,
     pub stats_exact: bool,
 }
@@ -123,12 +127,86 @@ fn write_cache_version(cache_dir: &Path) {
     let _ = fs::write(cache_version_path(cache_dir), format!("{}\n", current_cache_stamp()));
 }
 
-/// `outdated_reason` when the engine's shader translator differs from the one
-/// that last completed a compile; the front end words it.
+/// Locale-neutral `outdated_reason` codes emitted by the backend; the frontend localizes them.
 pub const ENGINE_UPDATED: &str = "engine-updated";
+pub const SCHEMA_UPDATED: &str = "schema-updated";
+pub const DRIVER_UPDATED: &str = "driver-updated";
+pub const SHADER_REPLACE_UPDATED: &str = "shader-replace-updated";
 
 fn translator_stamp_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("remono-translator.txt")
+}
+
+fn shader_replace_stamp_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("remono-shader-replace.txt")
+}
+
+/// Deterministic SHA-256 fingerprint of all files in `shader-replace/`.
+/// Returns `"empty"` when the folder is missing or contains no files so adding
+/// or removing shader replacements is always detected cleanly.
+pub fn shader_replace_fingerprint(dir: Option<&Path>) -> String {
+    let Some(root) = dir.filter(|p| p.is_dir()) else {
+        return "empty".to_owned();
+    };
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let p = entry.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((rel, p));
+            }
+        }
+    }
+    if files.is_empty() {
+        return "empty".to_owned();
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, path) in files {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        if let Ok(bytes) = fs::read(&path) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        hasher.update([0xffu8]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn write_shader_replace_stamp(cache_dir: &Path, dir: Option<&Path>) {
+    let _ = fs::create_dir_all(cache_dir);
+    let fp = shader_replace_fingerprint(dir);
+    let _ = fs::write(shader_replace_stamp_path(cache_dir), format!("{fp}\n"));
+}
+
+/// Whether the `shader-replace/` folder matches the fingerprint recorded when
+/// the cache was last warmed. When no stamp exists yet on an already-valid
+/// cache, records the current baseline once without triggering a false alarm.
+fn shader_replace_matches(cache_dir: &Path, dir: Option<&Path>) -> bool {
+    let cur = shader_replace_fingerprint(dir);
+    let stamp = shader_replace_stamp_path(cache_dir);
+    let Ok(saved) = fs::read_to_string(&stamp) else {
+        let _ = fs::create_dir_all(cache_dir);
+        let _ = fs::write(&stamp, format!("{cur}\n"));
+        return true;
+    };
+    saved.trim() == cur
+}
+
+fn default_shader_replace_beside(base: &Path) -> Option<PathBuf> {
+    let local = base.join("shader-replace");
+    local.is_dir().then_some(local)
 }
 
 /// The engine's translator identity (`reMono.exe translator-id`), asked once
@@ -182,46 +260,163 @@ fn engine_beside(base: &Path) -> Option<PathBuf> {
     Some(base.join("reMono.exe")).filter(|p| p.is_file())
 }
 
-fn check_cache_outdated(cache_dir: &Path, has_minimum_shaders: bool, exe: Option<&Path>) -> (bool, Option<String>) {
+/// Checks whether an existing cache needs refreshing, returning
+/// `(cache_outdated, outdated_reason_code, needs_retranslate)`.
+/// Checks all 4 signals (schema, translator-id, GPU driver, `shader-replace/`
+/// fingerprint) even when `remono-cache-version.txt` has not been created yet.
+fn check_cache_outdated(
+    cache_dir: &Path,
+    has_minimum_shaders: bool,
+    exe: Option<&Path>,
+    shader_replace_dir: Option<&Path>,
+) -> (bool, Option<String>, bool) {
     if !has_minimum_shaders {
-        return (false, None);
+        return (false, None, false);
     }
     let stamp_path = cache_version_path(cache_dir);
-    let Ok(raw) = fs::read_to_string(&stamp_path) else {
-        // First time checking an existing valid cache: record current schema + GPU driver baseline.
-        write_cache_version(cache_dir);
-        return (false, None);
-    };
-    let saved = raw.trim();
-    let (saved_schema, saved_gpu) = match saved.split_once('|') {
-        Some((s, g)) => (s, Some(g)),
-        None => (saved, None),
-    };
-    if saved_schema != CACHE_SCHEMA_VERSION {
-        return (
-            true,
-            Some("Uma atualização do reMono trouxe melhorias nos gráficos e exige atualizar o cache de shaders.".to_owned()),
-        );
-    }
-    if let Some(cur_gpu) = crate::hardware::gpu_driver_signature() {
-        match saved_gpu {
-            None => {
-                // Upgrade legacy schema-only stamp seamlessly without false alarm.
-                write_cache_version(cache_dir);
+    let mut driver_changed = false;
+    match fs::read_to_string(&stamp_path) {
+        Err(_) => {
+            // First time checking an existing valid cache: record schema + GPU baseline,
+            // then STILL verify translator-id and shader-replace below!
+            write_cache_version(cache_dir);
+        }
+        Ok(raw) => {
+            let saved = raw.trim();
+            let (saved_schema, saved_gpu) = match saved.split_once('|') {
+                Some((s, g)) => (s, Some(g)),
+                None => (saved, None),
+            };
+            if saved_schema != CACHE_SCHEMA_VERSION {
+                return (true, Some(SCHEMA_UPDATED.to_owned()), true);
             }
-            Some(old_gpu) if old_gpu != cur_gpu => {
-                return (
-                    true,
-                    Some("Atualização do driver da placa de vídeo (ou troca de GPU) detectada — é recomendável atualizar o cache de shaders.".to_owned()),
-                );
+            if let Some(cur_gpu) = crate::hardware::gpu_driver_signature() {
+                match saved_gpu {
+                    None => {
+                        // Upgrade legacy schema-only stamp seamlessly without false alarm.
+                        write_cache_version(cache_dir);
+                    }
+                    Some(old_gpu) if old_gpu != cur_gpu => {
+                        driver_changed = true;
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
         }
     }
     if !translator_matches(cache_dir, exe) {
-        return (true, Some(ENGINE_UPDATED.to_owned()));
+        return (true, Some(ENGINE_UPDATED.to_owned()), true);
     }
-    (false, None)
+    if driver_changed {
+        return (true, Some(DRIVER_UPDATED.to_owned()), false);
+    }
+    if !shader_replace_matches(cache_dir, shader_replace_dir) {
+        return (true, Some(SHADER_REPLACE_UPDATED.to_owned()), false);
+    }
+    (false, None, false)
+}
+
+/// Removes obsolete translated DXIL files under `cache/shaders/` before a clean
+/// Stage 1 re-translation, preserving the gameplay pipeline catalog under `cache/pipelines/`.
+fn prune_stale_shaders(cache_dir: &Path) -> (u64, u64) {
+    let shaders_dir = cache_dir.join("shaders");
+    let (mut files, mut bytes) = (0u64, 0u64);
+    if shaders_dir.is_dir() {
+        let mut stack = vec![shaders_dir];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&p).is_ok() {
+                        files += 1;
+                        bytes += len;
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(stage1_stamp_path(cache_dir));
+    let _ = fs::remove_file(cache_stats_path(cache_dir));
+    (files, bytes)
+}
+
+fn dir_latest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+    let mut stack = vec![dir.to_path_buf()];
+    let mut scanned = 0usize;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let p = entry.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
+                    newest = Some(newest.map_or(m, |cur| cur.max(m)));
+                }
+                scanned += 1;
+                if scanned >= 256 {
+                    return newest;
+                }
+            }
+        }
+    }
+    newest
+}
+
+/// Safely removes superseded old-driver `blobs-*` directories and `.tmp`/`.part`
+/// leftovers AFTER Stage 2 (`warm-pipelines`) completes with exit code 0.
+/// Always preserves the active/newest `blobs*` directory and all catalog files.
+fn prune_obsolete_blob_dirs(cache_dir: &Path) -> (u64, u64) {
+    let pipes_dir = cache_dir.join("pipelines");
+    let dirs = find_blob_dirs(&pipes_dir);
+    let mut removed_dirs = 0u64;
+    let mut freed_bytes = 0u64;
+    if dirs.len() > 1 {
+        let mut ranked: Vec<(PathBuf, Option<std::time::SystemTime>)> = dirs
+            .into_iter()
+            .map(|d| {
+                let mt = dir_latest_mtime(&d);
+                (d, mt)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+        // Keep the newest/active blob directory (`ranked[0]`); prune superseded older ones.
+        for (old_dir, _) in ranked.into_iter().skip(1) {
+            let (_, bytes) = count_dir_files(&old_dir, None);
+            if fs::remove_dir_all(&old_dir).is_ok() {
+                removed_dirs += 1;
+                freed_bytes += bytes;
+            }
+        }
+    }
+    // Also sweep stray `.tmp` / `.part` leftovers from the remaining active blob dir.
+    for active in find_blob_dirs(&pipes_dir) {
+        let mut stack = vec![active];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.ends_with(".tmp") || name.ends_with(".part") {
+                        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        if fs::remove_file(&p).is_ok() {
+                            freed_bytes += len;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (removed_dirs, freed_bytes)
 }
 
 fn stage1_stamp_path(cache_dir: &Path) -> PathBuf {
@@ -458,7 +653,12 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     let checkpoint = fs::read_to_string(checkpoint_path(cache_dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
-    let (cache_outdated, outdated_reason) = check_cache_outdated(cache_dir, true, engine_beside(base).as_deref());
+    let (cache_outdated, outdated_reason, cache_needs_retranslate) = check_cache_outdated(
+        cache_dir,
+        true,
+        engine_beside(base).as_deref(),
+        default_shader_replace_beside(base).as_deref(),
+    );
     let predictor_available = true;
 
     if let Some(saved) = load_cached_stats(cache_dir)
@@ -472,10 +672,11 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
             listed_pipelines: saved.listed_pipelines,
             drawn_pipelines: saved.drawn_pipelines,
             has_minimum_shaders: true,
-            stage1_ready: !cache_outdated && saved.dxil_count >= 25_000,
+            stage1_ready: !cache_needs_retranslate && saved.dxil_count >= 25_000,
             predictor_available,
             cache_outdated,
             outdated_reason,
+            cache_needs_retranslate,
             checkpoint,
             stats_exact: true,
         };
@@ -485,7 +686,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     let drawn_pipelines = fs::read_to_string(pipes_dir.join("drawn-pipelines.txt"))
         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64)
         .unwrap_or(0);
-    let stage1_ready = !cache_outdated && stage1_stamp_path(cache_dir).is_file();
+    let stage1_ready = !cache_needs_retranslate && stage1_stamp_path(cache_dir).is_file();
     ShaderCacheStatus {
         dxil_count: 0,
         dxil_bytes: 0,
@@ -498,6 +699,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         predictor_available,
         cache_outdated,
         outdated_reason,
+        cache_needs_retranslate,
         checkpoint,
         stats_exact: false,
     }
@@ -524,10 +726,14 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         .and_then(|s| serde_json::from_str(&s).ok());
     // Mandatory first-launch gate: require at least translated shaders (~500+) or existing blobs (~1000+)
     let has_minimum_shaders = dxil_count >= 500 || blob_count >= 1000;
-    // Detect outdated cache when translator schema or GPU driver version changed.
-    let (cache_outdated, outdated_reason) =
-        check_cache_outdated(cache_dir, has_minimum_shaders, engine_beside(base).as_deref());
-    let stage1_ready = !cache_outdated && dxil_count >= 25_000;
+    // Detect outdated cache when translator, schema, GPU driver, or shader-replace changed.
+    let (cache_outdated, outdated_reason, cache_needs_retranslate) = check_cache_outdated(
+        cache_dir,
+        has_minimum_shaders,
+        engine_beside(base).as_deref(),
+        default_shader_replace_beside(base).as_deref(),
+    );
+    let stage1_ready = !cache_needs_retranslate && dxil_count >= 25_000;
     let status = ShaderCacheStatus {
         dxil_count,
         dxil_bytes,
@@ -540,6 +746,7 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         predictor_available: true,
         cache_outdated,
         outdated_reason,
+        cache_needs_retranslate,
         checkpoint,
         stats_exact: true,
     };
@@ -865,24 +1072,59 @@ impl ShaderCompiler {
                     return Ok(());
                 }
 
-                // STAGE 1: Fast-path via stage1 stamp (< 1 ms) before walking up to 25k files on disk.
+                // STAGE 1: Detect whether base DXIL shaders need clean re-translation (schema/translator changed)
+                // vs fast Stage 2-only pipeline refresh (GPU driver or shader-replace updated only).
+                let sr_dir = resolve_shader_replace(&config, root);
                 let outdated_schema = fs::read_to_string(cache_version_path(cache_dir))
                     .ok()
-                    .is_some_and(|v| v.trim().split('|').next().unwrap_or("") != CACHE_SCHEMA_VERSION)
-                    || !translator_matches(cache_dir, Some(exe));
-                let stamp_valid = !outdated_schema
+                    .is_some_and(|v| v.trim().split('|').next().unwrap_or("") != CACHE_SCHEMA_VERSION);
+                let translator_changed = !translator_matches(cache_dir, Some(exe));
+                let needs_retranslate = outdated_schema || translator_changed;
+                let stamp_valid = !needs_retranslate
                     && !force_retranslate
                     && is_stage1_ready(cache_dir, &config.paths.game_dir, 0, false);
-                let auto_skip_stage1 = if force_retranslate || outdated_schema {
+                let auto_skip_stage1 = if force_retranslate || needs_retranslate {
                     false
                 } else if stamp_valid {
                     true
                 } else {
                     let existing_dxil = count_files_up_to(&cache_dir.join("shaders"), 25_000);
-                    is_stage1_ready(cache_dir, &config.paths.game_dir, existing_dxil, outdated_schema)
+                    is_stage1_ready(cache_dir, &config.paths.game_dir, existing_dxil, needs_retranslate)
                 };
 
                 if !auto_skip_stage1 {
+                    // Safely prune obsolete translated DXIL files before Stage 1 when the translator/schema changed.
+                    if needs_retranslate || force_retranslate {
+                        let _ = app.emit(
+                            "shader-progress",
+                            ShaderProgressEvent {
+                                active: true,
+                                phase: None,
+                                tier,
+                                stage: "preparing".into(),
+                                phase_title: "Limpando shaders antigos antes de retraduzir...".into(),
+                                done: 0,
+                                total: 0,
+                                made: 0,
+                                cached: 0,
+                                failed: 0,
+                                rate_per_sec: 0.0,
+                                eta_seconds: None,
+                                finished: false,
+                                error: None,
+                            },
+                        );
+                        let (removed, freed) = prune_stale_shaders(cache_dir);
+                        if removed > 0 {
+                            emit_console(
+                                &app,
+                                format!(
+                                    "[reMono Shaders] Limpeza automática: {removed} shaders obsoletos removidos ({:.2} MB liberados).",
+                                    freed as f64 / (1024.0 * 1024.0)
+                                ),
+                            );
+                        }
+                    }
                     let shaders_rpf = config.paths.game_dir.join("shaders.rpf");
                     let input_target = if shaders_rpf.is_file() {
                         shaders_rpf
@@ -1201,8 +1443,20 @@ impl ShaderCompiler {
                         wstatus.is_some_and(|s| s.success()),
                         "warm-pipelines encerrou com erro"
                     );
+                    let (pruned_dirs, pruned_bytes) = prune_obsolete_blob_dirs(cache_dir);
+                    if pruned_dirs > 0 || pruned_bytes > 0 {
+                        emit_console(
+                            &app,
+                            format!(
+                                "[reMono Shaders] Limpeza pós-compilação: {pruned_dirs} pasta(s) antiga(s) de driver removida(s) ({:.2} MB liberados).",
+                                pruned_bytes as f64 / (1024.0 * 1024.0)
+                            ),
+                        );
+                    }
                     write_cache_version(cache_dir);
                     write_translator_stamp(cache_dir, exe);
+                    write_shader_replace_stamp(cache_dir, sr_dir.as_deref());
+                    let _ = fs::remove_file(cache_stats_path(cache_dir));
                     emit_console(
                         &app,
                         format!(
@@ -1307,5 +1561,90 @@ mod tests {
         fs::remove_dir_all(&sh).unwrap();
         let q3 = quick_cache_status(tmp.path(), &cache);
         assert!(!q3.has_minimum_shaders);
+    }
+
+    #[test]
+    fn shader_replace_fingerprint_detects_add_modify_and_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sr = tmp.path().join("shader-replace");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        assert_eq!(shader_replace_fingerprint(None), "empty");
+        assert_eq!(shader_replace_fingerprint(Some(&sr)), "empty");
+
+        // Baseline recorded when cache has no stamp yet -> no false alarm.
+        assert!(shader_replace_matches(&cache, Some(&sr)));
+
+        // Adding a replacement shader immediately marks the cache outdated (Stage 2 only).
+        fs::create_dir_all(&sr).unwrap();
+        fs::write(sr.join("a.compute.dxil"), b"dxil-v1").unwrap();
+        let fp1 = shader_replace_fingerprint(Some(&sr));
+        assert_ne!(fp1, "empty");
+        assert!(!shader_replace_matches(&cache, Some(&sr)));
+        let (outdated, reason, retranslate) = check_cache_outdated(&cache, true, None, Some(&sr));
+        assert!(outdated);
+        assert_eq!(reason.as_deref(), Some(SHADER_REPLACE_UPDATED));
+        assert!(!retranslate);
+
+        // Recording the new stamp clears the outdated state.
+        write_shader_replace_stamp(&cache, Some(&sr));
+        assert!(shader_replace_matches(&cache, Some(&sr)));
+
+        // Modifying a replacement file invalidates again.
+        fs::write(sr.join("a.compute.dxil"), b"dxil-v2-fix").unwrap();
+        assert_ne!(shader_replace_fingerprint(Some(&sr)), fp1);
+        assert!(!shader_replace_matches(&cache, Some(&sr)));
+    }
+
+    #[test]
+    fn check_cache_outdated_checks_shader_replace_even_without_version_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let sr = tmp.path().join("shader-replace");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&sr).unwrap();
+        fs::write(sr.join("fix.dxil"), b"v1").unwrap();
+        write_shader_replace_stamp(&cache, Some(&sr));
+
+        // Update shader-replace while remono-cache-version.txt is absent.
+        fs::write(sr.join("fix.dxil"), b"v2").unwrap();
+        let (outdated, reason, retranslate) = check_cache_outdated(&cache, true, None, Some(&sr));
+        assert!(outdated);
+        assert_eq!(reason.as_deref(), Some(SHADER_REPLACE_UPDATED));
+        assert!(!retranslate);
+    }
+
+    #[test]
+    fn prune_stale_shaders_and_old_driver_blobs_preserves_catalog_and_active_blobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let sh = cache.join("shaders");
+        let pipes = cache.join("pipelines");
+        let old_blobs = pipes.join("blobs-old-driver");
+        let new_blobs = pipes.join("blobs-new-driver");
+        fs::create_dir_all(&sh).unwrap();
+        fs::create_dir_all(&old_blobs).unwrap();
+        fs::create_dir_all(&new_blobs).unwrap();
+
+        fs::write(sh.join("old1"), b"1234567890").unwrap();
+        fs::write(pipes.join("created-pipelines.bin"), b"VICPSOS1").unwrap();
+        fs::write(old_blobs.join("stale.blob"), b"old-blob-bytes").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(new_blobs.join("fresh.blob"), b"new-blob-bytes").unwrap();
+        fs::write(new_blobs.join("partial.tmp"), b"tmp").unwrap();
+
+        let (removed_sh, freed_sh) = prune_stale_shaders(&cache);
+        assert_eq!(removed_sh, 1);
+        assert_eq!(freed_sh, 10);
+        // Gameplay catalog is strictly preserved!
+        assert!(pipes.join("created-pipelines.bin").is_file());
+
+        let (pruned_dirs, freed_blobs) = prune_obsolete_blob_dirs(&cache);
+        assert_eq!(pruned_dirs, 1);
+        assert!(freed_blobs >= 17);
+        assert!(!old_blobs.exists());
+        assert!(new_blobs.join("fresh.blob").is_file());
+        assert!(!new_blobs.join("partial.tmp").exists());
     }
 }

@@ -213,6 +213,7 @@ export interface ShaderCacheStatus {
   predictorAvailable: boolean
   cacheOutdated: boolean
   outdatedReason: string | null
+  cacheNeedsRetranslate?: boolean
   checkpoint: CompilerCheckpoint | null
   statsExact: boolean
 }

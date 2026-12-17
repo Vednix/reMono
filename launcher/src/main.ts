@@ -145,6 +145,76 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
   return true
 }
 
+function patchUpdateProgressDom(up: UpdateProgress): boolean {
+  const boxes = document.querySelectorAll<HTMLElement>('[data-update-prog-box]')
+  if (boxes.length === 0) return false
+  const pct = up.total && up.total > 0 ? Math.min(100, Math.round((up.bytes / up.total) * 100)) : null
+  const meta = up.total ? `${fmtBytes(up.bytes)} / ${fmtBytes(up.total)}` : up.bytes ? fmtBytes(up.bytes) : ''
+  boxes.forEach((box) => {
+    const msgEl = box.querySelector<HTMLElement>('[data-update-prog-msg]')
+    const pctEl = box.querySelector<HTMLElement>('[data-update-prog-pct]')
+    const fillEl = box.querySelector<HTMLElement>('[data-update-prog-fill]')
+    const metaEl = box.querySelector<HTMLElement>('[data-update-prog-meta]')
+    if (msgEl) msgEl.textContent = up.message
+    if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '...'
+    if (fillEl) {
+      fillEl.style.width = `${pct ?? 100}%`
+      fillEl.classList.toggle('indeterminate', pct == null)
+    }
+    if (metaEl) metaEl.textContent = meta
+  })
+  return true
+}
+
+function triggerFluidUpdateReveal(): void {
+  if (!state.updateInfo?.updateAvailable) {
+    state.updateBannerRevealed = false
+    return
+  }
+  state.updateBannerRevealed = false
+  render()
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      state.updateBannerRevealed = true
+      const slot = document.getElementById('fluid-update-slot')
+      if (slot) slot.classList.add('open')
+    })
+  })
+}
+
+async function startShadersCompilation(): Promise<void> {
+  if (!state.config || state.shaderProgress?.active) return
+  state.shaderProgress = {
+    active: true,
+    tier: state.shaderTier,
+    stage: 'preparing',
+    phaseTitle: 'Iniciando compilação de shaders...',
+    done: 0,
+    total: 0,
+    made: 0,
+    cached: 0,
+    failed: 0,
+    ratePerSec: 0,
+    etaSeconds: null,
+    finished: false,
+    error: null,
+  }
+  render()
+  try {
+    await persistConfigNow()
+    await invoke('start_shader_compile', {
+      config: state.config,
+      tier: state.shaderTier,
+      jobs: state.shaderJobs,
+      forceRetranslate: state.forceRetranslate,
+    })
+  } catch (err) {
+    state.shaderProgress = null
+    render()
+    showToast(String(err), true)
+  }
+}
+
 function patchConsoleLogsDom(added: { source: string; text: string; category: 'game' | 'shaders'; timestamp: string }[]): void {
   if (!state.consoleOpen) {
     const lbl = document.getElementById('console-toggle-label')
@@ -439,6 +509,7 @@ async function refreshSaves(extra?: string): Promise<void> {
 
 async function checkUpdates(silent = false): Promise<void> {
   if (!state.config || state.checkingUpdate) return
+  const hadUpdate = Boolean(state.updateInfo?.updateAvailable)
   state.checkingUpdate = true
   state.updateCheckError = null
   render()
@@ -454,7 +525,16 @@ async function checkUpdates(silent = false): Promise<void> {
     }
   } finally {
     state.checkingUpdate = false
-    render()
+    if (!hadUpdate && state.updateInfo?.updateAvailable && state.tab === 'shaders') {
+      triggerFluidUpdateReveal()
+    } else {
+      if (state.updateInfo?.updateAvailable && hadUpdate) {
+        state.updateBannerRevealed = true
+      } else if (!state.updateInfo?.updateAvailable) {
+        state.updateBannerRevealed = false
+      }
+      render()
+    }
   }
 }
 
@@ -535,7 +615,11 @@ async function handleClick(el: HTMLElement): Promise<void> {
 
     case 'tab':
       state.tab = value as Tab
-      render()
+      if (state.tab === 'shaders' && state.updateInfo?.updateAvailable) {
+        triggerFluidUpdateReveal()
+      } else {
+        render()
+      }
       if (state.tab === 'shaders') void refreshShaderCacheQuick()
       if (state.tab === 'controls') void refreshBindings()
       if (state.tab === 'mods') void refreshMods()
@@ -1022,10 +1106,38 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.showFaqModal = true
       render()
       return
+    case 'modal-surface':
+      return
+    case 'open-update-modal':
+      if (state.updateInfo) {
+        state.showUpdateModal = true
+        render()
+      } else {
+        state.tab = 'shaders'
+        render()
+        void checkUpdates(false)
+      }
+      return
+    case 'tab-shaders-from-update':
+      state.showUpdateModal = false
+      state.tab = 'shaders'
+      if (state.updateInfo?.updateAvailable) {
+        triggerFluidUpdateReveal()
+      } else {
+        render()
+      }
+      void refreshShaderCacheQuick()
+      return
+    case 'update-shaders-now':
+      state.tab = 'shaders'
+      render()
+      await startShadersCompilation()
+      return
     case 'close-modals':
       state.showPhasesModal = false
       state.showFaqModal = false
       state.showResetSaveModal = false
+      state.showUpdateModal = false
       render()
       return
     case 'zip-logs':
@@ -1037,37 +1149,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       return
     case 'start-shaders':
-      if (state.shaderProgress?.active) return
-      // Instant visual feedback (< 16 ms) before backend starts scanning cache/shaders.rpf.
-      state.shaderProgress = {
-        active: true,
-        tier: state.shaderTier,
-        stage: 'preparing',
-        phaseTitle: 'Iniciando compilação de shaders...',
-        done: 0,
-        total: 0,
-        made: 0,
-        cached: 0,
-        failed: 0,
-        ratePerSec: 0,
-        etaSeconds: null,
-        finished: false,
-        error: null,
-      }
-      render()
-      try {
-        await persistConfigNow()
-        await invoke('start_shader_compile', {
-          config: state.config,
-          tier: state.shaderTier,
-          jobs: state.shaderJobs,
-          forceRetranslate: state.forceRetranslate,
-        })
-      } catch (err) {
-        state.shaderProgress = null
-        render()
-        showToast(String(err), true)
-      }
+      await startShadersCompilation()
       return
     case 'stop-shaders':
       if (state.shaderProgress?.active) {
@@ -1943,7 +2025,20 @@ root.addEventListener('click', (ev) => {
 window.addEventListener(
   'keydown',
   (ev) => {
-    if (!state.capturingBind) return
+    if (!state.capturingBind) {
+      if (ev.key === 'Escape' && (state.showUpdateModal || state.showFaqModal || state.showPhasesModal)) {
+        const installing = Boolean(
+          state.updateProgress && state.updateProgress.stage !== 'error' && state.updateProgress.stage !== 'done',
+        )
+        if (!installing) {
+          state.showUpdateModal = false
+          state.showFaqModal = false
+          state.showPhasesModal = false
+          render()
+        }
+      }
+      return
+    }
     ev.preventDefault()
     ev.stopPropagation()
     if (ev.code === 'Escape') {
@@ -2142,8 +2237,12 @@ async function init(): Promise<void> {
   })
 
   await listen<UpdateProgress>('update-progress', (ev) => {
+    const hadProg = Boolean(state.updateProgress)
+    const stageChanged = state.updateProgress?.stage !== ev.payload.stage
     state.updateProgress = ev.payload
-    render()
+    if (!hadProg || stageChanged || !patchUpdateProgressDom(ev.payload)) {
+      render()
+    }
   })
 
   await listen<string>('saves-updated', () => {

@@ -56,10 +56,38 @@ function formatResolutionOption(r: string, lang: 'pt-BR' | 'en'): string {
 function outdatedReasonText(reason: string | null | undefined, lang: 'pt-BR' | 'en'): string | null {
   if (reason === 'engine-updated') {
     return lang === 'en'
-      ? 'reMono was updated and its shaders changed. Click Compile once before playing; files that are still valid are skipped.'
-      : 'O reMono foi atualizado e os shaders mudaram. Clique em Compilar uma vez antes de jogar; arquivos ainda válidos são pulados.'
+      ? 'reMono was updated with shader translator improvements. Click Update & Clean Shaders once — obsolete base shaders are pruned automatically before recompiling.'
+      : 'O reMono foi atualizado com melhorias na tradução de shaders. Clique em Atualizar e Limpar Shaders uma única vez — os shaders antigos são limpos automaticamente antes de recompilar.'
+  }
+  if (reason === 'schema-updated') {
+    return lang === 'en'
+      ? 'A new reMono shader format is required. Click Update & Clean Shaders once — obsolete cache files are removed automatically.'
+      : 'Uma atualização do reMono trouxe um novo formato de shaders. Clique em Atualizar e Limpar Shaders uma única vez — os arquivos ultrapassados são removidos automaticamente.'
+  }
+  if (reason === 'driver-updated') {
+    return lang === 'en'
+      ? 'GPU driver update (or GPU change) detected. Base DXIL shaders stay valid — 1 click rebuilds GPU pipelines and cleans old driver folders automatically.'
+      : 'Atualização do driver da placa de vídeo (ou troca de GPU) detectada. Os shaders base continuam válidos — 1 clique atualiza os pipelines da GPU e limpa pastas antigas do driver automaticamente.'
+  }
+  if (reason === 'shader-replace-updated') {
+    return lang === 'en'
+      ? 'Shader replacement fixes were updated. Base DXIL shaders stay valid — 1 click refreshes only the affected GPU pipelines.'
+      : 'As correções visuais (shader-replace) foram atualizadas. Os shaders base continuam válidos — 1 clique atualiza apenas os pipelines afetados na GPU.'
   }
   return reason ?? null
+}
+
+function outdatedShortLabel(reason: string | null | undefined, lang: 'pt-BR' | 'en'): string {
+  if (reason === 'engine-updated' || reason === 'schema-updated') {
+    return lang === 'en' ? 'reMono shaders updated' : 'Shaders do reMono atualizados'
+  }
+  if (reason === 'driver-updated') {
+    return lang === 'en' ? 'GPU driver changed' : 'Driver da GPU mudou'
+  }
+  if (reason === 'shader-replace-updated') {
+    return lang === 'en' ? 'Shader fixes updated' : 'Correções de shader atualizadas'
+  }
+  return lang === 'en' ? 'Driver or version changed' : 'Driver ou versão mudou'
 }
 
 // Series S keeps Native (DLAA) only where the engine enlarged the render pools.
@@ -672,7 +700,7 @@ function renderTitlebar(s: AppState): string {
         <span class="version-pill">v${esc(ver)}</span>
         ${
           upd
-            ? `<button type="button" class="update-pill-btn" data-action="tab" data-value="shaders" title="${lang === 'en' ? 'Update available — click to open Shaders & Updates' : 'Atualização disponível — clique para abrir Shaders & Updates'}">&#8593; v${esc(upd.latestVersion)}</button>`
+            ? `<button type="button" class="update-pill-btn" data-action="open-update-modal" title="${lang === 'en' ? 'Update available — click to view details and install now' : 'Atualização disponível — clique para ver detalhes e atualizar agora'}">&#8593; v${esc(upd.latestVersion)}</button>`
             : ''
         }
       </div>
@@ -852,9 +880,9 @@ function renderHome(s: AppState): string {
       <div class="banner info">
         <div>
           <h3>${lang === 'en' ? `New reMono update available: v${esc(updateBanner.latestVersion)}` : `Nova atualização disponível: reMono v${esc(updateBanner.latestVersion)}`}</h3>
-          <p>${lang === 'en' ? 'Verified SHA-256 update ready in Shaders & Updates. Your saves, shaders, and settings are preserved automatically.' : 'Atualização verificada por SHA-256 pronta em Shaders & Updates. Seus saves, shaders e configurações são preservados automaticamente.'}</p>
+          <p>${lang === 'en' ? 'Verified SHA-256 update ready. Your saves, shaders, and settings are preserved automatically.' : 'Atualização verificada por SHA-256 pronta. Seus saves, shaders e configurações são preservados automaticamente.'}</p>
         </div>
-        <button type="button" class="btn primary" data-action="tab" data-value="shaders">${lang === 'en' ? 'Open Updates' : 'Abrir Atualizações'}</button>
+        <button type="button" class="btn primary" data-action="open-update-modal">${lang === 'en' ? 'View & Update' : 'Ver e Atualizar'}</button>
       </div>
     `
         : ''
@@ -875,10 +903,13 @@ function renderHome(s: AppState): string {
           ? `
       <div class="banner warn">
         <div>
-          <h3>${lang === 'en' ? 'Shader update recommended' : 'Atualização de shaders recomendada'}</h3>
+          <h3>${lang === 'en' ? 'Shader update & cleanup recommended' : 'Atualização e limpeza de shaders recomendada'}</h3>
           <p>${esc(outdatedReasonText(s.shaderCache.outdatedReason, lang) ?? (lang === 'en' ? 'The GPU driver or reMono was updated. Update the shader cache to avoid stutter.' : 'O driver de vídeo ou o reMono foi atualizado. Recomendamos atualizar o cache de shaders para evitar travamentos.'))}</p>
         </div>
-        <button type="button" class="btn warn" data-action="tab" data-value="shaders">${lang === 'en' ? 'Go to Shaders' : 'Ir para Shaders'}</button>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button type="button" class="btn sm" data-action="tab" data-value="shaders">${lang === 'en' ? 'Details' : 'Detalhes'}</button>
+          <button type="button" class="btn primary" data-action="update-shaders-now">${lang === 'en' ? 'Update & Clean Shaders' : 'Atualizar e Limpar Shaders'}</button>
+        </div>
       </div>
     `
           : ''
@@ -1288,10 +1319,19 @@ function renderShadersTab(s: AppState): string {
           ? 'Select a level below to expand your cache anytime. Existing compiled files are skipped automatically.'
           : 'Escolha um nível abaixo para expandir o cache quando quiser. Arquivos já prontos são pulados automaticamente.'
 
-  const compileBtnLabel =
-    lang === 'en'
+  const compileBtnLabel = sc?.cacheOutdated
+    ? lang === 'en'
+      ? 'Update & Clean Shaders'
+      : 'Atualizar e Limpar Shaders'
+    : lang === 'en'
       ? `Compile · ${selectedTierObj.shortName}`
       : `Compilar · ${selectedTierObj.shortName}`
+
+  const outdatedModePill = sc?.cacheOutdated
+    ? sc.cacheNeedsRetranslate
+      ? `<span class="pill warn">${lang === 'en' ? 'Clean & Retranslate' : 'Limpeza + Retradução'}</span>`
+      : `<span class="pill info">${lang === 'en' ? 'Fast GPU-only update' : 'Atualização rápida · só GPU'}</span>`
+    : ''
 
   const updateTitle = s.checkingUpdate && !u
     ? lang === 'en'
@@ -1348,6 +1388,61 @@ function renderShadersTab(s: AppState): string {
           ? 'Checked automatically on startup. You can also check manually or point to a custom fork below.'
           : 'Verificado automaticamente ao abrir o launcher. Você também pode checar manualmente ou trocar o repositório abaixo.'
 
+  const updatePct = up?.total && up.total > 0 ? Math.min(100, Math.round((up.bytes / up.total) * 100)) : null
+  const updateCardHtml = (highlighted: boolean) => `
+    <div class="card ${highlighted ? 'update-highlight' : ''}">
+      <div class="card-title">
+        <span>${esc(t(lang, 'shaders.updatesTitle'))}</span>
+        <div style="display:flex;align-items:center;gap:6px">
+          <span class="pill info">${lang === 'en' ? 'Installed' : 'Instalada'}: v${esc(appVer)}</span>
+          ${u?.updateAvailable ? `<span class="pill ok">SHA-256</span>` : ''}
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-weight:700">
+            <span>${updateTitle}</span>
+            ${updateBadge}
+          </div>
+          <div style="font-size:12px;color:var(--fg-muted);margin-top:3px">${updateSub}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button type="button" class="btn" data-action="check-update" ${s.checkingUpdate ? 'disabled' : ''}>${s.checkingUpdate ? (lang === 'en' ? 'Checking...' : 'Consultando...') : esc(t(lang, 'shaders.checkUpdate'))}</button>
+          ${
+            u?.updateAvailable
+              ? `<button type="button" class="btn primary" data-action="install-update" ${up && up.stage !== 'error' && up.stage !== 'done' ? 'disabled' : ''}>${esc(t(lang, 'shaders.installUpdate'))}</button>`
+              : ''
+          }
+        </div>
+      </div>
+      ${
+        up
+          ? `
+        <div class="update-prog-box" data-update-prog-box>
+          <div class="update-prog-head">
+            <span data-update-prog-msg>${esc(up.message)}</span>
+            <span class="rt-dl-pct" data-update-prog-pct>${updatePct != null ? `${updatePct}%` : '...'}</span>
+          </div>
+          <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${updatePct == null ? 'indeterminate' : ''}" data-update-prog-fill style="width:${updatePct ?? 100}%"></div></div>
+          <div class="update-prog-meta" data-update-prog-meta>${up.total ? `${fmtBytes(up.bytes)} / ${fmtBytes(up.total)}` : up.bytes ? fmtBytes(up.bytes) : ''}</div>
+        </div>
+      `
+          : ''
+      }
+      <div class="mod-repo-bar" style="margin-top:12px">
+        <span style="font-size:11.5px;color:var(--fg-muted);font-weight:700">${lang === 'en' ? 'Git Repository / Fork:' : 'Repositório / Fork Git:'}</span>
+        <input type="text" class="mono" id="remono-git-url-input" value="${esc(s.config?.community.gitUrl ?? '')}" placeholder="https://github.com/Vednix/reMono">
+        <button type="button" class="btn sm" data-action="save-remono-repo">${lang === 'en' ? 'Save' : 'Salvar'}</button>
+        ${
+          s.config?.community.gitUrl && s.config.community.gitUrl !== 'https://github.com/Vednix/reMono'
+            ? `<button type="button" class="btn sm warn" data-action="reset-remono-repo">${lang === 'en' ? 'Reset Default' : 'Padrão'}</button>`
+            : ''
+        }
+      </div>
+      ${u?.notes ? `<div class="mod-guide" style="margin-top:12px;max-height:140px;overflow-y:auto">${esc(u.notes)}</div>` : ''}
+    </div>
+  `
+
   return `
     <div class="page-header">
       <div>
@@ -1360,14 +1455,23 @@ function renderShadersTab(s: AppState): string {
       </div>
     </div>
 
+    ${
+      u?.updateAvailable
+        ? `<div class="fluid-update-slot ${s.updateBannerRevealed ? 'open' : ''}" id="fluid-update-slot"><div class="fluid-update-inner">${updateCardHtml(true)}</div></div>`
+        : ''
+    }
+
     <div class="shader-action-bar ${actionBannerNeeds || !s.config?.paths.gameDir ? 'needs-action' : ''}">
       <div class="shader-action-top">
         <div style="min-width:0;flex:1">
-          <strong style="font-size:15px">${
-            !s.config?.paths.gameDir
-              ? (lang === 'en' ? 'Game folder not selected yet' : 'Pasta do jogo ainda não selecionada')
-              : actionTitle
-          }</strong>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:15px">${
+              !s.config?.paths.gameDir
+                ? (lang === 'en' ? 'Game folder not selected yet' : 'Pasta do jogo ainda não selecionada')
+                : actionTitle
+            }</strong>
+            ${!compiling ? outdatedModePill : ''}
+          </div>
           <div style="font-size:12.5px;color:var(--fg-muted);margin-top:4px">${
             !s.config?.paths.gameDir
               ? (lang === 'en'
@@ -1443,7 +1547,7 @@ function renderShadersTab(s: AppState): string {
             : needInitial
             ? (lang === 'en' ? 'Initial build required' : 'Preparo inicial obrigatório')
             : sc?.cacheOutdated
-              ? (sc.outdatedReason === 'engine-updated' ? (lang === 'en' ? 'reMono updated' : 'reMono atualizado') : (lang === 'en' ? 'Driver or version changed' : 'Driver ou versão mudou'))
+              ? esc(outdatedShortLabel(sc.outdatedReason, lang))
               : (lang === 'en' ? 'Up to date' : 'Atualizado')
         }</div>
       </div>
@@ -1587,41 +1691,7 @@ function renderShadersTab(s: AppState): string {
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-title">
-        <span>${esc(t(lang, 'shaders.updatesTitle'))}</span>
-        <span class="pill info">${lang === 'en' ? 'Installed' : 'Instalada'}: v${esc(appVer)}</span>
-      </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
-        <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-weight:700">
-            <span>${updateTitle}</span>
-            ${updateBadge}
-          </div>
-          <div style="font-size:12px;color:var(--fg-muted);margin-top:3px">${updateSub}</div>
-          ${up ? `<div style="margin-top:6px;font-size:12px;color:var(--accent)">${esc(up.message)} ${up.total ? `(${fmtBytes(up.bytes)} / ${fmtBytes(up.total)})` : ''}</div>` : ''}
-        </div>
-        <div style="display:flex;gap:8px">
-          <button type="button" class="btn" data-action="check-update" ${s.checkingUpdate ? 'disabled' : ''}>${s.checkingUpdate ? (lang === 'en' ? 'Checking...' : 'Consultando...') : esc(t(lang, 'shaders.checkUpdate'))}</button>
-          ${
-            u?.updateAvailable
-              ? `<button type="button" class="btn primary" data-action="install-update">${esc(t(lang, 'shaders.installUpdate'))}</button>`
-              : ''
-          }
-        </div>
-      </div>
-      <div class="mod-repo-bar" style="margin-top:12px">
-        <span style="font-size:11.5px;color:var(--fg-muted);font-weight:700">${lang === 'en' ? 'Git Repository / Fork:' : 'Repositório / Fork Git:'}</span>
-        <input type="text" class="mono" id="remono-git-url-input" value="${esc(s.config?.community.gitUrl ?? '')}" placeholder="https://github.com/Vednix/reMono">
-        <button type="button" class="btn sm" data-action="save-remono-repo">${lang === 'en' ? 'Save' : 'Salvar'}</button>
-        ${
-          s.config?.community.gitUrl && s.config.community.gitUrl !== 'https://github.com/Vednix/reMono'
-            ? `<button type="button" class="btn sm warn" data-action="reset-remono-repo">${lang === 'en' ? 'Reset Default' : 'Padrão'}</button>`
-            : ''
-        }
-      </div>
-      ${u?.notes ? `<div class="mod-guide" style="margin-top:12px;max-height:140px;overflow-y:auto">${esc(u.notes)}</div>` : ''}
-    </div>
+    ${!u?.updateAvailable ? updateCardHtml(false) : ''}
   `
 }
 
@@ -3488,6 +3558,88 @@ function renderDock(s: AppState): string {
 
 function renderModals(s: AppState): string {
   const lang = getLang(s)
+  if (s.showUpdateModal && s.updateInfo) {
+    const u = s.updateInfo
+    const up = s.updateProgress
+    const appVer = s.boot?.appVersion ?? u.currentVersion
+    const installing = Boolean(up && up.stage !== 'error' && up.stage !== 'done')
+    const pct = up?.total && up.total > 0 ? Math.min(100, Math.round((up.bytes / up.total) * 100)) : null
+    const pkgLabel = u.assetName
+      ? `${u.assetKind === 'update' ? (lang === 'en' ? 'Update Package' : 'Pacote Update') : lang === 'en' ? 'Full Package' : 'Pacote Full'}${u.assetSize ? ` · ${fmtBytes(u.assetSize)}` : ''}`
+      : ''
+    return `
+      <div class="modal-backdrop" ${installing ? '' : 'data-action="close-modals"'}>
+        <div class="modal update-modal" data-action="modal-surface">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
+            <div>
+              <h2 style="margin:0">${lang === 'en' ? 'reMono Update Available' : 'Atualização do reMono Disponível'}</h2>
+              <p class="modal-sub" style="margin:4px 0 0">${esc(u.releaseName || `v${u.latestVersion}`)}</p>
+            </div>
+            ${installing ? '' : `<button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>`}
+          </div>
+
+          <div class="update-version-row">
+            <span class="pill">v${esc(appVer)}</span>
+            <span class="update-version-arrow">&#8594;</span>
+            <span class="pill ok">v${esc(u.latestVersion)}${u.isPrerelease ? ' · Pre-release' : ''}</span>
+            <span class="pill info">SHA-256 ${lang === 'en' ? 'Verified' : 'Verificado'}</span>
+            ${pkgLabel ? `<span class="pill">${esc(pkgLabel)}</span>` : ''}
+          </div>
+
+          <div class="update-preserve-note">
+            <span>&#10003;</span>
+            <span>${
+              lang === 'en'
+                ? 'Updates in place: your saves, settings, mods, and warm GPU shader cache are preserved automatically.'
+                : 'Atualização direta no mesmo local: seus saves, configurações, mods e cache quente de shaders são preservados automaticamente.'
+            }</span>
+          </div>
+
+          ${
+            u.notes
+              ? `<div class="mod-guide" style="margin-top:0;max-height:210px;overflow-y:auto">${esc(u.notes)}</div>`
+              : `<div class="mod-guide" style="margin-top:0">${
+                  lang === 'en'
+                    ? 'Ready to download and verify the latest release directly from GitHub.'
+                    : 'Pronto para baixar e verificar a última release diretamente do GitHub.'
+                }</div>`
+          }
+
+          ${
+            up
+              ? `
+            <div class="update-prog-box" data-update-prog-box>
+              <div class="update-prog-head">
+                <span data-update-prog-msg>${esc(up.message)}</span>
+                <span class="rt-dl-pct" data-update-prog-pct>${pct != null ? `${pct}%` : '...'}</span>
+              </div>
+              <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${pct == null ? 'indeterminate' : ''}" data-update-prog-fill style="width:${pct ?? 100}%"></div></div>
+              <div class="update-prog-meta" data-update-prog-meta>${up.total ? `${fmtBytes(up.bytes)} / ${fmtBytes(up.total)}` : up.bytes ? fmtBytes(up.bytes) : ''}</div>
+            </div>
+          `
+              : ''
+          }
+
+          <div class="modal-footer" style="justify-content:space-between;align-items:center">
+            <button type="button" class="btn sm" data-action="tab-shaders-from-update" ${installing ? 'disabled' : ''}>${lang === 'en' ? 'Open Shaders & Updates' : 'Abrir Shaders & Updates'}</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn" data-action="close-modals" ${installing ? 'disabled' : ''}>${lang === 'en' ? 'Later' : 'Depois'}</button>
+              <button type="button" class="btn primary play-cta" data-action="install-update" ${installing ? 'disabled' : ''}>${
+                installing
+                  ? lang === 'en'
+                    ? 'Updating...'
+                    : 'Atualizando...'
+                  : lang === 'en'
+                    ? 'Download & Update Now'
+                    : 'Baixar e Atualizar Agora'
+              }</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
   if (s.pendingSaveAction) {
     const act = s.pendingSaveAction
     const isImport = act.kind === 'import-zip'

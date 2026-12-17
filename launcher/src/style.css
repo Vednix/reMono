@@ -811,6 +811,21 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
 .log-src.shaders { color: var(--neon); }
 .log-src.launcher { color: var(--ok); }
 
+@keyframes remono-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes remono-modal-glide {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.972);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 /* ---------- Modal Overlay ---------- */
 .modal-backdrop {
   position: fixed;
@@ -821,6 +836,7 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
   place-items: center;
   z-index: 100;
   padding: 20px;
+  animation: remono-fade-in 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .modal {
   width: 100%;
@@ -830,6 +846,87 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
   border-radius: 16px;
   padding: 22px 24px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  animation: remono-modal-glide 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.modal.update-modal {
+  max-width: 600px;
+  border-color: rgba(56, 189, 248, 0.42);
+  background: linear-gradient(165deg, rgba(16, 26, 44, 0.98), rgba(11, 17, 30, 0.99));
+}
+.update-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 0 14px;
+}
+.update-version-arrow {
+  color: var(--accent);
+  font-weight: 800;
+  font-size: 13px;
+}
+.update-preserve-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  color: #a7f3d0;
+  font-size: 12px;
+  margin-bottom: 12px;
+}
+.update-prog-box {
+  margin-top: 12px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+.update-prog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.update-prog-meta {
+  margin-top: 6px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--fg-muted);
+}
+
+/* Fluid top-of-tab Update card reveal inside Shaders & Updates (zero abrupt layout snap) */
+.fluid-update-slot {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-10px);
+  margin-bottom: 0;
+  transition:
+    grid-template-rows 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    margin-bottom 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fluid-update-slot.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+  margin-bottom: 14px;
+}
+.fluid-update-slot > .fluid-update-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.card.update-highlight {
+  margin-bottom: 0;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.09), rgba(244, 114, 182, 0.06) 55%, rgba(15, 22, 37, 0.92));
 }
 .modal h2 { margin: 0 0 6px; font-size: 19px; font-weight: 800; }
 .modal .modal-sub { margin: 0 0 16px; color: var(--fg-muted); font-size: 13px; }
