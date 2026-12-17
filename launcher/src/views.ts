@@ -688,7 +688,7 @@ function renderRtPresetRow(s: AppState): string {
 
 function renderTitlebar(s: AppState): string {
   const lang = getLang(s)
-  const ver = s.boot?.appVersion ?? '1.1.0'
+  const ver = s.boot?.appVersion ?? '1.2.0'
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
@@ -1281,7 +1281,7 @@ function renderShadersTab(s: AppState): string {
   const selectedTierObj = tiers.find((x) => x.id === s.shaderTier) ?? tiers[1]
   const needInitial = sc != null && !sc.hasMinimumShaders
   const actionBannerNeeds = needInitial || Boolean(sc?.cacheOutdated)
-  const appVer = s.boot?.appVersion ?? '1.1.0'
+  const appVer = s.boot?.appVersion ?? '1.2.0'
   const countingNow = Boolean(sc && sc.hasMinimumShaders && !sc.statsExact)
 
   const actionTitle = compiling
@@ -3821,7 +3821,7 @@ function renderModals(s: AppState): string {
           <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
             <img class="welcome-icon-img" src="${remonoIconUrl}" alt="reMono">
             <div>
-              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0')}</span></h2>
+              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.2.0')}</span></h2>
               <p class="modal-sub" style="margin:2px 0 0">${
                 lang === 'en'
                   ? 'Quick automatic setup so everything is ready before you play.'
