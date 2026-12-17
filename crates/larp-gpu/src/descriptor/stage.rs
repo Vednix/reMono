@@ -682,6 +682,19 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// concurrent making to be retried, never clear a published unrelated view.
 static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 
+/// An unmade view may become available without moving a staged slot.
+/// Retry placeholders without invalidating unrelated buffer or texture views.
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn published() -> u64 {
+    PUBLISHED.load(Acquire)
+}
+
+pub(crate) fn note_published() {
+    PUBLISHED.fetch_add(1, Release);
+}
+
 fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
 }
@@ -718,6 +731,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
+    note_published();
 }
 
 fn clear_answer(entry: Option<&Entry>, generation: u32) {

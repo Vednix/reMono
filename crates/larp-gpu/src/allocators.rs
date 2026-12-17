@@ -22,10 +22,10 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -46,6 +46,8 @@ struct Pooled {
     /// An exclusive native recording. Check busy allocators without
     /// acquiring their lease-state locks.
     recording: AtomicBool,
+    /// Its resets since it was made ([`retire_after`]).
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -112,9 +114,58 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// About fifteen seconds for an allocator reset every frame at 40 FPS.
+const RETIRE_AFTER_WINE: u32 = 600;
+
+fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+}
+
+/// A zero limit disables retirement.
+fn retire_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let asked = std::env::var("LARP_ALLOCATOR_RESETS").ok();
+        let after = retirement_limit(asked.as_deref(), crate::host::on_wine());
+        if after != 0 {
+            tracing::info!(
+                "command allocators: each is released after {after} resets, one a frame at most, so the host driver \
+                 gives back the command buffers it keeps for it (LARP_ALLOCATOR_RESETS; 0 keeps them for good)"
+            );
+        }
+        after
+    })
+}
+
+/// The frame an allocator was last retired in: one a frame at most, so the
+/// release of its command buffers is no hitch.
+static RETIRED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
+    last.fetch_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
+}
+
+fn retires(pooled: &Pooled) -> bool {
+    let after = retire_after();
+    if after == 0 {
+        return false;
+    }
+    let resets = pooled.resets.load(Relaxed);
+    if resets < after {
+        pooled.resets.store(resets + 1, Relaxed);
+        return false;
+    }
+    claim_retirement(&RETIRED_AT, crate::queue::presented())
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// or lets it go where it is due ([`retires`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    if retires(&pooled) {
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -253,7 +304,13 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                recording: AtomicBool::new(false),
+                resets: AtomicU32::new(0),
+                state: Mutex::default(),
+            })
         }
     };
     lock(&pooled).taken = taken;
@@ -289,11 +346,12 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and allocators retired for age.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Since the last report: host lists closed with no work, with title
 /// barriers alone, with commands, with a synced twin; nanoseconds in the

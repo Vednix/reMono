@@ -5404,8 +5404,8 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
-    if let Some(fed) = &fed
+    let mut fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    if let Some(fed) = &mut fed
         && crate::heapfeed::fill(fed)
     {
         return Some(fed.clone());

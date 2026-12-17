@@ -175,6 +175,63 @@ fn release_refs(refs: Vec<usize>) {
     }
 }
 
+static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)] // Available to the host's telemetry.
+pub(crate) fn empty_lists_elided() -> u64 {
+    EMPTY_LISTS_ELIDED.load(Relaxed)
+}
+
+const RETAIN_SLOTS: usize = 32;
+
+/// Non-owning membership index for COM refs already pinned on this recording.
+/// Pins move to Inner at each handover and stay live through CLOSE.
+#[derive(Default)]
+struct Retained {
+    slots: [usize; RETAIN_SLOTS],
+    overflow: Option<Box<crate::host::FastSet<usize>>>,
+    overflow_active: bool,
+}
+
+impl Retained {
+    #[inline]
+    fn insert(&mut self, addr: usize) -> bool {
+        debug_assert_ne!(addr, 0);
+        if self.overflow_active {
+            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        }
+        let start = addr >> 5;
+        for i in 0..RETAIN_SLOTS {
+            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                return true;
+            }
+        }
+        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+        set.clear();
+        set.extend(self.slots);
+        set.insert(addr);
+        self.overflow_active = true;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots = [0; RETAIN_SLOTS];
+        self.overflow_active = false;
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+            if set.capacity() > 512 {
+                self.overflow = None;
+            }
+        }
+    }
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
@@ -185,9 +242,12 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// A collision costs another pin, never a missed reference. Transferred
-    /// pins stay live in Inner through CLOSE, including across hand-offs.
-    recent_refs: [usize; 8],
+    /// Warm open-addressed dedup index of pinned COM pointers on this recording.
+    retained: Retained,
+    /// Any command whose translation could be observed outside this list.
+    has_work: bool,
+    /// Even a state-only prefix can have external work recorded on its back.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -211,14 +271,12 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        let slot = ((addr >> 4) ^ (addr >> 9) ^ (addr >> 15)) & 7;
-        if addr == self.recent_refs[slot] {
+        if !self.retained.insert(addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.recent_refs[slot] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -238,7 +296,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.recent_refs.fill(0);
+        self.retained.clear();
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -260,6 +318,8 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.has_work = false;
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -276,6 +336,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -288,6 +349,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -320,6 +382,7 @@ impl Front {
         let words = if close {
             std::mem::take(&mut self.words)
         } else {
+            self.handed_any = true;
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
@@ -390,9 +453,24 @@ impl Front {
         if self.closed {
             return;
         }
-        self.put_profiled(CLOSE, &[], close_help.as_deref_mut());
         self.closed = true;
-        self.hand_over_profiled(true, close_help);
+        let Some(recording) = &self.recording else { return };
+        // RESET can emit a timestamp even before the first title command.
+        // Decide before appending CLOSE, which could itself fill the chunk.
+        if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
+            recording.mark_empty_done();
+            self.retained.clear();
+            give_back_to([std::mem::take(&mut self.words)], &WORDS);
+            let refs = std::mem::take(&mut self.refs);
+            if !refs.is_empty() {
+                release_refs(refs);
+            }
+            EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            return;
+        }
+        // Zero arguments. Hand over once, without taking a replacement buffer.
+        self.words.push(CLOSE);
+        self.hand_over_profiled(true, close_help.as_deref_mut());
     }
 }
 
@@ -480,25 +558,26 @@ fn give_back(streams: Vec<Vec<u64>>) {
     give_back_to(streams, &WORDS);
 }
 
-fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
+fn give_back_to(mut streams: impl AsMut<[Vec<u64>]>, pool: &Mutex<Pool>) {
+    let streams = streams.as_mut();
     if streams.is_empty() {
         return;
     }
-    let mut streams = streams.into_iter();
+    let mut streams = streams.iter_mut();
     let kept_local = TLS_WORDS.try_with(|c| {
         let mut local = c.borrow_mut();
         while local.len() < TLS_WORDS_MAX {
-            let Some(mut s) = streams.next() else { break };
+            let Some(s) = streams.next() else { break };
             if s.capacity() <= 16 * CHUNK {
                 s.clear();
-                local.push(s);
+                local.push(std::mem::take(s));
             }
         }
     });
     if kept_local.is_ok() && streams.len() != 0 {
         let mut words = held(pool);
-        // Leave rejected buffers in the iterator to be freed after unlocking.
-        for s in streams.as_mut_slice() {
+        // Rejected buffers stay in the caller's storage until after unlocking.
+        for s in streams {
             words.keep(s);
         }
     }
@@ -887,8 +966,8 @@ fn trace_us() -> u64 {
 const PATH_SLOW_US: u64 = 1_000;
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
-/// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
-/// `Pool::Bind` / allocator VRAM.
+/// `BACKS_MOST * 2 <= 96` total so idle lists never hoard `Pool::Bind` or
+/// allocator VRAM.
 const BACKS_MOST: usize = 48;
 
 /// Lists of ours no recording uses, split by host command list type:
@@ -1079,6 +1158,19 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// No chunk escaped the front. A null back is omitted by submitted().
+    fn mark_empty_done(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.done.store(true, Release);
+        let wake = inner.needs_wake(true, &self.waiters);
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
     }
 
     /// The list of ours it went to (null: none yet).
@@ -2186,6 +2278,51 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// Only translation that can be discarded with a fresh, unshared back.
+/// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
+/// TOPOLOGY can warn once, TABLE can populate persistent layouts and TARGETS
+/// can publish G-buffer bindings. Keep all of those and unknown opcodes.
+#[inline]
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        // Capture, quad counters and CBV writer tracking run at translation
+        // under diagnostics. ROOT_VIEW already took its size on the front.
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::QUAD_MASK as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
+
+/// Translator worker base priority (normal=0, below_normal=-1, above_normal=1),
+/// read by DirectStorage worker scheduling.
+pub fn translator_priority() -> i32 {
+    match priority_mode() {
+        PriorityMode::AboveNormal => 1,
+        PriorityMode::Normal | PriorityMode::Demand => 0,
+    }
+}
+
+static STREAM_TOPOLOGY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records host physical/background core counts from placement initialization.
+pub fn set_stream_topology(physical: usize, background: usize) {
+    let packed = ((physical as u64) << 32) | (background as u64 & 0xffff_ffff);
+    STREAM_TOPOLOGY.store(packed, Relaxed);
+}
+
+/// Reports current DirectStorage queue pressure to list scheduling.
+pub fn update_dstorage_pressure(waiting: usize, oldest: Option<Instant>, urgent: bool) -> bool {
+    let aged = oldest.is_some_and(|t| t.elapsed() >= Duration::from_millis(8));
+    urgent || waiting >= 8 || aged
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -3497,12 +3634,27 @@ mod scheduler_tests {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
         assert!(front.words.capacity() >= chunk());
+        front.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
         let recording = front.recording.clone().unwrap();
         held(&recording.inner).scheduled = true;
         front.close();
         assert!(front.words.is_empty());
         assert_eq!(front.words.capacity(), 0);
         assert!(recording.remaining_work() > 0);
+    }
+
+    #[test]
+    fn empty_state_only_list_is_elided_on_close() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        front.put(VIEWPORTS, &[1, 0, 0, 0, 0]);
+        front.put(SCISSORS, &[1, 0, 0]);
+        let recording = front.recording.clone().unwrap();
+        front.close();
+        assert!(recording.done());
+        assert!(recording.back().is_null());
+        assert!(front.words.is_empty());
+        assert_eq!(front.words.capacity(), 0);
     }
 
     #[test]
@@ -3996,6 +4148,6 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
-        assert_eq!(list.thin.recent_refs, [0; 8]);
+        assert_eq!(list.thin.retained.slots, [0; super::RETAIN_SLOTS]);
     }
 }

@@ -352,8 +352,8 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-// Adapted from VGLALALA/reMono-rdna b6572d08, via iceboerg00/larp-amd
-// be97eb5 (GPL-3.0). Keep the extra ordering opt-in on other adapters.
+// Order newly mapped tiles after queued copy-queue work on AMD adapters by
+// default, keeping the extra ordering opt-in on other adapters.
 fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
     match setting.map(str::trim) {
         Some("0") => false,
@@ -1235,7 +1235,17 @@ fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
     }
     invalidate_target_views();
     if crate::renderopt::release_held() {
-        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
+        crate::renderopt::reap(
+            objects
+                .filter_map(|object| {
+                    object.0.downcast::<ID3D12Resource>().ok().map(|r| {
+                        // SAFETY: live D3D12 resource being retired after its fence completed.
+                        let desc = unsafe { r.GetDesc() };
+                        crate::renderopt::Reaped::new(*r, &desc)
+                    })
+                })
+                .collect(),
+        );
     } else {
         objects.for_each(drop);
     }

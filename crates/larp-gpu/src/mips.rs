@@ -638,10 +638,33 @@ pub(crate) struct Mips {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static PENDING_SENT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static HAS_PENDING_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn drain_pending_sent(m: &mut Mips) {
+    if !HAS_PENDING_SENT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let batch = {
+        let mut q = PENDING_SENT.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_PENDING_SENT.store(false, Relaxed);
+        std::mem::take(&mut *q)
+    };
+    for handle in batch {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.unsent = None;
+            l.sent = true;
+        }
+    }
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let m = g.get_or_insert_with(Mips::default);
+    drain_pending_sent(m);
+    f(m)
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -3127,13 +3150,16 @@ thread_local! {
 }
 
 /// Uploaded levels can be read on the card after their command list
-/// is submitted. Apply the exchanges in order under one lock per batch
-/// (upstream#5698), without deferring a mark past a later upload.
+/// is submitted. Fast-path under `try_lock`; if a streaming worker holds
+/// `MIPS`, defer lock-free to `PENDING_SENT` so submissions never stall
+/// (`with_mips` drains pending marks first before any subsequent access).
 pub(crate) fn sent(handles: &[u64]) {
     if handles.is_empty() {
         return;
     }
-    with_mips(|m| {
+    if let Ok(mut g) = MIPS.try_lock() {
+        let m = g.get_or_insert_with(Mips::default);
+        drain_pending_sent(m);
         for &handle in handles {
             if let Ok(r) = record(m, handle)
                 && let Some(l) = r.loaded.as_mut()
@@ -3142,7 +3168,11 @@ pub(crate) fn sent(handles: &[u64]) {
                 l.sent = true;
             }
         }
-    });
+        return;
+    }
+    let mut q = PENDING_SENT.lock().unwrap_or_else(|e| e.into_inner());
+    q.extend_from_slice(handles);
+    HAS_PENDING_SENT.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// A reader's plain image of title level `level` of loaded handle

@@ -86,7 +86,7 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
         }
-        Some((f, threshold)) if tight && f.used > threshold => 2,
+        Some((f, threshold)) if tight && f.budget != 0 && f.used > threshold => 2,
         _ => {
             if tight {
                 SCRATCH_ARENAS_TIGHT
