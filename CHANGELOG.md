@@ -13,6 +13,8 @@ First stable release of the 1.1 line. It includes everything from `v1.1.0-pre.6`
 ### Launcher (`reMono-Launcher.exe`)
 - **Native (100%) on Series S:** the option is always listed. It is available with DLSS at 1440p output or lower, where the engine enlarges the render buffers it needs; otherwise it is greyed out with the reason, and a saved Native setting shows that Quality is used.
 - **Fixed community links:** the Fluxer button always opens the official community page, and the mods registry always follows the update repository. The update repository is still set under **Shaders & Updates**, and the GitHub button opens it.
+- **Cache maintenance shows what it is doing:** Verify and Repair show progress while they run, are locked during a compile (with the reason), and report what they found or removed.
+- Removed the progress-marker reset from Cache Maintenance; it was a developer tool.
 - Bumped to `v1.1.0` for clean auto-updater parity with `reMono-v1.1.0-win64-update.zip`.
 
 ## `v1.1.0-pre.8` (Pre-Release)
