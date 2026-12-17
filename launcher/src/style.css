@@ -641,6 +641,19 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
   width: 38% !important;
   animation: remono-indet 1.3s ease-in-out infinite;
 }
+.spinner-inline {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 6px;
+  vertical-align: -1px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: remono-spin 0.8s linear infinite;
+}
+@keyframes remono-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner-inline { animation-duration: 2.4s; } }
 @keyframes remono-indet {
   0% { transform: translateX(-110%); }
   100% { transform: translateX(280%); }

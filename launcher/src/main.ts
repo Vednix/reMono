@@ -964,40 +964,58 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast(String(e), true),
       )
       return
-    case 'verify-cache':
+    case 'verify-cache': {
+      if (state.cacheTask) return
+      const en = getLang(state) === 'en'
+      state.cacheTask = 'verify'
+      state.repairResult = null
+      render()
       try {
-        state.verifyReport = await invoke<CacheVerifyReport>('verify_shader_cache', {
+        const rep = await invoke<CacheVerifyReport>('verify_shader_cache', {
           cacheDir: state.config.paths.cacheDir,
         })
-        showToast('Verificação de integridade concluída!')
+        state.verifyReport = rep
+        const bad = rep.corruptShaders + rep.corruptBlobs + rep.tempLeftovers
+        showToast(
+          bad > 0
+            ? en ? `Check finished: ${bad} damaged or leftover files found.` : `Verificação concluída: ${bad} arquivos danificados ou temporários encontrados.`
+            : en ? 'Check finished: no damaged files.' : 'Verificação concluída: nenhum arquivo danificado.',
+          bad > 0,
+        )
       } catch (err) {
         showToast(String(err), true)
       }
+      state.cacheTask = null
       render()
       return
-    case 'repair-cache':
+    }
+    case 'repair-cache': {
+      if (state.cacheTask) return
+      const en = getLang(state) === 'en'
+      state.cacheTask = 'repair'
+      render()
       try {
         const rep = await invoke<CacheRepairReport>('repair_shader_cache', {
           cacheDir: state.config.paths.cacheDir,
         })
+        const removed = rep.removedCorruptDxils + rep.removedCorruptBlobs
         state.verifyReport = null
+        state.repairResult = { removed, freedBytes: rep.freedBytes }
         showToast(
-          `Cache limpo: ${rep.removedCorruptDxils} shaders e ${rep.removedCorruptBlobs} PSOs corrompidos/temporários removidos.`,
+          removed > 0
+            ? en
+              ? `Repair finished: ${removed} damaged files removed. Compile to rebuild them.`
+              : `Reparo concluído: ${removed} arquivos danificados removidos. Compile para refazê-los.`
+            : en ? 'Repair finished: nothing needed fixing.' : 'Reparo concluído: nada precisava ser corrigido.',
         )
         await refreshShaderCache()
       } catch (err) {
         showToast(String(err), true)
       }
+      state.cacheTask = null
+      render()
       return
-    case 'reset-shader-progress':
-      try {
-        await invoke('reset_shader_progress', { cacheDir: state.config.paths.cacheDir })
-        showToast('Ponto de progresso reiniciado (blobs já compilados foram preservados).')
-        await refreshShaderCache()
-      } catch (err) {
-        showToast(String(err), true)
-      }
-      return
+    }
     case 'show-phases':
       if (state.phasesInfo.length === 0) {
         state.phasesInfo = await invoke<PhaseInfo[]>('shader_phases_info').catch(() => [])

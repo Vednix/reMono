@@ -69,6 +69,10 @@ export interface AppState {
   forceRetranslate: boolean
   shaderProgress: ShaderProgressEvent | null
   verifyReport: CacheVerifyReport | null
+  /** Cache maintenance running now; its button shows progress and both are locked. */
+  cacheTask: 'verify' | 'repair' | null
+  /** Result of the last repair, shown with the integrity report. */
+  repairResult: { removed: number; freedBytes: number } | null
   phasesInfo: PhaseInfo[]
   showPhasesModal: boolean
   showFaqModal: boolean
@@ -133,6 +137,8 @@ export function createInitialState(): AppState {
     forceRetranslate: false,
     shaderProgress: null,
     verifyReport: null,
+    cacheTask: null,
+    repairResult: null,
     phasesInfo: [],
     showPhasesModal: false,
     showFaqModal: false,

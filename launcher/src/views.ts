@@ -87,6 +87,22 @@ function nativeFallbackPill(upscalerMode: string, blocked: string | null, lang: 
   return `<div class="setting-desc" style="margin-top:6px"><span class="pill warn">${esc(lang === 'en' ? `Using Quality. ${blocked}` : `Usando Quality. ${blocked}`)}</span></div>`
 }
 
+function maintButton(
+  action: string,
+  task: 'verify' | 'repair',
+  running: 'verify' | 'repair' | null,
+  compiling: boolean,
+  label: string,
+  busyLabel: string,
+  lang: 'pt-BR' | 'en',
+  tone = '',
+): string {
+  const busy = running === task
+  const locked = compiling || Boolean(running)
+  const title = compiling ? (lang === 'en' ? 'Available after shader compilation' : 'Disponível após a compilação de shaders') : ''
+  return `<button type="button" class="btn sm ${tone}" data-action="${action}" ${locked ? 'disabled' : ''} ${title ? `title="${esc(title)}"` : ''} aria-busy="${busy}">${busy ? `<span class="spinner-inline" aria-hidden="true"></span>${esc(busyLabel)}` : esc(label)}</button>`
+}
+
 function formatUpscalerModeOption(m: string, lang: 'pt-BR' | 'en'): string {
   const key = m.trim().toLowerCase()
   switch (key) {
@@ -1434,6 +1450,26 @@ function renderShadersTab(s: AppState): string {
     </div>
 
     ${
+      s.repairResult && !vr
+        ? `
+      <div class="banner ${s.repairResult.removed > 0 ? 'warn' : 'ok'}">
+        <div>
+          <h3>${lang === 'en' ? 'Cache Repair' : 'Reparo do Cache'}</h3>
+          <p>${
+            s.repairResult.removed > 0
+              ? lang === 'en'
+                ? `${fmtNum(s.repairResult.removed)} damaged files removed (${fmtBytes(s.repairResult.freedBytes)}). Click Compile to rebuild them.`
+                : `${fmtNum(s.repairResult.removed)} arquivos danificados removidos (${fmtBytes(s.repairResult.freedBytes)}). Clique em Compilar para refazê-los.`
+              : lang === 'en'
+                ? 'No damaged files were found. Nothing was removed.'
+                : 'Nenhum arquivo danificado encontrado. Nada foi removido.'
+          }</p>
+        </div>
+      </div>
+    `
+        : ''
+    }
+    ${
       vr
         ? `
       <div class="banner ${vr.corruptShaders + vr.corruptBlobs + vr.tempLeftovers > 0 ? 'warn' : 'ok'}">
@@ -1446,7 +1482,7 @@ function renderShadersTab(s: AppState): string {
         </div>
         ${
           vr.corruptShaders + vr.corruptBlobs + vr.tempLeftovers > 0
-            ? `<button type="button" class="btn warn sm" data-action="repair-cache">${lang === 'en' ? 'Clean Now' : 'Limpar Agora'}</button>`
+            ? maintButton('repair-cache', 'repair', s.cacheTask, compiling, lang === 'en' ? 'Clean Now' : 'Limpar Agora', lang === 'en' ? 'Repairing...' : 'Reparando...', lang, 'warn')
             : `<span class="pill ok">${lang === 'en' ? '100% Healthy' : '100% Saudável'}</span>`
         }
       </div>
@@ -1519,14 +1555,14 @@ function renderShadersTab(s: AppState): string {
             <h4>${lang === 'en' ? 'Verify Integrity' : 'Verificar Integridade'}</h4>
             <p>${lang === 'en' ? 'Scans the disk cache for corrupt or incomplete files.' : 'Confere se há algum arquivo corrompido ou incompleto no cache salvo em disco.'}</p>
           </div>
-          <button type="button" class="btn sm" data-action="verify-cache" ${compiling ? 'disabled' : ''}>${lang === 'en' ? 'Verify Cache' : 'Verificar Cache'}</button>
+          ${maintButton('verify-cache', 'verify', s.cacheTask, compiling, lang === 'en' ? 'Verify Cache' : 'Verificar Cache', lang === 'en' ? 'Checking...' : 'Verificando...', lang)}
         </div>
         <div class="maint-item">
           <div>
             <h4>${lang === 'en' ? 'Repair Corrupt Files' : 'Reparar Corrompidos'}</h4>
             <p>${lang === 'en' ? 'Removes only damaged files while keeping all valid shaders.' : 'Remove apenas arquivos danificados preservando todo o restante já compilado.'}</p>
           </div>
-          <button type="button" class="btn sm" data-action="repair-cache" ${compiling ? 'disabled' : ''}>${esc(t(lang, 'shaders.repair'))}</button>
+          ${maintButton('repair-cache', 'repair', s.cacheTask, compiling, t(lang, 'shaders.repair'), lang === 'en' ? 'Repairing...' : 'Reparando...', lang)}
         </div>
         <div class="maint-item">
           <div>
@@ -1544,13 +1580,6 @@ function renderShadersTab(s: AppState): string {
             <p>${lang === 'en' ? 'Technical breakdown of all 10 predicted shader catalog phases.' : 'Detalhamento técnico das 10 fases do catálogo previsto (Básico, Recomendado e Completo).'}</p>
           </div>
           <button type="button" class="btn sm" data-action="show-phases">${lang === 'en' ? 'View 10 Phases' : 'Ver 10 Fases'}</button>
-        </div>
-        <div class="maint-item">
-          <div>
-            <h4>${lang === 'en' ? 'Clear Progress Marker' : 'Limpar Marcador de Progresso'}</h4>
-            <p>${lang === 'en' ? 'Removes only remono-compiler-state.json without deleting compiled shaders.' : 'Remove apenas o arquivo de status visual (remono-compiler-state.json) sem apagar nenhum shader compilado.'}</p>
-          </div>
-          <button type="button" class="btn sm" data-action="reset-shader-progress" ${compiling ? 'disabled' : ''}>${lang === 'en' ? 'Clear Marker' : 'Limpar Marcador'}</button>
         </div>
         `
             : ''
