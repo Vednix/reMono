@@ -143,6 +143,16 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// Mode accepted by the driver, sampled by the advanced overlay.
+pub(crate) fn overlay_mode() -> Option<&'static str> {
+    if !ACTIVE.load(Relaxed) { return None; }
+    match GIVEN.load(Relaxed) {
+        1 => Some("On"),
+        2 => Some("On + Boost"),
+        _ => None,
+    }
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);

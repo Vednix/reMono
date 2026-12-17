@@ -494,6 +494,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         "mini-remono" | "mini-reMono" => "mini-remono",
         "summary" => "summary",
         "full" => "1",
+        "advanced" => "advanced",
         "off" if launch.perf_overlay => "1",
         _ => "0",
     };
@@ -1504,6 +1505,9 @@ mod tests {
         let child = prepare_command(&config, root, Kind::Play).unwrap();
         let env: std::collections::HashMap<_, _> = child.get_envs().collect();
         assert_eq!(env[OsStr::new("LARP_PERF_OVERLAY")], Some(OsStr::new("summary")));
+        config.launch.perf_overlay_mode = "advanced".into();
+        let advanced = prepare_command(&config, root, Kind::Play).unwrap();
+        assert!(advanced.get_envs().any(|(k, v)| k == "LARP_PERF_OVERLAY" && v == Some(OsStr::new("advanced"))));
         assert_eq!(env[OsStr::new("LARP_RAM_TARGET_MB")], Some(OsStr::new("12288")));
         assert_eq!(env[OsStr::new("LARP_LOADING_ART")], Some(OsStr::new("1")));
         let args: Vec<_> = child.get_args().collect();

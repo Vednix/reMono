@@ -96,6 +96,18 @@ pub fn apply_live_fps(fps: Option<u32>) {
     set_clock_interval(interval);
 }
 
+/// The frame cap in frames a second: the interval the title set (or the live
+/// F10 override), for the F9 limiter reading.
+pub(crate) fn cap_fps() -> Option<f32> {
+    let live = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
+    let interval = if live != 0 {
+        Duration::from_micros(live)
+    } else {
+        clock().as_ref()?.interval
+    };
+    (!interval.is_zero()).then(|| 1.0 / interval.as_secs_f32())
+}
+
 fn set_clock_interval(interval: Duration) {
     // A new interval starts from now, after the last tick handed out.
     let first = LAST

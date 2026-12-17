@@ -543,6 +543,7 @@ fn download(
     if is_cancelled() {
         bail!("Download cancelled.");
     }
+    progress(app, package, &format!("Connecting: {name}"), 0, None);
     let mut response = client
         .get(url)
         .send()
@@ -704,8 +705,9 @@ fn install_one(
                     package,
                     &dir,
                     &format!("{base}/{}", member.name),
-                    member.name,
+                    &format!("{} · {}", package.title, member.name),
                 )?;
+                progress(app, package, &format!("Verifying {} · {}", package.title, member.name), 0, None);
                 staged.push((member, stage(file, &dir, member)?));
             }
             staged

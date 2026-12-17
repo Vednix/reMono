@@ -39,6 +39,7 @@ import type {
   Values,
 } from './types'
 import { essentialRuntimeIdsForGpu, renderApp, renderSaveCardsHtml } from './views'
+import { runtimeMessage, currentRuntime } from './runtimeProgress'
 
 const state = createInitialState()
 const root = document.getElementById('app')!
@@ -48,6 +49,13 @@ const appWindow = getCurrentWindow()
 
 let toastTimer: number | null = null
 let saveConfigTimer: number | null = null
+
+function runtimeError(msg: string) {
+  const en = getLang(state) === 'en'
+  const cancelled = /cancelado|cancelled/i.test(msg)
+  const detail = en ? `Runtime installation failed: ${msg}` : `Erro ao instalar: ${msg}`
+  showToast(cancelled ? (en ? 'Download cancelled.' : 'Download cancelado.') : detail, !cancelled)
+}
 
 function patchRuntimeProgressDom(p: RuntimeProgress): boolean {
   const pct = p.total && p.total > 0 ? Math.min(100, Math.round((p.bytes / p.total) * 100)) : null
@@ -62,7 +70,7 @@ function patchRuntimeProgressDom(p: RuntimeProgress): boolean {
   const metaEl = document.querySelector(`[data-rt-prog-meta="${idSel}"]`)
   const badgeEl = document.querySelector(`[data-rt-badge="${idSel}"]`)
   if (msgEl && pctEl && fillEl && metaEl) {
-    msgEl.textContent = p.message
+    msgEl.textContent = runtimeMessage(p.message, en)
     pctEl.textContent = pct != null ? `${pct}%` : en ? 'Working...' : 'Em andamento...'
     fillEl.style.width = `${pct ?? 100}%`
     fillEl.classList.toggle('indeterminate', pct == null)
@@ -78,11 +86,11 @@ function patchRuntimeProgressDom(p: RuntimeProgress): boolean {
   const wFill = document.querySelector('[data-welcome-prog-fill]') as HTMLElement | null
   const wMeta = document.querySelector('[data-welcome-prog-meta]')
   if (wMsg && wPct && wFill && wMeta) {
-    wMsg.textContent = p.message
+    wMsg.textContent = runtimeMessage(p.message, en)
     wPct.textContent = pct != null ? `${pct}%` : '...'
     wFill.style.width = `${pct ?? 100}%`
     wFill.classList.toggle('indeterminate', pct == null)
-    wMeta.textContent = metaText
+    wMeta.textContent = p.total || p.bytes ? metaText : ''
     patched = true
   }
   return patched
@@ -589,7 +597,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
         .map((r) => r.id)
       if (state.welcomeAutoInstallDeps && missingIds.length > 0 && state.config.paths.larpExe) {
         state.welcomeInstalling = true
-        state.downloadingRuntime = 'welcome'
+        state.downloadingRuntime = missingIds[0]
+        const first = state.runtimes.find(r => r.id === missingIds[0])!
+        state.runtimeProgress = currentRuntime({ id: first.id, message: `Connecting: ${first.title}`, bytes: 0, total: null })
         state.cancellingRuntime = false
         render()
         try {
@@ -597,10 +607,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
             larpExe: state.config.paths.larpExe,
             ids: missingIds,
           })
-          showToast('Dependências essenciais instaladas e verificadas (SHA-256)!')
+          showToast(getLang(state) === 'en' ? 'Essential runtimes installed and verified (SHA-256).' : 'Dependências essenciais instaladas e verificadas (SHA-256)!')
         } catch (err) {
           const msg = String(err)
-          showToast(msg.includes('cancelado') ? 'Download cancelado.' : `Aviso nos runtimes: ${msg}`, !msg.includes('cancelado'))
+          runtimeError(msg)
           await refreshRuntimes()
         }
         state.welcomeInstalling = false
@@ -1298,7 +1308,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast('Dependências essenciais instaladas e verificadas (SHA-256)!')
       } catch (err) {
         const msg = String(err)
-        showToast(msg.includes('cancelado') ? 'Download cancelado.' : `Erro ao instalar runtimes: ${msg}`, !msg.includes('cancelado'))
+        runtimeError(msg)
         await refreshRuntimes()
       }
       state.downloadingRuntime = null
@@ -1321,7 +1331,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast('Runtime instalado e verificado (SHA-256)!')
       } catch (err) {
         const msg = String(err)
-        showToast(msg.includes('cancelado') ? 'Download cancelado.' : `Erro ao instalar runtime: ${msg}`, !msg.includes('cancelado'))
+        runtimeError(msg)
         await refreshRuntimes()
       }
       state.downloadingRuntime = null
@@ -1779,7 +1789,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'reset-community':
       state.config.community = {
-        fluxerUrl: 'https://fluxer.gg',
+        fluxerUrl: 'https://fluxer.name/vednix',
         gitUrl: 'https://github.com/Vednix/reMono',
         modsRegistryUrl: 'https://raw.githubusercontent.com/Vednix/reMono/main/mods-registry.json',
       }
@@ -2119,16 +2129,14 @@ async function init(): Promise<void> {
   await listen<RuntimeProgress>('runtime-progress', (ev) => {
     const prevId = state.downloadingRuntime
     const alreadyHadRow = Boolean(state.runtimeProgress[ev.payload.id])
-    if (prevId && prevId !== ev.payload.id && prevId !== 'welcome') {
-      state.runtimeProgress = { [ev.payload.id]: ev.payload }
+    if (prevId && prevId !== ev.payload.id) {
+      state.runtimeProgress = currentRuntime(ev.payload)
+      state.downloadingRuntime = ev.payload.id
     } else {
       state.runtimeProgress[ev.payload.id] = ev.payload
     }
-    if (!state.welcomeInstalling && prevId !== ev.payload.id) {
-      state.downloadingRuntime = ev.payload.id
-    }
     // Patch progress DOM in-place so the Cancel button is NEVER destroyed mid-click!
-    if (!alreadyHadRow || !patchRuntimeProgressDom(ev.payload)) {
+    if ((!state.welcomeInstalling && !alreadyHadRow) || !patchRuntimeProgressDom(ev.payload)) {
       render()
     }
   })

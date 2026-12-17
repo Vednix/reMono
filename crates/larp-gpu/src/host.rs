@@ -2287,6 +2287,12 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         }
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
+        crate::overlay::sensors::set_gpu_identity(
+            name,
+            desc.DedicatedVideoMemory as u64,
+            selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64),
+            nvidia,
+        );
         let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
@@ -15770,7 +15776,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu, gpu);
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);

@@ -34,13 +34,19 @@ fn build_label(console: crate::console::Console, id: &str) -> String {
         crate::console::Console::SeriesS => 'S',
     };
     let id = id.strip_prefix("reMono-").unwrap_or(id);
-    let version = id.strip_prefix('v').unwrap_or(id).split('-').next().unwrap_or_default();
+    let id = id.strip_prefix('v').unwrap_or(id);
+    let version = id.split('-').next().unwrap_or_default();
     let mut parts = version.split('.');
     let numeric = (0..3).all(|_| {
         parts.next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     });
     let version = if numeric && parts.next().is_none() && version.len() <= 21 { version } else { "dev" };
-    format!("reMono-{model} {version}")
+    let pre = id.strip_prefix(version).and_then(|s| s.strip_prefix("-pre."))
+        .and_then(|s| s.split('-').next()?.parse::<u16>().ok());
+    match pre {
+        Some(n) => format!("reMono-{model} {version}-pre.{n}"),
+        None => format!("reMono-{model} {version}"),
+    }
 }
 
 #[test]
@@ -49,10 +55,12 @@ fn panel_identity_uses_console_and_release_not_arch_or_nonce() {
     assert_eq!(build_label(SeriesX, "reMono-1.0.42-x86-64-v3"), "reMono-X 1.0.42");
     assert_eq!(build_label(SeriesS, "reMono-v1.2.123-znver3"), "reMono-S 1.2.123");
     assert_eq!(build_label(SeriesS, "abcdef123456-20261213000000"), "reMono-S dev");
+    assert_eq!(build_label(SeriesX, "1.1.0-pre.8"), "reMono-X 1.1.0-pre.8");
 }
 
 /// The panel's size: off, Mini LARP (clean FPS/ms strip), Mini reMono
-/// (FPS/ms + 1% low + CPU/GPU), Summary, or Full with memory pools.
+/// (FPS/ms + 1% low + CPU/GPU), Summary, Full with memory pools, or Advanced
+/// (Full plus the processor, the card's sensors and the PC's memory).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
@@ -60,15 +68,20 @@ pub enum Size {
     MiniStrip = 2,
     Summary = 3,
     Full = 4,
+    Advanced = 5,
 }
+
+/// How many panels F9 cycles through, Off included.
+const PANELS: u32 = 6;
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 5 {
+        match n % PANELS {
             1 => Size::MiniLarp,
             2 => Size::MiniStrip,
             3 => Size::Summary,
             4 => Size::Full,
+            5 => Size::Advanced,
             _ => Size::Off,
         }
     }
@@ -85,7 +98,7 @@ fn gpu_vendor() -> Option<super::perf_ui::GpuVendor> {
     super::perf_ui::GpuVendor::from_pci_id(GPU_VENDOR_ID.load(Ordering::Acquire))
 }
 
-/// Presses of F9 so far (`Size::of(TOGGLES)` cycles through the four panels);
+/// Presses of F9 so far (`Size::of(TOGGLES)` cycles through the five panels);
 /// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
@@ -101,13 +114,14 @@ fn toggles() -> u32 {
         "larp" | "mini-larp" | "compact" => Size::MiniLarp,
         "mini" | "small" | "simple" | "remono" | "mini-remono" => Size::MiniStrip,
         "summary" => Size::Summary,
+        "advanced" => Size::Advanced,
         _ => Size::Full,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Cycles the performance overlay: Off -> MiniLarp -> MiniStrip -> Summary -> Full -> Off.
+/// Cycles the performance overlay: Off -> MiniLarp -> MiniStrip -> Summary -> Full -> Advanced -> Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
@@ -120,7 +134,7 @@ pub fn toggle() {
             sampler::clear();
             super::hide_corner();
         }
-        Size::MiniLarp | Size::MiniStrip | Size::Summary | Size::Full => {
+        Size::MiniLarp | Size::MiniStrip | Size::Summary | Size::Full | Size::Advanced => {
             // Preserve collected frame history when cycling between visible modes
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
@@ -150,9 +164,13 @@ pub(crate) fn presented_more(n: u64) {
 /// memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+static SUBMIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static GPU_WAIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
+pub(crate) fn second(busy_percent: f64, copied_mb: f64, submit_ms: f64, gpu_wait_ms: f64) {
+    SUBMIT_MS.store((submit_ms as f32).to_bits(), Ordering::Relaxed);
+    GPU_WAIT_MS.store((gpu_wait_ms as f32).to_bits(), Ordering::Relaxed);
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
@@ -466,14 +484,15 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
 
 #[cfg(test)]
 #[test]
-fn perf_size_cycles_through_all_four_hud_modes() {
+fn perf_size_cycles_through_all_five_hud_modes() {
     assert_eq!(Size::of(0), Size::Off);
     assert_eq!(Size::of(1), Size::MiniLarp);
     assert_eq!(Size::of(2), Size::MiniStrip);
     assert_eq!(Size::of(3), Size::Summary);
     assert_eq!(Size::of(4), Size::Full);
-    assert_eq!(Size::of(5), Size::Off);
-    assert_eq!(Size::of(6), Size::MiniLarp);
+    assert_eq!(Size::of(5), Size::Advanced);
+    assert_eq!(Size::of(6), Size::Off);
+    assert_eq!(Size::of(7), Size::MiniLarp);
 }
 
 #[cfg(test)]
@@ -498,7 +517,7 @@ mod sampler {
     use std::time::{Duration, Instant};
 
     use super::super::{
-        Band, CornerOutput, OverlayItem, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown,
+        Band, CornerOutput, OverlayItem, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, limiter, mark_shown,
         perf_ui::{PerfRow, PerfTone, PerfView, StackedBar},
         prepare_corner_item,
     };
@@ -577,7 +596,7 @@ mod sampler {
         pub(super) fn switch_session(&mut self, toggles: u32) {
             self.toggles = toggles;
             // Force refresh on the very next present without discarding samples.
-            self.refreshed = Some(self.last.checked_sub(REFRESH).unwrap_or(self.last));
+            self.refreshed = Some(self.last.checked_sub(REFRESH * 2).unwrap_or(self.last));
         }
 
         /// Copies into previously used buffers when the worker has returned them.
@@ -721,6 +740,141 @@ mod sampler {
         }
     }
 
+    /// A processor's name without the words that only take room: the vendor,
+    /// "(R)" and "(TM)", "CPU", "Processor", the clock after "@" and the
+    /// "8-Core" count.
+    fn short_cpu_name(name: &str) -> String {
+        let name = name.split('@').next().unwrap_or(name);
+        name.replace("(R)", "")
+            .replace("(TM)", "")
+            .split_whitespace()
+            .filter(|w| {
+                let lower = w.to_ascii_lowercase();
+                !matches!(lower.as_str(), "amd" | "intel" | "cpu" | "processor" | "with" | "radeon" | "graphics")
+                    && !lower.ends_with("-core")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A card's name without its vendor and family prefix: `RTX 5070 Ti`.
+    fn short_gpu_name(name: &str) -> String {
+        let name = name.replace("(R)", "").replace("(TM)", "");
+        name.split_whitespace()
+            .filter(|w| !matches!(w.to_ascii_lowercase().as_str(), "nvidia" | "geforce" | "amd" | "intel"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The "Advanced" panel's own rows: processor, card, its sensors and the
+    /// PC's memory. Each is left out when its source is not there.
+    fn advanced_rows(rows: &mut Vec<PerfRow>, use_gb: bool, nvidia: bool, memory: Option<[[u64; 4]; 2]>, fg: Option<&str>) {
+        use super::super::sensors;
+        let pt = limiter::portuguese();
+        let tr = |en: &'static str, br: &'static str| if pt { br } else { en };
+        let row = |label: &str, value: String, tone: PerfTone| PerfRow {
+            label: label.to_owned(),
+            value,
+            label_tone: PerfTone::Muted,
+            value_tone: tone,
+            bar: None,
+            note: None,
+        };
+        rows.push(row("HARDWARE", String::new(), PerfTone::Accent));
+        if let Some(cpu) = sensors::cpu() {
+            rows.push(row(
+                "CPU",
+                format!("{}  {}C/{}T", short_cpu_name(&cpu.name), cpu.cores, cpu.threads),
+                PerfTone::Muted,
+            ));
+        }
+        if let Some(gpu) = sensors::gpu_identity() {
+            let value = match &gpu.driver {
+                Some(driver) => format!("{}  {driver}", short_gpu_name(&gpu.name)),
+                None => short_gpu_name(&gpu.name),
+            };
+            rows.push(row("GPU", value, PerfTone::Normal));
+        }
+        let submit = f32::from_bits(super::SUBMIT_MS.load(Ordering::Relaxed));
+        let wait = f32::from_bits(super::GPU_WAIT_MS.load(Ordering::Relaxed));
+        if submit.is_finite() && wait.is_finite() {
+            rows.push(row(tr("Submit / GPU wait", "Envio / espera GPU"), format!("{submit:.1} / {wait:.1} ms"), PerfTone::Accent));
+        }
+        if nvidia && off_present() && let Some(s) = sensors::gpu() {
+            if let Some(temp) = s.temp_c {
+                rows.push(row("GPU Temp", format!("{temp} °C"), if temp >= 83 { PerfTone::Warn } else { PerfTone::Accent }));
+            }
+            if let Some(core) = s.core_mhz {
+                let value = match s.memory_mhz {
+                    Some(memory) => format!("{core} MHz  mem {memory}"),
+                    None => format!("{core} MHz"),
+                };
+                rows.push(row("GPU Clock", value, PerfTone::Accent));
+            }
+            if let Some(power) = s.power_w {
+                let near_limit = s.limit_w.is_some_and(|limit| limit > 0.0 && power >= limit * 0.98);
+                let value = match s.limit_w {
+                    Some(limit) => format!("{power:.0} / {limit:.0} W"),
+                    None => format!("{power:.0} W"),
+                };
+                rows.push(row(tr("GPU Power", "Potência GPU"), value, if near_limit { PerfTone::Warn } else { PerfTone::Accent }));
+            }
+            if let Some(reason) = s.throttle_text() {
+                rows.push(row(tr("Clock limit", "Limite do clock"), reason.to_owned(), PerfTone::Warn));
+            }
+        }
+        if let (Some(gpu), Some(g)) = (
+            sensors::gpu_identity(),
+            memory,
+        ) {
+            if g[0][0] > 0 && gpu.dedicated > 0 {
+                rows.push(row(tr("DXGI / physical", "DXGI / física"), fmt_mem_pair(g[0][0], gpu.dedicated, use_gb), PerfTone::Accent));
+            }
+        }
+        if let Some(m) = sensors::system_memory() {
+            let used = m.total.saturating_sub(m.available);
+            rows.push(row(
+                tr("PC RAM", "RAM do PC"),
+                fmt_mem_pair(used, m.total, use_gb),
+                if used * 100 >= m.total * 92 { PerfTone::Warn } else { PerfTone::Accent },
+            ));
+            if m.commit_limit > 0 {
+                rows.push(row(
+                    tr("Commit Charge", "Comprometida"),
+                    fmt_mem_pair(m.commit_used, m.commit_limit, use_gb),
+                    if m.commit_used * 100 >= m.commit_limit * 90 { PerfTone::Warn } else { PerfTone::Muted },
+                ));
+            }
+        }
+        rows.push(row(tr("CONFIGURATION", "CONFIGURAÇÃO"), String::new(), PerfTone::Accent));
+        let profile = crate::console::current().name().trim_start_matches("Xbox ");
+        let cap = crate::frame::cap_fps().map_or_else(|| "—".to_owned(), |v| format!("{v:.0} FPS"));
+        rows.push(row(tr("Profile / cap", "Perfil / limite"), format!("{profile}  ·  {cap}"), PerfTone::Normal));
+        let method = match crate::dlss::upscaler() {
+            crate::dlss::DLSS => "DLSS",
+            crate::dlss::FSR => "FSR",
+            crate::dlss::XESS => "XeSS",
+            _ => tr("Game default", "Padrão do jogo"),
+        };
+        let scale = match crate::dlss::dispatch_sizes() {
+            Some([w, _, ow, _]) if ow != 0 && w != 0 => format!("{method}  {:.1}%", 100.0 * w as f32 / ow as f32),
+            _ => method.to_owned(),
+        };
+        rows.push(row("Upscaling", scale, PerfTone::Normal));
+        let off = tr("Off", "Desligado");
+        rows.push(row("Reflex", crate::reflex::overlay_mode().unwrap_or(off).into(), PerfTone::Normal));
+        rows.push(row(tr("Frame generation", "Geração de quadros"), fg.unwrap_or(off).into(), PerfTone::Normal));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn hardware_names_lose_the_words_that_only_take_room() {
+        assert_eq!(short_cpu_name("AMD Ryzen 7 5700X 8-Core Processor"), "Ryzen 7 5700X");
+        assert_eq!(short_cpu_name("Intel(R) Core(TM) i7-13700K CPU @ 3.40GHz"), "Core i7-13700K");
+        assert_eq!(short_gpu_name("NVIDIA GeForce RTX 5070 Ti"), "RTX 5070 Ti");
+        assert_eq!(short_gpu_name("AMD Radeon RX 9070 XT"), "Radeon RX 9070 XT");
+    }
+
     // One session per process, independent of F9's sampler and rolling windows.
     static GAMEPLAY_START: OnceLock<Instant> = OnceLock::new();
     static GAMEPLAY_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -779,12 +933,15 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        // The larger two-column card needs fewer rasterizations and uploads.
+        let cadence = if Size::of(t) == Size::Advanced { REFRESH * 2 } else { REFRESH };
+        if s.refreshed.is_some_and(|at| now.duration_since(at) < cadence) {
             return;
         }
         s.refreshed = Some(now);
         s.presents.push_back((now, count));
-        if s.presents.len() > PRESENT_SAMPLES {
+        let limit = if Size::of(t) == Size::Advanced { 3 } else { PRESENT_SAMPLES };
+        while s.presents.len() > limit {
             s.presents.pop_front();
         }
         if start_worker() {
@@ -1088,9 +1245,25 @@ mod sampler {
             }
         }
 
+        /// The "Limiter" row: what holds the frame rate back, or that nothing
+        /// does, with a short tip beneath it.
+        fn limiter_row(readings: limiter::Readings) -> PerfRow {
+            let kind = limiter::verdict(&readings, Instant::now());
+            let (value, tone, tip) = limiter::describe(kind, &readings, limiter::portuguese());
+            PerfRow {
+                label: "Limiter".to_owned(),
+                value,
+                label_tone: PerfTone::Muted,
+                value_tone: tone,
+                bar: None,
+                note: tip.map(str::to_owned),
+            }
+        }
+
         fn perf_view(&self) -> PerfView {
             let mode = Size::of(self.toggles);
             let compact = mode == Size::MiniStrip;
+            let detailed = matches!(mode, Size::Full | Size::Advanced);
             let each = crate::dlssfg::generated_each();
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
             let shown = match (self.presents.front(), self.presents.back()) {
@@ -1104,11 +1277,12 @@ mod sampler {
                 _ => None,
             };
 
-            let (mut n, mut sum) = (0u32, 0.0f32);
+            let (mut n, mut sum, mut peak) = (0u32, 0.0f32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
                     break;
                 }
+                peak = peak.max(ms);
                 (n, sum) = (n + 1, sum + ms);
             }
             let valid = n > 0 && sum > 0.0;
@@ -1148,6 +1322,8 @@ mod sampler {
                         "COMPACT".to_owned()
                     } else if mode == Size::Summary {
                         "SUMMARY".to_owned()
+                    } else if mode == Size::Advanced {
+                        "ADVANCED".to_owned()
                     } else {
                         "DETAILED".to_owned()
                     }
@@ -1163,12 +1339,28 @@ mod sampler {
                 label_tone: PerfTone::Muted,
                 value_tone,
                 bar: None,
+                note: None,
             };
 
             let mut rows = Vec::new();
             let mut graph = Vec::new();
             let mut vram_stack = None;
             let mut pool_rows = Vec::new();
+            let mut advanced = Vec::new();
+            let cpu = super::cpu_percent();
+            let memory = crate::host::host().and_then(|h| h.video_memory_groups());
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let diagnosis = Self::limiter_row(limiter::Readings {
+                fps: native_fps.filter(|_| sum >= 900.0),
+                cap: crate::frame::cap_fps(),
+                longest_ms: peak,
+                gpu: busy.is_finite().then_some(busy),
+                pc: cpu.map(|v| v.1),
+                busiest: cpu.map(|v| v.2),
+                vram: memory.map(|g| (g[0][1], g[0][0])),
+                compiling: making.min(u32::MAX as u64) as u32,
+            });
 
             if compact {
                 if let Some((native, output)) = self.averages() {
@@ -1187,7 +1379,7 @@ mod sampler {
                 } else {
                     rows.push(prow("1% Low", "-".to_owned(), PerfTone::Muted));
                 }
-                let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
+                rows.push(diagnosis);
                 if !busy.is_nan() {
                     rows.push(prow(
                         "GPU",
@@ -1195,7 +1387,7 @@ mod sampler {
                         if busy >= 95.0 { PerfTone::Ok } else { PerfTone::Accent },
                     ));
                 }
-                if let Some((own, pc, busiest)) = super::cpu_percent() {
+                if let Some((own, pc, busiest)) = cpu {
                     let tone = if pc >= 90.0 || busiest >= 90.0 {
                         PerfTone::Warn
                     } else {
@@ -1205,6 +1397,7 @@ mod sampler {
                 }
                 return PerfView {
                     compact: true,
+                    advanced,
                     gpu_vendor,
                     badge_text,
                     fps_text,
@@ -1231,7 +1424,7 @@ mod sampler {
                 .map(|&ms| ((ms / top).clamp(0.0, 1.0), ms > 1.5 * median))
                 .collect();
 
-            if mode == Size::Full {
+            if detailed {
                 let seconds = GAMEPLAY_START.get().map_or(0, |start| start.elapsed().as_secs());
                 rows.push(prow("Gameplay", gameplay_time(seconds), PerfTone::Accent));
             }
@@ -1242,7 +1435,7 @@ mod sampler {
                     format!("{native:.1} FPS"),
                     PerfTone::Normal,
                 ));
-                if mode == Size::Full {
+                if detailed {
                     let total_avg = GAMEPLAY_START
                         .get()
                         .and_then(|start| {
@@ -1269,7 +1462,7 @@ mod sampler {
                 }
             } else {
                 rows.push(prow("FPS Native AVG", "-".to_owned(), PerfTone::Muted));
-                if mode == Size::Full {
+                if detailed {
                     rows.push(prow("FPS Native AVG Total", "-".to_owned(), PerfTone::Muted));
                 }
             }
@@ -1282,12 +1475,11 @@ mod sampler {
                     rows.push(prow(label, "-".to_owned(), PerfTone::Muted));
                 }
             }
-
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            rows.push(diagnosis);
             if !busy.is_nan() {
                 rows.push(prow("GPU", format!("{busy:.0}%  {copied:.2} MB/f"), PerfTone::Accent));
             }
-            if let Some((own, pc, busiest)) = super::cpu_percent() {
+            if let Some((own, pc, busiest)) = cpu {
                 rows.push(prow(
                     "CPU",
                     format!("{own:.0}% Game | {pc:.0}% PC"),
@@ -1326,13 +1518,14 @@ mod sampler {
                     label_tone: PerfTone::Muted,
                     value_tone: if frac > 0.92 { PerfTone::Warn } else { PerfTone::Accent },
                     bar: Some((frac, if frac > 0.92 { [251, 191, 36] } else { [56, 189, 248] })),
+                    note: None,
                 });
-                if mode == Size::Full && refused > 0 {
+                if detailed && refused > 0 {
                     rows.push(prow("Pool Refusals", refused.to_string(), PerfTone::Warn));
                 }
             }
 
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            if let Some(g) = memory {
                 let card = crate::cardmem::figures();
                 let warn = card.is_some_and(|f| g[0][1] > f.target()) || g[0][1] > g[0][0];
                 let vram_frac = if g[0][0] > 0 { (g[0][1] as f32 / g[0][0] as f32).clamp(0.0, 1.0) } else { 0.0 };
@@ -1342,11 +1535,12 @@ mod sampler {
                     label_tone: PerfTone::Muted,
                     value_tone: if warn { PerfTone::Warn } else { PerfTone::Accent },
                     bar: Some((vram_frac, if warn { [251, 191, 36] } else { [244, 114, 182] })),
+                    note: None,
                 });
                 if let Some(f) = card {
                     rows.push(prow("VRAM Target", fmt_mem_bytes(f.target(), use_gb), PerfTone::Muted));
                 }
-                if mode == Size::Full {
+                if detailed {
                     let free = super::super::free_rgb();
                     let other = super::super::other_rgb();
                     let unnamed_c = super::super::unnamed_rgb();
@@ -1390,9 +1584,10 @@ mod sampler {
                             label_tone: if col == unnamed_c { PerfTone::Muted } else { PerfTone::Rgb(col) },
                             value_tone: PerfTone::Normal,
                             bar: Some(((bytes as f32 / scale).clamp(0.0, 1.0), col)),
+                            note: None,
                         });
                     }
-                    if g[1][1] >= 1 << 29 {
+                    if g[1][1] >= 1 << 29 || mode == Size::Advanced {
                         rows.push(prow(
                             "Shared VRAM",
                             fmt_mem_pair(g[1][1], g[1][0], use_gb),
@@ -1414,9 +1609,8 @@ mod sampler {
                 }
             }
 
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(prow("Pipelines", format!("{}", made + loaded), PerfTone::Accent));
-            if mode == Size::Full {
+            if detailed {
                 rows.push(prow("Made / Loaded", format!("{made} / {loaded}"), PerfTone::Muted));
             }
             if waiting > 0 {
@@ -1426,9 +1620,32 @@ mod sampler {
                     PerfTone::Warn,
                 ));
             }
+            if mode == Size::Advanced {
+                advanced_rows(&mut advanced, use_gb, gpu_vendor == Some(super::super::perf_ui::GpuVendor::Nvidia), memory, fg_pill.as_deref());
+                if !self.minute.is_empty() && self.minute_ms > 0.0 {
+                    let pt = limiter::portuguese();
+                    let mut samples: Vec<_> = self.minute.iter().copied().collect();
+                    let mid = samples.len() / 2;
+                    let (lower, middle, _) = samples.select_nth_unstable_by(mid, f32::total_cmp);
+                    let median = if mid > 0 && self.minute.len().is_multiple_of(2) {
+                        (lower.iter().copied().fold(0.0f32, f32::max) + *middle) * 0.5
+                    } else { *middle };
+                    let held = |fps: f32| samples.iter().filter(|&&ms| ms <= 1010.0 / fps)
+                        .map(|&ms| f64::from(ms)).sum::<f64>() * 100.0 / self.minute_ms;
+                    let hitches = samples.iter().filter(|&&ms| ms > 50.0).count();
+                    advanced.push(prow(if pt { "FLUIDEZ" } else { "FRAME PACING" }, String::new(), PerfTone::Accent));
+                    advanced.push(prow(if pt { "Janela" } else { "Window" }, format!("{:.1} s  ·  {} fr", self.minute_ms / 1000.0, samples.len()), PerfTone::Normal));
+                    advanced.push(prow(if pt { "Mediana" } else { "Median" }, format!("{median:.1} ms"), PerfTone::Normal));
+                    let (min, max) = samples.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &ms| (lo.min(ms), hi.max(ms)));
+                    advanced.push(prow("Min / Max", format!("{min:.1} / {max:.1} ms"), PerfTone::Normal));
+                    advanced.push(prow(if pt { "Quadros > 50 ms" } else { "Frames > 50 ms" }, hitches.to_string(), if hitches > 0 { PerfTone::Warn } else { PerfTone::Ok }));
+                    advanced.push(prow(if pt { "Meta 30 / 60 FPS" } else { "Held 30 / 60 FPS" }, format!("{:.0}% / {:.0}%", held(30.0), held(60.0)), PerfTone::Accent));
+                }
+            }
 
             PerfView {
                 compact: false,
+                advanced,
                 gpu_vendor,
                 badge_text,
                 fps_text,

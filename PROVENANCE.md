@@ -8,7 +8,7 @@ This document provides a technical breakdown of **original `reMono` engineering*
 >
 > For privacy and repository safety reasons, **we do not directly name or link specific prior community repositories here**. We sincerely apologize to every original project, author, and maintainer for omitting direct project names — this precaution is taken strictly to protect the continuity and safety of this repository while fully honoring the **GPL-3.0-or-later** license and keeping all source code open and auditable.
 >
-> **Hosting Notice:** At this time, `reMono` has no self-hosted Git server yet and is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to keep the project maintained outside GitHub, users will be notified via **Fluxer.com (`Vednix#0650`)**.
+> **Hosting Notice:** At this time, `reMono` has no self-hosted Git server yet and is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to keep the project maintained outside GitHub, users will be notified via **Fluxer.Name ([fluxer.name/vednix](https://fluxer.name/vednix))**.
 
 ---
 

@@ -2,6 +2,20 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.1.0-pre.8` (Pre-Release)
+
+### Engine (`reMono.exe`) - F9 Limiter & Advanced HUD
+- **`Limiter` in Compact, Summary, Detailed and Advanced:** estimates what limits native FPS and offers a short tip in English or Brazilian Portuguese. It checks recent frame times, the live cap, GPU busy time, CPU and thread load, video memory pressure and shader activity. `Smooth` means recent frames are meeting the target.
+- **`Advanced` adds a second column** with CPU and GPU models, driver, submission and GPU wait times, memory, profile, FPS cap, upscaling ratio, Reflex and frame generation. Check the median frame time, frames above 50 ms and the share of time spent meeting 30 and 60 FPS (1% timing tolerance). The HUD refreshes twice per second. On supported single-GPU NVIDIA systems, driver sensors are sampled about once per second while Advanced is visible.
+- The cycle is now `Off > Mini LARP > Compact > Summary > Detailed > Advanced`; `LARP_PERF_OVERLAY=advanced` starts on it.
+- Keep your existing shader cache. This update does not change the shader translation policy.
+
+### Launcher (`reMono-Launcher.exe`)
+- **`Advanced` option** in the F9 HUD mode picker (English and Portuguese) and updated descriptions.
+- **First launch:** setup identifies the active package while connecting, downloading, verifying and installing. File-by-file downloads also show the file name.
+- **Community link:** the launcher's Fluxer button now opens `https://fluxer.name/vednix`. An old saved default link is migrated; a link you set yourself is kept.
+- Bumped to `v1.1.0-pre.8` for clean auto-updater parity with `reMono-v1.1.0-pre.8-win64-update.zip`.
+
 ## `v1.1.0-pre.7` (Pre-Release)
 
 ### Engine (`reMono.exe`) — Frame-Pacing, 1% Low & D3D12 Submission Wave

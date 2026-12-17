@@ -36,6 +36,43 @@ pub struct PerfRow {
     pub value_tone: PerfTone,
     /// Optional inline progress meter beneath this row (fraction `0..1`, fill color).
     pub bar: Option<(f32, [u8; 3])>,
+    /// Optional short tip in small type beneath the row (wrapped to two lines).
+    pub note: Option<String>,
+}
+
+const NOTE_FONT: f32 = 11.2;
+const NOTE_STEP: f32 = 12.6;
+/// The tip sits closer to its row than the next row would.
+const NOTE_PULL: f32 = 4.2;
+const NOTE_AFTER: f32 = 3.2;
+
+/// Wraps a tip to at most two lines of `width` design units; the second
+/// line ends in an ellipsis when the text still does not fit.
+fn note_lines(text: &str, width: f32) -> Vec<String> {
+    let fits = |s: &str| Canvas::measure_ink(Face::Ui, NOTE_FONT, 600, s).0 <= width;
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let joined = if current.is_empty() { word.to_owned() } else { format!("{current} {word}") };
+        if fits(&joined) || current.is_empty() {
+            current = joined;
+        } else if lines.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            current = word.to_owned();
+        } else {
+            current = joined;
+            break;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines.truncate(2);
+    lines
+}
+
+fn note_height(text: &str, width: f32) -> f32 {
+    note_lines(text, width).len() as f32 * NOTE_STEP - NOTE_PULL + NOTE_AFTER
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +112,8 @@ impl GpuVendor {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PerfView {
     pub compact: bool,
+    /// Hardware, live configuration and pacing, in a second column on Advanced.
+    pub advanced: Vec<PerfRow>,
     pub gpu_vendor: Option<GpuVendor>,
     pub badge_text: String,
     /// Primary big FPS readout (FG output FPS when Frame Generation is active, else native FPS).
@@ -113,7 +152,9 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     const BORDER: [u8; 3] = [148, 163, 184];
 
     // Keep card compact horizontally while giving generous, crisp typography across 1080p–4K.
+    let wide = !view.advanced.is_empty();
     let design_w: f32 = if view.compact { 278.0 } else { 318.0 };
+    let total_w = if wide { design_w * 2.0 } else { design_w };
     let pad = 11.0;
 
     // Precompute vertical layout height in virtual units.
@@ -131,7 +172,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     };
     let graph_y = if !view.graph.is_empty() {
         let at = y + 4.0;
-        y = at + 28.0;
+        if !wide { y = at + 28.0; }
         Some(at)
     } else {
         None
@@ -141,10 +182,14 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
 
     let row_step = if view.compact { 19.5 } else { 18.5 };
     let rows_y = y;
+    let note_w = (design_w - pad * 2.0) * 0.97;
     for r in &view.rows {
         y += row_step;
         if r.bar.is_some() {
             y += 6.0;
+        }
+        if let Some(note) = &r.note {
+            y += note_height(note, note_w);
         }
     }
 
@@ -159,10 +204,13 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     for _ in &view.pool_rows {
         y += 22.8;
     }
-    let design_h = (y + 9.0).max(96.0);
+    let right_h = rows_y + view.advanced.len() as f32 * row_step;
+    let design_h = (y.max(right_h) + 9.0).max(96.0);
 
-    let k = perf_scale(output_w, output_h, panel_percent, design_w, design_h);
-    let pw = (design_w * k).round().max(1.0) as u32;
+    let mut k = perf_scale(output_w, output_h, panel_percent, design_w, design_h);
+    if wide { k = k.min(output_w as f32 * 0.38 / total_w); }
+    k = k.min(output_h as f32 * 0.85 / design_h).min(output_w as f32 * 0.95 / total_w);
+    let pw = (total_w * k).round().max(1.0) as u32;
     let ph = (design_h * k).round().max(1.0) as u32;
 
     let mut c = Canvas::new(pw, ph);
@@ -183,7 +231,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     let badge_fs = 10.2;
     let ver_ink_w = Canvas::measure_ink(Face::Ui, badge_fs * k, 700, &view.badge_text).0 / k;
     let ver_w = (ver_ink_w + 15.0).max(66.0);
-    let ver_x = design_w - pad - ver_w;
+    let ver_x = total_w - pad - ver_w;
     c.pill(
         ver_x * k,
         header_y * k,
@@ -220,6 +268,10 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         );
     }
 
+    if wide {
+        let title = if super::limiter::portuguese() { "AVANÇADO" } else { "ADVANCED" };
+        c.text_ui(Face::Ui, 80.0 * k, (header_y + 3.0) * k, 11.0 * k, 800, CYAN, 1.0, Align::Left, title);
+    }
     // 2. Hero FPS + Frametime + optional FG pill
     let w_fps = c.text_ui(
         Face::Names,
@@ -297,10 +349,12 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
 
     // 4. Optional Frametime bar graph (integer device-pixel pitch so every bar stays distinct)
     if let Some(gy) = graph_y {
+        let gx = if wide { design_w + pad } else { pad };
+        let gy = if wide { hero_y } else { gy };
         let gw = design_w - pad * 2.0;
         let gh = 26.0;
-        c.fill_rounded_rect(pad * k, gy * k, gw * k, gh * k, 5.0 * k, WELL_BG, 0.88);
-        c.stroke_rounded_rect(pad * k, gy * k, gw * k, gh * k, 5.0 * k, 0.8 * k, BORDER, BORDER, 0.16);
+        c.fill_rounded_rect(gx * k, gy * k, gw * k, gh * k, 5.0 * k, WELL_BG, 0.88);
+        c.stroke_rounded_rect(gx * k, gy * k, gw * k, gh * k, 5.0 * k, 0.8 * k, BORDER, BORDER, 0.16);
         let inner_px = ((gw - 6.0) * k).floor().max(1.0);
         let gap_px = (1.0 * k).round().max(1.0);
         let bar_px = (2.0 * k).round().max(1.0);
@@ -308,7 +362,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         let max_bars = (inner_px / step_px).floor() as usize;
         let shown = view.graph.len().min(max_bars);
         let start = view.graph.len().saturating_sub(shown);
-        let right_px = ((pad + gw - 3.0) * k).floor();
+        let right_px = ((gx + gw - 3.0) * k).floor();
         let bottom_px = ((gy + gh - 2.5) * k).floor();
         let max_bh_px = ((gh - 5.0) * k).max(2.0);
         let mut bx_px = right_px - shown as f32 * step_px;
@@ -321,7 +375,21 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     }
 
     // Divider
-    c.fill_rect(pad * k, div_y * k, (design_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.18);
+    c.fill_rect(pad * k, div_y * k, (total_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.18);
+    if wide {
+        c.fill_rect(design_w * k, rows_y * k, k, (design_h - rows_y - pad) * k, BORDER, 0.18);
+        for (i, row) in view.advanced.iter().enumerate() {
+            let y = (rows_y + i as f32 * row_step) * k;
+            let heading = row.value.is_empty();
+            let ink = if heading { CYAN } else { FG_MUTED };
+            let w = c.text_ui(Face::Ui, (design_w + pad) * k, y, if heading { 11.5 } else { 13.0 } * k,
+                if heading { 800 } else { 600 }, ink, 1.0, Align::Left, &row.label);
+            if !heading {
+                let value = Canvas::fit_text(Face::Ui, 13.2 * k, 700, &row.value, ((design_w - pad * 2.0 - 6.0) * k - w).max(1.0));
+                c.text_ui(Face::Ui, (total_w - pad) * k, y, 13.2 * k, 700, row.value_tone.rgb(), 1.0, Align::Right, &value);
+            }
+        }
+    }
 
     // 5. Key/value telemetry rows (crisp non-condensed Segoe UI for both labels and bold values)
     let mut cur_y = rows_y;
@@ -360,6 +428,15 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
                 c.fill_rounded_rect(pad * k, (cur_y - 1.2) * k, fw * k, 2.8 * k, 1.4 * k, col, 0.95);
             }
             cur_y += 6.0;
+        }
+        if let Some(note) = &row.note {
+            cur_y -= NOTE_PULL;
+            for line in note_lines(note, note_w) {
+                let fit = Canvas::fit_text(Face::Ui, NOTE_FONT * k, 600, &line, note_w * k);
+                c.text_ui(Face::Ui, pad * k, cur_y * k, NOTE_FONT * k, 600, FG_MUTED, 1.0, Align::Left, &fit);
+                cur_y += NOTE_STEP;
+            }
+            cur_y += NOTE_AFTER;
         }
     }
 
@@ -430,11 +507,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tips_wrap_to_two_lines_that_fit() {
+        let width = (318.0 - 22.0) * 0.97;
+        for text in [
+            "Lower the output resolution or the upscaler quality. CPU settings won't help.",
+            "Close your browser or recorder first. Lower texture quality only if needed.",
+            "Short tip.",
+        ] {
+            let lines = note_lines(text, width);
+            assert!(!lines.is_empty() && lines.len() <= 2, "{text}");
+            for line in &lines {
+                assert!(Canvas::measure_ink(Face::Ui, NOTE_FONT, 600, line).0 <= width + 0.5, "{line}");
+            }
+            assert_eq!(lines.join(" "), text);
+        }
+    }
+
+    #[test]
     fn perf_cards_render_cleanly_across_resolutions() {
         let compact = PerfView {
             compact: true,
+            advanced: Vec::new(),
             gpu_vendor: Some(GpuVendor::Nvidia),
-            badge_text: "REMONO-X 1.0.51".into(),
+            badge_text: "REMONO-X 1.1.0-PRE.8".into(),
             fps_text: "108".into(),
             native_fps_text: Some("(54)".into()),
             frametime_text: "18.5 ms".into(),
@@ -442,18 +537,27 @@ mod tests {
             render_line: Some("2560x1440 > 3840x2160".into()),
             graph: Vec::new(),
             rows: vec![
-                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None },
-                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "GPU".into(), value: "88%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "CPU".into(), value: "66% | Thr 89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None },
+                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None, note: None },
+                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow {
+                    label: "Limiter".into(),
+                    value: "CPU (GPU 70%)".into(),
+                    label_tone: PerfTone::Muted,
+                    value_tone: PerfTone::Warn,
+                    bar: None,
+                    note: Some("Close CPU-heavy apps first.".into()),
+                },
+                PerfRow { label: "GPU".into(), value: "70%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow { label: "CPU".into(), value: "66% | Thr 89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None, note: None },
             ],
             vram_stack: None,
             pool_rows: Vec::new(),
         };
         let summary = PerfView {
             compact: false,
+            advanced: Vec::new(),
             gpu_vendor: Some(GpuVendor::Nvidia),
-            badge_text: "REMONO-X 1.0.51".into(),
+            badge_text: "REMONO-X 1.1.0-PRE.8".into(),
             fps_text: "108".into(),
             native_fps_text: Some("(54)".into()),
             frametime_text: "18.5 ms".into(),
@@ -461,39 +565,62 @@ mod tests {
             render_line: Some("2560x1440 > 3840x2160".into()),
             graph: (0..90).map(|i| (0.45 + ((i * 19) % 35) as f32 / 100.0, i == 31 || i == 67)).collect(),
             rows: vec![
-                PerfRow { label: "Gameplay".into(), value: "00:05:01".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None },
-                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "0.1% Low".into(), value: "27 FPS  37.0 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "Longest Frame".into(), value: "18 FPS  54.1 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Muted, bar: None },
-                PerfRow { label: "GPU".into(), value: "88%  1.42 MB/f".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "CPU".into(), value: "66% Game | 71% PC".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "Busiest Thread".into(), value: "89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None },
-                PerfRow { label: "RAM Private".into(), value: "8.9 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
-                PerfRow { label: "Stream Pool".into(), value: "4.7 / 6.1 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.77, [56, 189, 248])) },
-                PerfRow { label: "VRAM Used".into(), value: "10.0 / 14.6 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.69, [244, 114, 182])) },
-                PerfRow { label: "Pipelines".into(), value: "97364".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None },
+                PerfRow { label: "Gameplay".into(), value: "00:05:01".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None, note: None },
+                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow { label: "0.1% Low".into(), value: "27 FPS  37.0 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow { label: "Longest Frame".into(), value: "18 FPS  54.1 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Muted, bar: None, note: None },
+                PerfRow {
+                    label: "Limiter".into(),
+                    value: "Mixed".into(),
+                    label_tone: PerfTone::Muted,
+                    value_tone: PerfTone::Warn,
+                    bar: None,
+                    note: Some("Compare GPU and busiest thread.".into()),
+                },
+                PerfRow { label: "GPU".into(), value: "88%  1.42 MB/f".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow { label: "CPU".into(), value: "66% Game | 71% PC".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow { label: "Busiest Thread".into(), value: "89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None, note: None },
+                PerfRow { label: "RAM Private".into(), value: "8.9 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                PerfRow { label: "Stream Pool".into(), value: "4.7 / 6.1 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.77, [56, 189, 248])), note: None },
+                PerfRow { label: "VRAM Used".into(), value: "10.0 / 14.6 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.69, [244, 114, 182])), note: None },
+                PerfRow { label: "Pipelines".into(), value: "97364".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
             ],
             vram_stack: Some(StackedBar {
                 parts: vec![(0.28, [245, 158, 11]), (0.20, [96, 165, 250]), (0.14, [74, 222, 128]), (0.09, [248, 113, 113])],
                 mark: Some(0.92),
             }),
             pool_rows: vec![
-                PerfRow { label: "Texture Objects".into(), value: "2.4 GB".into(), label_tone: PerfTone::Rgb([245, 158, 11]), value_tone: PerfTone::Normal, bar: Some((0.28, [245, 158, 11])) },
-                PerfRow { label: "Streamed Textures".into(), value: "1.8 GB".into(), label_tone: PerfTone::Rgb([96, 165, 250]), value_tone: PerfTone::Normal, bar: Some((0.20, [96, 165, 250])) },
-                PerfRow { label: "Ray Tracing".into(), value: "612 MB".into(), label_tone: PerfTone::Rgb([248, 113, 113]), value_tone: PerfTone::Normal, bar: Some((0.09, [248, 113, 113])) },
+                PerfRow { label: "Texture Objects".into(), value: "2.4 GB".into(), label_tone: PerfTone::Rgb([245, 158, 11]), value_tone: PerfTone::Normal, bar: Some((0.28, [245, 158, 11])), note: None },
+                PerfRow { label: "Streamed Textures".into(), value: "1.8 GB".into(), label_tone: PerfTone::Rgb([96, 165, 250]), value_tone: PerfTone::Normal, bar: Some((0.20, [96, 165, 250])), note: None },
+                PerfRow { label: "Ray Tracing".into(), value: "612 MB".into(), label_tone: PerfTone::Rgb([248, 113, 113]), value_tone: PerfTone::Normal, bar: Some((0.09, [248, 113, 113])), note: None },
             ],
         };
 
+        let mut advanced = summary.clone();
+        advanced.badge_text = "REMONO-X 1.1.0-PRE.8".into();
+        for (label, value) in [
+            ("HARDWARE", ""), ("CPU", "Ryzen 7 5700X  8C/16T"), ("GPU", "RTX 5070 Ti  610.74"),
+            ("Submit / GPU wait", "6.4 / 0.8 ms"), ("GPU Temp", "64 °C"), ("GPU Clock", "2715 MHz  mem 14001"),
+            ("GPU Power", "208 / 300 W"), ("DXGI / physical", "14.9 / 16.0 GB"), ("PC RAM", "24.0 / 64.0 GB"),
+            ("Commit Charge", "29.2 / 80.0 GB"), ("CONFIGURATION", ""), ("Profile / cap", "Series X  ·  60 FPS"),
+            ("Upscaling", "DLSS  66.7%"), ("Reflex", "On"), ("Frame generation", "FG 2x"),
+            ("FRAME PACING", ""), ("Window", "60.0 s  ·  3144 fr"), ("Median", "18.9 ms"), ("Frames > 50 ms", "1"),
+            ("Min / Max", "14.8 / 54.1 ms"), ("Held 30 / 60 FPS", "98% / 34%"),
+        ] {
+            advanced.advanced.push(PerfRow { label: label.into(), value: value.into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None, note: None });
+        }
         for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let pc = render(&compact, w, h, 100);
             let ps = render(&summary, w, h, 100);
+            let pa = render(&advanced, w, h, 100);
+            assert!(pa.width > ps.width && pa.width <= w * 2 / 5 && pa.height < h);
             assert!(pc.width <= w / 3 && pc.height < h / 2);
             assert!(ps.width <= w / 3 && ps.height < h);
             if let Ok(dir) = std::env::var("REMONO_OVERLAY_PREVIEW")
                 && (w, h) == (2560, 1440)
             {
-                for (name, pic) in [("f9-compact-1440p.ppm", &pc), ("f9-detailed-1440p.ppm", &ps)] {
+                for (name, pic) in [("f9-compact-1440p.ppm", &pc), ("f9-detailed-1440p.ppm", &ps), ("f9-advanced-1440p.ppm", &pa)] {
                     let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
                     for p in &pic.pixels {
                         let bg = [44u16, 78, 108];

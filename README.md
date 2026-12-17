@@ -12,7 +12,7 @@
 > **Legal Notice:** This repository and its release packages contain **no original game files, game code, assets, saves, shader caches, or proprietary SDK DLLs**. You must supply your own legal copy of The Game. `reMono` is independent of Lost and its publishers and is licensed under **GPL-3.0-or-later**. Replacement shaders, their origin and the other inherited components are described in [PROVENANCE.md](PROVENANCE.md).
 
 > [!IMPORTANT]
-> **Official Hosting Notice:** At this time, **there is no self-hosted Git server yet** — this project is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to keep the project maintained outside GitHub, the new address will be announced via **Fluxer.com (`Vednix#0650`)**.
+> **Official Hosting Notice:** At this time, **there is no self-hosted Git server yet** — this project is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to keep the project maintained outside GitHub, the new address will be announced via **Fluxer.Name ([fluxer.name/vednix](https://fluxer.name/vednix))**.
 
 ---
 
@@ -25,7 +25,7 @@
   - **Saves & Checkpoints Manager:** Instant checkpoints with inline renaming, separate Checkpoint & Game Save timestamps, automatic exit backups (last 20), safe "New Save (Reset)" with mandatory backup, and portable `.zip` import/export (save + configs).
   - **Controls & Mods:** Native PS5 DualSense / PS4 DualShock 4 HID support (adaptive triggers, USB haptics, light bar, touchpad), Xbox/PC keyboard+mouse remapping, and GitHub-backed Mod Manager with fork override support.
 - **Redesigned In-Game Overlays (`F9` & `F10`):**
-  - **`F9` Performance HUD** (`Off → Mini Top Strip → Compact → Summary → Detailed`): GPU vendor badge (`NVIDIA` / `AMD` / `INTEL`), Frame Generation output + native FPS readout (`108 FPS (54)`), `CPU Game | PC` clarity, configurable `GB` / `MB` memory units, and per-pool VRAM breakdown.
+  - **`F9` Performance HUD** (`Off → Mini Top Strip → Compact → Summary → Detailed → Advanced`): GPU vendor badge (`NVIDIA` / `AMD` / `INTEL`), Frame Generation output + native FPS readout (`108 FPS (54)`), `CPU Game | PC` clarity, configurable `GB` / `MB` memory units, and per-pool VRAM breakdown.
   - **`F10` Compact Settings Overlay:** 9 top tabs (including **live `DualSense` controls** with zero restart), fast zero-lag mouse support with click-to-open dropdown option pickers, keyboard Left/Right stepping, `UNTESTED` tags, and language synced automatically from the Launcher.
 - **In-Memory CPU & D3D12 Optimizations (`LARP_REMONO_*`):**
   - Never modifies any executable on disk. Includes verified TEB TLS inlining, UMA cache-flush/NT-store removal, TTAS lock upgrades, AVX2 sparse job helpers, async blended pipeline compilation, configurable RAM PSO preloading, and console-faithful shadow & reflection fixes.
@@ -78,7 +78,7 @@
 | Hotkey | Action |
 |---|---|
 | `F10` | Open compact Settings, Live DualSense & Keyboard/Mouse Overlay |
-| `F9` | Cycle Performance HUD (`Off → Mini Top Strip → Compact → Summary → Detailed`) |
+| `F9` | Cycle Performance HUD (`Off → Mini Top Strip → Compact → Summary → Detailed → Advanced`) |
 | `F7` | Toggle First-Person Camera |
 | `F8` | Cycle Vehicle Auto-Center Camera (`Auto` / `Off` / `On`) |
 | `F6` | Lock / Unlock Mouse Cursor |

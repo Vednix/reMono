@@ -18,9 +18,11 @@
 mod canvas;
 pub mod boot;
 mod font;
+mod limiter;
 pub mod menu_ui;
 pub mod perf;
 pub mod perf_ui;
+pub(crate) mod sensors;
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

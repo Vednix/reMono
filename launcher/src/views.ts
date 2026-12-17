@@ -1,6 +1,7 @@
 import remonoBannerUrl from './assets/remono-banner.png'
 import remonoIconUrl from './assets/remono-icon.png'
 import { ICONS } from './icons'
+import { runtimeMessage } from './runtimeProgress'
 import { t } from './i18n'
 import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from './state'
 import type { ModEntry, SetupCheck, ShaderTier, Tab } from './types'
@@ -606,7 +607,7 @@ function renderRtPresetRow(s: AppState): string {
 
 function renderTitlebar(s: AppState): string {
   const lang = getLang(s)
-  const ver = s.boot?.appVersion ?? '1.1.0-pre.7'
+  const ver = s.boot?.appVersion ?? '1.1.0-pre.8'
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
@@ -688,7 +689,7 @@ function renderTopNav(s: AppState): string {
       <div class="topnav-links">
         <button type="button" class="topnav-link fluxer" data-action="open-fluxer" title="${esc(t(lang, 'nav.fluxer'))}">
           ${ICONS.fluxer}
-          <span>Fluxer</span>
+          <span>Fluxer.Name</span>
         </button>
         <button type="button" class="topnav-link" data-action="open-git" title="${esc(t(lang, 'nav.git'))}">
           ${ICONS.git}
@@ -1093,7 +1094,7 @@ function renderHome(s: AppState): string {
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-label">${esc(t(lang, 'home.f9Hud'))}</div>
-          <div class="setting-desc">${lang === 'en' ? 'F9 cycles through four views. Summary shows memory budgets and pipelines. Detailed adds individual memory pools.' : 'F9 alterna entre quatro modos. Resumo mostra os orçamentos de memória e os pipelines. Detalhado inclui o uso por objeto.'}</div>
+          <div class="setting-desc">${lang === 'en' ? 'F9 cycles through the views. Every view from Compact up names what limits your frame rate, with a short tip. Summary adds memory budgets and pipelines, Detailed adds individual memory pools, and Advanced adds your processor, card sensors and PC memory.' : 'F9 alterna entre os modos. Do Compacto em diante, o HUD mostra o que limita seus quadros, com uma dica curta. Resumo inclui os orçamentos de memória e os pipelines, Detalhado inclui o uso por objeto e Avançado inclui processador, sensores da placa e memória do PC.'}</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons('launch-perf-mode', cfg.launch.perfOverlayMode === 'mini-reMono' ? 'mini-remono' : cfg.launch.perfOverlayMode, [
@@ -1102,6 +1103,7 @@ function renderHome(s: AppState): string {
             { value: 'mini-remono', label: lang === 'en' ? 'Compact' : 'Compacto' },
             { value: 'summary', label: lang === 'en' ? 'Summary' : 'Resumo' },
             { value: 'full', label: lang === 'en' ? 'Detailed' : 'Detalhado' },
+            { value: 'advanced', label: lang === 'en' ? 'Advanced' : 'Avançado' },
           ])}
           ${segButtons('launch-perf-corner', cfg.launch.perfOverlayCorner, [
             { value: 'left', label: lang === 'en' ? 'Left' : 'Esq.' },
@@ -2019,7 +2021,7 @@ function renderSetupTab(s: AppState): string {
                     ? `
                   <div class="rt-dl-box">
                     <div class="rt-dl-head">
-                      <span data-rt-prog-msg="${esc(rt.id)}">${esc(p?.message ?? (lang === 'en' ? 'Starting download...' : 'Iniciando download...'))}</span>
+                      <span data-rt-prog-msg="${esc(rt.id)}">${esc(runtimeMessage(p?.message ?? `Connecting: ${rt.title}`, lang === 'en'))}</span>
                       <span class="rt-dl-pct" data-rt-prog-pct="${esc(rt.id)}">${pct != null ? `${pct}%` : (lang === 'en' ? 'Working...' : 'Em andamento...')}</span>
                     </div>
                     <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${pct == null ? 'indeterminate' : ''}" data-rt-prog-fill="${esc(rt.id)}" style="width:${pct ?? 100}%"></div></div>
@@ -2794,6 +2796,7 @@ function renderSettingsTab(s: AppState): string {
               { value: 'mini-remono', label: lang === 'en' ? 'Compact' : 'Compacto' },
               { value: 'summary', label: lang === 'en' ? 'Summary' : 'Resumo' },
               { value: 'full', label: lang === 'en' ? 'Detailed' : 'Detalhado' },
+            { value: 'advanced', label: lang === 'en' ? 'Advanced' : 'Avançado' },
             ])}
             ${segButtons('launch-perf-corner', cfg.launch.perfOverlayCorner, [
               { value: 'left', label: lang === 'en' ? 'Left' : 'Esq.' },
@@ -3293,8 +3296,8 @@ function renderCreditsTab(s: AppState): string {
       <div class="hosting-notice">
         ${
           lang === 'en'
-            ? '<strong>Official Hosting Notice:</strong> At this time there is no self-hosted Git server yet — this project is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to continue maintaining the project outside GitHub, users will be informed via <strong>Fluxer.com (Vednix#0650)</strong>.'
-            : '<strong>Aviso de Hospedagem Oficial:</strong> No momento ainda não há um servidor Git próprio hospedado — este projeto está hospedado exclusivamente no GitHub. Caso um servidor Git próprio seja aberto no futuro para continuar mantendo o projeto fora da plataforma atual, todos serão informados através do <strong>Fluxer.com (Vednix#0650)</strong>.'
+            ? '<strong>Official Hosting Notice:</strong> At this time there is no self-hosted Git server yet — this project is hosted exclusively on GitHub. If a self-hosted Git server is launched in the future to continue maintaining the project outside GitHub, users will be informed via <strong>Fluxer.Name (fluxer.name/vednix)</strong>.'
+            : '<strong>Aviso de Hospedagem Oficial:</strong> No momento ainda não há um servidor Git próprio hospedado — este projeto está hospedado exclusivamente no GitHub. Caso um servidor Git próprio seja aberto no futuro para continuar mantendo o projeto fora da plataforma atual, todos serão informados através do <strong>Fluxer.Name (fluxer.name/vednix)</strong>.'
         }
       </div>
     </div>
@@ -3320,8 +3323,8 @@ function renderCreditsTab(s: AppState): string {
             <div class="setting-desc">
               ${
                 lang === 'en'
-                  ? 'In-memory CPU performance optimizations, 3-tier shader pre-compiler (~349k PSOs), 4-mode F9 HUD, Save & Config Checkpoint Manager, and native Tauri v2 Launcher.'
-                  : 'Otimizações de CPU em memória, compilador de shaders em 3 níveis (~349k PSOs), HUD F9 em 4 modos, Gerenciador de Saves & Configs e Launcher nativo em Tauri v2.'
+            ? 'In-memory CPU performance optimizations, 3-tier shader pre-compiler (~349k PSOs), 5-mode F9 HUD, Save & Config Checkpoint Manager, and native Tauri v2 Launcher.'
+            : 'Otimizações de CPU em memória, compilador de shaders em 3 níveis (~349k PSOs), HUD F9 em 5 modos, Gerenciador de Saves & Configs e Launcher nativo em Tauri v2.'
               }
             </div>
           </div>
@@ -3611,7 +3614,7 @@ function renderModals(s: AppState): string {
     const gpuName = s.hardware?.gpu ?? ''
     const essentialIds = essentialRuntimeIdsForGpu(gpuName)
     const missingEss = s.runtimes.filter((r) => essentialIds.includes(r.id) && r.status !== 'Verified')
-    const activeProg = Object.values(s.runtimeProgress)[0]
+    const activeProg = s.downloadingRuntime ? s.runtimeProgress[s.downloadingRuntime] : undefined
     const activePct = activeProg && activeProg.total && activeProg.total > 0 ? Math.min(100, Math.round((activeProg.bytes / activeProg.total) * 100)) : null
     const hasGameDir = Boolean(cfg.paths.gameDir)
     return `
@@ -3620,7 +3623,7 @@ function renderModals(s: AppState): string {
           <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
             <img class="welcome-icon-img" src="${remonoIconUrl}" alt="reMono">
             <div>
-              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.7')}</span></h2>
+              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.8')}</span></h2>
               <p class="modal-sub" style="margin:2px 0 0">${
                 lang === 'en'
                   ? 'Quick automatic setup so everything is ready before you play.'
@@ -3698,11 +3701,11 @@ function renderModals(s: AppState): string {
               ? `
             <div class="rt-dl-box" style="margin:8px 0">
               <div class="rt-dl-head">
-                <span data-welcome-prog-msg>${esc(activeProg?.message ?? (lang === 'en' ? 'Downloading essential runtimes...' : 'Baixando dependências essenciais...'))}</span>
+                <span data-welcome-prog-msg>${esc(runtimeMessage(activeProg?.message ?? `Connecting: ${missingEss[0]?.title ?? s.downloadingRuntime ?? ''}`, lang === 'en'))}</span>
                 <span class="rt-dl-pct" data-welcome-prog-pct>${activePct != null ? `${activePct}%` : '...'}</span>
               </div>
               <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${activePct == null ? 'indeterminate' : ''}" data-welcome-prog-fill style="width:${activePct ?? 100}%"></div></div>
-              <div class="rt-dl-meta" data-welcome-prog-meta>${activeProg && activeProg.total ? `${fmtBytes(activeProg.bytes)} / ${fmtBytes(activeProg.total)}` : (lang === 'en' ? 'Verifying SHA-256 automatically...' : 'Verificando SHA-256 automaticamente...')}</div>
+              <div class="rt-dl-meta" data-welcome-prog-meta>${activeProg?.total ? `${fmtBytes(activeProg.bytes)} / ${fmtBytes(activeProg.total)}` : activeProg?.bytes ? fmtBytes(activeProg.bytes) : ''}</div>
             </div>
           `
               : ''
