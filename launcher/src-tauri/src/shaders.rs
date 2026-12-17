@@ -123,7 +123,66 @@ fn write_cache_version(cache_dir: &Path) {
     let _ = fs::write(cache_version_path(cache_dir), format!("{}\n", current_cache_stamp()));
 }
 
-fn check_cache_outdated(cache_dir: &Path, has_minimum_shaders: bool) -> (bool, Option<String>) {
+/// `outdated_reason` when the engine's shader translator differs from the one
+/// that last completed a compile; the front end words it.
+pub const ENGINE_UPDATED: &str = "engine-updated";
+
+fn translator_stamp_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("remono-translator.txt")
+}
+
+/// The engine's translator identity (`reMono.exe translator-id`), asked once
+/// per executable file. `None` for an engine that does not answer it.
+fn engine_translator_id(exe: &Path) -> Option<String> {
+    type Seen = (PathBuf, u64, Option<std::time::SystemTime>, Option<String>);
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let meta = fs::metadata(exe).ok().filter(|m| m.is_file())?;
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, l, m, id)) = seen.as_ref()
+        && path == exe
+        && *l == len
+        && *m == modified
+    {
+        return id.clone();
+    }
+    let id = process::command(exe)
+        .arg("translator-id")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let line = text.lines().map(str::trim).rfind(|l| !l.is_empty())?.to_owned();
+            (line.len() == 32 && line.bytes().all(|b| b.is_ascii_hexdigit())).then_some(line)
+        });
+    *seen = Some((exe.to_owned(), len, modified, id.clone()));
+    id
+}
+
+fn write_translator_stamp(cache_dir: &Path, exe: &Path) {
+    if let Some(id) = engine_translator_id(exe) {
+        let _ = fs::write(translator_stamp_path(cache_dir), format!("{id}\n"));
+    }
+}
+
+/// Whether the engine's translator is the one that last completed a compile.
+/// A cache with no record predates the record and counts as outdated once.
+fn translator_matches(cache_dir: &Path, exe: Option<&Path>) -> bool {
+    let Some(id) = exe.and_then(engine_translator_id) else {
+        return true;
+    };
+    fs::read_to_string(translator_stamp_path(cache_dir)).is_ok_and(|saved| saved.trim() == id)
+}
+
+/// The engine beside the launcher, whose translator the cache is checked against.
+fn engine_beside(base: &Path) -> Option<PathBuf> {
+    Some(base.join("reMono.exe")).filter(|p| p.is_file())
+}
+
+fn check_cache_outdated(cache_dir: &Path, has_minimum_shaders: bool, exe: Option<&Path>) -> (bool, Option<String>) {
     if !has_minimum_shaders {
         return (false, None);
     }
@@ -158,6 +217,9 @@ fn check_cache_outdated(cache_dir: &Path, has_minimum_shaders: bool) -> (bool, O
             }
             _ => {}
         }
+    }
+    if !translator_matches(cache_dir, exe) {
+        return (true, Some(ENGINE_UPDATED.to_owned()));
     }
     (false, None)
 }
@@ -394,7 +456,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     let checkpoint = fs::read_to_string(checkpoint_path(cache_dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
-    let (cache_outdated, outdated_reason) = check_cache_outdated(cache_dir, true);
+    let (cache_outdated, outdated_reason) = check_cache_outdated(cache_dir, true, engine_beside(base).as_deref());
     let predictor_available = true;
 
     if let Some(saved) = load_cached_stats(cache_dir)
@@ -439,7 +501,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     }
 }
 
-pub fn cache_status(_base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
+pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     let shaders_dir = cache_dir.join("shaders");
     let pipes_dir = cache_dir.join("pipelines");
     // Translated shader cache files in `cache/shaders/` are content-addressed hashes (no .dxil extension).
@@ -461,7 +523,8 @@ pub fn cache_status(_base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     // Mandatory first-launch gate: require at least translated shaders (~500+) or existing blobs (~1000+)
     let has_minimum_shaders = dxil_count >= 500 || blob_count >= 1000;
     // Detect outdated cache when translator schema or GPU driver version changed.
-    let (cache_outdated, outdated_reason) = check_cache_outdated(cache_dir, has_minimum_shaders);
+    let (cache_outdated, outdated_reason) =
+        check_cache_outdated(cache_dir, has_minimum_shaders, engine_beside(base).as_deref());
     let stage1_ready = !cache_outdated && dxil_count >= 25_000;
     let status = ShaderCacheStatus {
         dxil_count,
@@ -783,7 +846,8 @@ impl ShaderCompiler {
                 // STAGE 1: Fast-path via stage1 stamp (< 1 ms) before walking up to 25k files on disk.
                 let outdated_schema = fs::read_to_string(cache_version_path(cache_dir))
                     .ok()
-                    .is_some_and(|v| v.trim().split('|').next().unwrap_or("") != CACHE_SCHEMA_VERSION);
+                    .is_some_and(|v| v.trim().split('|').next().unwrap_or("") != CACHE_SCHEMA_VERSION)
+                    || !translator_matches(cache_dir, Some(exe));
                 let stamp_valid = !outdated_schema
                     && !force_retranslate
                     && is_stage1_ready(cache_dir, &config.paths.game_dir, 0, false);
@@ -1111,6 +1175,7 @@ impl ShaderCompiler {
                         "warm-pipelines encerrou com erro"
                     );
                     write_cache_version(cache_dir);
+                    write_translator_stamp(cache_dir, exe);
                     emit_console(
                         &app,
                         format!(

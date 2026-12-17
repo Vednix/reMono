@@ -11,8 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const DEFAULT_FLUXER_URL: &str = "https://fluxer.name/vednix";
-/// The community link earlier versions saved as their default.
-const OLD_FLUXER_URL: &str = "https://fluxer.gg";
 pub const DEFAULT_GIT_URL: &str = "https://github.com/Vednix/reMono";
 
 /// Maps a Windows LANGID to a supported initial launcher language.
@@ -114,8 +112,26 @@ impl Default for CommunityConfig {
         Self {
             fluxer_url: DEFAULT_FLUXER_URL.to_owned(),
             git_url: DEFAULT_GIT_URL.to_owned(),
-            mods_registry_url: "https://raw.githubusercontent.com/Vednix/reMono/main/mods-registry.json".to_owned(),
+            mods_registry_url: mods_registry_for(DEFAULT_GIT_URL),
         }
+    }
+}
+
+/// The mods registry follows the update repository: `mods-registry.json` on
+/// its default branch. Neither it nor the community link is set by the user.
+pub fn mods_registry_for(git_url: &str) -> String {
+    let repo = crate::updater::parse_github_repo(git_url).unwrap_or_else(|| crate::updater::DEFAULT_REPO.to_owned());
+    format!("https://raw.githubusercontent.com/{repo}/main/mods-registry.json")
+}
+
+impl CommunityConfig {
+    /// Puts back the links the launcher fixes, keeping the update repository.
+    fn fix_links(&mut self) -> bool {
+        let registry = mods_registry_for(&self.git_url);
+        let changed = self.fluxer_url != DEFAULT_FLUXER_URL || self.mods_registry_url != registry;
+        self.fluxer_url = DEFAULT_FLUXER_URL.to_owned();
+        self.mods_registry_url = registry;
+        changed
     }
 }
 
@@ -388,10 +404,7 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
-                if config.community.fluxer_url.trim().trim_end_matches('/') == OLD_FLUXER_URL {
-                    config.community.fluxer_url = DEFAULT_FLUXER_URL.to_owned();
-                    dirty = true;
-                }
+                dirty |= config.community.fix_links();
                 if config.paths.game_dir.as_os_str().is_empty()
                     && let Some(found) = read_game_dir_txt(base).or_else(|| beside.as_deref().and_then(read_game_dir_txt))
                 {
@@ -1049,17 +1062,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_old_community_link_moves_to_the_new_one_and_a_custom_link_stays() {
+    fn community_links_are_fixed_and_the_registry_follows_the_update_repository() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("launcher-config.json");
         let mut config = Config::default();
-        config.community.fluxer_url = OLD_FLUXER_URL.to_owned();
-        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        assert_eq!(Config::load(tmp.path()).unwrap().community.fluxer_url, "https://fluxer.name/vednix");
-
         config.community.fluxer_url = "https://example.org/mine".to_owned();
+        config.community.mods_registry_url = "https://example.org/registry.json".to_owned();
         fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        assert_eq!(Config::load(tmp.path()).unwrap().community.fluxer_url, "https://example.org/mine");
+        let loaded = Config::load(tmp.path()).unwrap().community;
+        assert_eq!(loaded.fluxer_url, "https://fluxer.name/vednix");
+        assert_eq!(loaded.mods_registry_url, "https://raw.githubusercontent.com/Vednix/reMono/main/mods-registry.json");
+
+        config.community.git_url = "https://github.com/Someone/reMono-fork".to_owned();
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let loaded = Config::load(tmp.path()).unwrap().community;
+        assert_eq!(loaded.git_url, "https://github.com/Someone/reMono-fork");
+        assert_eq!(loaded.mods_registry_url, "https://raw.githubusercontent.com/Someone/reMono-fork/main/mods-registry.json");
     }
 
     #[test]

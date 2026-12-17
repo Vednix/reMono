@@ -573,9 +573,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       return
 
     case 'open-fluxer':
-      await invoke('open_custom_url', { url: state.config.community.fluxerUrl }).catch((e) =>
-        showToast(String(e), true),
-      )
+      await invoke('open_link', { name: 'fluxer' }).catch((e) => showToast(String(e), true))
       return
     case 'open-git':
       await invoke('open_custom_url', { url: state.config.community.gitUrl }).catch((e) =>
@@ -1787,16 +1785,6 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       return
     }
-    case 'reset-community':
-      state.config.community = {
-        fluxerUrl: 'https://fluxer.name/vednix',
-        gitUrl: 'https://github.com/Vednix/reMono',
-        modsRegistryUrl: 'https://raw.githubusercontent.com/Vednix/reMono/main/mods-registry.json',
-      }
-      await persistConfigNow()
-      showToast('Links da comunidade restaurados para o padrão.')
-      render()
-      return
   }
 }
 
@@ -1924,12 +1912,6 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
     case 'path-input': {
       const paths = state.config.paths as unknown as Record<string, string>
       paths[key] = el.value.trim()
-      scheduleSaveConfig()
-      return
-    }
-    case 'community-input': {
-      const comm = state.config.community as unknown as Record<string, string>
-      comm[key] = el.value.trim()
       scheduleSaveConfig()
       return
     }

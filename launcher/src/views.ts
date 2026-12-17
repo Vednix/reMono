@@ -51,6 +51,42 @@ function formatResolutionOption(r: string, lang: 'pt-BR' | 'en'): string {
   return r.replace('x', '×')
 }
 
+// `outdatedReason` codes from the backend; other values are already worded.
+function outdatedReasonText(reason: string | null | undefined, lang: 'pt-BR' | 'en'): string | null {
+  if (reason === 'engine-updated') {
+    return lang === 'en'
+      ? 'reMono was updated and its shaders changed. Click Compile once before playing; files that are still valid are skipped.'
+      : 'O reMono foi atualizado e os shaders mudaram. Clique em Compilar uma vez antes de jogar; arquivos ainda válidos são pulados.'
+  }
+  return reason ?? null
+}
+
+// Series S keeps Native (DLAA) only where the engine enlarged the render pools.
+const SERIES_S_NATIVE_OUTPUTS = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
+
+function nativeBlockedReason(s: AppState, seriesS: boolean, upscaler: string, resolution: string, lang: 'pt-BR' | 'en'): string | null {
+  if (!seriesS) return null
+  const up = upscaler.trim().toLowerCase()
+  const nvidia = /nvidia|geforce|rtx/i.test(s.hardware?.gpu ?? '')
+  const dlss = up === 'dlss' || (up === 'default' && nvidia)
+  if (dlss && SERIES_S_NATIVE_OUTPUTS.has(resolution.trim())) return null
+  return lang === 'en' ? 'Series S: needs DLSS and 1440p or lower' : 'Series S: exige DLSS e até 1440p'
+}
+
+function upscalerModeOptions(modes: string[], upscalerMode: string, blocked: string | null, lang: 'pt-BR' | 'en'): string {
+  const shown = blocked && upscalerMode === 'native' ? 'quality' : upscalerMode
+  return modes.map((m) => {
+    const off = m === 'native' && blocked
+    const label = formatUpscalerModeOption(m, lang) + (off ? ` · ${blocked}` : '')
+    return `<option value="${esc(m)}" ${shown === m ? 'selected' : ''} ${off ? 'disabled' : ''}>${esc(label)}</option>`
+  }).join('')
+}
+
+function nativeFallbackPill(upscalerMode: string, blocked: string | null, lang: 'pt-BR' | 'en'): string {
+  if (!blocked || upscalerMode !== 'native') return ''
+  return `<span class="pill warn">${esc(lang === 'en' ? `Using Quality. ${blocked}` : `Usando Quality. ${blocked}`)}</span>`
+}
+
 function formatUpscalerModeOption(m: string, lang: 'pt-BR' | 'en'): string {
   const key = m.trim().toLowerCase()
   switch (key) {
@@ -82,10 +118,10 @@ function estimateRenderResolution(
   outputRes: string,
   upscaler: string,
   mode: string,
-  seriesS: boolean,
+  nativeBlocked: boolean,
   lang: 'pt-BR' | 'en',
 ): string {
-  const effectiveMode = seriesS && mode === 'native' ? 'quality' : mode
+  const effectiveMode = nativeBlocked && mode === 'native' ? 'quality' : mode
   let scale = 0.5
   if (upscaler === 'off') {
     scale = 1.0
@@ -607,7 +643,7 @@ function renderRtPresetRow(s: AppState): string {
 
 function renderTitlebar(s: AppState): string {
   const lang = getLang(s)
-  const ver = s.boot?.appVersion ?? '1.1.0-pre.8'
+  const ver = s.boot?.appVersion ?? '1.1.0'
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
@@ -719,7 +755,8 @@ function renderHome(s: AppState): string {
   const nrRuntimeOk = s.runtimes.some((r) => (r.id === 'dlss-nr' || r.id === 'dlss-nr-compat') && r.status === 'Verified')
   const recNrId = recommendedNrRuntimeId(hw?.gpu ?? '')
   const nrProg = s.runtimeProgress[recNrId] ?? s.runtimeProgress['dlss-nr'] ?? s.runtimeProgress['dlss-nr-compat']
-  const renderEst = estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, seriesS, lang)
+  const nativeBlock = nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang)
+  const renderEst = estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, Boolean(nativeBlock), lang)
   const updateBanner = s.updateInfo?.updateAvailable ? s.updateInfo : null
 
   const missingDeps = collectMissingConfigDeps(s, lang)
@@ -821,10 +858,10 @@ function renderHome(s: AppState): string {
           ? `
       <div class="banner warn">
         <div>
-          <h3>Atualização de shaders recomendada</h3>
-          <p>${esc(s.shaderCache.outdatedReason ?? 'O driver de vídeo ou o reMono foi atualizado. Recomendamos atualizar o cache de shaders para evitar travamentos.')}</p>
+          <h3>${lang === 'en' ? 'Shader update recommended' : 'Atualização de shaders recomendada'}</h3>
+          <p>${esc(outdatedReasonText(s.shaderCache.outdatedReason, lang) ?? (lang === 'en' ? 'The GPU driver or reMono was updated. Update the shader cache to avoid stutter.' : 'O driver de vídeo ou o reMono foi atualizado. Recomendamos atualizar o cache de shaders para evitar travamentos.'))}</p>
         </div>
-        <button type="button" class="btn warn" data-action="tab" data-value="shaders">Ir para Shaders</button>
+        <button type="button" class="btn warn" data-action="tab" data-value="shaders">${lang === 'en' ? 'Go to Shaders' : 'Ir para Shaders'}</button>
       </div>
     `
           : ''
@@ -937,9 +974,9 @@ function renderHome(s: AppState): string {
             UPSCALERS.map((u) => ({ value: u, label: u === 'default' ? 'Auto' : u === 'off' ? 'Off' : u === 'xess' ? 'XeSS' : u.toUpperCase() })),
           )}
           <select data-action="setting-upscaler_mode">
-            ${UPSCALER_MODES.filter(m => !seriesS || m !== 'native').map((m) => `<option value="${esc(m)}" ${(seriesS && upscalerMode === 'native' ? 'quality' : upscalerMode) === m ? 'selected' : ''}>${esc(formatUpscalerModeOption(m, lang))}</option>`).join('')}
+            ${upscalerModeOptions(UPSCALER_MODES, upscalerMode, nativeBlock, lang)}
           </select>
-          ${seriesS && upscalerMode === 'native' ? `<span class="pill warn">${lang === 'en' ? 'Series S uses Quality instead of Native' : 'Series S usa Quality no lugar de Native'}</span>` : ''}
+          ${nativeFallbackPill(upscalerMode, nativeBlock, lang)}
         </div>
       </div>
 
@@ -1194,7 +1231,7 @@ function renderShadersTab(s: AppState): string {
   const selectedTierObj = tiers.find((x) => x.id === s.shaderTier) ?? tiers[1]
   const needInitial = sc != null && !sc.hasMinimumShaders
   const actionBannerNeeds = needInitial || Boolean(sc?.cacheOutdated)
-  const appVer = s.boot?.appVersion ?? '1.1.0-pre.3'
+  const appVer = s.boot?.appVersion ?? '1.1.0'
   const countingNow = Boolean(sc && sc.hasMinimumShaders && !sc.statsExact)
 
   const actionTitle = compiling
@@ -1215,7 +1252,7 @@ function renderShadersTab(s: AppState): string {
 
   const actionDesc = sc?.cacheOutdated
     ? esc(
-        sc.outdatedReason ??
+        outdatedReasonText(sc.outdatedReason, lang) ??
           (lang === 'en'
             ? 'GPU driver or reMono version changed — compatible files are reused automatically.'
             : 'Driver da GPU ou versão do reMono atualizados — arquivos compatíveis são reaproveitados automaticamente.'),
@@ -1390,7 +1427,7 @@ function renderShadersTab(s: AppState): string {
           needInitial
             ? (lang === 'en' ? 'Initial build required' : 'Preparo inicial obrigatório')
             : sc?.cacheOutdated
-              ? (lang === 'en' ? 'Driver or version changed' : 'Driver ou versão mudou')
+              ? (sc.outdatedReason === 'engine-updated' ? (lang === 'en' ? 'reMono updated' : 'reMono atualizado') : (lang === 'en' ? 'Driver or version changed' : 'Driver ou versão mudou'))
               : (lang === 'en' ? 'Up to date' : 'Atualizado')
         }</div>
       </div>
@@ -2539,7 +2576,7 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Upscaler & Quality' : 'Upscaler & Qualidade'}
-              <span class="pill info render-est-pill">${esc(estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, seriesS, lang))}</span>
+              <span class="pill info render-est-pill">${esc(estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, Boolean(nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang)), lang))}</span>
             </div>
             <div class="setting-desc">${lang === 'en' ? 'DLSS is recommended on GeForce RTX; Quality balances sharpness and FPS.' : 'DLSS é recomendado em GeForce RTX; Quality oferece a melhor relação entre nitidez e FPS.'}</div>
             ${renderInlineDepAlerts(s, upDeps, 'upscaler', lang)}
@@ -2551,10 +2588,9 @@ function renderSettingsTab(s: AppState): string {
               UPSCALERS.map((u) => ({ value: u, label: u === 'default' ? 'Auto' : u === 'off' ? 'Off' : u === 'xess' ? 'XeSS' : u.toUpperCase() })),
             )}
             <select data-action="setting-upscaler_mode">
-              ${UPSCALER_MODES.filter((m) => !seriesS || m !== 'native')
-                .map((m) => `<option value="${esc(m)}" ${(seriesS && upscalerMode === 'native' ? 'quality' : upscalerMode) === m ? 'selected' : ''}>${esc(formatUpscalerModeOption(m, lang))}</option>`)
-                .join('')}
+              ${upscalerModeOptions(UPSCALER_MODES, upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
             </select>
+            ${nativeFallbackPill(upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
           </div>
         </div>
         <div class="setting-row">
@@ -2975,25 +3011,6 @@ function renderSettingsTab(s: AppState): string {
         `,
           )
           .join('')}
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>Links da Comunidade &amp; Servidor Git</span>
-          <button type="button" class="btn sm" data-action="reset-community">Restaurar Padrões</button>
-        </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">URL do Fluxer</div><div class="setting-desc">Link aberto pelo botão "Fluxer" na barra superior.</div></div>
-          <div class="path-row"><input type="text" class="mono" value="${esc(cfg.community.fluxerUrl)}" data-action="community-input" data-key="fluxerUrl"></div>
-        </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">URL do GitHub / Servidor Git</div><div class="setting-desc">Usado pelo botão GitHub na barra superior e pelo atualizador automático.</div></div>
-          <div class="path-row"><input type="text" class="mono" value="${esc(cfg.community.gitUrl)}" data-action="community-input" data-key="gitUrl"></div>
-        </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">URL do Registry Remoto de Mods</div><div class="setting-desc">Manifesto JSON usado pelo botão "Sincronizar Fontes" para atualizar URLs de forks automaticamente.</div></div>
-          <div class="path-row"><input type="text" class="mono" value="${esc(cfg.community.modsRegistryUrl)}" data-action="community-input" data-key="modsRegistryUrl"></div>
-        </div>
       </div>
 
       ${
@@ -3623,7 +3640,7 @@ function renderModals(s: AppState): string {
           <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
             <img class="welcome-icon-img" src="${remonoIconUrl}" alt="reMono">
             <div>
-              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0-pre.8')}</span></h2>
+              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.1.0')}</span></h2>
               <p class="modal-sub" style="margin:2px 0 0">${
                 lang === 'en'
                   ? 'Quick automatic setup so everything is ready before you play.'

@@ -2,6 +2,19 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.1.0`
+
+First stable release of the 1.1 line. It includes everything from `v1.1.0-pre.6`, `-pre.7` and `-pre.8`.
+
+### Shader cache
+- **Updating from a version before `v1.1.0-pre.7` rebuilds the shader cache once.** The shader translator changed, so cached translations and pipelines from older builds are not reused. Open **Shaders & Updates** and click **Compile** before your first game; files that are still valid are skipped. Compiling in the launcher is much faster than letting the game build pipelines on its loading screen.
+- **The launcher now knows when the engine's shader translator changed** (new `reMono.exe translator-id` command) and marks the cache as needing an update instead of showing it as ready. The first launch after this update asks for one compile; on a cache that is already current it finishes quickly.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Native (100%) on Series S:** the option is always listed. It is available with DLSS at 1440p output or lower, where the engine enlarges the render buffers it needs; otherwise it is greyed out with the reason, and a saved Native setting shows that Quality is used.
+- **Fixed community links:** the Fluxer button always opens the official community page, and the mods registry always follows the update repository. The update repository is still set under **Shaders & Updates**, and the GitHub button opens it.
+- Bumped to `v1.1.0` for clean auto-updater parity with `reMono-v1.1.0-win64-update.zip`.
+
 ## `v1.1.0-pre.8` (Pre-Release)
 
 ### Engine (`reMono.exe`) - F9 Limiter & Advanced HUD

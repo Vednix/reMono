@@ -223,3 +223,15 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+
+/// The identity of the shader translator's sources (the translation cache's
+/// uild without the host's probed limits), for a launcher that records
+/// which build prepared the shader cache. It changes with the translator.
+pub fn translator_source_id() -> String {
+    let mut hash = blake3::Hasher::new();
+    for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.finalize().to_hex()[..32].to_owned()
+}

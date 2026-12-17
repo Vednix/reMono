@@ -214,7 +214,8 @@ fn load_remote_registry(base: &Path) -> RemoteRegistry {
 }
 
 pub fn sync_registry(base: &Path, config: &Config) -> Result<usize> {
-    let url = config.community.mods_registry_url.trim();
+    let registry = crate::config::mods_registry_for(&config.community.git_url);
+    let url = registry.as_str();
     ensure!(url.starts_with("https://"), "Registry URL must use HTTPS");
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(12))

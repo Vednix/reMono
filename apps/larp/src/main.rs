@@ -215,6 +215,9 @@ enum Command {
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile,
+    /// Print the identity of the shader translator, so a launcher can tell
+    /// whether its shader cache was prepared by a translator like this one.
+    TranslatorId,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -324,6 +327,10 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::TranslatorId => {
+            println!("{}", larp_gpu::translator_source_id());
+            Ok(())
+        }
     }
 }
 
