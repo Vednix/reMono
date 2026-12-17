@@ -247,7 +247,7 @@ impl Default for LaunchOptions {
             overlay_theme: "larp".into(),
             one_queue: true,
             heap_scatter: true,
-            send_as_prepared: false,
+            send_as_prepared: true,
             rebar_direct_mode: "auto".into(),
             remono_opt_overrides: BTreeMap::new(),
             no_mods: false,

@@ -238,8 +238,7 @@ extern "system" fn create_queue(
     )
 }
 
-/// Adapted from community branch (@ddxsuperman) and
-/// VictoryX-dev/Revive#107. Keep the console budget for low or unknown RAM.
+/// Adapted from community staging budget tuning. Keep the console budget for low or unknown RAM.
 fn staging_floor(ram_gib: Option<u64>) -> u64 {
     match ram_gib {
         Some(20..) => 96 << 20,
@@ -738,7 +737,6 @@ fn scheduler() -> Option<&'static Scheduler> {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
         let explicit = std::env::var("LARP_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
         let (workers, burst) = match explicit {

@@ -902,11 +902,11 @@ function renderHome(s: AppState): string {
         : s.shaderCache?.cacheOutdated
           ? `
       <div class="banner warn">
-        <div>
+        <div style="min-width:0;flex:1">
           <h3>${lang === 'en' ? 'Shader update & cleanup recommended' : 'Atualização e limpeza de shaders recomendada'}</h3>
           <p>${esc(outdatedReasonText(s.shaderCache.outdatedReason, lang) ?? (lang === 'en' ? 'The GPU driver or reMono was updated. Update the shader cache to avoid stutter.' : 'O driver de vídeo ou o reMono foi atualizado. Recomendamos atualizar o cache de shaders para evitar travamentos.'))}</p>
         </div>
-        <div style="display:flex;gap:8px;flex-shrink:0">
+        <div style="display:flex;flex-direction:row;align-items:center;gap:8px;flex-shrink:0;flex-wrap:nowrap">
           <button type="button" class="btn sm" data-action="tab" data-value="shaders">${lang === 'en' ? 'Details' : 'Detalhes'}</button>
           <button type="button" class="btn primary" data-action="update-shaders-now">${lang === 'en' ? 'Update & Clean Shaders' : 'Atualizar e Limpar Shaders'}</button>
         </div>
@@ -3502,7 +3502,9 @@ function renderDock(s: AppState): string {
   const gameRunning = Boolean(s.processStatus?.active)
   const compiling = Boolean(s.shaderProgress?.active)
   const checkingCache = s.shaderCache == null
-  const needShaders = s.shaderCache != null && (!s.shaderCache.hasMinimumShaders || s.shaderCache.cacheOutdated) && !s.allowBypassShaderGate
+  const needInitialShaders = s.shaderCache != null && !s.shaderCache.hasMinimumShaders && !s.allowBypassShaderGate
+  const needOutdatedShaders = s.shaderCache != null && s.shaderCache.hasMinimumShaders && s.shaderCache.cacheOutdated && !s.allowBypassShaderGate
+  const needShaders = needInitialShaders || needOutdatedShaders
   const coopReady = Boolean(s.mods?.curated.find((m) => m.id === '4playerscoop')?.coopLauncherReady)
 
   let dotCls = ''
@@ -3521,9 +3523,12 @@ function renderDock(s: AppState): string {
   } else if (checkingCache) {
     dotCls = 'busy'
     statusText = lang === 'en' ? 'Checking shader cache...' : 'Verificando cache de shaders...'
-  } else if (needShaders) {
+  } else if (needInitialShaders) {
     dotCls = 'warn'
     statusText = lang === 'en' ? 'Compile at least Basic shaders before first launch' : 'Compile pelo menos os shaders Básicos antes de jogar'
+  } else if (needOutdatedShaders) {
+    dotCls = 'warn'
+    statusText = lang === 'en' ? 'Shader update ready — 1 click to clean and recompile' : 'Atualização de shaders pronta — 1 clique para limpar e recompilar'
   } else if (s.shaderCache) {
     statusText = !s.shaderCache.statsExact
       ? t(lang, 'dock.ready')
@@ -3547,9 +3552,11 @@ function renderDock(s: AppState): string {
         ${
           gameRunning
             ? `<button type="button" class="btn danger play-cta" data-action="stop-game">${ICONS.stop} ${esc(t(lang, 'dock.stop'))}</button>`
-            : needShaders
+            : needInitialShaders
               ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${esc(t(lang, 'dock.needShaders'))}</button>`
-              : `<button type="button" class="btn sunset play-cta" data-action="play-game" ${compiling || checkingCache ? 'disabled' : ''}>${ICONS.play} ${checkingCache ? 'Verificando...' : esc(t(lang, 'dock.play'))}</button>`
+              : needOutdatedShaders
+                ? `<button type="button" class="btn warn play-cta" data-action="update-shaders-now">${lang === 'en' ? 'Update & Clean Shaders' : 'Atualizar e Limpar Shaders'}</button>`
+                : `<button type="button" class="btn sunset play-cta" data-action="play-game" ${compiling || checkingCache ? 'disabled' : ''}>${ICONS.play} ${checkingCache ? (lang === 'en' ? 'Checking...' : 'Verificando...') : esc(t(lang, 'dock.play'))}</button>`
         }
       </div>
     </footer>
