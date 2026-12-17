@@ -84,7 +84,7 @@ function upscalerModeOptions(modes: string[], upscalerMode: string, blocked: str
 
 function nativeFallbackPill(upscalerMode: string, blocked: string | null, lang: 'pt-BR' | 'en'): string {
   if (!blocked || upscalerMode !== 'native') return ''
-  return `<span class="pill warn">${esc(lang === 'en' ? `Using Quality. ${blocked}` : `Usando Quality. ${blocked}`)}</span>`
+  return `<div class="setting-desc" style="margin-top:6px"><span class="pill warn">${esc(lang === 'en' ? `Using Quality. ${blocked}` : `Usando Quality. ${blocked}`)}</span></div>`
 }
 
 function formatUpscalerModeOption(m: string, lang: 'pt-BR' | 'en'): string {
@@ -965,6 +965,7 @@ function renderHome(s: AppState): string {
             <span class="pill info render-est-pill">${esc(renderEst)}</span>
           </div>
           <div class="setting-desc">${esc(t(lang, 'home.upscalerDesc'))}</div>
+          ${nativeFallbackPill(upscalerMode, nativeBlock, lang)}
           ${renderInlineDepAlerts(s, missingDeps, 'upscaler', lang)}
         </div>
         <div class="setting-ctrl">
@@ -976,7 +977,6 @@ function renderHome(s: AppState): string {
           <select data-action="setting-upscaler_mode">
             ${upscalerModeOptions(UPSCALER_MODES, upscalerMode, nativeBlock, lang)}
           </select>
-          ${nativeFallbackPill(upscalerMode, nativeBlock, lang)}
         </div>
       </div>
 
@@ -2579,6 +2579,7 @@ function renderSettingsTab(s: AppState): string {
               <span class="pill info render-est-pill">${esc(estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, Boolean(nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang)), lang))}</span>
             </div>
             <div class="setting-desc">${lang === 'en' ? 'DLSS is recommended on GeForce RTX; Quality balances sharpness and FPS.' : 'DLSS é recomendado em GeForce RTX; Quality oferece a melhor relação entre nitidez e FPS.'}</div>
+            ${nativeFallbackPill(upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
             ${renderInlineDepAlerts(s, upDeps, 'upscaler', lang)}
           </div>
           <div class="setting-ctrl">
@@ -2590,7 +2591,6 @@ function renderSettingsTab(s: AppState): string {
             <select data-action="setting-upscaler_mode">
               ${upscalerModeOptions(UPSCALER_MODES, upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
             </select>
-            ${nativeFallbackPill(upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
           </div>
         </div>
         <div class="setting-row">

@@ -413,6 +413,7 @@ html, body {
 /* ---------- Rows & Form Controls ---------- */
 .setting-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -421,10 +422,10 @@ html, body {
 }
 .setting-row:last-child { border-bottom: none; padding-bottom: 2px; }
 .setting-row:first-child { padding-top: 2px; }
-.setting-info { min-width: 0; flex: 1; }
+.setting-info { min-width: min(240px, 100%); flex: 1; }
 .setting-label { font-weight: 700; font-size: 13.5px; color: var(--fg); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .setting-desc { font-size: 12px; color: var(--fg-muted); margin-top: 2px; }
-.setting-ctrl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.setting-ctrl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; max-width: 100%; }
 
 .seg {
   display: inline-flex;
@@ -548,6 +549,7 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
 /* ---------- Pills & Badges ---------- */
 .pill {
   display: inline-flex;
+  white-space: nowrap;
   align-items: center;
   gap: 5px;
   font-size: 11px;
