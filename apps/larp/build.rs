@@ -80,16 +80,21 @@ fn win_icon() {
         }
     } else if env == "msvc" {
         let res_path = out_dir.join("remono_icon.res");
-        let status = Command::new("rc.exe")
-            .arg("/nologo")
-            .arg("/fo")
-            .arg(&res_path)
-            .arg(&rc_path)
-            .status();
-        if let Ok(s) = status
-            && s.success()
-        {
+        let run_rc = |tool: &str| {
+            Command::new(tool)
+                .arg("/nologo")
+                .arg("/fo")
+                .arg(&res_path)
+                .arg(&rc_path)
+                .status()
+        };
+        let ok = run_rc("rc.exe")
+            .or_else(|_| run_rc("llvm-rc.exe"))
+            .is_ok_and(|s| s.success());
+        if ok {
             println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        } else {
+            println!("cargo:warning=rc.exe/llvm-rc.exe missing or failed; reMono.exe icon skipped");
         }
     }
 }

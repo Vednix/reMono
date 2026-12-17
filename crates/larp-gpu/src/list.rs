@@ -683,15 +683,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let compute = list
-            .host
-            .as_ref()
-            .map_or_else(|| compute_for(list.kind), |host| host.compute);
-        let Some(fresh) = spare_list(compute) else {
-            continue;
-        };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
+        // Lazy spare allocation (W3-1): first submission takes the host list
+        // and leaves the shell hostless until reset; only a repeated submission
+        // of an un-reset setup list needs a closed placeholder spare.
+        let host = if list.taken.load(std::sync::atomic::Ordering::Relaxed) {
+            let Some(fresh) = spare_list(compute_for(list.kind)) else {
+                continue;
+            };
+            fresh
+        } else {
+            let Some(host) = list.host.take() else {
+                continue;
+            };
+            host
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
@@ -782,15 +786,19 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let compute = list
-            .host
-            .as_ref()
-            .map_or_else(|| compute_for(list.kind), |host| host.compute);
-        let Some(fresh) = spare_list(compute) else {
-            continue;
-        };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
+        // Lazy spare allocation (W3-1): first submission takes the host list
+        // and leaves the shell hostless until reset; only a repeated submission
+        // of an un-reset setup list needs a closed placeholder spare.
+        let host = if list.taken.load(std::sync::atomic::Ordering::Relaxed) {
+            let Some(fresh) = spare_list(compute_for(list.kind)) else {
+                continue;
+            };
+            fresh
+        } else {
+            let Some(host) = list.host.take() else {
+                continue;
+            };
+            host
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
@@ -933,7 +941,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                 }
             }),
             Made::Front => None,
-            Made::Back => spare_list(compute_for(kind)),
+            Made::Back => None,
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -1002,6 +1010,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        if list.host.is_none() {
+            list.host = spare_list(compute_for(list.kind));
+        }
     }
     with_state(this, |host, state| {
         host.reset();

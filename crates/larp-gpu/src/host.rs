@@ -503,6 +503,11 @@ impl CopyBatch {
         );
     }
 
+    fn publish(&mut self, host: &Host, number: u64) {
+        self.flush(host, number);
+        host.signal_copies();
+    }
+
     fn flush(&mut self, host: &Host, number: u64) {
         self.flush_with(|(lease, list), behind_tiles, counts| {
             if behind_tiles {
@@ -4941,8 +4946,12 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// A removed device reports `u64::MAX`, which proves no flight is safe to recycle.
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7009,7 +7018,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    drop(line);
+                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -8499,26 +8511,53 @@ impl Host {
 
         let _zone = larp_tracy::zone!("pieces_send");
         let mut times = upload_times::PieceClock::start();
-        let copies = crate::pieces::take();
-        times.mark(PiecePhase::Take);
-        if copies.is_empty() {
-            times.finish(0, 0);
-            return;
+        thread_local! {
+            static COPIES: std::cell::Cell<Vec<CopyUp>> = const { std::cell::Cell::new(Vec::new()) };
+            static HOLDS: std::cell::Cell<Vec<std::sync::Arc<crate::sparse::Span>>> = const { std::cell::Cell::new(Vec::new()) };
         }
-        crate::sparse::send(self);
-        times.mark(PiecePhase::Sparse);
-        copy_batch.record(self, &copies, true);
-        times.mark(PiecePhase::CopyQueue);
-        let count = copies.len() as u64;
-        let bytes = crate::pieces::sent(&copies, times.enabled());
-        times.mark(PiecePhase::Sent);
-        // Until this submission has finished (it is counted started), whose
-        // queue runs behind the copies: the upload memory, and the buffer
-        // written (a piece's own buffer is let go when its piece's release
-        // has settled, which can be before the copy has run).
-        retire_piece_copies(number, copies);
-        times.mark(PiecePhase::Retire);
-        times.finish(count, bytes);
+        let mut copies = COPIES.take();
+        let mut holds = HOLDS.take();
+        crate::pieces::take_into(&mut copies, &mut holds);
+        times.mark(PiecePhase::Take);
+        if !copies.is_empty() {
+            // Sparse updates may unmap tiles. Publish any earlier tiled
+            // writes before such a mapping can ask to wait for them.
+            if copy_batch.needs_tiles_wait {
+                copy_batch.publish(self, number);
+            }
+            crate::sparse::send(self);
+            times.mark(PiecePhase::Sparse);
+            copy_batch.record(self, &copies, true);
+            times.mark(PiecePhase::CopyQueue);
+            let count = copies.len() as u64;
+            let bytes = if times.enabled() {
+                copies.iter().map(|c| c.len).sum()
+            } else {
+                0
+            };
+            crate::pieces::sent(&copies);
+            times.mark(PiecePhase::Sent);
+            // Until this submission has finished (it is counted started), whose
+            // queue runs behind the copies: the upload memory, the buffer
+            // written, and any sparse mappings pinned by queued copies.
+            for c in copies.drain(..) {
+                retire(c.from);
+                retire(c.to);
+            }
+            if !holds.is_empty() {
+                let mut pins = Vec::with_capacity(holds.len());
+                pins.append(&mut holds);
+                retire(pins);
+            }
+            times.mark(PiecePhase::Retire);
+            times.finish(count, bytes);
+        } else {
+            times.finish(0, 0);
+        }
+        copies.shrink_to(65_536);
+        holds.shrink_to(65_536);
+        COPIES.set(copies);
+        HOLDS.set(holds);
     }
 
     /// Ahead of submission `number`'s lists: what waits in
