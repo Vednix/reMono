@@ -30,8 +30,9 @@ High-speed streaming optimization, zero-stall Alt-Tab, visual shader fixes, rede
   - **`Compiling Pipelines` Banner:** Upgraded top-center notification to a translucent Neon Sunset Glass pill with glowing cyan spinner and thin Cyan→Pink progress bar.
 
 ### Launcher (`reMono-Launcher.exe`)
-- **1-Click Reference 4K Benchmark Mode:** Standardized test preset on **Home** (`Series X`, `3840×2160`, stock `6236 MB` stream pool, Quality upscaling / Ultra Quality on Intel XeSS, Hardware RT ON, FG OFF, Detailed F9 HUD ON) with physical Windows desktop resolution detection and automatic NVIDIA DSR / AMD VSR warning when below 4K.
-- **Official Intel PresentMon 2.6.1 (1-Click SHA-256):** Added to **PC Setup → Runtimes** (~1 MB) and auto-installed on demand when clicking **Record Reference Test (60s+)**; parses captured PresentMon CSV files into a post-run summary card (`Avg / 1% Low / 0.1% Low / Min-Max FPS`, duration, RAM peak, and **Open Folder**).
+- **Top-Bar `Benchmark` Modal (Reference 4K Benchmark + 1-Click Diagnostic Logs):** Keeps **Home** clean for everyday players while placing standardized testing and support telemetry one click away in the titlebar:
+  - **Reference 4K Benchmark Mode:** 1-click preset (`Series X`, `3840×2160`, stock `6236 MB` stream pool, Quality upscaling / Ultra Quality on Intel XeSS, Hardware RT ON, FG OFF, Detailed F9 HUD ON) + official **Intel PresentMon 2.6.1** (SHA-256 verified, ~1 MB auto-install) with parsed post-run summary (`Avg / 1% Low / 0.1% Low / Min-Max FPS`, duration, RAM peak, and **Open Folder**).
+  - **1-Click Support & Optimization Diagnostics:** **Play with Diagnostics** preserves the user's own graphics settings while enabling `LARP_STREAM_TIMING=1` (`game.log`), `profile.json`, and 1 Hz `metrics.csv` (plus optional PresentMon `frames.csv`); **Export Logs (.zip)** bundles `hardware.json`, configs, recent sessions, and benchmark CSVs and highlights the ready-to-share `.zip` in Windows Explorer.
 - **F9 Graph Style Selector:** Choose between **Equalizer (Default)** and **Neon Sparkline** directly in Home & Settings (`LARP_PERF_GRAPH_STYLE`).
 - Only injects `LARP_MFG_UNLOCKER` when DLSS Frame Generation (`2×`–`4×`) is actually active.
 - Bumped to `v1.2.1` for clean auto-updater parity with `reMono-v1.2.1-win64-update.zip`.

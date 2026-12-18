@@ -79,6 +79,7 @@ export interface AppState {
   showFaqModal: boolean
   showResetSaveModal: boolean
   showUpdateModal: boolean
+  showBenchmarkModal: boolean
   updateBannerRevealed: boolean
   updateInfo: UpdateInfo | null
   updateProgress: UpdateProgress | null
@@ -149,6 +150,7 @@ export function createInitialState(): AppState {
     showFaqModal: false,
     showResetSaveModal: false,
     showUpdateModal: false,
+    showBenchmarkModal: false,
     updateBannerRevealed: false,
     updateInfo: null,
     updateProgress: null,

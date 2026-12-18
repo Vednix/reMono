@@ -1331,6 +1331,42 @@ pub fn zip_logs(base: &Path, config: &Config) -> Result<PathBuf> {
         }
     }
 
+    // Include up to 2 recent standalone PresentMon CSVs from benchmarks/ when present.
+    let bench_dir = base.join("benchmarks");
+    if let Ok(rd) = fs::read_dir(&bench_dir) {
+        let mut csvs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+            })
+            .collect();
+        csvs.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+        for csv in csvs.into_iter().take(2) {
+            if let Some(name) = csv.file_name().and_then(|n| n.to_str()) {
+                add_file(&csv, &format!("benchmarks/{name}"));
+            }
+        }
+    }
+
+    drop(add_file);
+    // Always include a live hardware/launcher snapshot so support bundles remain
+    // actionable even if Advanced Diagnostics was not enabled prior to launch.
+    let hw_payload = serde_json::json!({
+        "launcherVersion": crate::updater::CURRENT_VERSION,
+        "timestampEpoch": stamp,
+        "hardware": crate::hardware::detect(),
+        "launch": config.launch,
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&hw_payload)
+        && zip.start_file("hardware.json", opts).is_ok()
+    {
+        let _ = zip.write_all(&bytes);
+    }
+
     zip.finish()?;
     Ok(out_path)
 }

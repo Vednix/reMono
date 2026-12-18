@@ -296,7 +296,9 @@ fn shader_phases_info() -> Vec<shaders::PhaseInfo> {
 fn zip_logs(state: State<'_, Launcher>, config: Config) -> Reply<PathBuf> {
     reply((|| {
         let zip_path = process::zip_logs(&state.base, &config)?;
-        if let Some(parent) = zip_path.parent() {
+        if spawn_explorer_select(&zip_path).is_err()
+            && let Some(parent) = zip_path.parent()
+        {
             let _ = spawn_explorer(parent.as_os_str());
         }
         Ok(zip_path)
@@ -759,6 +761,20 @@ fn spawn_explorer(target: &std::ffi::OsStr) -> Result<()> {
         .arg(target)
         .spawn()
         .context("Opening in Windows")?;
+    Ok(())
+}
+
+fn spawn_explorer_select(path: &Path) -> Result<()> {
+    let explorer = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .context("The Windows folder could not be located")?
+        .join("explorer.exe");
+    let mut arg = std::ffi::OsString::from("/select,");
+    arg.push(path.as_os_str());
+    process::command(explorer)
+        .arg(arg)
+        .spawn()
+        .context("Highlighting file in Windows Explorer")?;
     Ok(())
 }
 

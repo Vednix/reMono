@@ -1014,10 +1014,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast(
           getLang(state) === 'en'
             ? below4k
-              ? `Reference 4K Benchmark Mode applied! Note: desktop is ${dw}×${dh} — enable NVIDIA DSR or AMD VSR for true 4K output.`
+              ? `Reference 4K Benchmark Mode applied (desktop ${dw}×${dh} — reMono still renders real 1440p → 4K internally; DSR/VSR is optional).`
               : 'Reference 4K Benchmark Mode applied (Series X · 3840×2160 · RT ON · FG OFF · F9 Detailed)!'
             : below4k
-              ? `Modo Benchmark 4K de Referência aplicado! Aviso: monitor em ${dw}×${dh} — ative NVIDIA DSR ou AMD VSR para saída 4K real.`
+              ? `Modo Benchmark 4K de Referência aplicado (monitor ${dw}×${dh} — o reMono já renderiza a carga real 1440p → 4K; DSR/VSR é opcional).`
               : 'Modo Benchmark 4K de Referência aplicado (Series X · 3840×2160 · RT ON · FG OFF · HUD F9 Detalhado)!',
         )
       } else if (value === 'series-s-fps') {
@@ -1099,6 +1099,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
           state.config.launch.diagnosticCapture = true
           state.config.launch.diagnosticPresentmon = true
           await persistConfigNow()
+          state.showBenchmarkModal = false
+          render()
           await invoke('start_process', {
             config: state.config,
             kind: 'play',
@@ -1277,6 +1279,34 @@ async function handleClick(el: HTMLElement): Promise<void> {
       return
     case 'modal-surface':
       return
+    case 'open-benchmark-modal':
+      state.showBenchmarkModal = true
+      render()
+      void refreshBenchmarkStatus(false)
+      return
+    case 'play-with-diagnostics': {
+      if (state.processStatus?.active || state.shaderProgress?.active) return
+      try {
+        state.config.launch.keepGameplayLogs = true
+        state.config.launch.diagnosticCapture = true
+        await persistConfigNow()
+        state.showBenchmarkModal = false
+        render()
+        await invoke('start_process', {
+          config: state.config,
+          kind: 'play',
+          changes: state.settings,
+        })
+        showToast(
+          getLang(state) === 'en'
+            ? 'Launched with Diagnostics ON (your settings preserved). Play 2–5 min, close the game, then click Benchmark → Export Logs (.zip).'
+            : 'Jogo iniciado com Diagnóstico ATIVO (suas configs mantidas). Jogue 2–5 min, feche e clique em Benchmark → Exportar Logs (.zip).',
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
     case 'open-update-modal':
       if (state.updateInfo) {
         state.showUpdateModal = true
@@ -1307,6 +1337,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.showFaqModal = false
       state.showResetSaveModal = false
       state.showUpdateModal = false
+      state.showBenchmarkModal = false
       render()
       return
     case 'zip-logs':
