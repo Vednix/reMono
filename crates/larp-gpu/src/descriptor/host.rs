@@ -43,6 +43,10 @@ pub(crate) struct HostHeap {
     /// Cleared to 0 under `made` lock before mutating a slot and stored with
     /// `Release` only after the D3D12 descriptor and `kept` state are committed.
     made_ready: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per-slot bitset tracking title slots that have ever shown a texture of
+    /// `crate::texevents`' registry. Non-registry buffer slots keep their bit 0,
+    /// letting `make_from` skip the global `REGISTRY` mutex on clears/overwrites.
+    shown_registry: Box<[std::sync::atomic::AtomicU64]>,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
@@ -502,6 +506,9 @@ impl HostHeap {
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            shown_registry: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             mirror: (!sampler).then(|| {
                 let words = if strides.is_some() {
                     count.min(larp_shader::emit::SLOT_STRIDES_COUNT) as usize
@@ -1378,7 +1385,8 @@ impl HostHeap {
                 && crate::texevents::linger_over(start + step * u64::from(index))
                 && self.keeps(index)
             {
-                self.clear_stale(&mut made, index);
+                self.clear_stale(&mut made, index, true);
+                let _ = self.clear_shown_registry(index);
                 cleared += 1;
             }
         }
@@ -1386,13 +1394,34 @@ impl HostHeap {
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.
+    #[inline]
+    fn mark_shown_registry(&self, index: u32) {
+        let w = (index as usize) >> 6;
+        if let Some(word) = self.shown_registry.get(w) {
+            word.fetch_or(1u64 << ((index as usize) & 63), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_shown_registry(&self, index: u32) -> bool {
+        let w = (index as usize) >> 6;
+        let Some(word) = self.shown_registry.get(w) else {
+            return false;
+        };
+        let bit = 1u64 << ((index as usize) & 63);
+        if word.load(std::sync::atomic::Ordering::Acquire) & bit == 0 {
+            return false;
+        }
+        word.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel) & bit != 0
+    }
+
     /// make_null clears the shift and retires the old resource via keep.
     /// note_buffer also invalidates the stride and the cached buffer picks.
-    fn clear_stale(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32) {
+    fn clear_stale(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32, record_change: bool) {
         made.set(0);
         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
         self.make_null(index);
-        self.note_buffer(index, None);
+        self.note_buffer(index, None, record_change);
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
@@ -1493,7 +1522,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer(&self, index: u32, view: Option<&View>, record_change: bool) {
         if self.sampler {
             return;
         }
@@ -1523,6 +1552,16 @@ impl HostHeap {
         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
             return;
         }
+        // When invoked from `heap_buffers` itself (`!record_change`) and the
+        // mirror already agrees on buffer membership, skip taking `self.buffers`
+        // and `self.changed` locks completely (avoids echoing every written
+        // buffer slot back into `self.changed` on the next frame).
+        if !record_change
+            && let Some(mirror) = &self.mirror
+            && mirror.is_buffer(index) == stride.is_some()
+        {
+            return;
+        }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             buffers.insert(index);
@@ -1533,7 +1572,7 @@ impl HostHeap {
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        if was && record_change {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1828,7 +1867,7 @@ impl HostHeap {
     pub(super) fn remake(&self, index: u32, handle: u64, by: By, batch: Option<&mut RemakeBatch>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true, batch);
+        let _ = self.make_from(index, handle, by, true, batch, false);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1837,12 +1876,28 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// Mirror path for `draw::State::heap_buffers`: avoids re-queuing the slot
+    /// back into `self.changed` and returns any buffer shadow already resolved
+    /// during `make_inner` so `heap_buffers` does not repeat `shadow::found`.
+    pub(crate) fn mirror_heap_pass(
+        &self,
+        index: u32,
+        handle: u64,
+    ) -> Option<(View, Option<(crate::shadow::Found, u64, u64)>)> {
+        let (view, found) = self.make_from(index, handle, By::Draw, false, None, true);
+        view.map(|v| (v, found))
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false, None)
+        self.make_from(index, handle, by, false, None, false).0
+    }
+
+    pub(super) fn mirror_by_batch(&self, index: u32, handle: u64, by: By, batch: Option<&mut RemakeBatch>) -> Option<View> {
+        self.make_from(index, handle, by, false, batch, false).0
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1860,9 +1915,18 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, batch: Option<&mut RemakeBatch>) -> Option<View> {
+    fn make_from(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        batch: Option<&mut RemakeBatch>,
+        from_heap_pass: bool,
+    ) -> (Option<View>, Option<(crate::shadow::Found, u64, u64)>) {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
+        let record_change = !from_heap_pass;
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -1885,7 +1949,7 @@ impl HostHeap {
                     "host view heap: a title slot past its end, not made"
                 );
             }
-            return None;
+            return (None, None);
         }
         // Original reMono lock-free fast path for already-published draw slots:
         // avoids serializing all translator threads on `self.made` mutex when
@@ -1899,7 +1963,7 @@ impl HostHeap {
                     && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
                     && let Some(view) = view_at(i, generation)
                 {
-                    return Some(view);
+                    return (Some(view), None);
                 }
             }
         }
@@ -1932,7 +1996,7 @@ impl HostHeap {
         // the slot.
         let current = if view.is_some() { key } else { 0 };
         if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
-            return view;
+            return (view, None);
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -2011,18 +2075,23 @@ impl HostHeap {
                         });
                     }
                 }
-                self.clear_stale(&mut made, index);
-                crate::texevents::not_shown(handle);
+                self.clear_stale(&mut made, index, record_change);
+                if self.clear_shown_registry(index) {
+                    crate::texevents::not_shown(handle);
+                } else {
+                    crate::texevents::not_held(handle);
+                }
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, record_change);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
             }
-            return None;
+            return (None, None);
         };
+        let mut made_found: Option<(crate::shadow::Found, u64, u64)> = None;
         if !again && made.get() == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
@@ -2040,6 +2109,7 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
+                self.mark_shown_registry(index);
                 use crate::texevents::HoldFor;
                 let reason = match (by, batch.as_ref()) {
                     (By::Drain, Some(batch)) => HoldFor::Drain {
@@ -2050,7 +2120,7 @@ impl HostHeap {
                     _ => HoldFor::Write,
                 };
                 match crate::texevents::hold(handle, key, &view, reason) {
-                    crate::texevents::Hold::Unchanged => return Some(view),
+                    crate::texevents::Hold::Unchanged => return (Some(view), None),
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -2065,7 +2135,7 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Some(view);
+                        return (Some(view), None);
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
@@ -2073,16 +2143,15 @@ impl HostHeap {
                 // A record that is not the registry's (a buffer view, a
                 // structure view, another texture's): the slot shows no
                 // texture of the registry from here on, and a hold of it
-                // is over. (A buffer view in a slot made from nothing, as
-                // buffer views written are, showed no texture: the registry
-                // is not asked.)
-                if view.is_buffer() && made.get() == 0 {
-                    crate::texevents::not_held(handle);
-                } else {
+                // is over. Check our per-slot bitmap before taking the global
+                // `REGISTRY` mutex so buffer views never stall on texture work.
+                if self.clear_shown_registry(index) {
                     crate::texevents::not_shown(handle);
+                } else {
+                    crate::texevents::not_held(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), record_change);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2169,7 +2238,12 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                make_inner(&view, self.cpu(index)).map(|(kept, shift, found)| {
+                    if from_heap_pass {
+                        made_found = found;
+                    }
+                    (kept, shift)
+                })
             };
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.cpu(index))
@@ -2210,7 +2284,7 @@ impl HostHeap {
                 crate::host::retire(old);
             }
         }
-        Some(view)
+        (Some(view), made_found)
     }
 
     /// Skips the heap's making lock when the sampler already shows this record.
@@ -2516,12 +2590,30 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
 pub(crate) fn buffer_copy_watched(
     view: &View,
 ) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
+    buffer_copy_watched_with(view, None)
+}
+
+/// [`buffer_copy_watched`], reusing a `(shadow, base, width)` already resolved
+/// by `make_inner` when available to avoid repeating `shadow::found`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn buffer_copy_watched_with(
+    view: &View,
+    pre_found: Option<(crate::shadow::Found, u64, u64)>,
+) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
     let end = address.saturating_add(len);
+    if let Some((shadow, base, width)) = pre_found {
+        let watch = (base.min(address), base.saturating_add(width.max(1)).max(end));
+        if address >= base && address - base < width.max(1) {
+            return Some((Some(((shadow, address, len), (base, width))), watch));
+        }
+        let found = crate::shadow::found(address, len).map(|s| ((s, address, len), (address, len)));
+        return Some((found, watch));
+    }
+    let extent = buffer_extent(view);
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
     });

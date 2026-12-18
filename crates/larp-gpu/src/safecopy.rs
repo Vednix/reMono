@@ -470,13 +470,17 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
-        // A heap the title committed at its reservation: no view of the
-        // runtime's, so nothing there is remapped or guarded and neither is
-        // asked.
-        if crate::regions::in_committed_heap(src as usize, len) {
+        // A heap the title committed at its reservation, or a large permanent
+        // non-placeholder `XMemVirtualAlloc` RW arena (guaranteed zero thread
+        // stacks or `PAGE_GUARD` pages; any uncommitted page faults cleanly
+        // through our VEH handler and falls back to the kernel): no views are
+        // mapped here, so neither `titleviews` nor write guards need to be asked.
+        if crate::regions::in_committed_heap(src as usize, len)
+            || crate::regions::in_xmem_rw_heap(src as usize, len)
+        {
             // SAFETY: `dst` is the caller's mapped writable memory of `len`
-            // bytes; the source is committed readable memory of the
-            // title's for the run (a fault goes to the failure return).
+            // bytes; `src` lies inside a non-placeholder RW title arena with
+            // zero guard pages (an uncommitted page goes to the VEH failure return).
             let done = crate::vmcalls::timed(
                 || unsafe { read_in_place(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,

@@ -827,12 +827,77 @@ fn coherent(base: usize, len: usize, protect: u32) {
 /// write-combined heap committed as it is used (`crate::wcdemand`) stays
 /// one of them: a read outside a live allocation commits its page.
 static COMMITTED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Lock-free cache for the first 16 committed heaps (avoids RwLock contention
+/// Lock-free cache for the first 32 committed heaps (avoids RwLock contention
 /// across translator threads on every `safecopy::read`).
-const COMMITTED_FAST_CAP: usize = 16;
+const COMMITTED_FAST_CAP: usize = 32;
 static COMMITTED_FAST: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); COMMITTED_FAST_CAP] =
     [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; COMMITTED_FAST_CAP];
 static COMMITTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Large permanent (>= 16 MiB, >= 4 GiB base) non-placeholder `XMemVirtualAlloc`
+/// `PAGE_READWRITE` reservations (e.g., the title's 16 GiB general/streaming heap
+/// reserved with `MEM_RESERVE` and committed on demand). They never hold thread
+/// stacks or `PAGE_GUARD` pages, and any uncommitted sub-page is caught safely by
+/// the `safecopy` VEH handler and falls back to `ReadProcessMemory` / `read_sparse`.
+static XMEM_RW: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+const XMEM_RW_FAST_CAP: usize = 32;
+static XMEM_RW_FAST: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); XMEM_RW_FAST_CAP] =
+    [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; XMEM_RW_FAST_CAP];
+static XMEM_RW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether all of `[at, at + len)` lies inside a large permanent non-placeholder
+/// `XMemVirtualAlloc` `PAGE_READWRITE` reservation safe for VEH-guarded in-place
+/// reads (no thread stacks or `PAGE_GUARD` pages).
+#[inline]
+pub(crate) fn in_xmem_rw_heap(at: usize, len: usize) -> bool {
+    let count = XMEM_RW_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    if count == 0 {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    let fast_n = count.min(XMEM_RW_FAST_CAP);
+    for slot in &XMEM_RW_FAST[..fast_n] {
+        let base = slot.0.load(Relaxed);
+        let n = slot.1.load(Relaxed);
+        if base <= at && end <= base + n {
+            return true;
+        }
+    }
+    if count <= XMEM_RW_FAST_CAP {
+        return false;
+    }
+    XMEM_RW
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .skip(XMEM_RW_FAST_CAP)
+        .any(|&(base, n)| base <= at && end <= base + n)
+}
+
+fn xmem_rw_heap(base: usize, len: usize, kind: u32, protect: u32, title_placed: bool) {
+    const PAGES_64K: u32 = 0x2040_0000;
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_READWRITE: u32 = 4;
+    const MIN_ARENA: usize = 16 << 20;
+    const ABOVE_32BIT: usize = 1usize << 32;
+    let is_placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    // Require non-placeholder, host-placed (>= 4 GiB so never a 32-bit XMemAlloc
+    // that gets VirtualFree'd), >= 16 MiB, and exact PAGE_READWRITE (PAGE_GUARD == 0).
+    if is_placeholder || title_placed || base < ABOVE_32BIT || len < MIN_ARENA || (protect & 0x1ff) != PAGE_READWRITE {
+        return;
+    }
+    let mut all = XMEM_RW.write().unwrap_or_else(|e| e.into_inner());
+    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
+        return;
+    }
+    let idx = all.len();
+    all.push((base, len));
+    if idx < XMEM_RW_FAST_CAP {
+        XMEM_RW_FAST[idx].0.store(base, Relaxed);
+        XMEM_RW_FAST[idx].1.store(len, Relaxed);
+    }
+    XMEM_RW_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
+}
 
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at
@@ -1335,6 +1400,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
+    xmem_rw_heap(base, len, kind, protect, title_placed);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);

@@ -214,6 +214,9 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
     }
     #[cfg(not(feature = "diagnostics"))]
     {
+        if !crate::overlay::perf::thread_profile() && !crate::mips::trace_stream() {
+            return f();
+        }
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let r = f();

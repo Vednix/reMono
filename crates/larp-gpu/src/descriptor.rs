@@ -344,6 +344,27 @@ impl BatchHeap {
     }
 }
 
+pub(crate) fn mirror_batch(handles: &[u64], by: host::By) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut last: Option<BatchHeap> = None;
+    let mut batch = host::RemakeBatch::new(false, handles.len());
+    for &handle in handles {
+        if !last.as_ref().is_some_and(|heap| heap.contains(handle)) {
+            last = BatchHeap::resolve(handle);
+        }
+        if let Some(heap) = &last {
+            let index = ((handle - heap.range.start) >> heap.shift) as u32;
+            let _ = heap.host.mirror_by_batch(index, handle, by, Some(&mut batch));
+        } else {
+            with_host_or_pending(handle, |host, index| {
+                let _ = host.mirror_by_batch(index, handle, by, Some(&mut batch));
+            });
+        }
+    }
+}
+
 pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
     if handles.is_empty() {
         return;
@@ -619,7 +640,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -769,7 +790,8 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Sets of a thread's 2-way [`SHAPE_NUMBERS`] cache (4096 sets × 2 ways = 8192 entries).
+/// Sets of a thread's 2-way [`SHAPE_NUMBERS`] cache (4096 sets × 2 ways = 8192
+/// entries; uses `u32::MAX` empty sentinel to avoid `Option` padding).
 const SHAPE_NUMBERS_SETS: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
@@ -788,18 +810,23 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct CachedShape {
     hash: u64,
+    /// `u32::MAX` denotes an empty slot (avoids `Option` discriminant padding).
     number: u32,
     shape: Shape,
+}
+
+impl CachedShape {
+    const EMPTY: Self = Self { hash: 0, number: u32::MAX, shape: (false, [0; 14], [0; 14]) };
 }
 
 thread_local! {
     /// The numbers of the shapes the thread named last, 2-way set-associative
     /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
-    /// slashes conflict misses and avoids full tuple compares on mismatch.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
+    /// slashes conflict misses and stays L2-resident (~128 KiB/thread).
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[CachedShape; 2]>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -810,11 +837,11 @@ fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         let ways = kept.get_mut(set)?;
-        if let Some(c) = &ways[0] && c.hash == h && c.shape == *shape {
-            return Some(c.number);
+        if ways[0].number != u32::MAX && ways[0].hash == h && ways[0].shape == *shape {
+            return Some(ways[0].number);
         }
-        if let Some(c) = &ways[1] && c.hash == h && c.shape == *shape {
-            let number = c.number;
+        if ways[1].number != u32::MAX && ways[1].hash == h && ways[1].shape == *shape {
+            let number = ways[1].number;
             ways.swap(0, 1);
             return Some(number);
         }
@@ -829,11 +856,11 @@ fn shape_cache_insert(shape: Shape, h: u64, number: u32) {
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
+            kept.resize(SHAPE_NUMBERS_SETS, [CachedShape::EMPTY; 2]);
         }
         let ways = &mut kept[set];
-        ways[1] = ways[0].take();
-        ways[0] = Some(CachedShape { hash: h, number, shape });
+        ways[1] = ways[0];
+        ways[0] = CachedShape { hash: h, number, shape };
     });
 }
 
@@ -857,7 +884,7 @@ fn shape_number_with_hash(shape: Shape, h: u64) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     shape_cache_insert(shape, h, n);
@@ -1116,7 +1143,7 @@ fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> 
                     }
                     #[cfg(feature = "diagnostics")]
                     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)
+                    VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)
                 }
             };
             if let Some(n) = n {
@@ -1144,13 +1171,13 @@ fn words_for(view: View) -> [u32; 2] {
                 NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return words;
             }
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(View::Constant(address, size))
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(View::Constant(address, size))
         }
         View::Placed(unordered, resource, desc) => match words_for_placed(unordered, &resource, &desc) {
             Ok(words) => words,
-            Err(keyed) => VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(keyed),
+            Err(keyed) => VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(keyed),
         },
-        other => VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(other),
+        other => VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(other),
     }
 }
 
@@ -1165,13 +1192,13 @@ fn words_for_ref(view: &View) -> [u32; 2] {
                 NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return words;
             }
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
         }
         View::Placed(unordered, resource, desc) => match words_for_placed(*unordered, resource, desc) {
             Ok(words) => words,
-            Err(keyed) => VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(keyed),
+            Err(keyed) => VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(keyed),
         },
-        _ => VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone()),
+        _ => VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone()),
     }
 }
 
@@ -1186,7 +1213,7 @@ fn words_for_ref(view: &View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1725,7 +1752,7 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 /// can outlive its view and already name an unrelated resource. Only the
 /// primary resource owns the copy shown by the descriptor.
 pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+    VIEWS.read().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
 }
 
 impl Views {
@@ -1749,7 +1776,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1785,7 +1812,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -2129,8 +2156,18 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        if count > 1
+            && let Some(heap) = BatchHeap::resolve(dst)
+            && dst.saturating_add(len) <= heap.range.end
+        {
+            let first = ((dst - heap.range.start) >> heap.shift) as u32;
+            for i in 0..u64::from(count) {
+                let _ = heap.host.mirror_by(first + i as u32, dst + i * step, host::By::Write);
+            }
+        } else {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {

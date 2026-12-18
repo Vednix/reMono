@@ -309,6 +309,26 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// Deferred teardown work collected under `STATE` during [`State::settle`]
+/// and executed once `STATE` is dropped so D3D12 resource releases and stage
+/// invalidations never block concurrent piece producers or the submit thread.
+#[derive(Default)]
+struct SettledDrop {
+    changed: Vec<(u64, u64)>,
+    bufs: Vec<Buffer>,
+    spans: Vec<Option<Arc<crate::sparse::Span>>>,
+}
+
+impl Drop for SettledDrop {
+    fn drop(&mut self) {
+        for (start, end) in self.changed.drain(..) {
+            crate::descriptor::stage::changed(start, end);
+        }
+        self.bufs.clear();
+        self.spans.clear();
+    }
+}
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -359,9 +379,17 @@ impl State {
     }
 
     /// What waited for submissions that have now finished is free again.
-    fn settle(&mut self) {
+    /// `max_own` caps how many `Rest::Own` buffers are torn down in one call
+    /// so bursts of releases never stall a single submission; returned
+    /// [`SettledDrop`] must be dropped after releasing `STATE`.
+    fn settle(&mut self, max_own: usize) -> SettledDrop {
         let finished = crate::host::submissions().1;
+        let mut deferred = SettledDrop::default();
+        let mut own_settled = 0usize;
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
+            if own_settled >= max_own && matches!(self.resting.front(), Some((_, Rest::Own(_)))) {
+                break;
+            }
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
@@ -369,27 +397,32 @@ impl State {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
-                    drop(span);
+                    if span.is_some() {
+                        deferred.spans.push(span);
+                    }
                 }
                 Rest::Own(slot) => {
+                    own_settled += 1;
                     if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
+                        {
+                            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                            for s in slot..slot + b.slots {
+                                self.taken[s as usize] = false;
+                                if let Some(e) = shadows.get_mut(s as usize) {
+                                    *e = None;
+                                }
                             }
                         }
-                        // Views staged there answer no more.
+                        // Views staged there answer no more; notify and release
+                        // the D3D12 buffer after dropping `SHADOWS` and `STATE`.
                         let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        // Lists not yet run that still hold the host copy
-                        // keep the buffer.
-                        drop(b);
+                        deferred.changed.push((start, start + u64::from(b.slots) * LARGE));
+                        deferred.bufs.push(b);
                     }
                 }
             }
         }
+        deferred
     }
 
     /// The first run of `n` free slots.
@@ -457,8 +490,8 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
+        crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
@@ -688,10 +721,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
+    let mut _settled = SettledDrop::default();
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        s.settle();
+        _settled = s.settle(usize::MAX);
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -748,6 +782,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    drop(_settled);
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -908,14 +943,15 @@ fn reserve<'a, R, S>(
 }
 
 fn try_settle(table: &Mutex<Option<State>>) {
-    let mut g = match table.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::WouldBlock) => return,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    let settled = {
+        let mut g = match table.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        g.as_mut().map(|s| s.settle(4))
     };
-    if let Some(s) = g.as_mut() {
-        s.settle();
-    }
+    drop(settled);
 }
 
 /// Take every copy published before the swap, even if maintenance had

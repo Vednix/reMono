@@ -1468,19 +1468,49 @@ fn unbuilt_rt_guard_defaults_to_radeon_only() {
     assert!(!drop_unbuilt_for(false, Some("invalid")));
 }
 
+#[inline]
+fn said_hash(tag: u64, hash: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tag;
+    for &b in hash.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h | 1
+}
+
+/// Fast per-thread filter ahead of global `SAID: Mutex<Vec<String>>` tables
+/// so hot draw binds never contend on a global mutex after the first warning.
+#[inline]
+fn tls_said_once(tag: u64, hash: &str, slow: impl FnOnce()) {
+    const SLOTS: usize = 32;
+    thread_local! {
+        static SEEN: std::cell::RefCell<[u64; SLOTS]> = const { std::cell::RefCell::new([0; SLOTS]) };
+    }
+    let key = said_hash(tag, hash);
+    let idx = (key as usize) & (SLOTS - 1);
+    let hit = SEEN.try_with(|c| c.borrow()[idx] == key).unwrap_or(false);
+    if hit {
+        return;
+    }
+    slow();
+    let _ = SEEN.try_with(|c| c.borrow_mut()[idx] = key);
+}
+
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
 fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
-        tracing::warn!(
-            hash,
-            title = format_args!("{title:#x}"),
-            why,
-            "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_DROP_UNBUILT_RT=0 runs it)"
-        );
-    }
+    tls_said_once(1, hash, || {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            tracing::warn!(
+                hash,
+                title = format_args!("{title:#x}"),
+                why,
+                "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_DROP_UNBUILT_RT=0 runs it)"
+            );
+        }
+    });
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -2207,12 +2237,14 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
-        tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
-    }
+    tls_said_once(2, hash, || {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+        }
+    });
 }
 
 /// A program that reads title memory by address and traces no host structure is bound for a
@@ -2232,15 +2264,17 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
-        }
+        tls_said_once(3, hash, || {
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.iter().any(|h| h == hash) {
+                said.push(hash.to_owned());
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            }
+        });
     }
     #[cfg(feature = "diagnostics")]
     {

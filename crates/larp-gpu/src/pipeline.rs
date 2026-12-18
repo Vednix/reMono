@@ -799,7 +799,7 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
-    if this.is_null() {
+    if this.is_null() || !tracing::enabled!(tracing::Level::TRACE) {
         return;
     }
     let p = pipeline(this);

@@ -2324,10 +2324,17 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    // Never stall the submission thread on `MIPS` for optional upkeep; if a
+    // streaming worker holds the lock, retry on the next submission.
+    if let Ok(mut guard) = MIPS.try_lock() {
+        LAST_TRIM_FRAME.store(frame, Relaxed);
+        if let Some(m) = guard.as_mut() {
+            m.store.trim();
+        }
+    }
     if compact_enabled() {
         check_compaction();
     }
