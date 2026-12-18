@@ -2,6 +2,38 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.2.1`
+
+High-speed streaming optimization, zero-stall Alt-Tab, visual shader fixes, redesigned Neon Sunset Glass overlays (`F9`, `F10`, and `Compiling Pipelines`), and Launcher Reference 4K Benchmark Mode with 1-click Intel PresentMon 2.6.1. Fully shader-cache compatible with `v1.1.0` and `v1.2.0` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — only the 3 updated per-hash shaders retranslate automatically).
+
+### Engine (`reMono.exe`)
+- **High-Speed Streaming, 1% Low & VRAM Overhaul:**
+  - **Reusable Producer-Segregated Copy Slabs (`ownedslab`):** Replaces bump-only owned buffer copy allocations with reusable 4/8 MiB slabs, COM slot retirement, and GPU zero-fill batching to keep long-session VRAM compact (`-423 MiB` DXGI peak on the 6-zone 4K reference run).
+  - **Cold Bind Scratch Trimming (`LARP_BIND_SPARE_TRIM`):** Two-window idle trim with background worker release caps stale bind scratch memory under pressure.
+  - **Balanced 8C/16T Streaming & Mip Pacing:** Fixes DirectStorage worker oversubscription on 13–16T CPUs (`16 → 4 primary + 2 burst`), lowers background mip/burst threads to `BELOW_NORMAL`, caps per-submission mip drain bursts (`64` ops), and prioritizes deferred command-list translators on `16T+` CPUs.
+  - **Measured Gains (`v1.2.0 → v1.2.1` on Ryzen 7 5700X + RTX 5070 Ti, FG OFF):**
+    - `1080p` DLSS Quality: Overall Avg **`37.00 → 39.93 FPS (+7.9%)`**, 1% Low **`16.2 → 19.8 FPS (+22.2%)`**, High-Speed (180 km/h) **`29.28 → 32.73 FPS (+11.8%)`**, frames `≥ 50 ms` **`308 → 73 (-76.3%)`**, frames `≥ 100 ms` **`7 → 0`**.
+    - `4K` DLSS Quality (`1440p → 4K`): Overall Avg **`34.49 → 35.14 FPS (+1.9%)`**, 1% Low **`15.5 → 17.2 FPS (+11.0%)`**, High-Speed **`29.19 → 30.31 FPS (+3.8%)`**, frames `≥ 50 ms` **`314 → 201 (-36.0%)`**.
+- **Zero-Stall Alt-Tab, Intro Splash & Streamline Focus Hygiene:**
+  - Stops forwarding focus-loss/regain activation messages (`WM_ACTIVATE` / `WM_SETFOCUS`) to the title's own `WNDPROC` (opt-out `LARP_TITLE_FOCUS_EVENTS=1`), eliminating the `0.8–1.9 s` Alt-Tab return freeze.
+  - Fixes intro splash Z-order (`boot.cpp`) using asynchronous non-blocking placement behind the active foreground window when unfocused.
+  - Skips idle Streamline DLSS-G hook activation when Frame Generation is Off and excludes unfocused/focus-recovery gaps from F9 rolling `1% Low` / `0.1% Low` / `Longest Frame`.
+- **Visual Shader & Naming Fixes:**
+  - Tightens volumetric haze temporal reconstruction variance clamping (`±2σ → ±1σ`) and unsampled history share (`1.0 → 0.5`) to reduce moving night headlight streaking.
+  - Stabilizes sparse-alpha reflection trace-grid tiles (`TemporalResolve1_Alpha`) to reduce stippled/checkerboard reflections on rough surfaces.
+  - Renames the F10 off upscaler option to **`Off (Game Default · TAAU)`** for clear parity with the Launcher.
+- **Redesigned Overlays (`F9`, `F10`, and `Compiling Pipelines`):**
+  - **`F9` Performance HUD:** Two selectable frametime graph styles (**`Equalizer`** soft gradient bars default + **`Neon Sparkline`** curve), dotted `16.6` / `33.3 ms` guide lines, `Min / Max (60s)` in FPS + ms, single sleek Cyan→Pink `VRAM Used` bar with target tick, and clean dot-coded VRAM pool list.
+  - **`F10` Dual-Mode Graphics Overlay:** Default **`Simple`** drawer (4 tabs: `Quick`, `Upscaling`, `Display`, `Controls & HUD` including live DualSense/DS4 & F9 Graph Style controls) that automatically docks opposite the active F9 HUD for zero overlap, plus full 9-tab **`Advanced`** mode via one single `[Simple | Advanced]` header toggle (`M` key or click).
+  - **`Compiling Pipelines` Banner:** Upgraded top-center notification to a translucent Neon Sunset Glass pill with glowing cyan spinner and thin Cyan→Pink progress bar.
+
+### Launcher (`reMono-Launcher.exe`)
+- **1-Click Reference 4K Benchmark Mode:** Standardized test preset on **Home** (`Series X`, `3840×2160`, stock `6236 MB` stream pool, Quality upscaling / Ultra Quality on Intel XeSS, Hardware RT ON, FG OFF, Detailed F9 HUD ON) with physical Windows desktop resolution detection and automatic NVIDIA DSR / AMD VSR warning when below 4K.
+- **Official Intel PresentMon 2.6.1 (1-Click SHA-256):** Added to **PC Setup → Runtimes** (~1 MB) and auto-installed on demand when clicking **Record Reference Test (60s+)**; parses captured PresentMon CSV files into a post-run summary card (`Avg / 1% Low / 0.1% Low / Min-Max FPS`, duration, RAM peak, and **Open Folder**).
+- **F9 Graph Style Selector:** Choose between **Equalizer (Default)** and **Neon Sparkline** directly in Home & Settings (`LARP_PERF_GRAPH_STYLE`).
+- Only injects `LARP_MFG_UNLOCKER` when DLSS Frame Generation (`2×`–`4×`) is actually active.
+- Bumped to `v1.2.1` for clean auto-updater parity with `reMono-v1.2.1-win64-update.zip`.
+
 ## `v1.2.0`
 
 Performance, visual fidelity, and launcher update release. Fully shader-cache compatible with `v1.1.0` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — no full shader rebuild needed).

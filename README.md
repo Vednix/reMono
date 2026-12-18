@@ -21,12 +21,12 @@
 - **Native `reMono Launcher` (Rust + Tauri v2):**
   - Clean desktop UI with **Simple / Advanced** modes, automatic OS language detection (**English** default worldwide, **Português BR** on Portuguese Windows), and live auto-sync with the in-game `F10` menu.
   - **3-Tier Shader & PSO Pre-Compiler** (`Basic` / `Recommended` / `Complete`, up to ~349k PSOs) with pause/resume, RAM batch-size profiles (`8–16 GB` up to `64 GB+`), and automatic driver/build update detection.
-  - **1-Click SHA-256 Verified Runtimes:** Direct3D 12 Agility SDK, SDL3, NVIDIA DLSS / Ray Reconstruction / DLSS 5 Neural Rendering (`dlss-nr` for RTX 50 and `dlss-nr-compat` for RTX 20/30/40), Streamline, MFG-Unlocker, AMD FidelityFX, and Intel XeSS.
+  - **1-Click SHA-256 Verified Runtimes:** Direct3D 12 Agility SDK, SDL3, NVIDIA DLSS / Ray Reconstruction / DLSS 5 Neural Rendering (`dlss-nr` for RTX 50 and `dlss-nr-compat` for RTX 20/30/40), Streamline, MFG-Unlocker, AMD FidelityFX, Intel XeSS, and **Intel PresentMon 2.6.1** (for 1-click **Reference 4K Benchmark Mode** CSV capture & summary).
   - **Saves & Checkpoints Manager:** Instant checkpoints with inline renaming, separate Checkpoint & Game Save timestamps, automatic exit backups (last 20), safe "New Save (Reset)" with mandatory backup, and portable `.zip` import/export (save + configs).
   - **Controls & Mods:** Native PS5 DualSense / PS4 DualShock 4 HID support (adaptive triggers, USB haptics, light bar, touchpad), Xbox/PC keyboard+mouse remapping, and GitHub-backed Mod Manager with fork override support.
-- **Redesigned In-Game Overlays (`F9` & `F10`):**
-  - **`F9` Performance HUD** (`Off → Mini Top Strip → Compact → Summary → Detailed → Advanced`): GPU vendor badge (`NVIDIA` / `AMD` / `INTEL`), Frame Generation output + native FPS readout (`108 FPS (54)`), `CPU Game | PC` clarity, configurable `GB` / `MB` memory units, and per-pool VRAM breakdown.
-  - **`F10` Compact Settings Overlay:** 9 top tabs (including **live `DualSense` controls** with zero restart), fast zero-lag mouse support with click-to-open dropdown option pickers, keyboard Left/Right stepping, `UNTESTED` tags, and language synced automatically from the Launcher.
+- **Redesigned In-Game Overlays (`F9`, `F10` & `Compiling Pipelines`):**
+  - **`F9` Performance HUD** (`Off → Mini Top Strip → Compact → Summary → Detailed → Advanced`): Selectable **Equalizer** (default) or **Neon Sparkline** frametime graph, `Min / Max (60s)` FPS + ms, Alt-Tab spike filtering, GPU vendor badge (`NVIDIA` / `AMD` / `INTEL`), Frame Generation output + native FPS readout (`108 FPS (54)`), `CPU Game | PC` clarity, configurable `GB` / `MB` memory units, single Cyan→Pink `VRAM Used` bar, and dot-coded VRAM pool breakdown.
+  - **`F10` Dual-Mode Graphics Overlay:** Default **`Simple`** drawer (`Quick`, `Upscaling`, `Display`, `Controls & HUD` with live DualSense/DS4 & F9 Graph Style controls; auto-docks opposite F9 for zero overlap) + full 9-tab **`Advanced`** panel via one header `[Simple | Advanced]` toggle (`M` key or click), fast mouse dropdowns, and Launcher language sync.
 - **In-Memory CPU & D3D12 Optimizations (`LARP_REMONO_*`):**
   - Never modifies any executable on disk. Includes verified TEB TLS inlining, UMA cache-flush/NT-store removal, TTAS lock upgrades, AVX2 sparse job helpers, async blended pipeline compilation, configurable RAM PSO preloading, and console-faithful shadow & reflection fixes.
 
@@ -62,14 +62,16 @@
 | `reMono v1.1.0` (ReBAR Direct Slab) | `4K` DLSS Quality (`1440p → 4K`) | `31.15 FPS` | `15.26 FPS` | `56.1 ms` | `2.31%` | `79.9%` |
 | **`reMono v1.2.0`** | **`4K` DLSS Quality (`1440p → 4K`)** | **`33.86 FPS`** | **`24.75 FPS`** | **`38.5 ms`** | **`0`** | **`81.3%`** |
 
-### Standardized 6-Zone Reference Track (`reMono v1.2.0` — Series X, RT ON, 60 FPS Cap, FG OFF)
+### Standardized 6-Zone Reference Track (`v1.2.0 → v1.2.1` — Series X, RT ON, 60 FPS Cap, FG OFF)
 
-| Profile | 6-Zone Avg | Rural Road | Coast | Interior | Downtown | High-Speed (180 km/h) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`1080p` DLSS Quality** (`720p → 1080p`) | **`39.43 FPS`** | `57.16 FPS` | `41.04 FPS` | `35.80 FPS` | `33.61 FPS` | `29.28 FPS` |
-| **`4K` DLSS Quality** (`1440p → 4K`) | **`36.28 FPS`** | `44.07 FPS` | `37.30 FPS` | `35.15 FPS` | `33.03 FPS` | `29.19 FPS` |
+| Version & Profile | Overall Avg | 1% Low | P99 Frame Time | Frames `≥50 ms` | High-Speed (180 km/h) | Downtown | Interior |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v1.2.0` · `1080p` DLSS Quality (`720p → 1080p`) | `37.00 FPS` | `16.2 FPS` | `54.1 ms` | `308` (`7 ≥100ms`) | `29.28 FPS` | `33.61 FPS` | `35.80 FPS` |
+| **`v1.2.1` · `1080p` DLSS Quality (`720p → 1080p`)** | **`39.93 FPS` (+7.9%)** | **`19.8 FPS` (+22.2%)** | **`45.9 ms` (-8.2 ms)** | **`73` (-76.3% · `0 ≥100ms`)** | **`32.73 FPS` (+11.8%)** | **`35.48 FPS` (+5.6%)** | **`39.63 FPS` (+10.7%)** |
+| `v1.2.0` · `4K` DLSS Quality (`1440p → 4K`) | `34.49 FPS` | `15.5 FPS` | `55.1 ms` | `314` (`4 ≥100ms`) | `29.19 FPS` | `33.03 FPS` | `35.15 FPS` |
+| **`v1.2.1` · `4K` DLSS Quality (`1440p → 4K`)** | **`35.14 FPS` (+1.9%)** | **`17.2 FPS` (+11.0%)** | **`52.2 ms` (-2.9 ms)** | **`201` (-36.0%)** | **`30.31 FPS` (+3.8%)** | **`33.89 FPS` (+2.6%)** | **`36.53 FPS` (+3.9%)** |
 
-*Even at `1440p → 4K` with full Hardware Ray Tracing and Frame Generation OFF, `reMono v1.2.0` eliminates `>50 ms` spikes on standard city gameplay (`24.75 FPS` 1% low, `5.0 ms` frame prep).*
+*Every non-high-speed zone in `1080p` Quality now sustains `≥ 29.2 FPS` P99 (`29.2–40.3 FPS`), while high-speed 180 km/h streaming drops `≥ 50 ms` hitches by `76.3%` with zero `≥ 100 ms` stalls and full shader-cache compatibility with `v1.1.0` / `v1.2.0`.*
 
 ---
 

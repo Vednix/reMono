@@ -1112,6 +1112,20 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
+pub(crate) fn perf_corner_is_left() -> bool {
+    static LEFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEFT.get_or_init(|| {
+        std::env::var("LARP_PERF_CORNER")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("left"))
+    })
+}
+
+/// Docks the Simple F10 drawer on the left when the F9 HUD is actively visible
+/// on the right edge so the two panels never overlap.
+pub(crate) fn simple_menu_dock_left() -> bool {
+    SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire) && !perf_corner_is_left()
+}
+
 /// The panel to draw at `place`: its number, its picture (opaque or floating)
 /// and the look it was drawn with, unless it is already `drawn`.
 enum DrawnContent {
@@ -1498,16 +1512,14 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return;
         }
-        let corner_left = || {
-            static LEFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *LEFT.get_or_init(|| {
-                std::env::var("LARP_PERF_CORNER")
-                    .is_ok_and(|v| v.trim().eq_ignore_ascii_case("left"))
-            })
-        };
+        let corner_left = super::perf_corner_is_left;
         let (x, y) = match place {
             Place::Middle if *dock_right => (
-                width.saturating_sub(f.Width + inset),
+                if super::simple_menu_dock_left() {
+                    inset
+                } else {
+                    width.saturating_sub(f.Width + inset)
+                },
                 (height.saturating_sub(f.Height)) / 2,
             ),
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),

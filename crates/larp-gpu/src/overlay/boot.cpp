@@ -167,6 +167,7 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
             return false;
         };
         bool above=isAboveGame(w,game);
+        bool aboveFg=(!gameFocused && fg && fg!=w && fg!=game && isAboveGame(w,fg));
         RECT old{}; GetWindowRect(w,&old);
         bool moved=old.left!=origin.x||old.top!=origin.y||old.right!=origin.x+width||old.bottom!=origin.y+height;
         auto now=Clock::now();
@@ -175,13 +176,20 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
         // or pull the owned `game` window back to the top when another app has focus.
         UINT asyncFlags=SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS;
         UINT moveFlags=moved ? 0 : (SWP_NOMOVE|SWP_NOSIZE);
-        if(moved || wantTopmost!=isTopmost || (!above && zCooldownOk)) {
+        if(moved || wantTopmost!=isTopmost || (gameFocused && !above && zCooldownOk) || (aboveFg && zCooldownOk)) {
             if(wantTopmost) {
                 SetWindowPos(w,HWND_TOPMOST,origin.x,origin.y,width,height,asyncFlags|moveFlags);
                 lastZPost=now;
             } else {
                 if(isTopmost) {
                     SetWindowPos(w,HWND_NOTOPMOST,origin.x,origin.y,width,height,asyncFlags|moveFlags);
+                    if(!gameFocused && fg && fg!=w && fg!=game) {
+                        SetWindowPos(w,fg,0,0,0,0,asyncFlags|SWP_NOMOVE|SWP_NOSIZE);
+                    }
+                    lastZPost=now;
+                } else if(!gameFocused && aboveFg) {
+                    // Drop splash behind the newly focused window so Alt-Tab reveals it immediately.
+                    SetWindowPos(w,fg,0,0,0,0,asyncFlags|SWP_NOMOVE|SWP_NOSIZE);
                     lastZPost=now;
                 } else if(gameFocused && !above) {
                     HWND prev=GetWindow(game,GW_HWNDPREV);
@@ -191,14 +199,6 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
                     }
                 } else if(moved) {
                     SetWindowPos(w,nullptr,origin.x,origin.y,width,height,asyncFlags|SWP_NOZORDER);
-                } else if(!above) {
-                    // Unfocused: keep splash directly above `game` ONLY if another window is above `game`
-                    // (never pass HWND_TOP while unfocused, which snaps Alt-Tab back to reMono).
-                    HWND prev=GetWindow(game,GW_HWNDPREV);
-                    if(prev && prev!=w) {
-                        SetWindowPos(w,prev,origin.x,origin.y,width,height,asyncFlags|SWP_NOMOVE|SWP_NOSIZE);
-                        lastZPost=now;
-                    }
                 }
             }
         }

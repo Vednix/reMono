@@ -448,7 +448,11 @@ fn render_simple(view: &MenuView, output_w: u32, output_h: u32, publish_hits: bo
     let ph = ph.min(output_h.max(1));
 
     let inset = ((20.0 * output_h as f32 / 1080.0).round() as u32).clamp(10, 44);
-    let ox = output_w.saturating_sub(pw + inset) as f32;
+    let ox = if super::simple_menu_dock_left() {
+        inset as f32
+    } else {
+        output_w.saturating_sub(pw + inset) as f32
+    };
     let oy = (output_h.saturating_sub(ph) / 2) as f32;
     let inv_w = 1.0 / (output_w.max(1) as f32);
     let inv_h = 1.0 / (output_h.max(1) as f32);

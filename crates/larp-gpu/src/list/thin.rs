@@ -698,6 +698,7 @@ enum PriorityMode {
 }
 
 impl PriorityMode {
+    #[cfg(test)]
     fn parse(asked: Option<&str>) -> Self {
         match asked.map(str::trim) {
             Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
