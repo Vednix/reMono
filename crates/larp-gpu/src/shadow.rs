@@ -2394,8 +2394,9 @@ impl Shadow {
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed in a heap shared with other such copies. Reused ranges are
+    /// cleared on the copy queue before the first upload or shader access
+    /// (`crate::ownedslab`).
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
@@ -2412,14 +2413,10 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        // Else placed in producer-segregated reusable slabs (`crate::ownedslab`).
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
             slab = Some(placed);
             Some(buffer)
         });

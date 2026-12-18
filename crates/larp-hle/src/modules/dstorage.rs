@@ -655,17 +655,19 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
-// On smaller CPUs a burst of ordinary reads can occupy every logical
-// processor alongside title recording and list translation. Leave dedicated E-core
-// placement and explicit worker overrides alone. Two workers on a 6C/12T
-// host kept the camera transition smooth even on the initial cache miss.
+// Cap primary DirectStorage workers on non-hybrid CPUs so high-speed streaming
+// bursts leave logical threads free for game simulation, subrender command-list
+// translators, and submission prep. Low-priority overflow burst workers assist
+// when queues build up.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
         base.min(ecores)
     } else if parallelism <= 12 {
         base.min(2)
+    } else if parallelism <= 16 {
+        base.min(4)
     } else {
-        base
+        base.min(8)
     }
 }
 
@@ -2172,7 +2174,8 @@ mod queue_tests {
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
         assert_eq!(streaming_workers(12, 12, 6), 6);
-        assert_eq!(streaming_workers(12, 16, 0), 12);
+        assert_eq!(streaming_workers(12, 16, 0), 4);
+        assert_eq!(streaming_workers(12, 24, 0), 8);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
@@ -2192,20 +2195,20 @@ mod queue_tests {
     }
 
     #[test]
-    fn streaming_keeps_the_full_ram_tier_above_twelve_threads() {
+    fn streaming_scales_primary_and_burst_workers_without_starving_render_threads() {
         let pool = |ram, threads, ecores| {
             let base = dstorage_workers_for(Some(ram), threads);
             let primary = streaming_workers(base, threads, ecores);
             (primary, burst_workers_for(base, primary, ecores))
         };
         assert_eq!(pool(32, 12, 0), (2, 2));
-        assert_eq!(pool(32, 13, 0), (12, 0));
-        assert_eq!(pool(32, 15, 0), (12, 0));
-        assert_eq!(pool(32, 16, 0), (12, 0));
-        assert_eq!(pool(64, 16, 0), (16, 0));
+        assert_eq!(pool(32, 13, 0), (4, 2));
+        assert_eq!(pool(32, 15, 0), (4, 2));
+        assert_eq!(pool(32, 16, 0), (4, 2));
+        assert_eq!(pool(64, 16, 0), (4, 2));
         assert_eq!(pool(16, 16, 0), (4, 0));
         assert_eq!(pool(32, 16, 6), (6, 0));
-        assert_eq!(pool(32, 17, 0), (12, 0));
+        assert_eq!(pool(32, 24, 0), (8, 2));
     }
 
     fn test_lanes(staging: u64) -> Lanes {

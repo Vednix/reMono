@@ -1523,6 +1523,16 @@ impl<T: Send + 'static> Ahead<T> {
         let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
         let run = move || {
             larp_tracy::thread_name(name);
+            // Keep background texture-creation and detiling burst workers below
+            // normal priority so high-speed streaming never preempts active
+            // command-list recording or frame submission.
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             let mut panics = 0u64;
             while let Ok(thing) = from.recv() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
