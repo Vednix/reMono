@@ -819,6 +819,28 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 /// upstream's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
 /// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
 /// `extra` (a folder the user picked). reMono's own `current` is left out.
+fn friendly_folder_label(path: &Path) -> String {
+    let is_generic = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower == "data"
+            || lower == "saves"
+            || (s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    for anc in path.ancestors().take(4) {
+        if let Some(name) = anc.file_name().and_then(|n| n.to_str())
+            && !name.is_empty()
+            && !is_generic(name)
+        {
+            return name.to_owned();
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Pasta selecionada")
+        .to_owned()
+}
+
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
@@ -837,9 +859,15 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
         }
     }
     if let Some(extra) = extra {
-        let label = "Chosen folder".to_owned();
+        let label = friendly_folder_label(extra);
         candidates.push((extra.to_owned(), label.clone()));
-        candidates.push((extra.join("data"), label));
+        candidates.push((extra.join("data"), label.clone()));
+        if let Some(parent) = extra.parent() {
+            candidates.push((parent.to_owned(), label.clone()));
+            if let Some(grand) = parent.parent() {
+                candidates.push((grand.to_owned(), label));
+            }
+        }
     }
     let current = fs::canonicalize(current).unwrap_or_else(|_| current.to_owned());
     let mut found: Vec<SaveSource> = Vec::new();

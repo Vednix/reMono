@@ -822,9 +822,11 @@ function renderTitlebar(s: AppState): string {
           <span>&gt;_</span>
           <span id="console-toggle-label">Console${s.consoleUnread > 0 && !s.consoleOpen ? ` (${s.consoleUnread})` : ''}</span>
         </button>
-        <button type="button" class="win-btn" data-action="win-min" title="Minimizar">${ICONS.min}</button>
-        <button type="button" class="win-btn" data-action="win-max" title="Maximizar">${ICONS.max}</button>
-        <button type="button" class="win-btn close" data-action="win-close" title="Fechar">${ICONS.close}</button>
+        <div class="win-caption-group">
+          <button type="button" class="win-btn caption" data-action="win-min" title="${lang === 'en' ? 'Minimize' : 'Minimizar'}">${ICONS.min}</button>
+          <button type="button" class="win-btn caption" data-action="win-max" title="${lang === 'en' ? 'Maximize' : 'Maximizar'}">${ICONS.max}</button>
+          <button type="button" class="win-btn caption close" data-action="win-close" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+        </div>
       </div>
     </header>
   `
@@ -3277,7 +3279,13 @@ function renderSettingsTab(s: AppState): string {
         <p>${esc(t(lang, 'settings.subtitle'))}</p>
       </div>
       <div class="header-actions">
-        <button type="button" class="btn sm" data-action="tab" data-value="saves">Gerenciar Saves &amp; Exportar →</button>
+        <button type="button" class="btn sm" data-action="save-config-snapshot" title="${lang === 'en' ? 'Save a snapshot of your current graphics and launcher settings' : 'Salva um ponto das suas configurações gráficas e do launcher atuais'}">${lang === 'en' ? 'Save Current Config' : 'Salvar Config Atual'}</button>
+        ${
+          s.configSnapshot
+            ? `<button type="button" class="btn sm primary" data-action="restore-config-snapshot" title="${esc(s.configSnapshot.console === 'series-s' ? 'Series S' : 'Series X')} · ${esc(s.configSnapshot.resolution)}">${lang === 'en' ? 'Restore Saved Config' : 'Restaurar Config Salva'}</button>`
+            : ''
+        }
+        <button type="button" class="btn sm" data-action="tab" data-value="saves">${lang === 'en' ? 'Saves & Export →' : 'Saves & Exportar →'}</button>
       </div>
     </div>
     <div class="subtabs">
@@ -3329,12 +3337,28 @@ export function renderSaveCardsHtml(s: AppState): string {
           : kind === 'auto'
             ? slot.name.startsWith('_auto_backup')
               ? lang === 'en'
-                ? 'Safety Auto'
-                : 'Segurança Auto'
+                ? 'Safety Backup'
+                : 'Backup de Segurança'
               : lang === 'en'
-                ? 'Auto Exit'
-                : 'Auto (Saída)'
+                ? 'Auto · On Exit'
+                : 'Auto · Ao Fechar'
             : 'Manual'
+      const kindTitle =
+        kind === 'checkpoint'
+          ? lang === 'en'
+            ? 'Manual instant checkpoint (never auto-deleted)'
+            : 'Checkpoint manual (nunca apagado automaticamente)'
+          : kind === 'auto'
+            ? slot.name.startsWith('_auto_backup')
+              ? lang === 'en'
+                ? 'Automatic safety backup created before restoring or resetting your save'
+                : 'Backup automático de segurança criado antes de restaurar ou zerar seu save'
+              : lang === 'en'
+                ? 'Automatic backup created when you closed the game'
+                : 'Backup automático salvo automaticamente ao fechar o jogo'
+            : lang === 'en'
+              ? 'Named manual backup (never auto-deleted)'
+              : 'Backup manual nomeado (nunca apagado automaticamente)'
       const kindPillClass = kind === 'checkpoint' ? 'info' : kind === 'auto' ? 'warn' : 'ok'
       const isRenaming = s.renamingSlot === slot.name
       const createdStr = fmtEpoch(slot.createdEpoch || slot.modifiedEpoch)
@@ -3344,7 +3368,7 @@ export function renderSaveCardsHtml(s: AppState): string {
       <div class="save-card kind-${kind}">
         <div class="save-card-top">
           <div class="save-card-badges">
-            <span class="pill ${kindPillClass}">${kindLabel}</span>
+            <span class="pill ${kindPillClass}" title="${esc(kindTitle)}">${kindLabel}</span>
             ${slot.hasConfig ? `<span class="pill ok" title="${lang === 'en' ? 'Includes settings.ini, bindings.ini & launcher config' : 'Inclui settings.ini, bindings.ini e config do launcher'}">Config ✓</span>` : ''}
           </div>
           <span class="save-card-size" title="${slot.files} ${lang === 'en' ? 'files' : 'arquivos'}">${fmtBytes(slot.sizeBytes)}</span>
@@ -3418,7 +3442,7 @@ function renderSavesTab(s: AppState): string {
             <strong>${ss?.activeModifiedEpoch ? esc(fmtEpoch(ss.activeModifiedEpoch)) : '—'}</strong>
           </div>
           <div class="save-autobackup-inline">
-            <span>${lang === 'en' ? 'Auto-backup on exit:' : 'Auto-backup ao sair:'}</span>
+            <span>${lang === 'en' ? 'Auto-backup on game close:' : 'Auto-backup ao fechar o jogo:'}</span>
             <select data-action="launch-auto-backup-count">
               ${[0, 5, 10, 20, 50]
                 .map((n) => {
@@ -3468,13 +3492,24 @@ function renderSavesTab(s: AppState): string {
       </div>
     </div>
 
+    <div class="save-create-strip">
+      <div class="save-create-label">
+        <strong>${lang === 'en' ? 'Create Named Backup' : 'Criar Novo Backup Nomeado'}</strong>
+        <span>${lang === 'en' ? 'Never deleted automatically — ideal before big missions or experiments.' : 'Nunca apagado automaticamente — ideal antes de missões ou testes.'}</span>
+      </div>
+      <div class="save-named-inline">
+        <input type="text" id="new-slot-name" placeholder="${lang === 'en' ? 'Name (e.g. Before mission)...' : 'Nome do backup (ex.: Antes da missão)...'}">
+        <button type="button" class="btn sm primary" data-action="backup-slot">+ ${lang === 'en' ? 'Create Backup' : 'Criar Backup'}</button>
+      </div>
+    </div>
+
     <div class="save-toolbar-bar">
       <div class="save-filter-pills">
         ${(
           [
             ['all', lang === 'en' ? `All (${countAll})` : `Todos (${countAll})`],
             ['checkpoint', `Checkpoints (${countCk})`],
-            ['auto', `Auto (${countAuto})`],
+            ['auto', lang === 'en' ? `Automatic (${countAuto})` : `Automáticos (${countAuto})`],
             ['manual', lang === 'en' ? `Manual (${countManual})` : `Manuais (${countManual})`],
           ] as const
         )
@@ -3485,11 +3520,7 @@ function renderSavesTab(s: AppState): string {
           .join('')}
       </div>
       <div class="save-toolbar-right">
-        <input type="text" id="save-search-input" class="save-search-input" data-action="save-search" value="${esc(s.saveSearch)}" placeholder="${lang === 'en' ? 'Filter by name...' : 'Filtrar por nome...'}">
-        <div class="save-named-inline">
-          <input type="text" id="new-slot-name" placeholder="${lang === 'en' ? 'Named backup...' : 'Backup nomeado...'}">
-          <button type="button" class="btn sm primary" data-action="backup-slot">+ ${lang === 'en' ? 'Create' : 'Criar'}</button>
-        </div>
+        <input type="text" id="save-search-input" class="save-search-input" data-action="save-search" value="${esc(s.saveSearch)}" placeholder="${lang === 'en' ? 'Search backups by name...' : 'Filtrar backups por nome...'}">
       </div>
     </div>
 
@@ -3497,7 +3528,7 @@ function renderSavesTab(s: AppState): string {
       ${renderSaveCardsHtml(s)}
     </div>
 
-    <div class="card" style="margin-top:16px">
+    <div class="card save-import-card">
       <div class="card-title">
         <span>${lang === 'en' ? 'Import From Other Local Installations' : 'Importar de Outras Instalações Locais'}</span>
         <button type="button" class="btn sm" data-action="browse-import-saves">${lang === 'en' ? 'Browse Folder...' : 'Procurar Pasta...'}</button>

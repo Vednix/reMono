@@ -2228,17 +2228,42 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'browse-import-saves': {
       const picked = await openDialog({ directory: true })
       if (typeof picked === 'string') {
+        const beforePaths = new Set(state.importableSaves.map((s) => s.dataDir.toLowerCase()))
         await refreshSaves(picked)
+        const normPicked = picked.replace(/[\\/]+$/, '').toLowerCase()
+        const matched = state.importableSaves.find((s) => {
+          const d = s.dataDir.replace(/[\\/]+$/, '').toLowerCase()
+          return d === normPicked || d.startsWith(`${normPicked}\\`) || normPicked.startsWith(`${d}\\`) || !beforePaths.has(d)
+        })
+        if (matched) {
+          showToast(
+            getLang(state) === 'en'
+              ? `Save found in "${matched.label}" (${matched.slots} file(s))! Click Import in the list below.`
+              : `Save encontrado em "${matched.label}" (${matched.slots} arquivo(s))! Clique em Importar na lista abaixo.`,
+          )
+        } else {
+          showToast(
+            getLang(state) === 'en'
+              ? 'No saves found in the selected folder. Choose an installation folder or its data/ directory.'
+              : 'Nenhum save encontrado na pasta selecionada. Escolha a pasta da instalação ou a pasta data/ que contém os saves.',
+            true,
+          )
+        }
       }
       return
     }
     case 'import-saves':
       try {
-        const msg = await invoke<string>('import_saves', {
+        await persistConfigNow()
+        await invoke<string>('import_saves', {
+          config: state.config,
           source: value,
-          dataDir: state.config.paths.dataDir,
         })
-        showToast(msg)
+        showToast(
+          getLang(state) === 'en'
+            ? 'Save imported! Your previous save & settings were backed up automatically as a Safety Backup.'
+            : 'Save importado com sucesso! Seu save e configs anteriores foram salvos em "Backup de Segurança".',
+        )
         await refreshSaves()
       } catch (err) {
         showToast(String(err), true)

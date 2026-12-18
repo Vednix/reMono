@@ -587,7 +587,7 @@ pub fn rename_slot(
 }
 
 /// Creates a safety backup of the current active saves (and configs) before destructive restore/import.
-fn write_safety_backup(base: &Path, config: &Config, safety_name: &str) {
+pub(crate) fn write_safety_backup(base: &Path, config: &Config, safety_name: &str) {
     let dst = active_saves_dir(&config.paths.data_dir);
     let (files, _, game_save_epoch) = save_dir_stats(&dst);
     if !dst.is_dir() || files == 0 {

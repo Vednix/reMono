@@ -15,7 +15,7 @@ export const ICONS = {
   play: `<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
   stop: `<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`,
   shield: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`,
-  min: `<svg viewBox="0 0 12 12" width="12" height="12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.4"/></svg>`,
-  max: `<svg viewBox="0 0 12 12" width="12" height="12"><rect x="2" y="2" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>`,
-  close: `<svg viewBox="0 0 12 12" width="12" height="12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+  min: `<svg viewBox="0 0 10 10" width="10" height="10" shape-rendering="crispEdges"><line x1="0" y1="5" x2="10" y2="5" stroke="currentColor" stroke-width="1"/></svg>`,
+  max: `<svg viewBox="0 0 10 10" width="10" height="10"><rect x="0.75" y="0.75" width="8.5" height="8.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1"/></svg>`,
+  close: `<svg viewBox="0 0 10 10" width="10" height="10"><path d="M0.75 0.75l8.5 8.5M9.25 0.75l-8.5 8.5" stroke="currentColor" stroke-width="1.05" stroke-linecap="round"/></svg>`,
 }

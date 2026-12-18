@@ -755,9 +755,16 @@ fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSou
 }
 
 #[tauri::command]
-fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
+fn import_saves(state: State<'_, Launcher>, config: Config, source: PathBuf) -> Reply<String> {
     let _settings = state.settings_io.lock().unwrap();
-    reply(pcsetup::import_saves(&source, &data_dir))
+    let had_active = !config.paths.data_dir.as_os_str().is_empty()
+        && crate::config::title_data_dir(&config.paths.data_dir)
+            .join("saves")
+            .is_dir();
+    if had_active {
+        saves::write_safety_backup(&state.base, &config, "_auto_backup_before_import");
+    }
+    reply(pcsetup::import_saves(&source, &config.paths.data_dir))
 }
 
 fn spawn_explorer(target: &std::ffi::OsStr) -> Result<()> {
