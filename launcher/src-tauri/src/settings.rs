@@ -270,6 +270,17 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     Ok(parse(&after))
 }
 
+/// Clears all known non-launch title overrides in `settings.ini` back to 1:1 console defaults,
+/// preserving user comments and unknown keys.
+pub fn reset_to_defaults(data_dir: &Path) -> Result<Values> {
+    let defaults: Values = SETTINGS
+        .iter()
+        .filter(|def| !def.at_launch())
+        .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
+        .collect();
+    save(data_dir, &defaults)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +353,27 @@ mod tests {
             assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
         }
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+    }
+
+    #[test]
+    fn reset_to_defaults_clears_known_overrides_and_preserves_comments() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = concat!(
+            "; user comment\r\n",
+            "[picture]\r\n",
+            "frame_rate = 60\r\n",
+            "texture_detail = 2 levels down\r\n",
+            "[untested]\r\n",
+            "bvh_quality = low\r\n",
+            "future_unknown_key = keep_me\r\n",
+        );
+        atomic_write(&path(temp.path()), original.as_bytes()).unwrap();
+        let after = reset_to_defaults(temp.path()).unwrap();
+        assert!(after.is_empty(), "expected all known overrides cleared, got {after:?}");
+        let raw = fs::read_to_string(path(temp.path())).unwrap();
+        assert!(raw.contains("; user comment"));
+        assert!(raw.contains("future_unknown_key = keep_me"));
+        assert!(!raw.contains("texture_detail"));
+        assert!(!raw.contains("bvh_quality"));
     }
 }

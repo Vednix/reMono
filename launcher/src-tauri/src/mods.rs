@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
@@ -37,6 +38,8 @@ pub struct ModEntry {
     pub installed: bool,
     pub enabled: bool,
     pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
     pub installed_files: Vec<String>,
     pub is_coop_bundle: bool,
     pub coop_launcher_ready: bool,
@@ -176,6 +179,18 @@ const CURATED: &[CuratedSpec] = &[
         guide_pt: "1. Clique em Instalar para baixar VarIableWeather.dll e VarIableWeather.ini direto em mods/.\n2. Totalmente compatível com o reMono! O launcher desliga automaticamente o 'Weather Fix' interno para os dois não disputarem o clima.\n3. Clique em '⚙ Configurar' neste card para ajustar frequência de chuvas (fair_share), intensidade (variance), furacões ou forçar um clima fixo (ex: Hurricane) sem editar texto manualmente.",
         guide_en: "1. Click Install to download VarIableWeather.dll and VarIableWeather.ini directly into mods/.\n2. Fully compatible with reMono! The launcher automatically turns off the built-in Weather Fix toggle so both never conflict.\n3. Click '⚙ Configure' on this card to adjust fair weather %, storm intensity, hurricanes, or force a fixed weather (e.g. Hurricane) directly from the launcher.",
     },
+    CuratedSpec {
+        id: "kerosene",
+        name: "Kerosene",
+        category: "Modding / Script Hook",
+        default_repo: "https://github.com/ACDevkit/Kerosene",
+        is_coop_bundle: false,
+        desc_pt: "Framework open-source (MIT) de modding e scripting compatível com o runtime do reMono, verificado automaticamente por SHA-256.",
+        desc_en: "Open-source (MIT) modding and scripting runtime compatible with reMono, automatically verified via SHA-256.",
+        hotkey: "Automático (verifique o README da release)",
+        guide_pt: "1. Clique em Instalar para baixar automaticamente o pacote correto para reMono (*-larp.zip) com verificação SHA-256 oficial da release.\n2. Todos os arquivos compatíveis são instalados na pasta mods/ preservando eventuais arquivos .ini existentes.\n3. Você pode atualizar em 1 clique sempre que uma nova release for detectada pelo verificador de updates de mods.",
+        guide_en: "1. Click Install to automatically download the matching reMono build (*-larp.zip) with official release SHA-256 verification.\n2. Compatible binaries and configuration files are installed into mods/ while preserving any existing .ini settings.\n3. Update in 1 click whenever a newer release is detected by the mod update checker.",
+    },
 ];
 
 fn mods_root(base: &Path) -> PathBuf {
@@ -192,6 +207,38 @@ fn meta_path(base: &Path) -> PathBuf {
 
 fn remote_cache_path(base: &Path) -> PathBuf {
     base.join("mods-registry-cache.json")
+}
+
+fn updates_cache_path(base: &Path) -> PathBuf {
+    base.join("mods-updates-cache.json")
+}
+
+fn load_updates_cache(base: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(updates_cache_path(base))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_updates_cache(base: &Path, map: &BTreeMap<String, String>) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(map) {
+        let _ = crate::settings::atomic_write(&updates_cache_path(base), &bytes);
+    }
+}
+
+pub fn normalize_version_tag(tag: &str) -> String {
+    tag.trim()
+        .trim_start_matches(['v', 'V'])
+        .to_ascii_lowercase()
+}
+
+pub fn is_mod_update_available(installed: Option<&str>, latest: Option<&str>) -> bool {
+    let (Some(inst), Some(lat)) = (installed, latest) else {
+        return false;
+    };
+    let a = normalize_version_tag(inst);
+    let b = normalize_version_tag(lat);
+    !a.is_empty() && !b.is_empty() && a != b
 }
 
 fn load_installed_map(base: &Path) -> BTreeMap<String, InstalledMeta> {
@@ -240,6 +287,7 @@ pub fn list(base: &Path, config: &Config) -> ModsPayload {
     let ddir = mods_disabled_root(base);
     let installed_map = load_installed_map(base);
     let remote = load_remote_registry(base);
+    let latest_map = load_updates_cache(base);
 
     let curated: Vec<ModEntry> = CURATED
         .iter()
@@ -268,6 +316,11 @@ pub fn list(base: &Path, config: &Config) -> ModsPayload {
             let config_file = find_mod_config_file(base, spec.id, &installed_files)
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
 
+            let installed_version = meta.and_then(|m| m.version.clone());
+            let latest_version = latest_map.get(spec.id).cloned();
+            let update_available =
+                installed && is_mod_update_available(installed_version.as_deref(), latest_version.as_deref());
+
             ModEntry {
                 id: spec.id.to_owned(),
                 name: spec.name.to_owned(),
@@ -280,7 +333,9 @@ pub fn list(base: &Path, config: &Config) -> ModsPayload {
                 effective_repo: effective,
                 installed,
                 enabled,
-                installed_version: meta.and_then(|m| m.version.clone()),
+                installed_version,
+                latest_version,
+                update_available,
                 installed_files,
                 is_coop_bundle: spec.is_coop_bundle,
                 coop_launcher_ready,
@@ -368,6 +423,112 @@ fn release_api_from_url(raw: &str) -> Result<String> {
     bail!("URL de repositório inválida (use https://github.com/usuario/repo ou usuario/repo): {raw}");
 }
 
+fn select_release_asset<'a>(id: &str, assets: &'a [GhAsset]) -> Option<&'a GhAsset> {
+    if id == "kerosene" {
+        // Kerosene publishes both `-larp.zip` (for reMono) and `-victory-darner.zip`; always select `-larp.zip`.
+        if let Some(a) = assets.iter().find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            !l.contains("source")
+                && !l.contains("sha256")
+                && !l.contains("victory-darner")
+                && l.contains("larp")
+                && l.ends_with(".zip")
+        }) {
+            return Some(a);
+        }
+    }
+    assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            !l.contains("source")
+                && !l.contains("sha256")
+                && !l.contains("victory-darner")
+                && l.ends_with(".zip")
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                !l.contains("source")
+                    && !l.contains("sha256")
+                    && (l.ends_with(".dll") || l.ends_with(".asi"))
+            })
+        })
+}
+
+fn verify_sha256sums(bytes: &[u8], asset_name: &str, sums_text: &str) -> Result<()> {
+    let target = asset_name.trim().to_ascii_lowercase();
+    let expected = sums_text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?.trim();
+        let file = parts.next()?.trim().trim_start_matches('*').to_ascii_lowercase();
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && file == target {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
+    });
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual == expected,
+        "Falha na verificação SHA-256 de {asset_name}: esperado {expected}, obtido {actual}"
+    );
+    Ok(())
+}
+
+/// Checks GitHub/Git latest release tags for all installed curated mods (and caches them locally).
+pub fn check_updates(base: &Path, config: &Config) -> Result<ModsPayload> {
+    let installed_map = load_installed_map(base);
+    let remote = load_remote_registry(base);
+    let mut cache = load_updates_cache(base);
+
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("reMono-Launcher/{}", updater::CURRENT_VERSION))
+        .build()?;
+
+    for spec in CURATED {
+        if !installed_map.contains_key(spec.id) {
+            continue;
+        }
+        let repo_url = config
+            .mod_repo_overrides
+            .get(spec.id)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| remote.mods.get(spec.id).cloned().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| spec.default_repo.to_owned());
+        let Ok(api_url) = release_api_from_url(&repo_url) else {
+            continue;
+        };
+        let Ok(resp) = client
+            .get(&api_url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(body) = resp.text()
+            && let Ok(rel) = serde_json::from_str::<GhRelease>(&body)
+            && !rel.tag_name.trim().is_empty()
+        {
+            cache.insert(spec.id.to_owned(), rel.tag_name.trim().to_owned());
+        }
+    }
+
+    save_updates_cache(base, &cache);
+    Ok(list(base, config))
+}
+
 pub fn install(app: &AppHandle, base: &Path, config: &Config, id: &str) -> Result<ModsPayload> {
     let spec = CURATED
         .iter()
@@ -399,29 +560,26 @@ pub fn install(app: &AppHandle, base: &Path, config: &Config, id: &str) -> Resul
     let body = resp.text().context("Lendo resposta da release")?;
     let release: GhRelease = serde_json::from_str(&body).context("Lendo JSON da release")?;
 
-    // Pick best asset: prefer non-source release `.zip` first (bundles DLL + default `.ini` config),
-    // then standalone `.dll` / `.asi`.
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| {
-            let l = a.name.to_ascii_lowercase();
-            !l.contains("source") && !l.contains("sha256") && l.ends_with(".zip")
-        })
-        .or_else(|| {
-            release.assets.iter().find(|a| {
-                let l = a.name.to_ascii_lowercase();
-                !l.contains("source")
-                    && !l.contains("sha256")
-                    && (l.ends_with(".dll") || l.ends_with(".asi"))
-            })
-        })
+    let asset = select_release_asset(id, &release.assets)
         .context("Nenhum asset instalável (.zip, .dll ou .asi) encontrado nesta release")?;
 
     emit_mod(app, id, "download", format!("Baixando {} ({})...", asset.name, release.tag_name));
     let mut dl = client.get(&asset.browser_download_url).send()?.error_for_status()?;
     let mut bytes = Vec::new();
     dl.read_to_end(&mut bytes)?;
+
+    if let Some(sums_asset) = release.assets.iter().find(|a| {
+        let l = a.name.to_ascii_lowercase();
+        l.contains("sha256") && l.ends_with(".txt")
+    }) {
+        emit_mod(app, id, "verify", format!("Verificando SHA-256 ({})...", sums_asset.name));
+        if let Ok(resp) = client.get(&sums_asset.browser_download_url).send()
+            && resp.status().is_success()
+            && let Ok(sums_text) = resp.text()
+        {
+            verify_sha256sums(&bytes, &asset.name, &sums_text)?;
+        }
+    }
 
     let mdir = mods_root(base);
     fs::create_dir_all(&mdir)?;
@@ -494,6 +652,9 @@ pub fn install(app: &AppHandle, base: &Path, config: &Config, id: &str) -> Resul
         },
     );
     save_installed_map(base, &map)?;
+    let mut updates = load_updates_cache(base);
+    updates.insert(id.to_owned(), release.tag_name.clone());
+    save_updates_cache(base, &updates);
     emit_mod(app, id, "done", format!("{} {} instalado!", spec.name, release.tag_name));
     Ok(list(base, config))
 }
@@ -706,4 +867,49 @@ pub fn save_mod_config(base: &Path, id: &str, updates: Vec<ModConfigEntry>) -> R
     final_text.push_str("\r\n");
     crate::settings::atomic_write(&path, final_text.as_bytes())?;
     load_mod_config(base, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kerosene_selects_larp_zip_and_never_victory_darner() {
+        let assets = vec![
+            GhAsset {
+                name: "Kerosene-0.13.5-alpha-victory-darner.zip".into(),
+                browser_download_url: "https://example.invalid/vd.zip".into(),
+            },
+            GhAsset {
+                name: "Kerosene-0.13.5-alpha-SHA256SUMS.txt".into(),
+                browser_download_url: "https://example.invalid/sums.txt".into(),
+            },
+            GhAsset {
+                name: "Kerosene-0.13.5-alpha-larp.zip".into(),
+                browser_download_url: "https://example.invalid/larp.zip".into(),
+            },
+        ];
+        let picked = select_release_asset("kerosene", &assets).expect("asset");
+        assert_eq!(picked.name, "Kerosene-0.13.5-alpha-larp.zip");
+    }
+
+    #[test]
+    fn sha256sums_verification_accepts_match_and_rejects_mismatch() {
+        let payload = b"kerosene-test-payload";
+        let mut h = Sha256::new();
+        h.update(payload);
+        let good = format!("{:x}", h.finalize());
+        let sums = format!("{good}  Kerosene-0.13.5-alpha-larp.zip\n");
+        assert!(verify_sha256sums(payload, "Kerosene-0.13.5-alpha-larp.zip", &sums).is_ok());
+
+        let bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  Kerosene-0.13.5-alpha-larp.zip\n";
+        assert!(verify_sha256sums(payload, "Kerosene-0.13.5-alpha-larp.zip", bad_sums).is_err());
+    }
+
+    #[test]
+    fn mod_update_detection_normalizes_v_prefix() {
+        assert!(!is_mod_update_available(Some("v0.13.5-alpha"), Some("0.13.5-alpha")));
+        assert!(is_mod_update_available(Some("v0.13.4-alpha"), Some("v0.13.5-alpha")));
+        assert!(!is_mod_update_available(None, Some("v0.13.5-alpha")));
+    }
 }

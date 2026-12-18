@@ -1140,6 +1140,22 @@ pub fn snapshot_info(base: &Path) -> Option<ConfigSnapshotInfo> {
     load_snapshot(base).ok().map(|s| s.info())
 }
 
+/// Builds clean factory-default `LaunchOptions` tailored to detected hardware,
+/// preserving `first_boot_done` and the user's selected UI language.
+pub fn factory_reset_launch(prev: &LaunchOptions, hw: &crate::hardware::Hardware) -> LaunchOptions {
+    let mut launch = LaunchOptions::default();
+    launch.preload_no_depth = hw.recommended_preload.clone();
+    let gpu_lower = hw.gpu.as_deref().unwrap_or("").to_ascii_lowercase();
+    launch.use_mfg_unlocker = gpu_lower.contains("rtx 20")
+        || gpu_lower.contains("rtx 30")
+        || gpu_lower.contains("rtx 40");
+    launch.first_boot_done = prev.first_boot_done;
+    if !prev.language.trim().is_empty() {
+        launch.language = prev.language.clone();
+    }
+    launch
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,5 +1236,51 @@ mod tests {
         fs::create_dir_all(data.join("CAFEBABE").join("saves")).unwrap();
         assert_eq!(resolve_title_id(&data), "CAFEBABE");
         assert_eq!(title_data_dir(&data), data.join("CAFEBABE"));
+    }
+
+    #[test]
+    fn factory_reset_preserves_language_first_boot_and_adapts_hardware() {
+        let mut prev = LaunchOptions::default();
+        prev.console = "series-s".into();
+        prev.resolution = "1280x720".into();
+        prev.rt = "off".into();
+        prev.rebar_direct_mode = "on".into();
+        prev.first_boot_done = true;
+        prev.language = "pt-BR".into();
+        prev.ui_mode = "advanced".into();
+
+        let hw_50 = crate::hardware::Hardware {
+            gpu: Some("NVIDIA GeForce RTX 5070 Ti".into()),
+            vram_bytes: Some(16 * (1 << 30)),
+            cpu_name: None,
+            logical_cores: 16,
+            total_ram_bytes: Some(64 * (1 << 30)),
+            avail_ram_bytes: None,
+            os: "windows".into(),
+            os_build: 26100,
+            recommended_preload: "all".into(),
+            rebar_recommended: true,
+            rebar_bios_enabled: Some(true),
+            rebar_bar_bytes: Some(16 * (1 << 30)),
+            desktop_width: Some(2560),
+            desktop_height: Some(1440),
+        };
+        let reset = factory_reset_launch(&prev, &hw_50);
+        assert_eq!(reset.console, "series-x");
+        assert_eq!(reset.resolution, "2560x1440");
+        assert_eq!(reset.rt, "hardware");
+        assert_eq!(reset.rebar_direct_mode, "auto");
+        assert_eq!(reset.preload_no_depth, "all");
+        assert!(!reset.use_mfg_unlocker);
+        assert!(reset.first_boot_done);
+        assert_eq!(reset.language, "pt-BR");
+        assert_eq!(reset.ui_mode, "simple");
+
+        let mut hw_40 = hw_50;
+        hw_40.gpu = Some("NVIDIA GeForce RTX 4070".into());
+        hw_40.recommended_preload = "auto".into();
+        let reset40 = factory_reset_launch(&prev, &hw_40);
+        assert!(reset40.use_mfg_unlocker);
+        assert_eq!(reset40.preload_no_depth, "auto");
     }
 }

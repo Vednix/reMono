@@ -461,6 +461,17 @@ async fn sync_mods_registry(
 }
 
 #[tauri::command]
+async fn check_mods_updates(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<mods::ModsPayload> {
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || reply(mods::check_updates(&root, &config)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn install_mod(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -859,6 +870,52 @@ fn restore_config_snapshot(
     })())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FactoryResetReply {
+    config: Config,
+    settings: Values,
+    backup_info: config::ConfigSnapshotInfo,
+}
+
+#[tauri::command]
+fn reset_factory_config(
+    state: State<'_, Launcher>,
+    mut config: Config,
+    reset_game_settings: bool,
+) -> Reply<FactoryResetReply> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        let current_settings = config::data_dir(&config.paths.data_dir)
+            .and_then(|dir| settings::load(&dir))
+            .unwrap_or_default();
+        let backup_info = config::save_snapshot(
+            &state.base,
+            &config.launch,
+            &current_settings,
+            "auto-pre-factory-reset",
+        )?;
+
+        let hw = hardware::detect();
+        config.launch = config::factory_reset_launch(&config.launch, &hw);
+        config.theme = config::Theme::default();
+        config.save(&state.base)?;
+
+        let next_settings = if reset_game_settings {
+            let dir = config::data_dir(&config.paths.data_dir)?;
+            settings::reset_to_defaults(&dir)?
+        } else {
+            current_settings
+        };
+
+        Ok(FactoryResetReply {
+            config,
+            settings: next_settings,
+            backup_info,
+        })
+    })())
+}
+
 #[tauri::command]
 fn benchmark_status(
     state: State<'_, Launcher>,
@@ -1016,6 +1073,7 @@ fn main() {
             install_update,
             list_mods,
             sync_mods_registry,
+            check_mods_updates,
             install_mod,
             toggle_curated_mod,
             toggle_local_mod,
@@ -1046,6 +1104,7 @@ fn main() {
             config_snapshot_info,
             save_config_snapshot,
             restore_config_snapshot,
+            reset_factory_config,
             pc_checks,
             pc_fix,
             find_saves,

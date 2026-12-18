@@ -42,7 +42,8 @@ import type {
   UpdateProgress,
   Values,
 } from './types'
-import { essentialRuntimeIdsForGpu, renderApp, renderSaveCardsHtml } from './views'
+import { buildSpotlightCatalog, filterSpotlightItems, type SpotlightItem } from './spotlight'
+import { essentialRuntimeIdsForGpu, renderApp, renderSaveCardsHtml, renderSpotlightListHtml } from './views'
 import { runtimeMessage, currentRuntime } from './runtimeProgress'
 import { dockText, progressMeta, progressTitle } from './shaderProgress'
 
@@ -54,6 +55,100 @@ const appWindow = getCurrentWindow()
 
 let toastTimer: number | null = null
 let saveConfigTimer: number | null = null
+let highlightTimer: number | null = null
+let modsUpdatesAutoChecked = false
+
+function openSpotlight(): void {
+  if (!state.config || !state.config.launch.firstBootDone) return
+  state.showSpotlight = true
+  state.spotlightQuery = ''
+  state.spotlightIndex = 0
+  render()
+  requestAnimationFrame(() => {
+    const inp = document.getElementById('spotlight-search-input') as HTMLInputElement | null
+    inp?.focus()
+    inp?.select()
+  })
+}
+
+function activateSpotlightItem(item: SpotlightItem): void {
+  state.showSpotlight = false
+  state.spotlightQuery = ''
+  state.spotlightIndex = 0
+
+  if (item.action === 'open-factory-reset-modal') {
+    state.tab = 'settings'
+    state.settingsSub = 'desempenho'
+    state.factoryResetIncludeGame = true
+    state.showFactoryResetModal = true
+    render()
+    return
+  }
+
+  state.tab = item.tab
+  if (item.settingsSub) state.settingsSub = item.settingsSub
+  if (item.setupSub) state.setupSub = item.setupSub
+  if (item.requireAdvanced && state.config && state.config.launch.uiMode !== 'advanced') {
+    state.config.launch.uiMode = 'advanced'
+    scheduleSaveConfig()
+  }
+  state.highlightKey = item.targetKey ?? null
+  render()
+
+  if (item.tab === 'shaders') void refreshShaderCacheQuick()
+  if (item.tab === 'controls') void refreshBindings()
+  if (item.tab === 'mods') void refreshMods()
+  if (item.tab === 'benchmarks') {
+    void refreshBenchmarkStatus(false)
+    void refreshConfigSnapshot()
+  }
+  if (item.tab === 'setup') {
+    void refreshPcChecks()
+    void refreshRuntimes()
+  }
+  if (item.tab === 'saves') void refreshSaves()
+
+  if (item.targetKey) {
+    if (highlightTimer) window.clearTimeout(highlightTimer)
+    requestAnimationFrame(() => {
+      const row = root.querySelector<HTMLElement>(
+        `[data-setting-key="${CSS.escape(item.targetKey!)}"]`,
+      )
+      row?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    highlightTimer = window.setTimeout(() => {
+      state.highlightKey = null
+      root.querySelectorAll('.spotlight-hit').forEach((n) => n.classList.remove('spotlight-hit'))
+    }, 2000)
+  }
+}
+
+async function checkModsUpdates(silent = false): Promise<void> {
+  if (!state.config || state.checkingModUpdates) return
+  state.checkingModUpdates = true
+  if (!silent) render()
+  try {
+    state.mods = await invoke<ModsPayload>('check_mods_updates', { config: state.config })
+    const count = state.mods.curated.filter((m) => m.updateAvailable).length
+    if (!silent) {
+      const en = getLang(state) === 'en'
+      showToast(
+        count > 0
+          ? en
+            ? `${count} mod update(s) available!`
+            : `${count} atualização(ões) de mod disponível(is)!`
+          : en
+            ? 'All installed mods are up to date.'
+            : 'Todos os mods instalados estão atualizados.',
+      )
+    }
+  } catch (err) {
+    if (!silent) showToast(String(err), true)
+  } finally {
+    state.checkingModUpdates = false
+    render()
+  }
+}
 
 function runtimeError(msg: string) {
   const en = getLang(state) === 'en'
@@ -784,7 +879,18 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       if (state.tab === 'shaders') void refreshShaderCacheQuick()
       if (state.tab === 'controls') void refreshBindings()
-      if (state.tab === 'mods') void refreshMods()
+      if (state.tab === 'mods') {
+        void refreshMods().then(() => {
+          if (!modsUpdatesAutoChecked && state.mods?.curated.some((m) => m.installed)) {
+            modsUpdatesAutoChecked = true
+            void checkModsUpdates(true)
+          }
+        })
+      }
+      if (state.tab === 'benchmarks') {
+        void refreshBenchmarkStatus(false)
+        void refreshConfigSnapshot()
+      }
       if (state.tab === 'setup') {
         void refreshPcChecks()
         void refreshRuntimes()
@@ -1093,6 +1199,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast(msg)
       } else if (value === 'series-s-fps') {
         state.config.launch.console = 'series-s'
+        const dw = hw?.desktopWidth ?? 1920
+        const dh = hw?.desktopHeight ?? 1080
+        state.config.launch.resolution = dw < 1920 || dh < 1080 ? 'default' : '1920x1080'
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
         state.config.launch.lazyPipelines = false
         await persistConfigNow()
@@ -1101,7 +1210,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
           upscaler_mode: 'quality',
           frame_rate: '60',
         })
-        showToast(`Preset Mais FPS — Series S (Stream Budget ${state.config.launch.streamBudget ? '8000 MB' : 'automático'} · 60 FPS) aplicado!`)
+        showToast(
+          `Preset Mais FPS — Series S (${state.config.launch.resolution === 'default' ? 'Nativa' : '1080p'} · Stream ${state.config.launch.streamBudget ? '8000 MB' : 'auto'} · 60 FPS) aplicado!`,
+        )
       }
       render()
       return
@@ -1368,11 +1479,57 @@ async function handleClick(el: HTMLElement): Promise<void> {
       return
     case 'open-benchmark-modal':
       state.benchmarkNotice = null
-      state.showBenchmarkModal = true
+      state.showBenchmarkModal = false
+      state.tab = 'benchmarks'
       render()
       void refreshBenchmarkStatus(false)
       void refreshConfigSnapshot()
       return
+    case 'open-spotlight':
+      openSpotlight()
+      return
+    case 'spotlight-pick': {
+      const catalog = buildSpotlightCatalog(state)
+      const picked = catalog.find((i) => i.id === id)
+      if (picked) activateSpotlightItem(picked)
+      return
+    }
+    case 'open-factory-reset-modal':
+      state.factoryResetIncludeGame = true
+      state.showFactoryResetModal = true
+      render()
+      return
+    case 'toggle-factory-reset-game':
+      state.factoryResetIncludeGame = !state.factoryResetIncludeGame
+      render()
+      return
+    case 'confirm-factory-reset': {
+      state.showFactoryResetModal = false
+      try {
+        await persistConfigNow()
+        const res = await invoke<{
+          config: Config
+          settings: Values
+          backupInfo: ConfigSnapshotInfo
+        }>('reset_factory_config', {
+          config: state.config,
+          resetGameSettings: state.factoryResetIncludeGame,
+        })
+        state.config = res.config
+        state.settings = res.settings
+        state.configSnapshot = res.backupInfo
+        const en = getLang(state) === 'en'
+        showToast(
+          en
+            ? 'Factory defaults restored! Your previous setup was backed up (click "Restore Saved Config" anytime to undo).'
+            : 'Padrão de fábrica restaurado! Sua config anterior foi salva em backup (clique em "Restaurar Config Salva" para desfazer quando quiser).',
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
     case 'toggle-diag-presentmon': {
       const next = !state.diagIncludePresentmon
       if (next) {
@@ -1513,8 +1670,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.showPhasesModal = false
       state.showFaqModal = false
       state.showResetSaveModal = false
+      state.showFactoryResetModal = false
       state.showUpdateModal = false
       state.showBenchmarkModal = false
+      state.showSpotlight = false
       render()
       return
     case 'zip-logs':
@@ -1575,6 +1734,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       return
 
+    case 'check-mods-updates':
+      await checkModsUpdates(false)
+      return
     case 'sync-mods':
       try {
         state.mods = await invoke<ModsPayload>('sync_mods_registry', { config: state.config })
@@ -2432,7 +2594,55 @@ window.addEventListener(
   'keydown',
   (ev) => {
     if (!state.capturingBind) {
-      if (ev.key === 'Escape' && (state.showUpdateModal || state.showFaqModal || state.showPhasesModal)) {
+      if ((ev.ctrlKey || ev.metaKey) && (ev.key.toLowerCase() === 'f' || ev.key.toLowerCase() === 'k')) {
+        ev.preventDefault()
+        if (state.showSpotlight) {
+          state.showSpotlight = false
+          render()
+        } else {
+          openSpotlight()
+        }
+        return
+      }
+      if (state.showSpotlight) {
+        const matches = filterSpotlightItems(buildSpotlightCatalog(state), state.spotlightQuery, 12)
+        if (ev.key === 'Escape') {
+          ev.preventDefault()
+          state.showSpotlight = false
+          render()
+          return
+        }
+        if (ev.key === 'ArrowDown' && matches.length > 0) {
+          ev.preventDefault()
+          state.spotlightIndex = (state.spotlightIndex + 1) % matches.length
+          const listEl = document.getElementById('spotlight-results')
+          if (listEl) listEl.innerHTML = renderSpotlightListHtml(state)
+          return
+        }
+        if (ev.key === 'ArrowUp' && matches.length > 0) {
+          ev.preventDefault()
+          state.spotlightIndex = (state.spotlightIndex - 1 + matches.length) % matches.length
+          const listEl = document.getElementById('spotlight-results')
+          if (listEl) listEl.innerHTML = renderSpotlightListHtml(state)
+          return
+        }
+        if (ev.key === 'Enter' && matches.length > 0) {
+          ev.preventDefault()
+          const idx = Math.min(Math.max(state.spotlightIndex, 0), matches.length - 1)
+          activateSpotlightItem(matches[idx])
+          return
+        }
+        return
+      }
+      if (
+        ev.key === 'Escape' &&
+        (state.showUpdateModal ||
+          state.showFaqModal ||
+          state.showPhasesModal ||
+          state.showResetSaveModal ||
+          state.showFactoryResetModal ||
+          state.showBenchmarkModal)
+      ) {
         const installing = Boolean(
           state.updateProgress && state.updateProgress.stage !== 'error' && state.updateProgress.stage !== 'done',
         )
@@ -2440,6 +2650,9 @@ window.addEventListener(
           state.showUpdateModal = false
           state.showFaqModal = false
           state.showPhasesModal = false
+          state.showResetSaveModal = false
+          state.showFactoryResetModal = false
+          state.showBenchmarkModal = false
           render()
         }
       }
@@ -2528,6 +2741,11 @@ root.addEventListener('input', (ev) => {
     if (listEl) listEl.innerHTML = renderSaveCardsHtml(state)
   } else if (target.id === 'rename-slot-input') {
     state.renameDraft = target.value
+  } else if (target.id === 'spotlight-search-input') {
+    state.spotlightQuery = target.value
+    state.spotlightIndex = 0
+    const listEl = document.getElementById('spotlight-results')
+    if (listEl) listEl.innerHTML = renderSpotlightListHtml(state)
   }
 })
 

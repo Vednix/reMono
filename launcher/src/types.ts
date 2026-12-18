@@ -1,6 +1,6 @@
 export type Values = Record<string, string>
 export type Lang = 'pt-BR' | 'en'
-export type Tab = 'home' | 'shaders' | 'controls' | 'mods' | 'setup' | 'settings' | 'saves' | 'credits'
+export type Tab = 'home' | 'settings' | 'controls' | 'saves' | 'mods' | 'benchmarks' | 'shaders' | 'setup' | 'credits'
 export type SetupSubTab = 'pc' | 'runtimes'
 export type SettingsSubTab = 'principais' | 'upscaling' | 'otimizacoes' | 'desempenho' | 'avancado'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
@@ -322,6 +322,8 @@ export interface ModEntry {
   installed: boolean
   enabled: boolean
   installedVersion: string | null
+  latestVersion: string | null
+  updateAvailable: boolean
   installedFiles: string[]
   isCoopBundle: boolean
   coopLauncherReady: boolean

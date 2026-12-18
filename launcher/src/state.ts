@@ -79,8 +79,15 @@ export interface AppState {
   showPhasesModal: boolean
   showFaqModal: boolean
   showResetSaveModal: boolean
+  showFactoryResetModal: boolean
+  factoryResetIncludeGame: boolean
   showUpdateModal: boolean
   showBenchmarkModal: boolean
+  showSpotlight: boolean
+  spotlightQuery: string
+  spotlightIndex: number
+  highlightKey: string | null
+  checkingModUpdates: boolean
   updateBannerRevealed: boolean
   updateInfo: UpdateInfo | null
   updateProgress: UpdateProgress | null
@@ -153,8 +160,15 @@ export function createInitialState(): AppState {
     showPhasesModal: false,
     showFaqModal: false,
     showResetSaveModal: false,
+    showFactoryResetModal: false,
+    factoryResetIncludeGame: true,
     showUpdateModal: false,
     showBenchmarkModal: false,
+    showSpotlight: false,
+    spotlightQuery: '',
+    spotlightIndex: 0,
+    highlightKey: null,
+    checkingModUpdates: false,
     updateBannerRevealed: false,
     updateInfo: null,
     updateProgress: null,

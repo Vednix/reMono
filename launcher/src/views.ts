@@ -3,6 +3,7 @@ import remonoIconUrl from './assets/remono-icon.png'
 import { ICONS } from './icons'
 import { runtimeMessage } from './runtimeProgress'
 import { dockText, progressMeta, progressTitle } from './shaderProgress'
+import { buildSpotlightCatalog, filterSpotlightItems } from './spotlight'
 import { t } from './i18n'
 import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from './state'
 import type { ModEntry, SetupCheck, ShaderTier, Tab } from './types'
@@ -689,6 +690,7 @@ function rebarDirectActive(s: AppState): {
   biosEnabled: boolean | null
   barGb: number | null
   vramGb: number
+  recommended: boolean
 } {
   const raw = s.config?.launch.rebarDirectMode ?? 'auto'
   const mode: 'auto' | 'on' | 'off' = raw === 'on' || raw === 'off' ? raw : 'auto'
@@ -698,7 +700,7 @@ function rebarDirectActive(s: AppState): {
   const barGb = s.hardware?.rebarBarBytes ? Math.round(s.hardware.rebarBarBytes / 1073741824) : null
   const requested = mode === 'on' || (mode === 'auto' && rec)
   const active = requested && biosEnabled !== false
-  return { mode, active, requested, biosEnabled, barGb, vramGb }
+  return { mode, active, requested, biosEnabled, barGb, vramGb, recommended: rec }
 }
 
 function countEnabledRemonoOpts(s: AppState, group?: 'cpu' | 'd3d12'): { on: number; total: number } {
@@ -1057,9 +1059,34 @@ function renderRtPresetRow(s: AppState): string {
   `
 }
 
+function renderRebarLowVramWarning(s: AppState, lang: 'pt-BR' | 'en'): string {
+  const rb = rebarDirectActive(s)
+  if (rb.mode !== 'on' || rb.recommended) return ''
+  const vramTxt = rb.vramGb ? `${rb.vramGb} GB` : '< 12 GB'
+  return `
+    <div class="banner danger rebar-danger-inline">
+      <div>
+        <h3>${
+          lang === 'en'
+            ? `ReBAR Direct Slab Forced ON on ${vramTxt} VRAM GPU`
+            : `ReBAR Direct Slab Forçado Ligado em GPU de ${vramTxt} VRAM`
+        }</h3>
+        <p>${
+          lang === 'en'
+            ? `On GPUs with less than 12 GB VRAM, forcing Direct Slab adds ~400 MB of non-evictable GPU memory with no performance benefit and can trigger severe VRAM paging / FPS drops (especially over PCIe 3.0 x8). Keep it on <strong>Auto (Off)</strong>.`
+            : `Em GPUs com menos de 12 GB de VRAM, forçar o Direct Slab consome ~400 MB extras não-evictáveis sem trazer ganho e pode causar estouro de VRAM / queda brusca de FPS (especialmente em PCIe 3.0 x8). Mantenha em <strong>Auto (Desligado)</strong>.`
+        }</p>
+      </div>
+      <button type="button" class="btn sm danger" data-action="launch-rebar-direct" data-value="auto">${
+        lang === 'en' ? 'Revert to Auto (Off)' : 'Voltar para Auto (Desligado)'
+      }</button>
+    </div>
+  `
+}
+
 function renderTitlebar(s: AppState): string {
   const lang = getLang(s)
-  const ver = s.boot?.appVersion ?? '1.2.1'
+  const ver = s.boot?.appVersion ?? '1.2.2-dev'
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
@@ -1076,19 +1103,22 @@ function renderTitlebar(s: AppState): string {
         }
       </div>
       <div class="titlebar-controls">
+        <button type="button" class="win-btn search-toggle ${s.showSpotlight ? 'active' : ''}" data-action="open-spotlight" title="${lang === 'en' ? 'Quick Search across all settings & tabs (Ctrl+F / Ctrl+K)' : 'Busca Rápida em todas as opções e abas (Ctrl+F / Ctrl+K)'}">
+          ${ICONS.search}
+          <span>${lang === 'en' ? 'Search' : 'Buscar'}</span>
+          <span class="search-kbd-chip">Ctrl+F</span>
+        </button>
         <div class="mode-switch" title="${adv ? 'Mostrando opções avançadas do motor' : 'Interface simplificada com presets recomendados'}">
           <button type="button" class="${!adv ? 'active' : ''}" data-action="launch-ui-mode" data-value="simple">${lang === 'en' ? 'Simple' : 'Simples'}</button>
           <button type="button" class="${adv ? 'active' : ''}" data-action="launch-ui-mode" data-value="advanced">${lang === 'en' ? 'Advanced' : 'Avançado'}</button>
         </div>
-        <button type="button" class="win-btn bench-toggle ${s.showBenchmarkModal ? 'active' : ''}" data-action="open-benchmark-modal" title="${lang === 'en' ? 'Reference 4K Benchmark & Diagnostic Logs' : 'Benchmark 4K de Referência e Logs de Diagnóstico'}">
-          ${s.benchmarkBusy ? '<span class="pulse-dot"></span>' : ''}
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
-          <span>${lang === 'en' ? 'Benchmark & Diagnostics' : 'Benchmark & Diagnósticos'}</span>
-        </button>
         <button type="button" class="win-btn console-toggle ${s.consoleOpen ? 'active' : ''}" data-action="toggle-console" title="${esc(t(lang, 'title.console'))}">
           ${busy ? '<span class="pulse-dot"></span>' : ''}
           <span>&gt;_</span>
           <span id="console-toggle-label">Console${s.consoleUnread > 0 && !s.consoleOpen ? ` (${s.consoleUnread})` : ''}</span>
+        </button>
+        <button type="button" class="win-btn credits-toggle ${s.tab === 'credits' ? 'active' : ''}" data-action="tab" data-value="credits" title="${esc(t(lang, 'nav.credits'))}">
+          ${ICONS.credits}
         </button>
         <div class="win-caption-group">
           <button type="button" class="win-btn caption" data-action="win-min" title="${lang === 'en' ? 'Minimize' : 'Minimizar'}">${ICONS.min}</button>
@@ -1107,9 +1137,21 @@ function renderTopNav(s: AppState): string {
   const setupBadge = warnCount + missingRt
   const needShaders = s.shaderCache != null && (!s.shaderCache.hasMinimumShaders || s.shaderCache.cacheOutdated)
   const updateAvail = Boolean(s.updateInfo?.updateAvailable)
+  const modUpdates = s.mods?.curated.filter((m) => m.updateAvailable).length ?? 0
 
   const nav: { id: Tab; icon: string; label: string; badge?: string; info?: boolean }[] = [
     { id: 'home', icon: ICONS.home, label: t(lang, 'nav.home') },
+    { id: 'settings', icon: ICONS.settings, label: t(lang, 'nav.settings') },
+    { id: 'controls', icon: ICONS.controls, label: t(lang, 'nav.controls') },
+    { id: 'saves', icon: ICONS.saves, label: lang === 'en' ? 'Saves' : 'Saves' },
+    {
+      id: 'mods',
+      icon: ICONS.mods,
+      label: t(lang, 'nav.mods'),
+      badge: modUpdates > 0 ? String(modUpdates) : undefined,
+      info: modUpdates > 0,
+    },
+    { id: 'benchmarks', icon: ICONS.benchmarks, label: t(lang, 'nav.benchmarks') },
     {
       id: 'shaders',
       icon: ICONS.shaders,
@@ -1117,17 +1159,12 @@ function renderTopNav(s: AppState): string {
       badge: needShaders ? '!' : updateAvail ? 'NEW' : undefined,
       info: !needShaders && updateAvail,
     },
-    { id: 'saves', icon: ICONS.saves, label: lang === 'en' ? 'Saves' : 'Saves' },
-    { id: 'settings', icon: ICONS.settings, label: t(lang, 'nav.settings') },
-    { id: 'controls', icon: ICONS.controls, label: t(lang, 'nav.controls') },
-    { id: 'mods', icon: ICONS.mods, label: t(lang, 'nav.mods') },
     {
       id: 'setup',
       icon: ICONS.setup,
       label: lang === 'en' ? 'PC Setup' : 'PC Setup',
       badge: setupBadge > 0 ? String(setupBadge) : undefined,
     },
-    { id: 'credits', icon: ICONS.credits, label: t(lang, 'nav.credits') },
   ]
 
   return `
@@ -1340,8 +1377,8 @@ function renderHome(s: AppState): string {
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-s-fps">
         <div class="preset-tag">${lang === 'en' ? 'Higher Smoothness' : 'Mais Fluidez'}</div>
-        <strong>${lang === 'en' ? 'More FPS · Series S' : 'Mais FPS · Series S'}</strong>
-        <span>${lang === 'en' ? '60 FPS cap. Requests an 8000 MB streaming pool on GPUs with at least 10 GB VRAM.' : 'Limite de 60 FPS. Solicita 8000 MB de streaming em placas com pelo menos 10 GB de VRAM.'}</span>
+        <strong>${lang === 'en' ? 'More FPS · Series S (1080p)' : 'Mais FPS · Series S (1080p)'}</strong>
+        <span>${lang === 'en' ? '1080p Full HD output, 60 FPS cap, and lower VRAM pressure (8000 MB streaming on 10 GB+ GPUs).' : 'Saída em 1080p Full HD, limite de 60 FPS e menor uso de VRAM (8000 MB de streaming em GPUs de 10 GB+).'}</span>
       </button>
     </div>
 
@@ -1521,10 +1558,15 @@ function renderHome(s: AppState): string {
               ? lang === 'en'
                 ? 'Resizable BAR is OFF in your motherboard BIOS (256 MB BAR). Enable "Above 4G Decoding" + "Resizable BAR" in BIOS on 12 GB+ GPUs to unlock Direct Slab acceleration.'
                 : 'Resizable BAR está DESLIGADO na BIOS (BAR 256 MB). Em GPUs de 12 GB+, ative "Above 4G Decoding" + "Resizable BAR" na BIOS para liberar a aceleração Direct Slab.'
-              : lang === 'en'
-                ? 'Writes GPU buffers directly over Resizable BAR (16 MiB slab pool) for higher FPS, lower CPU load, and lower VRAM usage on 12 GB+ GPUs. Falls back safely if ReBAR is unavailable.'
-                : 'Escreve buffers direto na VRAM via Resizable BAR (pool slab de 16 MiB) para mais FPS, menos uso de CPU e menos VRAM em GPUs de 12 GB+. Faz fallback seguro caso o PC não tenha ReBAR.'
+              : !rebarDirectActive(s).recommended
+                ? lang === 'en'
+                  ? 'On GPUs with less than 12 GB VRAM, ReBAR Direct Slab offers no benefit and stays OFF automatically in Auto mode to protect VRAM headroom.'
+                  : 'Em GPUs com menos de 12 GB de VRAM, o ReBAR Direct Slab não traz benefício e fica desligado automaticamente no modo Auto para proteger a folga de VRAM.'
+                : lang === 'en'
+                  ? 'Writes GPU buffers directly over Resizable BAR (16 MiB slab pool) for higher FPS, lower CPU load, and lower VRAM usage on 12 GB+ GPUs. Falls back safely if ReBAR is unavailable.'
+                  : 'Escreve buffers direto na VRAM via Resizable BAR (pool slab de 16 MiB) para mais FPS, menos uso de CPU e menos VRAM em GPUs de 12 GB+. Faz fallback seguro caso o PC não tenha ReBAR.'
           }</div>
+          ${renderRebarLowVramWarning(s, lang)}
         </div>
         <div class="setting-ctrl">
           ${segButtons('launch-rebar-direct', rebarDirectActive(s).mode, [
@@ -2293,6 +2335,11 @@ function renderModCard(s: AppState, mod: ModEntry): string {
                 ? `<span class="pill ok">${lang === 'en' ? 'Installed' : 'Instalado'}${mod.installedVersion ? ` · ${esc(mod.installedVersion)}` : ''}</span>`
                 : `<span class="pill">${lang === 'en' ? 'Not installed' : 'Não instalado'}</span>`
             }
+            ${
+              mod.updateAvailable && mod.latestVersion
+                ? `<span class="pill warn">${lang === 'en' ? 'Update available' : 'Update disponível'}: ${esc(mod.latestVersion)}</span>`
+                : ''
+            }
             ${sourceBadge}
           </div>
           <p class="mod-desc">${esc(lang === 'en' ? mod.descriptionEn : mod.descriptionPt)}</p>
@@ -2303,8 +2350,22 @@ function renderModCard(s: AppState, mod: ModEntry): string {
               ? `<button type="button" class="btn neon sm" data-action="launch-coop">${ICONS.play} ${esc(t(lang, 'dock.playCoop'))}</button>`
               : ''
           }
-          <button type="button" class="btn primary sm" data-action="install-mod" data-id="${esc(mod.id)}" ${prog ? 'disabled' : ''}>
-            ${prog ? esc(prog.stage === 'download' ? 'Baixando...' : 'Buscando...') : mod.installed ? (lang === 'en' ? 'Update / Reinstall' : 'Atualizar') : lang === 'en' ? 'Install' : 'Instalar'}
+          <button type="button" class="btn ${mod.updateAvailable ? 'warn' : 'primary'} sm" data-action="install-mod" data-id="${esc(mod.id)}" ${prog ? 'disabled' : ''}>
+            ${
+              prog
+                ? esc(prog.stage === 'download' ? 'Baixando...' : prog.stage === 'verify' ? 'Verificando SHA-256...' : 'Buscando...')
+                : mod.updateAvailable && mod.latestVersion
+                  ? lang === 'en'
+                    ? `Update to ${mod.latestVersion}`
+                    : `Atualizar p/ ${mod.latestVersion}`
+                  : mod.installed
+                    ? lang === 'en'
+                      ? 'Update / Reinstall'
+                      : 'Atualizar'
+                    : lang === 'en'
+                      ? 'Install'
+                      : 'Instalar'
+            }
           </button>
           ${
             mod.installed
@@ -2367,6 +2428,15 @@ function renderModsTab(s: AppState): string {
         <p>${esc(t(lang, 'mods.subtitle'))}</p>
       </div>
       <div class="header-actions">
+        <button type="button" class="btn sm primary" data-action="check-mods-updates" ${s.checkingModUpdates ? 'disabled' : ''}>${
+          s.checkingModUpdates
+            ? lang === 'en'
+              ? 'Checking Updates...'
+              : 'Verificando Updates...'
+            : lang === 'en'
+              ? 'Check Mod Updates'
+              : 'Verificar Updates de Mods'
+        }</button>
         <button type="button" class="btn sm" data-action="sync-mods">${esc(t(lang, 'mods.sync'))}</button>
         <button type="button" class="btn sm" data-action="open-mods-folder">${esc(t(lang, 'mods.openFolder'))}</button>
       </div>
@@ -2957,17 +3027,24 @@ function renderSettingsTab(s: AppState): string {
   const preloadRec = hw?.recommendedPreload ?? 'auto'
 
   const defByKey = (k: string) => s.definitions.find((d) => d.key === k)
+  const hitCls = (key: string) => (s.highlightKey === key ? ' spotlight-hit' : '')
   const renderDefRow = (d: (typeof s.definitions)[number], customLabel?: string, customDesc?: string) => {
     const cur = s.settings[d.key] ?? 'default'
     const defLabel = defaultOptionLabel(d, seriesS, lang)
+    const reflexHint =
+      d.key === 'reflex'
+        ? lang === 'en'
+          ? 'Use Default (On) whenever DLSS Frame Generation is active. With FG OFF or on 8 GB VRAM GPUs, Off yields smoother 1% Low; avoid Boost when VRAM-limited.'
+          : 'Use Padrão (Ligado) sempre que o DLSS Frame Generation estiver ativo. Com FG OFF ou em GPU de 8 GB VRAM, Desligado entrega 1% Low mais liso; evite Boost sob limite de VRAM.'
+        : undefined
     return `
-      <div class="setting-row">
+      <div class="setting-row${hitCls(d.key)}" data-setting-key="${esc(d.key)}">
         <div class="setting-info">
           <div class="setting-label">
             ${esc(customLabel ?? d.label)}
             ${renderImpactBadges(d.key, d.advanced, lang)}
           </div>
-          <div class="setting-desc">${esc(customDesc ?? d.description)}</div>
+          <div class="setting-desc">${esc(customDesc ?? reflexHint ?? d.description)}</div>
         </div>
         <div class="setting-ctrl">
           <select data-action="setting-any" data-key="${esc(d.key)}">
@@ -3021,7 +3098,7 @@ function renderSettingsTab(s: AppState): string {
     body = `
       <div class="card">
         <div class="card-title"><span>Tela, Resolução &amp; Console</span></div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('console')}" data-setting-key="console">
           <div class="setting-info"><div class="setting-label">Perfil de Console ${renderImpactBadges('console', false, lang)}</div><div class="setting-desc">Series X entrega qualidade máxima; Series S economiza VRAM/CPU.</div></div>
           <div class="setting-ctrl">
             ${segButtons('launch-console', cfg.launch.console, [
@@ -3030,7 +3107,7 @@ function renderSettingsTab(s: AppState): string {
             ])}
           </div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('resolution')}" data-setting-key="resolution">
           <div class="setting-info"><div class="setting-label">Resolução de Saída ${renderImpactBadges('resolution', false, lang)}</div><div class="setting-desc">Define a resolução real da janela/tela (LARP_RESOLUTION).</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-resolution">
@@ -3263,7 +3340,7 @@ function renderSettingsTab(s: AppState): string {
             }</span>
           </div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('rebar_direct')}" data-setting-key="rebar_direct">
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Direct GPU Upload Slab (LARP_HEAP_DIRECT + LARP_OBJECT_DIRECT)' : 'Upload Direto via ReBAR Slab (LARP_HEAP_DIRECT + LARP_OBJECT_DIRECT)'}
@@ -3272,10 +3349,11 @@ function renderSettingsTab(s: AppState): string {
             <div class="setting-desc">
               ${
                 lang === 'en'
-                  ? `Detected hardware: <strong>${esc(gpuLabel)}</strong>. In <strong>Auto</strong>, reMono enables Direct GPU Upload automatically on 12 GB+ GPUs and keeps it off on 6–10 GB cards to protect VRAM headroom. If your PC lacks BIOS Resizable BAR or Windows GPU Upload Heaps, the engine automatically falls back to the standard copy queue.`
-                  : `Hardware detectado: <strong>${esc(gpuLabel)}</strong>. Em <strong>Auto</strong>, o reMono ativa automaticamente em GPUs de 12 GB+ e mantém desligado em placas de 6–10 GB para preservar folga de VRAM. Se o PC não tiver Resizable BAR na BIOS ou suporte a GPU Upload Heaps no Windows, a engine faz fallback automático sem erros.`
+                  ? `Detected hardware: <strong>${esc(gpuLabel)}</strong>. In <strong>Auto</strong>, reMono enables Direct GPU Upload automatically on 12 GB+ GPUs and keeps it off on 6–10 GB cards (where Direct Slab provides no benefit and risks VRAM overflow). If your PC lacks BIOS Resizable BAR or Windows GPU Upload Heaps, the engine automatically falls back to the standard copy queue.`
+                  : `Hardware detectado: <strong>${esc(gpuLabel)}</strong>. Em <strong>Auto</strong>, o reMono ativa automaticamente em GPUs de 12 GB+ e mantém desligado em placas de 6–10 GB (onde o Direct Slab não traz benefício e arrisca estourar a VRAM). Se o PC não tiver Resizable BAR na BIOS ou suporte a GPU Upload Heaps no Windows, a engine faz fallback automático sem erros.`
               }
             </div>
+            ${renderRebarLowVramWarning(s, lang)}
           </div>
           <div class="setting-ctrl">
             ${segButtons('launch-rebar-direct', rb.mode, [
@@ -3426,14 +3504,14 @@ function renderSettingsTab(s: AppState): string {
 
       <div class="card">
         <div class="card-title">
-          <span>${lang === 'en' ? 'Personal Config Backup & Gameplay Logs' : 'Backup da Configuração & Logs de Gameplay'}</span>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn sm" data-action="open-benchmark-modal">${lang === 'en' ? 'Benchmark & Diagnostics' : 'Benchmark & Diagnósticos'}</button>
+          <span>${lang === 'en' ? 'Personal Config Backup, Factory Reset & Logs' : 'Backup da Configuração, Padrão de Fábrica & Logs'}</span>
+          <div class="inline-actions-row">
+            <button type="button" class="btn sm" data-action="tab" data-value="benchmarks">${lang === 'en' ? 'Open Benchmarks Tab' : 'Abrir Aba Benchmarks'}</button>
             <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'}</button>
             <button type="button" class="btn sm" data-action="open-logs">${lang === 'en' ? 'Open Logs Folder' : 'Abrir Pasta Logs'}</button>
           </div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('config-snapshot')}" data-setting-key="config-snapshot">
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'My Saved Configuration Snapshot' : 'Backup da Minha Configuração Atual'}
@@ -3445,20 +3523,21 @@ function renderSettingsTab(s: AppState): string {
             </div>
             <div class="setting-desc">${
               lang === 'en'
-                ? 'Save your current graphics & launcher setup before experimenting (or before applying Reference 4K) so you can restore it anytime in 1 click.'
-                : 'Salve suas configurações gráficas e do launcher antes de testar ajustes (também salvo automaticamente ao aplicar o 4K Referência) para restaurar em 1 clique.'
+                ? 'Save your current graphics & launcher setup before experimenting (or before applying Reference 4K / Factory Reset) so you can restore it anytime in 1 click.'
+                : 'Salve suas configurações gráficas e do launcher antes de testar ajustes (também salvo automaticamente ao aplicar o 4K Referência ou Padrão de Fábrica) para restaurar em 1 clique.'
             }</div>
           </div>
-          <div class="setting-ctrl" style="gap:6px">
+          <div class="setting-ctrl setting-ctrl-gap">
             <button type="button" class="btn sm" data-action="save-config-snapshot">${lang === 'en' ? 'Save Current Config' : 'Salvar Config Atual'}</button>
             ${
               s.configSnapshot
                 ? `<button type="button" class="btn sm primary" data-action="restore-config-snapshot">${lang === 'en' ? 'Restore Saved Config' : 'Restaurar Config Salva'}</button>`
                 : ''
             }
+            <button type="button" class="btn sm warn" data-action="open-factory-reset-modal">${lang === 'en' ? 'Factory Defaults' : 'Padrão de Fábrica'}</button>
           </div>
         </div>
-        <div class="setting-row" style="border-bottom:none">
+        <div class="setting-row setting-row-noborder">
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Keep lightweight gameplay logs' : 'Manter logs leves de gameplay'}
@@ -3600,6 +3679,7 @@ function renderSettingsTab(s: AppState): string {
             ? `<button type="button" class="btn sm primary" data-action="restore-config-snapshot" title="${esc(s.configSnapshot.console === 'series-s' ? 'Series S' : 'Series X')} · ${esc(s.configSnapshot.resolution)}">${lang === 'en' ? 'Restore Saved Config' : 'Restaurar Config Salva'}</button>`
             : ''
         }
+        <button type="button" class="btn sm warn" data-action="open-factory-reset-modal" title="${lang === 'en' ? 'Reset launcher and game settings back to factory defaults (keeps saves, mods, paths & cache)' : 'Redefine configurações do launcher e do jogo para o padrão de fábrica (preserva saves, mods, caminhos e cache)'}">${lang === 'en' ? 'Factory Defaults' : 'Padrão de Fábrica'}</button>
         <button type="button" class="btn sm" data-action="tab" data-value="saves">${lang === 'en' ? 'Saves & Export →' : 'Saves & Exportar →'}</button>
       </div>
     </div>
@@ -3947,11 +4027,241 @@ function renderCreditsTab(s: AppState): string {
       <div class="card">
         <div class="card-title"><span>${lang === 'en' ? 'Community Mods & SDKs' : 'Mods & SDKs da Comunidade'}</span></div>
         <div class="setting-row"><div class="setting-info"><div class="setting-label">VISE (letilav0) &amp; ViceHook (0x000NULL)</div><div class="setting-desc">${lang === 'en' ? 'Community mod menus and coordinate / teleport utilities.' : 'Mod menus da comunidade e utilitários de teleporte / coordenadas.'}</div></div></div>
+        <div class="setting-row"><div class="setting-info"><div class="setting-label">Kerosene (ACDevkit · MIT)</div><div class="setting-desc">${lang === 'en' ? 'Open-source modding and scripting runtime compatible with reMono.' : 'Runtime open-source de modding e scripting compatível com o reMono.'}</div></div></div>
+        <div class="setting-row"><div class="setting-info"><div class="setting-label">VarIable Weather Everywhere (Adstar123)</div><div class="setting-desc">${lang === 'en' ? 'Dynamic realistic weather spells, storms, and seasonal cycles.' : 'Ciclos climáticos dinâmicos realistas, tempestades e estações.'}</div></div></div>
         <div class="setting-row"><div class="setting-info"><div class="setting-label">4PlayersCoop (vyksav)</div><div class="setting-desc">${lang === 'en' ? '2–4 player cooperative mode with Dynamic Shared Camera.' : 'Modo cooperativo para 2–4 jogadores com Câmera Dinâmica Compartilhada.'}</div></div></div>
-        <div class="setting-row"><div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Runtimes & Frameworks' : 'SDKs & Ferramentas'}</div><div class="setting-desc">Rust, Tauri v2, SDL3, Direct3D 12 Agility SDK, NVIDIA DLSS/Streamline, MFG-Unlocker (dashdogy), dlssg_for_sm86 (sdli1995), AMD FidelityFX, Intel XeSS.</div></div></div>
+        <div class="setting-row"><div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Runtimes & Frameworks' : 'SDKs & Ferramentas'}</div><div class="setting-desc">Rust, Tauri v2, SDL3, Direct3D 12 Agility SDK, NVIDIA DLSS/Streamline, MFG-Unlocker (dashdogy), dlssg_for_sm86 (sdli1995), AMD FidelityFX, Intel XeSS, Intel PresentMon 2.6.1.</div></div></div>
       </div>
     </div>
   `
+}
+
+function renderBenchmarksTab(s: AppState): string {
+  const lang = getLang(s)
+  const cfg = s.config!
+  const hw = s.hardware
+  const gpuLower = (hw?.gpu ?? '').toLowerCase()
+  const isIntelGpu = gpuLower.includes('intel') && !gpuLower.includes('nvidia') && !gpuLower.includes('radeon')
+  const expectedUpMode = isIntelGpu ? 'ultra quality' : 'quality'
+  const fg = (s.settings.frame_generation ?? 'default').toLowerCase()
+  const upscalerMode = (s.settings.upscaler_mode ?? 'quality').toLowerCase()
+  const refActive =
+    cfg.launch.console === 'series-x' &&
+    cfg.launch.resolution === '3840x2160' &&
+    cfg.launch.streamBudget == null &&
+    cfg.launch.rt !== 'off' &&
+    (fg === 'off' || fg === 'default') &&
+    upscalerMode === expectedUpMode
+  const pmReady =
+    Boolean(s.benchmarkStatus?.presentmonInstalled) ||
+    s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified')
+  const pmDownloading = s.downloadingRuntime === 'presentmon'
+  const latest = s.benchmarkStatus?.latest ?? null
+  const gameRunning = Boolean(s.processStatus?.active && s.processStatus.kind === 'play')
+  const busyAny = Boolean(s.processStatus?.active || s.shaderProgress?.active)
+  const snap = s.configSnapshot
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1>${lang === 'en' ? 'Benchmarks & Diagnostics' : 'Benchmarks & Diagnósticos'}</h1>
+        <p>${
+          lang === 'en'
+            ? 'Standardized PresentMon frametime captures (any profile or 4K reference) and 1-click diagnostic log bundles.'
+            : 'Capturas padronizadas de frametime via PresentMon (em qualquer perfil ou 4K referência) e coleta de logs de diagnóstico em 1 clique.'
+        }</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn sm" data-action="refresh-benchmark">${lang === 'en' ? 'Refresh' : 'Atualizar'}</button>
+        <button type="button" class="btn sm" data-action="open-benchmarks-folder">${lang === 'en' ? 'Open Benchmarks Folder' : 'Abrir Pasta Benchmarks'}</button>
+      </div>
+    </div>
+
+    ${
+      s.benchmarkNotice
+        ? `<div class="bench-inline-notice ${s.benchmarkNotice.tone}"><span>${s.benchmarkNotice.tone === 'ok' ? '✓' : 'ℹ'}</span><span>${esc(s.benchmarkNotice.text)}</span></div>`
+        : ''
+    }
+
+    <div class="bench-page-grid">
+      <div class="card">
+        <div class="bench-sec-head">
+          <div class="modal-head-text">
+            <div class="bench-sec-title">
+              <span>${lang === 'en' ? 'Frametime Capture (PresentMon · Any Resolution / Console)' : 'Captura de Frametime (PresentMon · Qualquer Resolução / Console)'}</span>
+              <span class="pill ${pmReady ? 'ok' : 'info'}">PresentMon: ${pmReady ? 'OK' : (lang === 'en' ? 'Auto-install (~1 MB)' : 'Auto-instalar (~1 MB)')}</span>
+            </div>
+            <div class="bench-sec-desc">${
+              lang === 'en'
+                ? 'Records 65 seconds of per-frame GPU/CPU telemetry on your <strong>current</strong> profile (works on Series S 1080p, 1440p, or Series X 4K).'
+                : 'Grava 65 segundos de telemetria quadro-a-quadro usando o seu perfil <strong>atual</strong> (funciona em Series S 1080p, 1440p ou Series X 4K).'
+            }</div>
+          </div>
+          <div class="inline-actions-row">
+            <button type="button" class="btn primary sm" data-action="record-reference-test" ${s.benchmarkBusy || pmDownloading ? 'disabled' : ''}>${
+              pmDownloading
+                ? lang === 'en'
+                  ? 'Installing PresentMon...'
+                  : 'Instalando PresentMon...'
+                : gameRunning
+                  ? lang === 'en'
+                    ? 'Capture 65s PresentMon CSV'
+                    : 'Capturar 65s PresentMon CSV'
+                  : lang === 'en'
+                    ? 'Launch & Record (65s PresentMon)'
+                    : 'Iniciar e Gravar (65s PresentMon)'
+            }</button>
+          </div>
+        </div>
+        ${
+          latest
+            ? `
+          <div class="ref-bench-summary">
+            <div class="ref-bench-summary-head">
+              <span><strong>${lang === 'en' ? 'Last PresentMon Capture:' : 'Última Captura PresentMon:'}</strong> <code>${esc(latest.fileName)}</code> · reMono v${esc(latest.appVersion)} · ${esc(latest.resolution)} · ${esc(latest.upscaler)}</span>
+              <div class="inline-actions-row">
+                <button type="button" class="btn sm" data-action="open-benchmarks-folder">${lang === 'en' ? 'Open Folder' : 'Abrir Pasta'}</button>
+              </div>
+            </div>
+            <div class="ref-bench-metrics">
+              <div class="ref-bench-metric"><div class="k">AVG FPS</div><div class="v accent">${latest.avgFps.toFixed(1)}</div></div>
+              <div class="ref-bench-metric"><div class="k">1% Low</div><div class="v ok">${latest.low1Fps.toFixed(1)}</div></div>
+              <div class="ref-bench-metric"><div class="k">0.1% Low</div><div class="v">${latest.low01Fps.toFixed(1)}</div></div>
+              <div class="ref-bench-metric"><div class="k">Min / Max</div><div class="v">${latest.minFps.toFixed(0)} / ${latest.maxFps.toFixed(0)}</div></div>
+              <div class="ref-bench-metric"><div class="k">${lang === 'en' ? 'Duration' : 'Duração'}</div><div class="v">${latest.durationSecs.toFixed(1)}s</div></div>
+              ${
+                latest.peakRamGb != null
+                  ? `<div class="ref-bench-metric"><div class="k">RAM Peak</div><div class="v">${latest.peakRamGb.toFixed(1)} GB</div></div>`
+                  : `<div class="ref-bench-metric"><div class="k">&gt;50 ms</div><div class="v">${latest.hitches50ms}</div></div>`
+              }
+            </div>
+          </div>
+        `
+            : ''
+        }
+      </div>
+
+      <div class="card">
+        <div class="bench-sec-head">
+          <div class="modal-head-text">
+            <div class="bench-sec-title">
+              <span>${lang === 'en' ? 'Reference 4K Comparison Preset' : 'Preset Padrão 4K de Comparação'}</span>
+              ${refActive ? `<span class="pill ok">✓ ${lang === 'en' ? 'Active Profile' : 'Perfil 4K Ativo'}</span>` : `<span class="pill info">Series X · 4K · RT ON · FG OFF</span>`}
+            </div>
+            <div class="bench-sec-desc">${
+              lang === 'en'
+                ? 'Applies the standard comparison preset (Series X, 3840×2160, 6236 MB stream pool, Quality upscaling, Hardware RT ON, FG OFF, Detailed F9 HUD). Your current settings are backed up automatically so you can restore them anytime.'
+                : 'Aplica o preset padrão de comparação (Series X, 3840×2160, stream pool 6236 MB, upscaling Quality, RT Hardware ON, FG OFF, HUD F9 Detalhado). Suas configs atuais são salvas automaticamente para restaurar quando quiser.'
+            }</div>
+          </div>
+          <div class="inline-actions-row">
+            <button type="button" class="btn sm" data-action="apply-preset" data-value="ref-4k" ${s.benchmarkBusy ? 'disabled' : ''}>${
+              refActive
+                ? lang === 'en'
+                  ? '✓ 4K Active'
+                  : '✓ 4K Ativo'
+                : lang === 'en'
+                  ? 'Apply Reference 4K'
+                  : 'Aplicar 4K Referência'
+            }</button>
+            ${
+              snap
+                ? `<button type="button" class="btn sm primary" data-action="restore-config-snapshot" ${s.benchmarkBusy ? 'disabled' : ''}>${
+                    lang === 'en' ? 'Restore My Config' : 'Restaurar Minha Config'
+                  }</button>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="bench-sec-head">
+          <div class="bench-sec-title">
+            <span>${lang === 'en' ? 'Diagnostic & Support Logs (CPU/GPU Tuning)' : 'Logs de Diagnóstico (Otimização & Suporte)'}</span>
+          </div>
+          <div class="inline-actions-row">
+            <button type="button" class="btn primary sm" data-action="play-with-diagnostics" ${busyAny ? 'disabled' : ''} title="${
+              gameRunning
+                ? lang === 'en'
+                  ? 'Close the running game first to start a new session with Diagnostics'
+                  : 'Feche o jogo atual antes de iniciar uma sessão com diagnóstico'
+                : ''
+            }">${lang === 'en' ? 'Play with Diagnostics' : 'Jogar c/ Diagnóstico'}</button>
+            <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'}</button>
+            <button type="button" class="btn sm" data-action="open-logs">${lang === 'en' ? 'Open Logs Folder' : 'Abrir Pasta Logs'}</button>
+          </div>
+        </div>
+        ${
+          gameRunning
+            ? `<div class="bench-running-hint">${
+                lang === 'en'
+                  ? 'The game is currently running — close it first if you want to launch a fresh session via <strong>Play with Diagnostics</strong>, or click <strong>Capture 65s PresentMon CSV</strong> above right now.'
+                  : 'O jogo já está em execução — feche-o primeiro para iniciar uma nova sessão em <strong>Jogar c/ Diagnóstico</strong>, ou clique em <strong>Capturar 65s PresentMon CSV</strong> acima agora mesmo.'
+              }</div>`
+            : ''
+        }
+        <ol class="bench-steps">
+          <li>${
+            lang === 'en'
+              ? 'Click <strong>Play with Diagnostics</strong> — runs <em>only this session</em> with detailed CPU/streaming/RAM telemetry while keeping your own graphics settings (works on Series S, 1080p, 1440p, or 4K).'
+              : 'Clique em <strong>Jogar c/ Diagnóstico</strong> — grava telemetria detalhada de CPU/streaming/RAM <em>somente nesta sessão</em> mantendo suas configs atuais (funciona em Series S, 1080p, 1440p ou 4K).'
+          }</li>
+          <li>${
+            lang === 'en'
+              ? 'Play for <strong>at least 5 minutes</strong> in the area where FPS drops or stutters occur, then close the game.'
+              : 'Jogue por <strong>pelo menos 5 minutos</strong> no trecho com queda de FPS ou travamentos e depois feche o jogo.'
+          }</li>
+          <li>${
+            lang === 'en'
+              ? 'Click <strong>Export Logs (.zip)</strong> — Windows Explorer opens directly with the ready-to-share <code>.zip</code> selected.'
+              : 'Clique em <strong>Exportar Logs (.zip)</strong> — o Windows Explorer abre direto na pasta com o <code>.zip</code> selecionado pronto para enviar.'
+          }</li>
+        </ol>
+        <div class="setting-row setting-row-noborder">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Include per-frame PresentMon CSV (Optional)' : 'Incluir frametime quadro-a-quadro PresentMon (Opcional)'}
+              <span class="pill uac">Admin (UAC)</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Applies only when launching via <strong>Play with Diagnostics</strong>. Auto-installs official Intel PresentMon 2.6.1 (~1 MB) if missing.'
+                : 'Usado apenas ao clicar em <strong>Jogar c/ Diagnóstico</strong>. Instala automaticamente o Intel PresentMon 2.6.1 (~1 MB) se necessário.'
+            }</div>
+          </div>
+          <div class="setting-ctrl">${toggleBtn('toggle-diag-presentmon', s.diagIncludePresentmon, 'diagIncludePresentmon')}</div>
+        </div>
+      </div>
+    </div>
+  `
+}
+
+export function renderSpotlightListHtml(s: AppState): string {
+  const lang = getLang(s)
+  const catalog = buildSpotlightCatalog(s)
+  const matches = filterSpotlightItems(catalog, s.spotlightQuery, 12)
+  if (matches.length === 0) {
+    return `<div class="spotlight-empty">${
+      lang === 'en'
+        ? `No settings or tabs matched "${esc(s.spotlightQuery)}". Try terms like ReBAR, DLSS, VRAM, Reflex, Kerosene, or Factory Reset.`
+        : `Nenhuma opção encontrada para "${esc(s.spotlightQuery)}". Tente termos como ReBAR, DLSS, VRAM, Reflex, Kerosene ou Padrão de Fábrica.`
+    }</div>`
+  }
+  const activeIdx = Math.min(Math.max(s.spotlightIndex, 0), matches.length - 1)
+  return matches
+    .map(
+      (item, idx) => `
+      <button type="button" class="spotlight-item ${idx === activeIdx ? 'active' : ''}" data-action="spotlight-pick" data-id="${esc(item.id)}">
+        <div class="spotlight-item-main">
+          <div class="spotlight-item-title">${esc(item.title)}</div>
+          <div class="spotlight-item-sub">${esc(item.subtitle)}</div>
+        </div>
+        <span class="pill info">${esc(item.category)}</span>
+      </button>
+    `,
+    )
+    .join('')
 }
 
 function renderConsoleDrawer(s: AppState): string {
@@ -4062,163 +4372,90 @@ function renderDock(s: AppState): string {
 
 function renderModals(s: AppState): string {
   const lang = getLang(s)
-  if (s.showBenchmarkModal && s.config) {
-    const cfg = s.config
-    const hw = s.hardware
-    const gpuLower = (hw?.gpu ?? '').toLowerCase()
-    const isIntelGpu = gpuLower.includes('intel') && !gpuLower.includes('nvidia') && !gpuLower.includes('radeon')
-    const expectedUpMode = isIntelGpu ? 'ultra quality' : 'quality'
-    const fg = (s.settings.frame_generation ?? 'default').toLowerCase()
-    const upscalerMode = (s.settings.upscaler_mode ?? 'quality').toLowerCase()
-    const refActive =
-      cfg.launch.console === 'series-x' &&
-      cfg.launch.resolution === '3840x2160' &&
-      cfg.launch.streamBudget == null &&
-      cfg.launch.rt !== 'off' &&
-      (fg === 'off' || fg === 'default') &&
-      upscalerMode === expectedUpMode
-    const pmReady =
-      Boolean(s.benchmarkStatus?.presentmonInstalled) ||
-      s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified')
-    const pmDownloading = s.downloadingRuntime === 'presentmon'
-    const latest = s.benchmarkStatus?.latest ?? null
-    const gameRunning = Boolean(s.processStatus?.active && s.processStatus.kind === 'play')
-    const busyAny = Boolean(s.processStatus?.active || s.shaderProgress?.active)
-    const snap = s.configSnapshot
 
+  if (s.showSpotlight && s.config) {
+    return `
+      <div class="spotlight-backdrop" data-action="close-modals">
+        <div class="spotlight-palette" data-action="modal-surface">
+          <div class="spotlight-input-row">
+            ${ICONS.search}
+            <input
+              type="text"
+              id="spotlight-search-input"
+              class="spotlight-input"
+              value="${esc(s.spotlightQuery)}"
+              placeholder="${
+                lang === 'en'
+                  ? 'Search any setting, tab, mod, or action (e.g. ReBAR, Reflex, 100%, Kerosene, Factory Reset)...'
+                  : 'Pesquisar qualquer opção, aba, mod ou ação (ex: ReBAR, Reflex, 100%, Kerosene, Padrão de Fábrica)...'
+              }"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button type="button" class="btn sm" data-action="close-modals" title="Esc">${ICONS.close}</button>
+          </div>
+          <div class="spotlight-list" id="spotlight-results">
+            ${renderSpotlightListHtml(s)}
+          </div>
+          <div class="spotlight-footer">
+            <span>${lang === 'en' ? '↑↓ Navigate · Enter Open · Esc Close' : '↑↓ Navegar · Enter Abrir · Esc Fechar'}</span>
+            <span>Ctrl+F / Ctrl+K</span>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.showFactoryResetModal && s.config) {
     return `
       <div class="modal-backdrop" data-action="close-modals">
-        <div class="modal bench-modal" data-action="modal-surface">
-          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-shrink:0">
-            <div>
-              <h2 style="margin:0">${lang === 'en' ? 'Benchmark & Diagnostics' : 'Benchmark & Diagnósticos'}</h2>
-              <p class="modal-sub" style="margin:4px 0 0">${
+        <div class="modal factory-modal" data-action="modal-surface">
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">${lang === 'en' ? 'Reset to Factory Defaults?' : 'Redefinir para Padrão de Fábrica?'}</h2>
+              <p class="modal-sub-tight">${
                 lang === 'en'
-                  ? 'Standardized 4K testing and 1-click diagnostic sessions for CPU/GPU optimization support.'
-                  : 'Testes padronizados em 4K e coleta de logs em 1 clique para suporte e otimizações de CPU/GPU.'
+                  ? 'Restores clean default launcher configuration matched to your PC hardware.'
+                  : 'Restaura as configurações limpas de fábrica do launcher ajustadas ao seu hardware.'
               }</p>
             </div>
             <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
           </div>
 
-          ${
-            s.benchmarkNotice
-              ? `<div class="bench-inline-notice ${s.benchmarkNotice.tone}"><span>${s.benchmarkNotice.tone === 'ok' ? '✓' : 'ℹ'}</span><span>${esc(s.benchmarkNotice.text)}</span></div>`
-              : ''
-          }
-
-          <div class="bench-modal-body">
-            <div class="bench-modal-section primary-sec">
-              <div class="ref-bench-head">
-                <div style="min-width:0;flex:1">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <strong style="font-size:14px">${lang === 'en' ? 'Reference 4K Benchmark Mode' : 'Modo Benchmark 4K de Referência'}</strong>
-                    ${refActive ? `<span class="pill ok">✓ ${lang === 'en' ? 'Active Profile' : 'Perfil 4K Ativo'}</span>` : `<span class="pill info">Series X · 4K · RT ON · FG OFF</span>`}
-                    <span class="pill ${pmReady ? 'ok' : ''}">PresentMon: ${pmReady ? 'OK' : (lang === 'en' ? 'Auto-install (~1 MB)' : 'Auto-instalar (~1 MB)')}</span>
-                  </div>
-                  <div style="font-size:12px;color:var(--fg-muted);margin-top:4px">${
-                    lang === 'en'
-                      ? 'Applies the standard comparison preset (Series X, 3840×2160, 6236 MB stream pool, Quality upscaling, Hardware RT ON, FG OFF, Detailed F9 HUD). Your current settings are backed up automatically so you can restore them anytime.'
-                      : 'Aplica o preset padrão de comparação (Series X, 3840×2160, stream pool 6236 MB, upscaling Quality, RT Hardware ON, FG OFF, HUD F9 Detalhado). Suas configs atuais são salvas automaticamente para restaurar quando quiser.'
-                  }</div>
-                </div>
-                <div class="ref-bench-actions">
-                  <button type="button" class="btn sm" data-action="apply-preset" data-value="ref-4k" ${s.benchmarkBusy ? 'disabled' : ''}>${
-                    refActive
-                      ? (lang === 'en' ? '✓ 4K Active' : '✓ 4K Ativo')
-                      : (lang === 'en' ? 'Apply Reference 4K' : 'Aplicar 4K Referência')
-                  }</button>
-                  ${
-                    snap
-                      ? `<button type="button" class="btn sm" data-action="restore-config-snapshot" ${s.benchmarkBusy ? 'disabled' : ''}>${
-                          lang === 'en' ? 'Restore My Config' : 'Restaurar Minha Config'
-                        }</button>`
-                      : ''
-                  }
-                  <button type="button" class="btn primary sm" data-action="record-reference-test" ${s.benchmarkBusy || pmDownloading ? 'disabled' : ''}>${
-                    pmDownloading
-                      ? (lang === 'en' ? 'Installing PresentMon...' : 'Instalando PresentMon...')
-                      : gameRunning
-                        ? (lang === 'en' ? 'Capture 65s PresentMon CSV' : 'Capturar 65s PresentMon CSV')
-                        : (lang === 'en' ? 'Record Reference Test (60s+)' : 'Gravar Teste de Referência (60s+)')
-                  }</button>
-                </div>
+          <div class="modal-body">
+            <div class="banner ok">
+              <div>
+                <h3>${lang === 'en' ? 'Safe Reset · Automatic Backup & Data Preserved' : 'Reset Seguro · Backup Automático e Arquivos Preservados'}</h3>
+                <p>${
+                  lang === 'en'
+                    ? 'A safety backup of your current config is saved automatically before resetting (click <strong>Restore Saved Config</strong> anytime to undo). Your <strong>game folders, saves, installed mods, keybindings, and compiled shader cache</strong> are never touched.'
+                    : 'Um backup de segurança da sua config atual é salvo automaticamente antes de redefinir (clique em <strong>Restaurar Config Salva</strong> quando quiser desfazer). Suas <strong>pastas do jogo, saves, mods instalados, controles e cache de shaders</strong> não são alterados.'
+                }</p>
               </div>
-              ${
-                latest
-                  ? `
-                <div class="ref-bench-summary">
-                  <div class="ref-bench-summary-head">
-                    <span><strong>${lang === 'en' ? 'Last PresentMon Capture:' : 'Última Captura PresentMon:'}</strong> <code>${esc(latest.fileName)}</code> · reMono v${esc(latest.appVersion)} · ${esc(latest.resolution)} · ${esc(latest.upscaler)}</span>
-                    <div style="display:flex;gap:6px">
-                      <button type="button" class="btn sm" data-action="refresh-benchmark">${lang === 'en' ? 'Refresh' : 'Atualizar'}</button>
-                      <button type="button" class="btn sm" data-action="open-benchmarks-folder">${lang === 'en' ? 'Open Folder' : 'Abrir Pasta'}</button>
-                    </div>
-                  </div>
-                  <div class="ref-bench-metrics">
-                    <div class="ref-bench-metric"><div class="k">AVG FPS</div><div class="v accent">${latest.avgFps.toFixed(1)}</div></div>
-                    <div class="ref-bench-metric"><div class="k">1% Low</div><div class="v ok">${latest.low1Fps.toFixed(1)}</div></div>
-                    <div class="ref-bench-metric"><div class="k">0.1% Low</div><div class="v">${latest.low01Fps.toFixed(1)}</div></div>
-                    <div class="ref-bench-metric"><div class="k">Min / Max</div><div class="v">${latest.minFps.toFixed(0)} / ${latest.maxFps.toFixed(0)}</div></div>
-                    <div class="ref-bench-metric"><div class="k">${lang === 'en' ? 'Duration' : 'Duração'}</div><div class="v">${latest.durationSecs.toFixed(1)}s</div></div>
-                    ${
-                      latest.peakRamGb != null
-                        ? `<div class="ref-bench-metric"><div class="k">RAM Peak</div><div class="v">${latest.peakRamGb.toFixed(1)} GB</div></div>`
-                        : `<div class="ref-bench-metric"><div class="k">&gt;50 ms</div><div class="v">${latest.hitches50ms}</div></div>`
-                    }
-                  </div>
-                </div>
-              `
-                  : ''
-              }
             </div>
 
-            <div class="bench-modal-section">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <strong style="font-size:14px">${lang === 'en' ? 'Diagnostic & Support Logs (CPU/GPU Tuning)' : 'Logs de Diagnóstico (Otimização & Suporte)'}</strong>
-                <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  ${
-                    !gameRunning
-                      ? `<button type="button" class="btn primary sm" data-action="play-with-diagnostics" ${busyAny ? 'disabled' : ''}>${
-                          lang === 'en' ? 'Play with Diagnostics' : 'Jogar c/ Diagnóstico'
-                        }</button>`
-                      : ''
-                  }
-                  <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'}</button>
-                  <button type="button" class="btn sm" data-action="open-logs">${lang === 'en' ? 'Open Logs Folder' : 'Abrir Pasta Logs'}</button>
-                </div>
+            <label class="save-config-check ${s.factoryResetIncludeGame ? 'selected' : ''}" data-action="toggle-factory-reset-game">
+              <input type="checkbox" ${s.factoryResetIncludeGame ? 'checked' : ''} tabindex="-1" class="modal-check-hidden">
+              <div>
+                <div class="modal-check-title">${
+                  lang === 'en'
+                    ? 'Also reset in-game graphics settings (settings.ini) to 1:1 console defaults'
+                    : 'Também redefinir ajustes gráficos do jogo (settings.ini) para padrão 1:1 de console'
+                }</div>
+                <div class="modal-check-desc">${
+                  lang === 'en'
+                    ? 'Clears all [picture] and [untested] overrides (texture detail, BVH, RT shadows, upscaler, etc.) so the game starts clean.'
+                    : 'Limpa todos os overrides de [picture] e [untested] (detalhe de texturas, BVH, sombras RT, upscaler, etc.) para começar limpo.'
+                }</div>
               </div>
-              <ol class="bench-steps">
-                <li>${
-                  lang === 'en'
-                    ? 'Click <strong>Play with Diagnostics</strong> — runs <em>only this session</em> with detailed CPU/streaming/RAM telemetry while keeping your own graphics settings (normal Play stays untouched).'
-                    : 'Clique em <strong>Jogar c/ Diagnóstico</strong> — grava telemetria detalhada de CPU/streaming/RAM <em>somente nesta sessão</em> mantendo suas configs atuais (o botão Jogar normal continua sem impacto).'
-                }</li>
-                <li>${
-                  lang === 'en'
-                    ? 'Play for <strong>at least 5 minutes</strong> in the area where FPS drops or stutters occur, then close the game.'
-                    : 'Jogue por <strong>pelo menos 5 minutos</strong> no trecho com queda de FPS ou travamentos e depois feche o jogo.'
-                }</li>
-                <li>${
-                  lang === 'en'
-                    ? 'Open <strong>Benchmark & Diagnostics</strong> and click <strong>Export Logs (.zip)</strong> — Windows Explorer opens directly with the ready-to-share <code>.zip</code> selected.'
-                    : 'Abra <strong>Benchmark & Diagnósticos</strong> e clique em <strong>Exportar Logs (.zip)</strong> — o Windows Explorer abre direto na pasta com o <code>.zip</code> selecionado pronto para enviar.'
-                }</li>
-              </ol>
-              <div class="setting-row" style="padding:8px 0 0;border-bottom:none">
-                <div class="setting-info">
-                  <div class="setting-label">
-                    ${lang === 'en' ? 'Include per-frame PresentMon CSV (Optional)' : 'Incluir frametime quadro-a-quadro PresentMon (Opcional)'}
-                    <span class="pill uac">${lang === 'en' ? 'Admin (UAC)' : 'Admin (UAC)'}</span>
-                  </div>
-                  <div class="setting-desc">${
-                    lang === 'en'
-                      ? 'Applies only when launching via <strong>Play with Diagnostics</strong>. Auto-installs official Intel PresentMon 2.6.1 (~1 MB) if missing.'
-                      : 'Usado apenas ao clicar em <strong>Jogar c/ Diagnóstico</strong>. Instala automaticamente o Intel PresentMon 2.6.1 (~1 MB) se necessário.'
-                  }</div>
-                </div>
-                <div class="setting-ctrl">${toggleBtn('toggle-diag-presentmon', s.diagIncludePresentmon, 'diagIncludePresentmon')}</div>
-              </div>
+            </label>
+          </div>
+
+          <div class="modal-footer-split">
+            <span class="modal-check-desc">${lang === 'en' ? 'Undo anytime via Restore Saved Config' : 'Desfaça quando quiser em Restaurar Config Salva'}</span>
+            <div class="modal-actions-row">
+              <button type="button" class="btn" data-action="close-modals">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>
+              <button type="button" class="btn warn" data-action="confirm-factory-reset">${lang === 'en' ? 'Backup & Reset to Defaults' : 'Fazer Backup e Redefinir'}</button>
             </div>
           </div>
         </div>
@@ -4238,59 +4475,61 @@ function renderModals(s: AppState): string {
     return `
       <div class="modal-backdrop" ${installing ? '' : 'data-action="close-modals"'}>
         <div class="modal update-modal" data-action="modal-surface">
-          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
-            <div>
-              <h2 style="margin:0">${lang === 'en' ? 'reMono Update Available' : 'Atualização do reMono Disponível'}</h2>
-              <p class="modal-sub" style="margin:4px 0 0">${esc(u.releaseName || `v${u.latestVersion}`)}</p>
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">${lang === 'en' ? 'reMono Update Available' : 'Atualização do reMono Disponível'}</h2>
+              <p class="modal-sub-tight">${esc(u.releaseName || `v${u.latestVersion}`)}</p>
             </div>
             ${installing ? '' : `<button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>`}
           </div>
 
-          <div class="update-version-row">
-            <span class="pill">v${esc(appVer)}</span>
-            <span class="update-version-arrow">&#8594;</span>
-            <span class="pill ok">v${esc(u.latestVersion)}${u.isPrerelease ? ' · Pre-release' : ''}</span>
-            <span class="pill info">SHA-256 ${lang === 'en' ? 'Verified' : 'Verificado'}</span>
-            ${pkgLabel ? `<span class="pill">${esc(pkgLabel)}</span>` : ''}
-          </div>
-
-          <div class="update-preserve-note">
-            <span>&#10003;</span>
-            <span>${
-              lang === 'en'
-                ? 'Updates in place: your saves, settings, mods, and warm GPU shader cache are preserved automatically.'
-                : 'Atualização direta no mesmo local: seus saves, configurações, mods e cache quente de shaders são preservados automaticamente.'
-            }</span>
-          </div>
-
-          ${
-            u.notes
-              ? `<div class="release-notes-md" style="margin-top:0;max-height:220px">${renderReleaseNotesHtml(u.notes)}</div>`
-              : `<div class="mod-guide" style="margin-top:0">${
-                  lang === 'en'
-                    ? 'Ready to download and verify the latest release directly from GitHub.'
-                    : 'Pronto para baixar e verificar a última release diretamente do GitHub.'
-                }</div>`
-          }
-
-          ${
-            up
-              ? `
-            <div class="update-prog-box" data-update-prog-box>
-              <div class="update-prog-head">
-                <span data-update-prog-msg>${esc(up.message)}</span>
-                <span class="rt-dl-pct" data-update-prog-pct>${pct != null ? `${pct}%` : '...'}</span>
-              </div>
-              <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${pct == null ? 'indeterminate' : ''}" data-update-prog-fill style="width:${pct ?? 100}%"></div></div>
-              <div class="update-prog-meta" data-update-prog-meta>${up.total ? `${fmtBytes(up.bytes)} / ${fmtBytes(up.total)}` : up.bytes ? fmtBytes(up.bytes) : ''}</div>
+          <div class="modal-body">
+            <div class="update-version-row">
+              <span class="pill">v${esc(appVer)}</span>
+              <span class="update-version-arrow">&#8594;</span>
+              <span class="pill ok">v${esc(u.latestVersion)}${u.isPrerelease ? ' · Pre-release' : ''}</span>
+              <span class="pill info">SHA-256 ${lang === 'en' ? 'Verified' : 'Verificado'}</span>
+              ${pkgLabel ? `<span class="pill">${esc(pkgLabel)}</span>` : ''}
             </div>
-          `
-              : ''
-          }
 
-          <div class="modal-footer" style="justify-content:space-between;align-items:center">
+            <div class="update-preserve-note">
+              <span>&#10003;</span>
+              <span>${
+                lang === 'en'
+                  ? 'Updates in place: your saves, settings, mods, and warm GPU shader cache are preserved automatically.'
+                  : 'Atualização direta no mesmo local: seus saves, configurações, mods e cache quente de shaders são preservados automaticamente.'
+              }</span>
+            </div>
+
+            ${
+              u.notes
+                ? `<div class="release-notes-md modal-notes-scroll">${renderReleaseNotesHtml(u.notes)}</div>`
+                : `<div class="mod-guide">${
+                    lang === 'en'
+                      ? 'Ready to download and verify the latest release directly from GitHub.'
+                      : 'Pronto para baixar e verificar a última release diretamente do GitHub.'
+                  }</div>`
+            }
+
+            ${
+              up
+                ? `
+              <div class="update-prog-box" data-update-prog-box>
+                <div class="update-prog-head">
+                  <span data-update-prog-msg>${esc(up.message)}</span>
+                  <span class="rt-dl-pct" data-update-prog-pct>${pct != null ? `${pct}%` : '...'}</span>
+                </div>
+                <div class="progress-track modal-progress-track"><div class="progress-fill ${pct == null ? 'indeterminate' : ''}" data-update-prog-fill></div></div>
+                <div class="update-prog-meta" data-update-prog-meta>${up.total ? `${fmtBytes(up.bytes)} / ${fmtBytes(up.total)}` : up.bytes ? fmtBytes(up.bytes) : ''}</div>
+              </div>
+            `
+                : ''
+            }
+          </div>
+
+          <div class="modal-footer-split">
             <button type="button" class="btn sm" data-action="tab-shaders-from-update" ${installing ? 'disabled' : ''}>${lang === 'en' ? 'Open Shaders & Updates' : 'Abrir Shaders & Updates'}</button>
-            <div style="display:flex;gap:8px">
+            <div class="modal-actions-row">
               <button type="button" class="btn" data-action="close-modals" ${installing ? 'disabled' : ''}>${lang === 'en' ? 'Later' : 'Depois'}</button>
               <button type="button" class="btn primary play-cta" data-action="install-update" ${installing ? 'disabled' : ''}>${
                 installing
@@ -4315,7 +4554,7 @@ function renderModals(s: AppState): string {
     return `
       <div class="modal-backdrop">
         <div class="modal">
-          <h2 style="margin:0 0 6px">${esc(act.title)}</h2>
+          <h2 class="modal-title">${esc(act.title)}</h2>
           <p class="modal-sub">
             ${
               lang === 'en'
@@ -4327,7 +4566,7 @@ function renderModals(s: AppState): string {
           <label class="save-config-check locked">
             <input type="checkbox" checked disabled>
             <div>
-              <div style="font-weight:800;font-size:13px">${
+              <div class="modal-check-title">${
                 isImport
                   ? lang === 'en'
                     ? `Restore Save Files (${act.saveFiles ?? 1} file(s))`
@@ -4336,7 +4575,7 @@ function renderModals(s: AppState): string {
                     ? `Restore Save Slot "${esc(act.slotName ?? '')}"`
                     : `Restaurar Slot de Save "${esc(act.slotName ?? '')}"`
               }</div>
-              <div style="font-size:12px;color:var(--fg-muted)">${
+              <div class="modal-check-desc">${
                 lang === 'en'
                   ? 'Replaces active in-game saves safely after backing up your current progress.'
                   : 'Substitui os saves ativos do jogo com segurança após fazer backup do progresso atual.'
@@ -4345,14 +4584,14 @@ function renderModals(s: AppState): string {
           </label>
 
           <label class="save-config-check ${act.includeConfig ? 'selected' : ''}" data-action="toggle-pending-save-config">
-            <input type="checkbox" ${act.includeConfig ? 'checked' : ''} tabindex="-1" style="pointer-events:none">
+            <input type="checkbox" ${act.includeConfig ? 'checked' : ''} tabindex="-1" class="modal-check-hidden">
             <div>
-              <div style="font-weight:800;font-size:13px">${
+              <div class="modal-check-title">${
                 lang === 'en'
                   ? 'Also restore bundled settings & controls'
                   : 'Também restaurar configurações e controles salvos junto'
               }</div>
-              <div style="font-size:12px;color:var(--fg-muted)">
+              <div class="modal-check-desc">
                 ${lang === 'en' ? 'Includes:' : 'Inclui:'} <code>${esc(cfgList)}</code>
                 ${lang === 'en' ? '(local PC folder paths are preserved automatically).' : '(os caminhos locais do seu PC são preservados automaticamente).'}
               </div>
@@ -4375,15 +4614,15 @@ function renderModals(s: AppState): string {
     return `
       <div class="modal-backdrop">
         <div class="modal">
-          <div style="display:flex;align-items:center;gap:10px;color:var(--warn);margin-bottom:8px">
-            <span style="width:24px;height:24px;display:inline-flex">${ICONS.shield}</span>
-            <h2 style="margin:0;color:var(--fg)">${esc(t(lang, 'uac.title'))}</h2>
+          <div class="modal-uac-head">
+            <span class="modal-uac-icon">${ICONS.shield}</span>
+            <h2 class="modal-title">${esc(t(lang, 'uac.title'))}</h2>
           </div>
           <p class="modal-sub">Esta ação do PC Setup abrirá o prompt do Controle de Conta de Usuário (UAC) do Windows para aplicar uma configuração do sistema.</p>
-          <div class="card" style="margin-bottom:0">
-            <div style="font-weight:800;margin-bottom:4px">${esc(u.title)}</div>
-            <div style="font-size:12.5px;color:var(--fg-muted)">${esc(u.detail)}</div>
-            ${u.reboot ? `<div style="margin-top:8px;color:var(--warn);font-size:12px;font-weight:700">Aviso: Esta alteração exige reiniciar o Windows para entrar em vigor.</div>` : ''}
+          <div class="card modal-card-flush">
+            <div class="modal-check-title">${esc(u.title)}</div>
+            <div class="modal-check-desc">${esc(u.detail)}</div>
+            ${u.reboot ? `<div class="bench-running-hint">Aviso: Esta alteração exige reiniciar o Windows para entrar em vigor.</div>` : ''}
           </div>
           <div class="modal-footer">
             <button type="button" class="btn" data-action="uac-cancel">${esc(t(lang, 'uac.cancel'))}</button>
@@ -4396,15 +4635,20 @@ function renderModals(s: AppState): string {
 
   if (s.showResetSaveModal) {
     return `
-      <div class="modal-backdrop">
-        <div class="modal">
-          <h2 style="margin-bottom:6px">${lang === 'en' ? 'Start a New Save from Scratch?' : 'Começar um Novo Save do Zero?'}</h2>
-          <p class="modal-sub">${
-            lang === 'en'
-              ? 'This will clear the active save folder so the game begins a brand-new playthrough.'
-              : 'Isso limpará a pasta de save ativo para que o jogo comece uma nova campanha do zero.'
-          }</p>
-          <div class="banner ok" style="margin-bottom:0">
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal" data-action="modal-surface">
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">${lang === 'en' ? 'Start a New Save from Scratch?' : 'Começar um Novo Save do Zero?'}</h2>
+              <p class="modal-sub-tight">${
+                lang === 'en'
+                  ? 'This will clear the active save folder so the game begins a brand-new playthrough.'
+                  : 'Isso limpará a pasta de save ativo para que o jogo comece uma nova campanha do zero.'
+              }</p>
+            </div>
+            <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+          </div>
+          <div class="banner ok modal-card-flush">
             <div>
               <h3>${lang === 'en' ? 'Automatic Safety Backup Guaranteed' : 'Backup Automático de Segurança Garantido'}</h3>
               <p>${
@@ -4425,27 +4669,34 @@ function renderModals(s: AppState): string {
 
   if (s.showPhasesModal) {
     return `
-      <div class="modal-backdrop">
-        <div class="modal wide">
-          <h2>${lang === 'en' ? 'The 10 Compilation Phases' : 'Mapa das 10 Fases de Compilação'}</h2>
-          <p class="modal-sub">Cada nível na aba Shaders &amp; Updates cobre um conjunto cumulativo de fases do catálogo.</p>
-          <div class="card" style="margin-bottom:0">
-            ${s.phasesInfo
-              .map(
-                (p) => `
-              <div class="setting-row">
-                <div class="setting-info">
-                  <div class="setting-label">
-                    Fase ${p.phase} — ${esc(p.title)}
-                    <span class="pill ${p.tier === 'Básico' ? 'ok' : p.tier === 'Recomendado' ? 'info' : 'warn'}">${esc(p.tier)}</span>
-                    <span class="pill" style="font-family:var(--font-mono)">${esc(p.approxCount)}</span>
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal wide" data-action="modal-surface">
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">${lang === 'en' ? 'The 10 Compilation Phases' : 'Mapa das 10 Fases de Compilação'}</h2>
+              <p class="modal-sub-tight">Cada nível na aba Shaders &amp; Updates cobre um conjunto cumulativo de fases do catálogo.</p>
+            </div>
+            <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="card modal-card-flush">
+              ${s.phasesInfo
+                .map(
+                  (p) => `
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <div class="setting-label">
+                      Fase ${p.phase} — ${esc(p.title)}
+                      <span class="pill ${p.tier === 'Básico' ? 'ok' : p.tier === 'Recomendado' ? 'info' : 'warn'}">${esc(p.tier)}</span>
+                      <span class="pill mono">${esc(p.approxCount)}</span>
+                    </div>
+                    <div class="setting-desc">${esc(p.description)}</div>
                   </div>
-                  <div class="setting-desc">${esc(p.description)}</div>
                 </div>
-              </div>
-            `,
-              )
-              .join('')}
+              `,
+                )
+                .join('')}
+            </div>
           </div>
           <div class="modal-footer">
             <button type="button" class="btn primary" data-action="close-modals">Fechar</button>
@@ -4457,15 +4708,22 @@ function renderModals(s: AppState): string {
 
   if (s.showFaqModal) {
     return `
-      <div class="modal-backdrop">
-        <div class="modal wide">
-          <h2>Dúvidas Frequentes — Shaders &amp; Atualizações</h2>
-          <p class="modal-sub">Tudo o que você precisa saber sobre a preparação gráfica e atualizações do reMono.</p>
-          <div class="card" style="margin-bottom:0">
-            <div class="setting-row"><div class="setting-info"><div class="setting-label">Quando é preciso preparar os shaders novamente?</div><div class="setting-desc">Apenas quando você atualiza o driver da placa de vídeo, troca de GPU ou quando uma nova versão do reMono traz melhorias nos gráficos. Sempre que isso acontecer, o launcher detecta automaticamente e exibe um aviso aqui para você atualizar em 1 clique (arquivos compatíveis são reaproveitados).</div></div></div>
-            <div class="setting-row"><div class="setting-info"><div class="setting-label">Qual nível devo escolher: Rápido, Recomendado ou Completo?</div><div class="setting-desc"><strong>Rápido</strong> prepara o mínimo para abrir o jogo logo; <strong>Recomendado</strong> cobre a maior parte da cidade, carros e luzes com ótimo equilíbrio entre tempo e fluidez; <strong>Completo</strong> prepara o mapa inteiro uma única vez para máxima estabilidade.</div></div></div>
-            <div class="setting-row"><div class="setting-info"><div class="setting-label">Posso pausar a compilação e continuar outro dia?</div><div class="setting-desc">Sim! Tudo o que já foi preparado fica salvo em disco. Na próxima vez que clicar em Iniciar Compilação, o launcher pula automaticamente o que já está pronto e continua de onde parou.</div></div></div>
-            <div class="setting-row"><div class="setting-info"><div class="setting-label">E se eu apagar a pasta de cache ou mudar de repositório?</div><div class="setting-desc">Se a pasta de cache for apagada, o launcher detecta automaticamente e pede o preparo inicial antes de abrir o jogo. No card de Atualizações você também pode apontar o reMono para qualquer fork Git oficial ou personalizado.</div></div></div>
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal wide" data-action="modal-surface">
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">Dúvidas Frequentes — Shaders &amp; Atualizações</h2>
+              <p class="modal-sub-tight">Tudo o que você precisa saber sobre a preparação gráfica e atualizações do reMono.</p>
+            </div>
+            <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="card modal-card-flush">
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">Quando é preciso preparar os shaders novamente?</div><div class="setting-desc">Apenas quando você atualiza o driver da placa de vídeo, troca de GPU ou quando uma nova versão do reMono traz melhorias nos gráficos. Sempre que isso acontecer, o launcher detecta automaticamente e exibe um aviso aqui para você atualizar em 1 clique (arquivos compatíveis são reaproveitados).</div></div></div>
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">Qual nível devo escolher: Rápido, Recomendado ou Completo?</div><div class="setting-desc"><strong>Rápido</strong> prepara o mínimo para abrir o jogo logo; <strong>Recomendado</strong> cobre a maior parte da cidade, carros e luzes com ótimo equilíbrio entre tempo e fluidez; <strong>Completo</strong> prepara o mapa inteiro uma única vez para máxima estabilidade.</div></div></div>
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">Posso pausar a compilação e continuar outro dia?</div><div class="setting-desc">Sim! Tudo o que já foi preparado fica salvo em disco. Na próxima vez que clicar em Iniciar Compilação, o launcher pula automaticamente o que já está pronto e continua de onde parou.</div></div></div>
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">E se eu apagar a pasta de cache ou mudar de repositório?</div><div class="setting-desc">Se a pasta de cache for apagada, o launcher detecta automaticamente e pede o preparo inicial antes de abrir o jogo. No card de Atualizações você também pode apontar o reMono para qualquer fork Git oficial ou personalizado.</div></div></div>
+            </div>
           </div>
           <div class="modal-footer">
             <button type="button" class="btn primary" data-action="close-modals">Fechar</button>
@@ -4638,6 +4896,9 @@ export function renderApp(s: AppState): string {
       break
     case 'saves':
       page = renderSavesTab(s)
+      break
+    case 'benchmarks':
+      page = renderBenchmarksTab(s)
       break
     case 'credits':
       page = renderCreditsTab(s)
