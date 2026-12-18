@@ -14,6 +14,8 @@ pub struct Hardware {
     pub os_build: u32,
     pub recommended_preload: String,
     pub rebar_recommended: bool,
+    pub desktop_width: Option<u32>,
+    pub desktop_height: Option<u32>,
 }
 
 pub fn recommend_rebar_direct(vram_bytes: Option<usize>) -> bool {
@@ -227,6 +229,8 @@ pub fn detect() -> Hardware {
                 os_build,
                 recommended_preload: recommend_preload(total_ram_bytes),
                 rebar_recommended: recommend_rebar_direct(vram_bytes),
+                desktop_width: None,
+                desktop_height: None,
             }
         })
         .clone();
@@ -238,7 +242,25 @@ pub fn detect() -> Hardware {
     if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
         hw.avail_ram_bytes = Some(mem.ullAvailPhys);
     }
+    let (dw, dh) = detect_desktop_resolution();
+    hw.desktop_width = dw;
+    hw.desktop_height = dh;
     hw
+}
+
+#[cfg(windows)]
+fn detect_desktop_resolution() -> (Option<u32>, Option<u32>) {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    if ok && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0 {
+        (Some(dm.dmPelsWidth), Some(dm.dmPelsHeight))
+    } else {
+        (None, None)
+    }
 }
 
 #[cfg(not(windows))]
@@ -254,5 +276,7 @@ pub fn detect() -> Hardware {
         os_build: 0,
         recommended_preload: "auto".to_owned(),
         rebar_recommended: false,
+        desktop_width: None,
+        desktop_height: None,
     }
 }

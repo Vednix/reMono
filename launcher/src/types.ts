@@ -45,6 +45,7 @@ export interface LaunchOptions {
   perfOverlayMode: string
   perfOverlayCorner: string
   perfMemUnit: string
+  perfGraphStyle: string
   overlayTheme: string
   oneQueue: boolean
   heapScatter: boolean
@@ -128,6 +129,36 @@ export interface Hardware {
   osBuild: number
   recommendedPreload: string
   rebarRecommended: boolean
+  desktopWidth: number | null
+  desktopHeight: number | null
+}
+
+export interface BenchmarkSummary {
+  csvPath: string
+  fileName: string
+  createdAtMs: number
+  frames: number
+  durationSecs: number
+  avgFps: number
+  low1Fps: number
+  low01Fps: number
+  minFps: number
+  maxFps: number
+  medianMs: number
+  hitches50ms: number
+  appVersion: string
+  gpu: string | null
+  resolution: string
+  upscaler: string
+  console: string
+  peakRamGb: number | null
+}
+
+export interface BenchmarkStatus {
+  presentmonInstalled: boolean
+  presentmonPath: string | null
+  benchmarksDir: string
+  latest: BenchmarkSummary | null
 }
 
 export interface ProcessStatus {

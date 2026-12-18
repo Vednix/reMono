@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod benchmark;
 mod bindings;
 mod catalog_predictor;
 mod config;
@@ -762,6 +763,36 @@ fn spawn_explorer(target: &std::ffi::OsStr) -> Result<()> {
 }
 
 #[tauri::command]
+fn benchmark_status(
+    state: State<'_, Launcher>,
+    config: Config,
+    settings: Values,
+) -> benchmark::BenchmarkStatus {
+    let root = runtime_root(&state, &config);
+    benchmark::status(&root, &config, &settings)
+}
+
+#[tauri::command]
+fn start_benchmark_capture(
+    state: State<'_, Launcher>,
+    config: Config,
+    duration_secs: Option<u32>,
+) -> Reply<PathBuf> {
+    let root = runtime_root(&state, &config);
+    reply(benchmark::start_timed_capture(&root, duration_secs.unwrap_or(65)))
+}
+
+#[tauri::command]
+fn open_benchmarks_folder(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    let root = runtime_root(&state, &config);
+    let dir = benchmark::benchmarks_dir(&root);
+    reply((|| {
+        fs::create_dir_all(&dir)?;
+        spawn_explorer(dir.as_os_str())
+    })())
+}
+
+#[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
         let url = FIXED_LINKS
@@ -912,6 +943,9 @@ fn main() {
             open_folder,
             open_link,
             open_custom_url,
+            benchmark_status,
+            start_benchmark_capture,
+            open_benchmarks_folder,
             pc_checks,
             pc_fix,
             find_saves,

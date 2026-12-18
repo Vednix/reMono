@@ -1,4 +1,5 @@
 import type {
+  BenchmarkStatus,
   BindingsPayload,
   Bootstrap,
   CacheVerifyReport,
@@ -114,6 +115,8 @@ export interface AppState {
   /** Active interactive keybind capture target (`{ action, mode }`) when listening for keyboard/mouse/wheel. */
   capturingBind: { action: string; append: boolean } | null
   lastSettingsMtime: number
+  benchmarkStatus: BenchmarkStatus | null
+  benchmarkBusy: boolean
 }
 
 export function createInitialState(): AppState {
@@ -181,6 +184,8 @@ export function createInitialState(): AppState {
     allowBypassShaderGate: false,
     capturingBind: null,
     lastSettingsMtime: 0,
+    benchmarkStatus: null,
+    benchmarkBusy: false,
   }
 }
 

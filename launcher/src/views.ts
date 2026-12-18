@@ -688,7 +688,7 @@ function renderRtPresetRow(s: AppState): string {
 
 function renderTitlebar(s: AppState): string {
   const lang = getLang(s)
-  const ver = s.boot?.appVersion ?? '1.2.0'
+  const ver = s.boot?.appVersion ?? '1.2.1'
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
@@ -951,21 +951,119 @@ function renderHome(s: AppState): string {
 
     <div class="preset-grid">
       <button type="button" class="preset-card" data-action="apply-preset" data-value="recommended">
-        <div class="preset-tag">1 Clique · Auto Hardware</div>
-        <strong>Recomendado p/ seu PC</strong>
-        <span>Ajusta perfil, RAM preload e 60 FPS automaticamente conforme sua GPU e memória.</span>
+        <div class="preset-tag">${lang === 'en' ? '1-Click · Auto Hardware' : '1 Clique · Auto Hardware'}</div>
+        <strong>${lang === 'en' ? 'Recommended for Your PC' : 'Recomendado p/ seu PC'}</strong>
+        <span>${lang === 'en' ? 'Tunes console profile, RAM preload, and 60 FPS automatically for your GPU and memory.' : 'Ajusta perfil, RAM preload e 60 FPS automaticamente conforme sua GPU e memória.'}</span>
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-x">
-        <div class="preset-tag">Fidelidade Máxima</div>
-        <strong>Qualidade Series X (60 FPS)</strong>
-        <span>Visual completo de console com upscaling Quality e limite destravado para 60 FPS.</span>
+        <div class="preset-tag">${lang === 'en' ? 'Max Fidelity' : 'Fidelidade Máxima'}</div>
+        <strong>${lang === 'en' ? 'Series X Quality (60 FPS)' : 'Qualidade Series X (60 FPS)'}</strong>
+        <span>${lang === 'en' ? 'Full console visuals with Quality upscaling and a 60 FPS cap.' : 'Visual completo de console com upscaling Quality e limite destravado para 60 FPS.'}</span>
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-s-fps">
-        <div class="preset-tag">Mais Fluidez</div>
-        <strong>Mais FPS · Series S</strong>
-        <span>Limite de 60 FPS. Solicita 8000 MB de streaming em placas com pelo menos 10 GB de VRAM.</span>
+        <div class="preset-tag">${lang === 'en' ? 'Higher Smoothness' : 'Mais Fluidez'}</div>
+        <strong>${lang === 'en' ? 'More FPS · Series S' : 'Mais FPS · Series S'}</strong>
+        <span>${lang === 'en' ? '60 FPS cap. Requests an 8000 MB streaming pool on GPUs with at least 10 GB VRAM.' : 'Limite de 60 FPS. Solicita 8000 MB de streaming em placas com pelo menos 10 GB de VRAM.'}</span>
       </button>
     </div>
+
+    ${(() => {
+      const dw = hw?.desktopWidth ?? null
+      const dh = hw?.desktopHeight ?? null
+      const desktopIs4k = dw != null && dh != null && dw >= 3840 && dh >= 2160
+      const gpuLower = (hw?.gpu ?? '').toLowerCase()
+      const isIntelGpu = gpuLower.includes('intel') && !gpuLower.includes('nvidia') && !gpuLower.includes('radeon')
+      const expectedUpMode = isIntelGpu ? 'ultra quality' : 'quality'
+      const refActive =
+        cfg.launch.console === 'series-x' &&
+        cfg.launch.resolution === '3840x2160' &&
+        cfg.launch.streamBudget == null &&
+        cfg.launch.rt !== 'off' &&
+        (fg === 'off' || fg === 'default') &&
+        upscalerMode === expectedUpMode
+      const pmReady =
+        Boolean(s.benchmarkStatus?.presentmonInstalled) ||
+        s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified')
+      const pmDownloading = s.downloadingRuntime === 'presentmon'
+      const latest = s.benchmarkStatus?.latest ?? null
+      const gameRunning = Boolean(s.processStatus?.active && s.processStatus.kind === 'play')
+      return `
+    <div class="card ref-bench-card">
+      <div class="ref-bench-head">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:14px">${lang === 'en' ? 'Reference 4K Benchmark Mode' : 'Modo Benchmark 4K de Referência'}</strong>
+            ${refActive ? `<span class="pill ok">${lang === 'en' ? 'Active Profile' : 'Perfil Ativo'}</span>` : `<span class="pill info">Series X · 4K · RT ON · FG OFF</span>`}
+            ${
+              dw != null && dh != null
+                ? `<span class="pill ${desktopIs4k ? 'ok' : 'warn'}">${lang === 'en' ? 'Desktop' : 'Monitor'}: ${dw}×${dh}${desktopIs4k ? ' ✓' : ''}</span>`
+                : ''
+            }
+            <span class="pill ${pmReady ? 'ok' : ''}">PresentMon: ${pmReady ? 'OK' : (lang === 'en' ? 'Auto-install (~1 MB)' : 'Auto-instalar (~1 MB)')}</span>
+          </div>
+          <div style="font-size:12px;color:var(--fg-muted);margin-top:4px">${
+            lang === 'en'
+              ? '1-click standardized 4K test config: Series X, 3840×2160, stock 6236 MB stream pool, Quality upscaling (Ultra Quality on Intel XeSS), Hardware RT ON, Frame Generation OFF, and Detailed F9 HUD ON.'
+              : 'Configuração padronizada em 1 clique: Series X, 3840×2160, stream pool padrão (6236 MB), upscaling Quality (Ultra Quality em Intel XeSS), RT Hardware ON, Frame Generation OFF e HUD F9 Detalhado ON.'
+          }</div>
+        </div>
+        <div class="ref-bench-actions">
+          <button type="button" class="btn sm" data-action="apply-preset" data-value="ref-4k" ${s.benchmarkBusy ? 'disabled' : ''}>${
+            lang === 'en' ? 'Apply Reference 4K' : 'Aplicar 4K Referência'
+          }</button>
+          <button type="button" class="btn primary sm" data-action="record-reference-test" ${s.benchmarkBusy || pmDownloading ? 'disabled' : ''}>${
+            pmDownloading
+              ? (lang === 'en' ? 'Installing PresentMon...' : 'Instalando PresentMon...')
+              : gameRunning
+                ? (lang === 'en' ? 'Capture 65s PresentMon CSV' : 'Capturar 65s PresentMon CSV')
+                : (lang === 'en' ? 'Record Reference Test (60s+)' : 'Gravar Teste de Referência (60s+)')
+          }</button>
+        </div>
+      </div>
+      ${
+        dw != null && dh != null && !desktopIs4k
+          ? `
+        <div class="ref-bench-warn">
+          <strong>${lang === 'en' ? 'Display below 4K detected' : 'Resolução de monitor abaixo de 4K detectada'} (${dw}×${dh}):</strong>
+          ${
+            lang === 'en'
+              ? 'For true 3840×2160 output on a 1080p/1440p monitor, enable <strong>NVIDIA DSR</strong> (NVIDIA Control Panel → DSR Factors → 4K) or <strong>AMD VSR</strong> (Adrenalin → Display → Virtual Super Resolution) and switch Windows desktop to 3840×2160.'
+              : 'Para saída real em 3840×2160 em monitores 1080p/1440p, ative o <strong>NVIDIA DSR</strong> (Painel NVIDIA → Fatores DSR → 4K) ou <strong>AMD VSR</strong> (Adrenalin → Tela → Super Resolução Virtual) e coloque a área de trabalho em 3840×2160.'
+          }
+        </div>
+      `
+          : ''
+      }
+      ${
+        latest
+          ? `
+        <div class="ref-bench-summary">
+          <div class="ref-bench-summary-head">
+            <span><strong>${lang === 'en' ? 'Last PresentMon Capture:' : 'Última Captura PresentMon:'}</strong> <code>${esc(latest.fileName)}</code> · reMono v${esc(latest.appVersion)} · ${esc(latest.resolution)} · ${esc(latest.upscaler)}</span>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn sm" data-action="refresh-benchmark">${lang === 'en' ? 'Refresh' : 'Atualizar'}</button>
+              <button type="button" class="btn sm" data-action="open-benchmarks-folder">${lang === 'en' ? 'Open Folder' : 'Abrir Pasta'}</button>
+            </div>
+          </div>
+          <div class="ref-bench-metrics">
+            <div class="ref-bench-metric"><div class="k">AVG FPS</div><div class="v accent">${latest.avgFps.toFixed(1)}</div></div>
+            <div class="ref-bench-metric"><div class="k">1% Low</div><div class="v ok">${latest.low1Fps.toFixed(1)}</div></div>
+            <div class="ref-bench-metric"><div class="k">0.1% Low</div><div class="v">${latest.low01Fps.toFixed(1)}</div></div>
+            <div class="ref-bench-metric"><div class="k">Min / Max</div><div class="v">${latest.minFps.toFixed(0)} / ${latest.maxFps.toFixed(0)}</div></div>
+            <div class="ref-bench-metric"><div class="k">${lang === 'en' ? 'Duration' : 'Duração'}</div><div class="v">${latest.durationSecs.toFixed(1)}s</div></div>
+            ${
+              latest.peakRamGb != null
+                ? `<div class="ref-bench-metric"><div class="k">RAM Peak</div><div class="v">${latest.peakRamGb.toFixed(1)} GB</div></div>`
+                : `<div class="ref-bench-metric"><div class="k">&gt;50 ms</div><div class="v">${latest.hitches50ms}</div></div>`
+            }
+          </div>
+        </div>
+      `
+          : ''
+      }
+    </div>
+      `
+    })()}
 
     <div class="card">
       <div class="card-title">
@@ -1198,6 +1296,10 @@ function renderHome(s: AppState): string {
             { value: 'gb', label: 'GB' },
             { value: 'mb', label: 'MB' },
           ])}
+          ${segButtons('launch-perf-graph-style', cfg.launch.perfGraphStyle || 'equalizer', [
+            { value: 'equalizer', label: lang === 'en' ? 'Equalizer' : 'Equalizador' },
+            { value: 'sparkline', label: 'Sparkline' },
+          ])}
         </div>
       </div>
 
@@ -1281,7 +1383,7 @@ function renderShadersTab(s: AppState): string {
   const selectedTierObj = tiers.find((x) => x.id === s.shaderTier) ?? tiers[1]
   const needInitial = sc != null && !sc.hasMinimumShaders
   const actionBannerNeeds = needInitial || Boolean(sc?.cacheOutdated)
-  const appVer = s.boot?.appVersion ?? '1.2.0'
+  const appVer = s.boot?.appVersion ?? '1.2.1'
   const countingNow = Boolean(sc && sc.hasMinimumShaders && !sc.statsExact)
 
   const actionTitle = compiling
@@ -2139,6 +2241,9 @@ function renderSetupTab(s: AppState): string {
               mutedInstall = true
             } else if (rt.id === 'streamline' && (isRtx50 || isRtxLegacy)) {
               nrHint = `<span class="pill info">${lang === 'en' ? 'Required for DLSS FG' : 'Necessário p/ DLSS FG'}</span>`
+            } else if (rt.id === 'presentmon') {
+              nrHint = `<span class="pill info">${lang === 'en' ? 'Optional · Benchmarks (~1 MB)' : 'Opcional · Benchmarks (~1 MB)'}</span>`
+              mutedInstall = false
             }
             return `
             <div class="setting-row runtime-row ${isThisDownloading ? 'downloading' : ''}">
@@ -2951,6 +3056,18 @@ function renderSettingsTab(s: AppState): string {
             ])}
           </div>
         </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'F9 HUD Frametime Graph Style' : 'Estilo do Gráfico de Frametime no HUD F9'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Equalizer (Default) renders sleek cyan-to-amber vertical gradient bars; Neon Sparkline draws a continuous illuminated curve. Also switchable live in F10 → Controls & HUD.' : 'Equalizador (Padrão) exibe barras suaves em gradiente ciano/âmbar; Linha Neon desenha uma curva contínua com brilho. Também trocável ao vivo no F10 → Controles e HUD.'}</div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-perf-graph-style', cfg.launch.perfGraphStyle || 'equalizer', [
+              { value: 'equalizer', label: lang === 'en' ? 'Equalizer (Default)' : 'Equalizador (Padrão)' },
+              { value: 'sparkline', label: lang === 'en' ? 'Neon Sparkline' : 'Linha Neon' },
+            ])}
+          </div>
+        </div>
         ${panelScaleDef ? renderDefRow(panelScaleDef, 'Tamanho do HUD F9', 'Escala o texto e o painel de métricas do F9 (75% a 200%).') : ''}
         <div class="setting-row">
           <div class="setting-info"><div class="setting-label">Áudio DSP Assíncrono (LARP_AUDIO_ASYNC)</div><div class="setting-desc">Mantém decodificação Opus e DSP/Reverb em threads dedicadas fora da thread principal.</div></div>
@@ -2996,14 +3113,30 @@ function renderSettingsTab(s: AppState): string {
               ${lang === 'en' ? 'PresentMon ETW Per-Frame Capture (frames.csv)' : 'Captura quadro-a-quadro PresentMon ETW (frames.csv)'}
               <span class="pill uac">${lang === 'en' ? '🛡 Requires Admin (UAC)' : '🛡 Requer Admin (UAC)'}</span>
               <span class="pill warn">${lang === 'en' ? '~1–2% CPU (~0.5–1 FPS)' : '~1–2% CPU (~0,5–1 FPS)'}</span>
+              ${
+                s.benchmarkStatus?.presentmonInstalled || s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified')
+                  ? `<span class="pill ok">PresentMon 2.6.1 OK</span>`
+                  : `<span class="pill">${lang === 'en' ? 'Not installed (~1 MB)' : 'Não instalado (~1 MB)'}</span>`
+              }
             </div>
             <div class="setting-desc">${
               lang === 'en'
-                ? 'Records per-frame ETW frametimes into the session folder for exact 1% low and P99 analysis. Requires <strong>Advanced Diagnostics</strong> enabled and <code>PresentMon.exe</code> beside the launcher (or in <code>tools/</code>).'
-                : 'Grava frametime real quadro-a-quadro dentro da pasta da sessão para calcular 1% low e P99 exatos. Requer <strong>Coleta Avançada</strong> ligada e <code>PresentMon.exe</code> na pasta do launcher (ou <code>tools/</code>).'
+                ? 'Records per-frame ETW frametimes into the session folder for exact 1% low and P99 analysis. Automatically downloads official Intel PresentMon 2.6.1 (SHA-256 verified) in 1 click if missing.'
+                : 'Grava frametime real quadro-a-quadro dentro da pasta da sessão para calcular 1% low e P99 exatos. Baixa automaticamente o Intel PresentMon 2.6.1 oficial (verificado por SHA-256) em 1 clique se estiver ausente.'
             }</div>
           </div>
-          <div class="setting-ctrl">${toggleBtn('toggle-presentmon', cfg.launch.diagnosticPresentmon, 'diagnosticPresentmon')}</div>
+          <div class="setting-ctrl">
+            ${
+              !(s.benchmarkStatus?.presentmonInstalled || s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified'))
+                ? `<button type="button" class="btn primary sm" data-action="install-runtime" data-id="presentmon" ${s.downloadingRuntime ? 'disabled' : ''}>${
+                    s.downloadingRuntime === 'presentmon'
+                      ? (lang === 'en' ? 'Installing...' : 'Instalando...')
+                      : (lang === 'en' ? 'Install PresentMon (1 MB)' : 'Instalar PresentMon (1 MB)')
+                  }</button>`
+                : ''
+            }
+            ${toggleBtn('toggle-presentmon', cfg.launch.diagnosticPresentmon, 'diagnosticPresentmon')}
+          </div>
         </div>
       </div>
 
@@ -3828,7 +3961,7 @@ function renderModals(s: AppState): string {
           <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
             <img class="welcome-icon-img" src="${remonoIconUrl}" alt="reMono">
             <div>
-              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.2.0')}</span></h2>
+              <h2 style="margin:0">${esc(t(lang, 'welcome.title'))} <span style="color:var(--accent)">v${esc(s.boot?.appVersion ?? '1.2.1')}</span></h2>
               <p class="modal-sub" style="margin:2px 0 0">${
                 lang === 'en'
                   ? 'Quick automatic setup so everything is ready before you play.'

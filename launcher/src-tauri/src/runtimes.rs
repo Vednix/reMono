@@ -399,6 +399,20 @@ const PACKAGES: &[Package] = &[
             "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
         )],
     },
+    Package {
+        id: "presentmon",
+        title: "Intel PresentMon 2.6.1",
+        detail: "Optional (~1 MB). Official Intel ETW per-frame capture tool for Reference 4K Benchmark CSV logs and exact 1% / 0.1% Low analysis.",
+        folder: "tools",
+        source: Source::Files {
+            base: "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1",
+        },
+        members: &[Member::new(
+            "PresentMon-2.6.1-x64.exe",
+            "",
+            "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a",
+        )],
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -924,5 +938,17 @@ mod tests {
         assert_eq!(sdl.members[1].name, "sdl3-license.txt");
         assert_eq!(sdl.members[1].in_archive, "LICENSE.txt");
         assert!(sdl.members[1].optional_notice);
+    }
+
+    #[test]
+    fn presentmon_package_is_pinned_to_official_intel_release() {
+        let pm = lookup("presentmon").unwrap();
+        assert_eq!(pm.folder, "tools");
+        assert_eq!(pm.members.len(), 1);
+        assert_eq!(pm.members[0].name, "PresentMon-2.6.1-x64.exe");
+        assert_eq!(
+            pm.members[0].sha256,
+            "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a"
+        );
     }
 }

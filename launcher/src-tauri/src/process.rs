@@ -74,7 +74,7 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-fn ps_single_quote(text: &str) -> String {
+pub(crate) fn ps_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
@@ -255,6 +255,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOADING_ART",
     "LARP_PERF_CORNER",
     "LARP_PERF_MEM_UNIT",
+    "LARP_PERF_GRAPH_STYLE",
     "LARP_ONE_QUEUE",
     "LARP_HEAP_SCATTER",
     "LARP_SEND_AS_PREPARED",
@@ -523,6 +524,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_PERF_OVERLAY", perf_val)
         .env("LARP_PERF_CORNER", &launch.perf_overlay_corner)
         .env("LARP_PERF_MEM_UNIT", &launch.perf_mem_unit)
+        .env("LARP_PERF_GRAPH_STYLE", &launch.perf_graph_style)
         .env("LARP_ONE_QUEUE", if launch.one_queue { "1" } else { "0" })
         .env("LARP_HEAP_SCATTER", if launch.heap_scatter { "1" } else { "0" })
         .env(
@@ -1349,12 +1351,15 @@ fn write_diagnostic_profile(dir: &Path, config: &Config, changes: &Values) {
     }
 }
 
-fn find_presentmon_exe(root: &Path) -> Option<PathBuf> {
+pub(crate) fn find_presentmon_exe(root: &Path) -> Option<PathBuf> {
     let mut candidates = vec![
-        root.join("PresentMon.exe"),
+        root.join("tools").join("PresentMon-2.6.1-x64.exe"),
         root.join("tools").join("PresentMon.exe"),
+        root.join("PresentMon-2.6.1-x64.exe"),
+        root.join("PresentMon.exe"),
     ];
     if let Some(parent) = root.parent() {
+        candidates.push(parent.join("PresentMon-2.6.1-x64.exe"));
         candidates.push(parent.join("PresentMon.exe"));
     }
     candidates.into_iter().find(|p| p.is_file())

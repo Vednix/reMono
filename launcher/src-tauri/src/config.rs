@@ -169,6 +169,8 @@ pub struct LaunchOptions {
     pub perf_overlay_corner: String,
     /// Memory display unit on the F9 HUD: "gb" (default: >=1024 MB shows as 1.0 GB) | "mb" (always megabytes).
     pub perf_mem_unit: String,
+    /// F9 HUD frametime graph visual style: "equalizer" (default soft gradient bars) | "sparkline" (neon glass curve).
+    pub perf_graph_style: String,
     /// "remono" | "larp" | "ember" | ...
     pub overlay_theme: String,
     pub one_queue: bool,
@@ -244,6 +246,7 @@ impl Default for LaunchOptions {
             perf_overlay_mode: "off".into(),
             perf_overlay_corner: "right".into(),
             perf_mem_unit: "gb".into(),
+            perf_graph_style: "equalizer".into(),
             overlay_theme: "larp".into(),
             one_queue: true,
             heap_scatter: true,
@@ -563,6 +566,10 @@ impl Config {
         ensure!(
             matches!(options.perf_mem_unit.as_str(), "gb" | "mb"),
             "Choose a valid F9 memory unit"
+        );
+        ensure!(
+            matches!(options.perf_graph_style.as_str(), "equalizer" | "sparkline"),
+            "Choose a valid F9 graph style"
         );
         ensure!(
             matches!(options.rebar_direct_mode.as_str(), "auto" | "on" | "off"),

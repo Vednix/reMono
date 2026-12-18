@@ -6,11 +6,13 @@ import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialo
 import { createInitialState, esc, fmtBytes, fmtEta, fmtNum, getLang, nowTime } from './state'
 import './style.css'
 import type {
+  BenchmarkStatus,
   BindingsPayload,
   Bootstrap,
   CacheRepairReport,
   CacheVerifyReport,
   ExportZipReply,
+  Hardware,
   ImportZipReply,
   LogFilter,
   LogLine,
@@ -468,6 +470,93 @@ async function refreshPcChecks(): Promise<void> {
   }
 }
 
+async function refreshBenchmarkStatus(refreshHw = false): Promise<void> {
+  if (!state.config) return
+  try {
+    if (refreshHw) {
+      state.hardware = await invoke<Hardware>('hardware_info')
+    }
+    state.benchmarkStatus = await invoke<BenchmarkStatus>('benchmark_status', {
+      config: state.config,
+      settings: state.settings,
+    })
+  } catch {
+    // non-fatal
+  }
+  render()
+}
+
+async function applyReference4kProfile(): Promise<void> {
+  if (!state.config) return
+  const hw = await invoke<Hardware>('hardware_info').catch(() => state.hardware)
+  if (hw) state.hardware = hw
+  const gpuLower = (hw?.gpu ?? '').toLowerCase()
+  const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx')
+  const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
+  const upscaler = isNvidia ? 'dlss' : isIntel ? 'xess' : 'fsr'
+  const upscalerMode = isIntel ? 'ultra quality' : 'quality'
+
+  state.config.launch.console = 'series-x'
+  state.config.launch.resolution = '3840x2160'
+  state.config.launch.streamBudget = null
+  state.config.launch.cardBudget = null
+  state.config.launch.rt = 'hardware'
+  state.config.launch.lazyPipelines = false
+  state.config.launch.perfOverlay = true
+  state.config.launch.perfOverlayMode = 'full'
+  await persistConfigNow()
+  await saveSettingsBatch({
+    upscaler,
+    upscaler_mode: upscalerMode,
+    frame_generation: 'off',
+    frame_rate: '60',
+    ray_reconstruction: 'default',
+  })
+}
+
+async function ensurePresentmonInstalled(): Promise<boolean> {
+  if (!state.config) return false
+  const already =
+    Boolean(state.benchmarkStatus?.presentmonInstalled) ||
+    state.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified')
+  if (already) return true
+  if (state.downloadingRuntime) {
+    showToast(
+      getLang(state) === 'en'
+        ? 'Wait for the active runtime download to finish first.'
+        : 'Aguarde o download de runtime atual terminar primeiro.',
+      true,
+    )
+    return false
+  }
+  state.downloadingRuntime = 'presentmon'
+  state.cancellingRuntime = false
+  state.runtimeProgress['presentmon'] = {
+    id: 'presentmon',
+    message: getLang(state) === 'en' ? 'Downloading Intel PresentMon 2.6.1...' : 'Baixando Intel PresentMon 2.6.1...',
+    bytes: 0,
+    total: null,
+  }
+  render()
+  try {
+    state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {
+      larpExe: state.config.paths.larpExe,
+      id: 'presentmon',
+    })
+    await refreshBenchmarkStatus()
+    return true
+  } catch (err) {
+    showToast(String(err), true)
+    await refreshRuntimes()
+    return false
+  } finally {
+    state.downloadingRuntime = null
+    state.cancellingRuntime = false
+    delete state.runtimeProgress['presentmon']
+    render()
+  }
+}
+
 async function refreshMods(): Promise<void> {
   if (!state.config) return
   try {
@@ -784,6 +873,11 @@ async function handleClick(el: HTMLElement): Promise<void> {
       scheduleSaveConfig()
       render()
       return
+    case 'launch-perf-graph-style':
+      state.config.launch.perfGraphStyle = value === 'sparkline' ? 'sparkline' : 'equalizer'
+      scheduleSaveConfig()
+      render()
+      return
     case 'launch-rebar-direct':
       state.config.launch.rebarDirectMode = value === 'on' || value === 'off' ? value : 'auto'
       scheduleSaveConfig()
@@ -912,6 +1006,20 @@ async function handleClick(el: HTMLElement): Promise<void> {
           frame_rate: '60',
         })
         showToast('Preset Qualidade Series X (60 FPS) aplicado!')
+      } else if (value === 'ref-4k') {
+        await applyReference4kProfile()
+        const dw = state.hardware?.desktopWidth ?? null
+        const dh = state.hardware?.desktopHeight ?? null
+        const below4k = dw != null && dh != null && (dw < 3840 || dh < 2160)
+        showToast(
+          getLang(state) === 'en'
+            ? below4k
+              ? `Reference 4K Benchmark Mode applied! Note: desktop is ${dw}×${dh} — enable NVIDIA DSR or AMD VSR for true 4K output.`
+              : 'Reference 4K Benchmark Mode applied (Series X · 3840×2160 · RT ON · FG OFF · F9 Detailed)!'
+            : below4k
+              ? `Modo Benchmark 4K de Referência aplicado! Aviso: monitor em ${dw}×${dh} — ative NVIDIA DSR ou AMD VSR para saída 4K real.`
+              : 'Modo Benchmark 4K de Referência aplicado (Series X · 3840×2160 · RT ON · FG OFF · HUD F9 Detalhado)!',
+        )
       } else if (value === 'series-s-fps') {
         state.config.launch.console = 'series-s'
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
@@ -965,14 +1073,75 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       return
     }
+    case 'record-reference-test': {
+      if (state.benchmarkBusy) return
+      state.benchmarkBusy = true
+      render()
+      try {
+        const pmOk = await ensurePresentmonInstalled()
+        if (!pmOk) return
+        const gameRunning = Boolean(state.processStatus?.active && state.processStatus.kind === 'play')
+        if (gameRunning) {
+          const outCsv = await invoke<string>('start_benchmark_capture', {
+            config: state.config,
+            durationSecs: 65,
+          })
+          showToast(
+            getLang(state) === 'en'
+              ? `PresentMon 65s capture started (approve Admin/UAC) -> ${outCsv}`
+              : `Captura PresentMon de 65s iniciada (aceite o UAC/Admin) -> ${outCsv}`,
+          )
+          window.setTimeout(() => {
+            void refreshBenchmarkStatus()
+          }, 70_000)
+        } else {
+          await applyReference4kProfile()
+          state.config.launch.diagnosticCapture = true
+          state.config.launch.diagnosticPresentmon = true
+          await persistConfigNow()
+          await invoke('start_process', {
+            config: state.config,
+            kind: 'play',
+            changes: state.settings,
+          })
+          showToast(
+            getLang(state) === 'en'
+              ? 'Reference 4K Benchmark launched with PresentMon ETW recording (play 60s+ and close for summary)!'
+              : 'Teste Benchmark 4K iniciado com gravação PresentMon ETW (jogue 60s+ e feche para ver o resumo)!',
+          )
+        }
+      } catch (err) {
+        showToast(String(err), true)
+      } finally {
+        state.benchmarkBusy = false
+        render()
+      }
+      return
+    }
+    case 'refresh-benchmark':
+      await refreshBenchmarkStatus(true)
+      return
+    case 'open-benchmarks-folder':
+      try {
+        await invoke('open_benchmarks_folder', { config: state.config })
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
     case 'toggle-presentmon': {
       const next = !state.config.launch.diagnosticPresentmon
       if (next) {
+        const pmOk = await ensurePresentmonInstalled()
+        if (!pmOk) return
         state.config.launch.diagnosticCapture = true
         state.config.launch.diagnosticPresentmon = true
         scheduleSaveConfig()
         render()
-        showToast('PresentMon ETW ativado: ao clicar em Jogar será solicitada permissão de Administrador (UAC), com impacto estimado de ~1–2% CPU.')
+        showToast(
+          getLang(state) === 'en'
+            ? 'PresentMon ETW enabled: launching the game will request Admin (UAC) with ~1–2% CPU overhead.'
+            : 'PresentMon ETW ativado: ao clicar em Jogar será solicitada permissão de Administrador (UAC), com impacto estimado de ~1–2% CPU.',
+        )
       } else {
         state.config.launch.diagnosticPresentmon = false
         scheduleSaveConfig()
@@ -1422,6 +1591,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
           id,
         })
         showToast('Runtime instalado e verificado (SHA-256)!')
+        if (id === 'presentmon') {
+          void refreshBenchmarkStatus()
+        }
       } catch (err) {
         const msg = String(err)
         runtimeError(msg)
@@ -2164,6 +2336,7 @@ async function init(): Promise<void> {
       // Immediately pull any changes made in-game via F10 when the game closes!
       void syncSettingsFromDisk(true)
       void refreshShaderCache(true)
+      void refreshBenchmarkStatus()
     }
   })
 
@@ -2270,6 +2443,7 @@ async function init(): Promise<void> {
   }
   void refreshShaderCache(true)
   void refreshRuntimes()
+  void refreshBenchmarkStatus()
   void refreshMods()
   void refreshPcChecks()
   void checkUpdates(true)
