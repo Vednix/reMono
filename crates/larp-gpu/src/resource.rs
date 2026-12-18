@@ -1499,6 +1499,16 @@ pub(crate) fn lock_excluded(this: This) -> Option<&'static str> {
     }
 }
 
+/// Opt-in shadow & depth-atlas diagnostic probe (`LARP_SHADOW_PROBE=1`, default off).
+#[inline]
+pub(crate) fn shadow_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SHADOW_PROBE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 /// Texture `this`'s description as a line names it: dimension, width x
 /// height x depth or layers, levels, format, flags, samples.
 pub(crate) fn shape(this: This) -> String {
@@ -2462,6 +2472,19 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+            }
+            if shadow_probe_enabled() && (d.flags & DEPTH) != 0 && (d.width >= 1024 || d.height >= 1024) {
+                tracing::info!(
+                    width = d.width,
+                    height = d.height,
+                    array = d.depth_or_array_size,
+                    mips = d.mip_levels,
+                    format = d.format,
+                    flags = format_args!("{:#x}", d.flags),
+                    pooled = pooled.get(),
+                    at = format_args!("{at:#x}"),
+                    "shadow-probe: depth texture"
+                );
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

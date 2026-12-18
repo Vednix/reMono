@@ -2619,9 +2619,10 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
-        // maps, written in place at closes ([`objdirect`]); else, or where it
-        // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
+        // maps, written in place at closes ([`objdirect`]); backs off cleanly
+        // under high VRAM pressure (`cardmem::direct_upload_pressure_ok`) so
+        // 6–8 GB cards do not spill active targets into shared system memory.
+        let direct = if crate::bufobj::direct_wanted() && crate::cardmem::direct_upload_pressure_ok(size) {
             crate::ownedslab::direct_shadow_buffer(size)
                 .map(|(buffer, map, placed)| (buffer, map, Some(placed)))
                 .or_else(|| {
@@ -2634,10 +2635,24 @@ impl Shadow {
         };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map, slab)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), slab),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
+            None => {
+                // Only spill hot buffer-object copies to PC shared memory when VRAM
+                // is genuinely at/above target() (imminent WDDM paging), keeping them
+                // in standard DEFAULT VRAM slabs while headroom remains.
+                let spill_shared = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target());
+                match crate::ownedslab::shadow_buffer(size, spill_shared) {
+                    Some((buffer, placed)) => (buffer, None, Some(placed)),
+                    None if spill_shared => (
+                        host()?
+                            .shared_buffer(crate::hostmem::Pool::Copies, size)
+                            .map(|(b, _)| b)
+                            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+                        None,
+                        None,
+                    ),
+                    None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                }
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.

@@ -2215,7 +2215,15 @@ impl Store {
         };
         self.limit = adaptive_limit(f.target(), f.used, f.reserve(), kept_cap());
         self.trim_to_limit(frame);
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        // On tight-budget cards (< 10 GiB), proactively trim unreferenced *kept*
+        // mip cache once VRAM crosses 85% of budget (leaving active visible
+        // textures untouched) so WDDM has clean headroom before paging starts.
+        let trim_ceiling = if crate::cardmem::tight_budget() && f.budget != 0 {
+            f.target().min(f.budget / 100 * 85)
+        } else {
+            f.target()
+        };
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(trim_ceiling);
         if asked == 0 {
             return;
         }
@@ -2310,6 +2318,16 @@ fn kept_cap() -> Option<u64> {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// Immediately drops all unreferenced kept mip textures (called strictly
+/// before swap-chain resize so DXGI gets clean VRAM headroom).
+pub(crate) fn trim_all_kept() {
+    let frame = crate::frame::current();
+    with_mips(|m| {
+        m.store.limit = 0;
+        m.store.trim_to_limit(frame);
+    });
 }
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,

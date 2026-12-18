@@ -5630,6 +5630,9 @@ impl State {
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        if crate::resource::shadow_probe_enabled() {
+            self.observe_shadow_probe(p, [x, y, z]);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -6586,6 +6589,52 @@ impl State {
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
+        }
+    }
+
+    #[cold]
+    fn observe_shadow_probe(&self, p: &HostPipeline, groups: [u32; 3]) {
+        const WATCH: [&str; 9] = [
+            "191ecaed66eea3b1",
+            "0873f80dd84a3c5c",
+            "a1b20bc47e3c9597",
+            "e8c962358d862e3f",
+            "17829ac71aab4e8d",
+            "afeea48bbb9913ad",
+            "1250dc0656b3c091",
+            "693d1d787d4a22eb",
+            "7ec122fc9eedf367",
+        ];
+        static SEEN: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+        let Some(stage) = p.stages.first() else { return };
+        let Some(idx) = WATCH.iter().position(|&h| h == stage.shader.hash) else { return };
+        let count = SEEN[idx].fetch_add(1, Ordering::Relaxed);
+        if count == 0 || count == 120 {
+            let mut extra = String::new();
+            if idx == 0 {
+                // `191ecaed` reads CSM atlas at table 0 byte offset 0x360 (216 dwords),
+                // half-res shadow at 0x6e0 (440 dwords), writes shadow mask at 0x7e0 (504 dwords).
+                for (label, dw) in [("csm_360", 0x360u32 / 4), ("half_6e0", 0x6e0u32 / 4), ("out_7e0", 0x7e0u32 / 4)] {
+                    if let Some(res) = self.resolve_table_resource(true, 0, dw)
+                        && let Some(copy) = crate::resource::host_copy(res as This)
+                    {
+                        // SAFETY: live D3D12 host texture returned by table resolution.
+                        let d = unsafe { copy.texture.GetDesc() };
+                        extra.push_str(&format!(
+                            " {label}={}x{}x{}@f{}",
+                            d.Width, d.Height, d.DepthOrArraySize, d.Format.0
+                        ));
+                    }
+                }
+            }
+            tracing::info!(
+                hash = stage.shader.hash,
+                dispatch = ?groups,
+                calls = count + 1,
+                frame = crate::frame::current(),
+                resources = %extra.trim(),
+                "shadow-probe: active shadow pass"
+            );
         }
     }
     /// The host slot of the title's slot that the table entry `u` names,

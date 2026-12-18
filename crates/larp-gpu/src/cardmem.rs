@@ -709,6 +709,69 @@ pub(crate) fn tight_budget() -> bool {
     }
 }
 
+/// Effective card budget in bytes (lowest of DXGI budget and `--card-budget`),
+/// falling back to `--card-budget` before the first DXGI query.
+pub(crate) fn effective_budget() -> Option<u64> {
+    if let Some(f) = figures()
+        && f.budget > 0
+    {
+        return Some(f.budget);
+    }
+    let asked = ASKED.load(Relaxed);
+    (asked > 0).then_some(asked)
+}
+
+/// Percentage of DXGI card budget above which `LARP_OBJECT_DIRECT` backs off
+/// to avoid pushing 6–8 GB cards over the WDDM paging cliff (`LARP_DIRECT_BACKOFF_PCT`,
+/// default `88`; `0` disables automatic back-off).
+fn direct_backoff_pct() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_DIRECT_BACKOFF_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|p| p.min(100))
+            .unwrap_or(88)
+    })
+}
+
+/// Pure threshold check for [`direct_upload_pressure_ok`].
+pub(crate) fn direct_pressure_ok_for(f: Figures, bytes: u64, pct: u64) -> bool {
+    if pct == 0 || f.budget == 0 {
+        return true;
+    }
+    u128::from(f.used.saturating_add(bytes)) * 100 < u128::from(f.budget) * u128::from(pct)
+}
+
+/// Whether `LARP_OBJECT_DIRECT` may place another `bytes` in CPU-mapped
+/// `GPU_UPLOAD` card memory without risking WDDM VRAM paging.
+pub(crate) fn direct_upload_pressure_ok(bytes: u64) -> bool {
+    let pct = direct_backoff_pct();
+    if pct == 0 {
+        return true;
+    }
+    let Some(f) = figures() else { return true };
+    let ok = direct_pressure_ok_for(f, bytes, pct);
+    if !ok {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                used_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                threshold_pct = pct,
+                "card memory: backing off direct GPU_UPLOAD object copies under VRAM pressure"
+            );
+        });
+    }
+    ok
+}
+
+/// Whether proactive cache/slab reclamation should start (85% of effective
+/// card budget, ahead of the 96.9% `target()` ceiling where WDDM starts paging).
+pub(crate) fn proactive_trim_needed(f: Figures) -> bool {
+    f.budget != 0 && u128::from(f.used) * 100 >= u128::from(f.budget) * 85
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
@@ -1087,5 +1150,18 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn direct_upload_backoff_and_proactive_trim_thresholds_work() {
+        let budget = 6800 << 20;
+        let low = Figures { budget, system: budget, used: 5000 << 20 };
+        let at85 = Figures { budget, system: budget, used: 5780 << 20 };
+        let at88 = Figures { budget, system: budget, used: 5984 << 20 };
+        assert!(!proactive_trim_needed(low));
+        assert!(proactive_trim_needed(at85));
+        assert!(direct_pressure_ok_for(low, 16 << 20, 88));
+        assert!(!direct_pressure_ok_for(at88, 16 << 20, 88));
+        assert!(direct_pressure_ok_for(at88, 16 << 20, 0));
     }
 }

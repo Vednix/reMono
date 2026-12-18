@@ -27,6 +27,8 @@ use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
 /// Legacy, shared, and direct heap capacity.
 const HEAP: u64 = 16 << 20;
+/// Smaller direct `GPU_UPLOAD` slab capacity on tight-budget (`< 10 GiB`) GPUs.
+const DIRECT_HEAP_TIGHT: u64 = 8 << 20;
 /// The largest copy placed: one heap holds at least several of them.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -521,7 +523,7 @@ pub(crate) fn sweep() {
     };
     let (ms, frames) = if f.over_budget() {
         (1_000, 30)
-    } else if f.budget != 0 && f.used > f.target() {
+    } else if (f.budget != 0 && f.used > f.target()) || crate::cardmem::proactive_trim_needed(f) {
         (3_000, 90)
     } else {
         (10_000, 300)
@@ -533,6 +535,20 @@ pub(crate) fn sweep() {
         trim_idle(&SLABS, idle);
     }
     trim_idle(&DIRECT_SLABS, idle);
+}
+
+/// Immediately release idle empty copy slabs (called before swap-chain resize
+/// so DXGI has clean VRAM headroom for new back buffers).
+pub(crate) fn sweep_now() {
+    if !enabled() {
+        return;
+    }
+    if reuse_enabled() {
+        REUSE_SLABS.sweep(|_| true);
+    } else {
+        trim_idle(&SLABS, |_| true);
+    }
+    trim_idle(&DIRECT_SLABS, |_| true);
 }
 
 /// `LARP_REMONO_OBJECT_DIRECT_SLAB` (default ON): sub-allocate small
@@ -646,14 +662,18 @@ pub(crate) fn direct_shadow_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8
     if size == 0 || size > LARGEST || !opt_object_direct_slab() {
         return None;
     }
+    if !crate::cardmem::direct_upload_pressure_ok(size) {
+        return None;
+    }
     let host = crate::host::host()?;
     if !host.card_mapped_supported() {
         return None;
     }
+    let cap = if crate::cardmem::tight_budget() { DIRECT_HEAP_TIGHT } else { HEAP };
     let (heap, offset, placed) = DIRECT_SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, HEAP, make_direct)?;
+        .place(size, cap, make_direct)?;
     let buffer = host.uav_buffer_from(&heap, offset, size)?;
     if !crate::poolheap::hold(&buffer, &heap) {
         return None;

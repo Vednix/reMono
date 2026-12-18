@@ -635,6 +635,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            host.promote_residency_high(b);
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {

@@ -123,7 +123,8 @@ fn heap_size_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
 }
 
-/// The heaps' size for the run, by the adapter's memory at the first heap.
+/// The heaps' size for the run, by the lower of the adapter's dedicated memory
+/// and the effective card budget (`--card-budget`).
 fn heap_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     if let Some(&size) = SIZE.get() {
@@ -131,7 +132,12 @@ fn heap_size() -> u64 {
     }
     // Before the host is made the default, not kept: each heap keeps its own size.
     let Some(host) = crate::host::host() else { return HEAP };
-    *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
+    let effective = match (host.adapter_memory(), crate::cardmem::effective_budget()) {
+        (0, Some(b)) => b,
+        (a, Some(b)) => a.min(b),
+        (a, None) => a,
+    };
+    *SIZE.get_or_init(|| heap_size_for(effective))
 }
 
 /// The size of a new heap of `kind`.
@@ -440,6 +446,11 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
+    if kind == Kind::CardTilesFixed
+        && let Some(host) = crate::host::host()
+    {
+        host.promote_residency_high(&heap);
+    }
     let mut free = BTreeMap::new();
     if size > len {
         free.insert(len, size - len);
@@ -526,11 +537,13 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 pub(crate) fn trim_idle_card_spare() {
     crate::detile_gpu::trim_idle();
     let Some(f) = crate::cardmem::figures() else { return };
-    if !crate::cardmem::tight_budget() || f.used < f.target() {
+    if !crate::cardmem::tight_budget()
+        || (f.used < f.target() && !crate::cardmem::proactive_trim_needed(f))
+    {
         return;
     }
     let now = crate::host::now_ms();
-    let idle_ms = if f.over_budget() { 1_000 } else { SPARE_IDLE_MS };
+    let idle_ms = if f.over_budget() || f.used >= f.target() { 1_000 } else { SPARE_IDLE_MS };
     for kind in [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles] {
         let released = {
             let mut pool = pool(kind);
@@ -544,6 +557,25 @@ pub(crate) fn trim_idle_card_spare() {
                 .and_then(Option::take)
         };
         release(kind, released);
+    }
+}
+
+/// Immediately release empty card spares (called before swap-chain resize).
+pub(crate) fn trim_idle_card_spare_now() {
+    crate::detile_gpu::trim_idle();
+    for kind in [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles] {
+        let released: Vec<Heap> = {
+            let mut pool = pool(kind);
+            pool.heaps
+                .iter_mut()
+                .filter_map(|slot| {
+                    slot.as_ref().is_some_and(Heap::empty).then(|| slot.take()).flatten()
+                })
+                .collect()
+        };
+        for h in released {
+            release(kind, Some(h));
+        }
     }
 }
 

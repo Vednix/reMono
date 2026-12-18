@@ -15977,6 +15977,7 @@ impl Meter {
         }
         times.clear();
         self.intervals = times;
+        crate::ftbin::flush();
     }
 
     /// Counts a presented frame.
@@ -15997,6 +15998,7 @@ impl Meter {
         let dt_us = self.presented.replace(now).map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         upload_times::piece_frame(dt_us, frame_draws);
         if let Some(dt_us) = dt_us {
+            crate::ftbin::record(dt_us);
             self.intervals.push(dt_us);
             if crate::overlay::perf::job_profile() {
                 upload_times::frame(dt_us, frame_draws, &h_us);
@@ -16535,6 +16537,11 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
+            // Reclaim idle caches and empty slabs strictly before DXGI allocates
+            // new swap-chain back buffers so 6–8 GB cards avoid paging on resize.
+            crate::mips::trim_all_kept();
+            crate::ownedslab::sweep_now();
+            crate::heaps::trim_idle_card_spare_now();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -17339,6 +17346,39 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
+    /// Promotes a committed resource, heap (`ID3D12Heap`), or descriptor heap
+    /// (`ID3D12DescriptorHeap`) to `D3D12_RESIDENCY_PRIORITY_HIGH` so WDDM keeps
+    /// hot render targets, BVHs, fed heap, and descriptor tables in dedicated VRAM
+    /// before paging cold assets (`LARP_RESIDENCY_HIGH=0` disables; default on).
+    ///
+    /// Caller contract: NEVER pass a placed resource (`CreatePlacedResource`),
+    /// which violates the D3D12 residency-priority specification.
+    pub(crate) fn promote_residency_high<T: windows::core::Interface>(&self, obj: &T) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let enabled = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_RESIDENCY_HIGH")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+            tracing::info!(on, "perf: high VRAM residency priority for critical heaps (LARP_RESIDENCY_HIGH)");
+            on
+        });
+        if !enabled {
+            return;
+        }
+        if let Ok(dev1) = self.device.cast::<ID3D12Device1>()
+            && let Ok(pageable) = obj.cast::<ID3D12Pageable>()
+        {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: single valid DEFAULT-heap/committed pageable and matching priority pointer.
+            if let Err(error) = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+                static WARNED: OnceLock<()> = OnceLock::new();
+                WARNED.get_or_init(|| {
+                    tracing::warn!(%error, "SetResidencyPriority(HIGH) refused by host driver (said once)");
+                });
+            }
+        }
+    }
+
     pub(crate) fn card_mapped_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
@@ -17569,6 +17609,9 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        if matches!(pool, Pool::FedHeap) {
+            self.promote_residency_high(&heap);
+        }
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))

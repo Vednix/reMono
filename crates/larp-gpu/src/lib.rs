@@ -66,6 +66,7 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 pub mod capture;
+mod ftbin;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
