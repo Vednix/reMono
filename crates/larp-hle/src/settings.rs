@@ -88,7 +88,7 @@ impl Opt {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
-                "Game Default (TAAU)".to_owned()
+                "Off (Game Default · TAAU)".to_owned()
             }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
@@ -1308,7 +1308,7 @@ mod tests {
 
     #[test]
     fn game_default_is_a_display_label_only_for_the_upscaler() {
-        for (key, expected) in [("upscaler", "Game Default (TAAU)"), ("reflex", "off")] {
+        for (key, expected) in [("upscaler", "Off (Game Default · TAAU)"), ("reflex", "off")] {
             let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
             let i = def.choices.iter().position(|choice| choice.text == "off").unwrap();
             let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None };

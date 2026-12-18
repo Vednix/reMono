@@ -158,6 +158,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHADOW_SLABS",
     "LARP_BIND_SPARE_TRIM",
     "LARP_PERF_GRAPH_STYLE",
+    "LARP_TITLE_FOCUS_EVENTS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_REMONO_"];

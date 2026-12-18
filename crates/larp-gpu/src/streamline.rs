@@ -1027,8 +1027,14 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
+    let prev = GIVEN.load(Relaxed);
+    if !on && prev == 0 {
+        // DLSS-G has never been enabled in this session: do not wake up
+        // Streamline's DLSS-G flip-metering hook when frame generation is Off.
+        return Some(effective);
+    }
     let key = 1 + u32::from(on) * 8 + effective;
-    if GIVEN.load(Relaxed) == key {
+    if prev == key {
         return Some(effective);
     }
     let viewport = viewport();

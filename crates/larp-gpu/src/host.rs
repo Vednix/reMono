@@ -17824,6 +17824,19 @@ pub fn display_mode_status() -> String {
     }
 }
 
+/// Tracks foreground focus state of the shown game window so the Perf HUD can
+/// exclude Alt-Tab unfocused / focus-recovery gaps from rolling low-FPS metrics.
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+static FOCUS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn window_focused() -> bool {
+    WINDOW_FOCUSED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn focus_epoch() -> u64 {
+    FOCUS_EPOCH.load(Ordering::Relaxed)
+}
+
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), before anything else sees `message`: handles our display-mode
 /// message, topmost Z-order maintenance on `WM_ACTIVATE`, and Alt+Enter in
@@ -17834,6 +17847,14 @@ pub fn display_mode_status() -> String {
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
+    if message == WM_ACTIVATE && hwnd as usize == shown {
+        let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+        let minimized = (wparam >> 16) & 0xFFFF != 0;
+        let focused = active && !minimized;
+        if WINDOW_FOCUSED.swap(focused, Ordering::Relaxed) != focused {
+            FOCUS_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
             refit_borderless(HWND(hwnd));
@@ -17862,7 +17883,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     };
     if let Some((topmost, letterboxed, monitor)) = borderless {
         let window = HWND(hwnd);
-        let z_only = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let z_only = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
         // SAFETY: the shown window and the backdrop, on the shown window's
         // thread; Z-order, visibility and plain queries only.
         unsafe {

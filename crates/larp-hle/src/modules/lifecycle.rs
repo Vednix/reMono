@@ -316,6 +316,15 @@ extern "system" fn window_proc(
     if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
         return handled;
     }
+    // A console title never receives Win32 focus transitions (Alt-Tab / overlay
+    // switch). Forwarding them to the title's WNDPROC triggers a synchronous
+    // ~0.8-1.9 s re-enumeration stall on focus return even while paused; let
+    // Windows handle activation/focus via DefWindowProcW after our own borderless
+    // and input handlers above have already observed the transition.
+    if should_shield_title_focus(message) {
+        // SAFETY: standard Win32 default handler on the owning window thread.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -325,6 +334,21 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+fn should_shield_title_focus(message: u32) -> bool {
+    static SHIELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let shield = *SHIELD.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_TITLE_FOCUS_EVENTS").as_deref().map(str::trim),
+            Ok("1" | "true" | "on")
+        )
+    });
+    shield
+        && matches!(
+            message,
+            wm::WM_ACTIVATE | wm::WM_ACTIVATEAPP | wm::WM_NCACTIVATE | wm::WM_SETFOCUS | wm::WM_KILLFOCUS
+        )
 }
 
 /// The window the picture is shown in is gone (`larp_gpu::on_window_gone`:

@@ -460,18 +460,28 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         None
     };
+    let fg_setting = saved_settings
+        .get("frame_generation")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let fg_gen = saved_settings
+        .get("frame_generator")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let dlss_fg_requested = matches!(fg_setting.as_deref(), Some("2x" | "3x" | "4x"))
+        && !matches!(fg_gen.as_deref(), Some("fsr" | "xess"));
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
-    } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
-    {
-        child.env("LARP_MFG_UNLOCKER", mfg);
-        // reMono configures the unlocker automatically: keep its first-launch menu closed.
-        let ini = root.join(MFG_UI_INI);
-        let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text) {
-            if let Err(error) = fs::write(&ini, seen) {
-                eprintln!("could not write {}: {error}", ini.display());
+    } else if dlss_fg_requested {
+        if let Some(mfg) =
+            resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+        {
+            child.env("LARP_MFG_UNLOCKER", mfg);
+            // reMono configures the unlocker automatically: keep its first-launch menu closed.
+            let ini = root.join(MFG_UI_INI);
+            let text = fs::read_to_string(&ini).unwrap_or_default();
+            if let Some(seen) = mfg_menu_marked_seen(&text) {
+                if let Err(error) = fs::write(&ini, seen) {
+                    eprintln!("could not write {}: {error}", ini.display());
+                }
             }
         }
     }

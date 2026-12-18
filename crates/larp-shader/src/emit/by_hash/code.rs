@@ -43,6 +43,16 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
+// Volumetric haze is raymarched at one-eighth screen resolution and temporally
+// reconstructed over four frames to quarter resolution (1 new texel of 4 per
+// frame, 3 from history clamped to +/-2 sigma of the surrounding 20 samples).
+// Around moving light beams (headlights at night), mixed bright/dark neighbors
+// widen the clamp so history-only texels retain stale dot trails. Tightening
+// the clamp to +/-1 sigma and halving history weight (1.0 -> 0.5) removes the
+// trailing dots without disturbing stationary volumetric fog.
+const fn one(len: usize, fnv: u64, at: usize, words: &'static [u32; 1]) -> Code {
+    Code { len, fnv, from: at, to: at + 4, words, every_host: true }
+}
 &[
     // Full-resolution reflections (temporal resolves and spatial filters) by zeldapkmn,
     // upstream #5225. Backported by MarkPorohnja in reMono #902.
@@ -92,12 +102,12 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     //
     // 34992f2b65a789a5: the same cache and layout, filled at 0x2c8-0x484 ((x, y) at 0x2d0 and
     // 0x2d4, the entry at 0x39c, the test at 0x478; `v6`, the index, is next written at 0x490).
-    // Its texels are the reflection's (`s10`, 0x150-0x194, is the screen's width over the
-    // reflection's), or every second one of them when LDS[0], a bit for each 2 x 2 block of the
-    // group's pixels (0x110-0x138), has fewer than five bits set (`s30` = 2, 0x164-0x198). The
-    // cache starts at `v1, v10 = (pixel & -8) / (s10 * s30) - 2` (0x19c-0x270), and a pixel's own
-    // entry is at `x, y = v7, v8 = (texel >> (s30 - 1)) - v1, v10` (0x770-0x79c): 2..9 when
-    // `s10 * s30` is 1. The reads: the pixel's own (0x8c8); three a pass of `s10` = -1..1 (0xa48,
+    // `s10` (0x150-0x194) is screen width divided by reflection width. LDS[0] holds one bit per
+    // 2 x 2 block of the group's pixels (0x110-0x138). Restricting coarse stride (`s30` = 2) to
+    // empty tiles keeps sparse nonempty tiles (1..4 marked blocks) on the trace grid across all
+    // sampling phases. The cache starts at `v1, v10 = (pixel & -8) / (s10 * s30) - 2` (0x19c-0x270),
+    // and a pixel's own entry is at `x, y = v7, v8 = (texel >> (s30 - 1)) - v1, v10` (0x770-0x79c):
+    // 2..9 when `s10 * s30` is 1. The reads: the pixel's own (0x8c8); three a pass of `s10` = -1..1 (0xa48,
     // 0xb6c, 0xc98: x and y up to two away); and those of the passes of `s14` and `s10` = -1..1
     // at 0xdc0-0x1340 (one or two away: `v26` and `v25` are a pass's two `x << 3`, 0xdd8 and
     // 0xddc, and the position's entry is made at 0x1008 and 0x12b8).
@@ -217,6 +227,21 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x2A00_002A,
         ],
     },
+    // TemporalResolve1_Alpha: a nonempty tile with 1..4 marked blocks can lose
+    // every local sample when the frame phase selects the opposite parity. Route
+    // 1..8 marked blocks through the 5..8 reconstruction path while keeping the
+    // empty-tile fallback and dense path unchanged.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x180,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0xD4C4_0034, // v_cmp_gt_u32 s[52:53], 1, v13 (was 5)
+            0x0002_1A81,
+        ],
+    },
     // 34992f2b65a789a5: the fill's (x, y).
     Code {
         len: 9728,
@@ -264,6 +289,26 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[
             0xD746_0009, // 8c8 v_lshl_add_u32 v9, v7, 4, v8 (3): the pixel's own entry
             0x0421_0907,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x904,
+        to: 0x908,
+        every_host: true,
+        words: &[0x4A1A_1AC1], // v_add_nc_u32 v13, -1, v13 (was -5)
+    },
+    // Unsigned (count - 1) > 7 excludes both zero and counts above eight.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x928,
+        to: 0x930,
+        every_host: true,
+        words: &[
+            0xD4C1_0008, // v_cmp_lt_u32 s[8:9], 7, v13 (was 3)
+            0x0002_1A87,
         ],
     },
     Code {
@@ -1622,5 +1667,33 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
+    // CS_ReconstructRaymarchClassifiedNoAlpha (982f3cccd5c04294).
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25c4, &[0x065C_3680]), // v_add_f32 v46, 0, v27: 1 sigma below mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25c8, &[0x563C_36F2]), // v_fmac_f32 v30, 1.0, v27: 1 sigma above mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25dc, &[0x5650_34F2]), // v_fmac_f32 v40, 1.0, v26: 1 sigma above mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25f8, &[0x0652_3880]), // v_add_f32 v41, 0, v28: 1 sigma below mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25fc, &[0x564C_38F2]), // v_fmac_f32 v38, 1.0, v28: 1 sigma above mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x261c, &[0x0652_3480]), // v_add_f32 v41, 0, v26: 1 sigma below mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x269c, &[0x0638_2A80]), // v_add_f32 v28, 0, v21: 1 sigma below mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26a4, &[0x564E_2AF2]), // v_fmac_f32 v39, 1.0, v21: 1 sigma above mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26ac, &[0x063A_2880]), // v_add_f32 v29, 0, v20: 1 sigma below mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26bc, &[0x5654_28F2]), // v_fmac_f32 v42, 1.0, v20: 1 sigma above mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26c8, &[0x0644_2C80]), // v_add_f32 v34, 0, v22: 1 sigma below mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26d4, &[0x5656_2CF2]), // v_fmac_f32 v43, 1.0, v22: 1 sigma above mean
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26f0, &[0x0002_34F0]), // 0.5 history weight for unsampled texels
+    // CS_ReconstructRaymarchClassifiedFull (d9978c76c746d809).
+    one(18368, 0xdff4_546b_752d_2394, 0x2a24, &[0x0692_4480]), // v_add_f32 v73, 0, v34: 1 sigma below mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2a28, &[0x568C_44F2]), // v_fmac_f32 v70, 1.0, v34: 1 sigma above mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2a54, &[0x0692_4680]), // v_add_f32 v73, 0, v35: 1 sigma below mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2a60, &[0x568E_46F2]), // v_fmac_f32 v71, 1.0, v35: 1 sigma above mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2a74, &[0x0692_3C80]), // v_add_f32 v73, 0, v30: 1 sigma below mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2a90, &[0x5690_3CF2]), // v_fmac_f32 v72, 1.0, v30: 1 sigma above mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2af4, &[0x0686_3880]), // v_add_f32 v67, 0, v28: 1 sigma below mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2b00, &[0x5696_38F2]), // v_fmac_f32 v75, 1.0, v28: 1 sigma above mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2b04, &[0x0646_3480]), // v_add_f32 v35, 0, v26: 1 sigma below mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2b1c, &[0x0684_3680]), // v_add_f32 v66, 0, v27: 1 sigma below mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2b20, &[0x5694_36F2]), // v_fmac_f32 v74, 1.0, v27: 1 sigma above mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2b24, &[0x568A_34F2]), // v_fmac_f32 v69, 1.0, v26: 1 sigma above mean
+    one(18368, 0xdff4_546b_752d_2394, 0x2b44, &[0x0002_3CF0]), // 0.5 history weight for unsampled texels
 ]
 }

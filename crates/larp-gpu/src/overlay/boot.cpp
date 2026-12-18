@@ -121,6 +121,7 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
     auto text=std::make_unique<unsigned char[]>(1360*68*4);
     using Clock=std::chrono::steady_clock;
     auto start=Clock::now();
+    auto lastZPost=start-std::chrono::seconds(1);
     while(IsWindow(game)&&IsWindow(w)) {
         MSG msg;
         while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&msg);
@@ -150,12 +151,15 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
         bool fullMonitor=GetMonitorInfoW(mon,&mi)
             && origin.x<=mi.rcMonitor.left+2 && origin.y<=mi.rcMonitor.top+2
             && origin.x+width>=mi.rcMonitor.right-2 && origin.y+height>=mi.rcMonitor.bottom-2;
+        HWND fg=GetForegroundWindow();
+        bool gameFocused=(fg==game || fg==w);
         bool gameTopmost=(GetWindowLongPtrW(game,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;
-        bool wantTopmost=gameTopmost || (fullMonitor && GetForegroundWindow()==game);
+        // Only hold topmost while the game actually has foreground focus; never steal Z-order during Alt-Tab.
+        bool wantTopmost=gameFocused && (gameTopmost || fullMonitor);
         bool isTopmost=(GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;
         // Verify that `w` is actually above `game` in Z-order: if the game window promoted
         // itself via SetWindowPos(..., HWND_TOPMOST, SWP_NOOWNERZORDER), `w` would otherwise
-        // stay buried behind `game` (showing black/menu background until Alt-Tab).
+        // stay buried behind `game` until Alt-Tab.
         auto isAboveGame=[](HWND top, HWND below){
             for(HWND cur=GetWindow(below,GW_HWNDPREV); cur; cur=GetWindow(cur,GW_HWNDPREV)) {
                 if(cur==top) return true;
@@ -165,20 +169,40 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
         bool above=isAboveGame(w,game);
         RECT old{}; GetWindowRect(w,&old);
         bool moved=old.left!=origin.x||old.top!=origin.y||old.right!=origin.x+width||old.bottom!=origin.y+height;
-        if(moved || wantTopmost!=isTopmost || !above) {
+        auto now=Clock::now();
+        bool zCooldownOk=(now-lastZPost)>=std::chrono::milliseconds(100);
+        // Use SWP_ASYNCWINDOWPOS + SWP_NOOWNERZORDER so cross-thread Z updates never stall Alt-Tab
+        // or pull the owned `game` window back to the top when another app has focus.
+        UINT asyncFlags=SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS;
+        UINT moveFlags=moved ? 0 : (SWP_NOMOVE|SWP_NOSIZE);
+        if(moved || wantTopmost!=isTopmost || (!above && zCooldownOk)) {
             if(wantTopmost) {
-                SetWindowPos(w,HWND_TOPMOST,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+                SetWindowPos(w,HWND_TOPMOST,origin.x,origin.y,width,height,asyncFlags|moveFlags);
+                lastZPost=now;
             } else {
                 if(isTopmost) {
-                    SetWindowPos(w,HWND_NOTOPMOST,origin.x,origin.y,width,height,SWP_NOACTIVATE);
-                }
-                HWND prev=GetWindow(game,GW_HWNDPREV);
-                if(prev!=w) {
-                    SetWindowPos(w,prev ? prev : HWND_TOP,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+                    SetWindowPos(w,HWND_NOTOPMOST,origin.x,origin.y,width,height,asyncFlags|moveFlags);
+                    lastZPost=now;
+                } else if(gameFocused && !above) {
+                    HWND prev=GetWindow(game,GW_HWNDPREV);
+                    if(prev!=w) {
+                        SetWindowPos(w,prev ? prev : HWND_TOP,origin.x,origin.y,width,height,asyncFlags|moveFlags);
+                        lastZPost=now;
+                    }
+                } else if(moved) {
+                    SetWindowPos(w,nullptr,origin.x,origin.y,width,height,asyncFlags|SWP_NOZORDER);
+                } else if(!above) {
+                    // Unfocused: keep splash directly above `game` ONLY if another window is above `game`
+                    // (never pass HWND_TOP while unfocused, which snaps Alt-Tab back to reMono).
+                    HWND prev=GetWindow(game,GW_HWNDPREV);
+                    if(prev && prev!=w) {
+                        SetWindowPos(w,prev,origin.x,origin.y,width,height,asyncFlags|SWP_NOMOVE|SWP_NOSIZE);
+                        lastZPost=now;
+                    }
                 }
             }
         }
-        float params[8]={std::chrono::duration<float>(Clock::now()-start).count(),0,float(textWidth),float(state),float(width),float(height)};
+        float params[8]={std::chrono::duration<float>(now-start).count(),0,float(textWidth),float(state),float(width),float(height)};
         ctx->UpdateSubresource(constants.Get(),0,nullptr,params,0,0);
         ctx->OMSetRenderTargets(1,target.GetAddressOf(),nullptr); ctx->Draw(3,0);
         HRESULT hr=swap->Present(1,0);
@@ -186,7 +210,8 @@ extern "C" int remono_splash(HWND game, const unsigned char* art, Status status)
         if(!IsWindowVisible(w)) {
             ShowWindow(w,SW_SHOWNOACTIVATE);
             if(wantTopmost) {
-                SetWindowPos(w,HWND_TOPMOST,origin.x,origin.y,width,height,SWP_NOACTIVATE);
+                SetWindowPos(w,HWND_TOPMOST,origin.x,origin.y,width,height,asyncFlags|SWP_NOMOVE|SWP_NOSIZE);
+                lastZPost=now;
             }
         }
         if(hr==DXGI_STATUS_OCCLUDED) Sleep(32); else ++frames;
