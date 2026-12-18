@@ -539,6 +539,114 @@ select, input[type="text"], input[type="number"] {
 select:focus, input[type="text"]:focus, input[type="number"]:focus {
   border-color: var(--accent);
 }
+select[data-action="setting-upscaler_mode"] {
+  width: 210px;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.card-title-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.world-density-ctrls {
+  gap: 10px;
+}
+.inline-select-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+.inline-select-lbl select {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+/* ---------- Hardware Impact & Experimental Badges (Settings) ---------- */
+.impact-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: rgba(8, 12, 22, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.impact-legend-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--fg-muted);
+  margin-right: 4px;
+}
+.impact-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.35;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.impact-pill.gpu {
+  background: rgba(56, 189, 248, 0.13);
+  border-color: rgba(56, 189, 248, 0.32);
+  color: #7dd3fc;
+}
+.impact-pill.gpu.high {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.52);
+  color: #bae6fd;
+}
+.impact-pill.cpu {
+  background: rgba(167, 139, 250, 0.14);
+  border-color: rgba(167, 139, 250, 0.34);
+  color: #c4b5fd;
+}
+.impact-pill.cpu.high {
+  background: rgba(167, 139, 250, 0.24);
+  border-color: rgba(167, 139, 250, 0.55);
+  color: #ddd6fe;
+}
+.impact-pill.vram {
+  background: rgba(244, 114, 182, 0.13);
+  border-color: rgba(244, 114, 182, 0.34);
+  color: #f9a8d4;
+}
+.impact-pill.vram.high {
+  background: rgba(244, 114, 182, 0.24);
+  border-color: rgba(244, 114, 182, 0.56);
+  color: #fbcfe8;
+}
+.impact-pill.ram {
+  background: rgba(52, 211, 153, 0.13);
+  border-color: rgba(52, 211, 153, 0.32);
+  color: #6ee7b7;
+}
+.impact-pill.ram.high {
+  background: rgba(52, 211, 153, 0.23);
+  border-color: rgba(52, 211, 153, 0.52);
+  color: #a7f3d0;
+}
+.impact-pill.lat {
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.32);
+  color: #cbd5e1;
+}
+.impact-pill.exp {
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px dashed rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
 input.mono { font-family: var(--font-mono); font-size: 12px; }
 
 .toggle {

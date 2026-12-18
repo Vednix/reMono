@@ -142,6 +142,8 @@ struct Facts {
     adapters: usize,
     ram_gb: f64,
     win_build: u32,
+    rebar_bios_enabled: Option<bool>,
+    rebar_bar_bytes: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -201,6 +203,10 @@ fn facts() -> Facts {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
+                let (rebar_on, rebar_bytes) =
+                    crate::hardware::detect_rebar_bios(desc.VendorId, desc.DeviceId);
+                facts.rebar_bios_enabled = rebar_on;
+                facts.rebar_bar_bytes = rebar_bytes;
                 if desc.VendorId == 0x10de {
                     if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
                         facts.nvidia_driver = Some(nvidia_version(umd as u64));
@@ -462,6 +468,61 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     })
 }
 
+fn check_rebar(facts: &Facts) -> Option<Check> {
+    let enabled = facts.rebar_bios_enabled?;
+    let title = "Resizable BAR (BIOS)";
+    let bar_label = facts
+        .rebar_bar_bytes
+        .map(|b| {
+            if b >= (1u64 << 30) {
+                format!("{:.0} GB BAR", b as f64 / (1u64 << 30) as f64)
+            } else {
+                format!("{:.0} MB BAR", b as f64 / (1u64 << 20) as f64)
+            }
+        })
+        .unwrap_or_else(|| if enabled { "Large BAR".into() } else { "256 MB BAR".into() });
+    let high_vram = facts.vram_gb >= 11.5;
+    Some(if enabled {
+        if high_vram {
+            Check::new(
+                "rebar",
+                title,
+                Status::Ok,
+                format!(
+                    "Active in BIOS ({bar_label}). Unlocks reMono's ReBAR Direct Slab acceleration for higher FPS, lower CPU overhead, and lower VRAM usage."
+                ),
+            )
+        } else {
+            Check::new(
+                "rebar",
+                title,
+                Status::Ok,
+                format!(
+                    "Active in BIOS ({bar_label}). Works fine with 6-core and 8-core+ CPUs. On 6–10 GB GPUs, reMono keeps Direct Slab off in Auto to preserve VRAM headroom."
+                ),
+            )
+        }
+    } else if high_vram {
+        Check::new(
+            "rebar",
+            title,
+            Status::Warn,
+            format!(
+                "Off in BIOS ({bar_label}). Enable 'Above 4G Decoding' + 'Resizable BAR' in your motherboard BIOS to unlock reMono's Direct GPU Upload Slab (+FPS, smoother 1% lows, lower CPU load)."
+            ),
+        )
+    } else {
+        Check::new(
+            "rebar",
+            title,
+            Status::Info,
+            format!(
+                "Off in BIOS ({bar_label}). Optional on 6–10 GB GPUs (reMono keeps Direct Slab off in Auto to protect VRAM headroom; if your GPU is already near its VRAM limit, monitor Shared VRAM after enabling)."
+            ),
+        )
+    })
+}
+
 fn check_game_files(game_dir: &Path) -> Check {
     let title = "Game files";
     if game_dir.as_os_str().is_empty() {
@@ -692,6 +753,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_defender_exclusion(root, &config.paths.game_dir));
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.extend(check_rebar(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
@@ -1025,5 +1087,26 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn rebar_check_distinguishes_vram_tiers_and_bios_state() {
+        let mut f = Facts { vram_gb: 16.0, rebar_bios_enabled: Some(true), rebar_bar_bytes: Some(16u64 << 30), ..Default::default() };
+        let ok = check_rebar(&f).unwrap();
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.detail.contains("16 GB BAR"), "{}", ok.detail);
+
+        f.rebar_bios_enabled = Some(false);
+        f.rebar_bar_bytes = Some(256u64 << 20);
+        let warn = check_rebar(&f).unwrap();
+        assert_eq!(warn.status, Status::Warn);
+        assert!(warn.detail.contains("256 MB BAR"), "{}", warn.detail);
+
+        f.vram_gb = 8.0;
+        let info = check_rebar(&f).unwrap();
+        assert_eq!(info.status, Status::Info);
+
+        f.rebar_bios_enabled = None;
+        assert!(check_rebar(&f).is_none());
     }
 }

@@ -202,14 +202,16 @@ function nativeBlockedReason(s: AppState, seriesS: boolean, upscaler: string, re
   const nvidia = /nvidia|geforce|rtx/i.test(s.hardware?.gpu ?? '')
   const dlss = up === 'dlss' || (up === 'default' && nvidia)
   if (dlss && SERIES_S_NATIVE_OUTPUTS.has(resolution.trim())) return null
-  return lang === 'en' ? 'Series S: needs DLSS and 1440p or lower' : 'Series S: exige DLSS e até 1440p'
+  return lang === 'en' ? 'Series S: DLSS ≤1440p only' : 'Series S: DLSS até 1440p'
 }
 
 function upscalerModeOptions(modes: string[], upscalerMode: string, blocked: string | null, lang: 'pt-BR' | 'en'): string {
   const shown = blocked && upscalerMode === 'native' ? 'quality' : upscalerMode
   return modes.map((m) => {
     const off = m === 'native' && blocked
-    const label = formatUpscalerModeOption(m, lang) + (off ? ` · ${blocked}` : '')
+    const label = off
+      ? (lang === 'en' ? `Native (100% · ${blocked})` : `Native (100% · ${blocked})`)
+      : formatUpscalerModeOption(m, lang)
     return `<option value="${esc(m)}" ${shown === m ? 'selected' : ''} ${off ? 'disabled' : ''}>${esc(label)}</option>`
   }).join('')
 }
@@ -680,13 +682,23 @@ const REMONO_OPT_CATALOG: RemonoOptMeta[] = [
   },
 ]
 
-function rebarDirectActive(s: AppState): { mode: 'auto' | 'on' | 'off'; active: boolean; vramGb: number } {
+function rebarDirectActive(s: AppState): {
+  mode: 'auto' | 'on' | 'off'
+  active: boolean
+  requested: boolean
+  biosEnabled: boolean | null
+  barGb: number | null
+  vramGb: number
+} {
   const raw = s.config?.launch.rebarDirectMode ?? 'auto'
   const mode: 'auto' | 'on' | 'off' = raw === 'on' || raw === 'off' ? raw : 'auto'
   const vramGb = s.hardware?.vramBytes ? Math.round(s.hardware.vramBytes / 1073741824) : 0
   const rec = s.hardware?.rebarRecommended ?? vramGb >= 12
-  const active = mode === 'on' || (mode === 'auto' && rec)
-  return { mode, active, vramGb }
+  const biosEnabled = s.hardware?.rebarBiosEnabled ?? null
+  const barGb = s.hardware?.rebarBarBytes ? Math.round(s.hardware.rebarBarBytes / 1073741824) : null
+  const requested = mode === 'on' || (mode === 'auto' && rec)
+  const active = requested && biosEnabled !== false
+  return { mode, active, requested, biosEnabled, barGb, vramGb }
 }
 
 function countEnabledRemonoOpts(s: AppState, group?: 'cpu' | 'd3d12'): { on: number; total: number } {
@@ -734,6 +746,261 @@ function detectRtPreset(s: AppState): RtPreset {
   return 'custom'
 }
 
+type ImpactKind = 'gpu' | 'cpu' | 'vram' | 'ram' | 'lat' | 'exp'
+type ImpactLevel = 'high' | 'med' | 'low'
+interface ImpactTag {
+  kind: ImpactKind
+  level?: ImpactLevel
+}
+
+const EXPLICIT_IMPACTS: Record<string, ImpactTag[]> = {
+  console: [{ kind: 'vram', level: 'high' }, { kind: 'gpu', level: 'high' }, { kind: 'cpu', level: 'med' }],
+  resolution: [{ kind: 'gpu', level: 'high' }, { kind: 'vram', level: 'high' }],
+  display_mode: [{ kind: 'lat' }],
+  hdr: [{ kind: 'gpu', level: 'low' }],
+  frame_rate: [{ kind: 'cpu', level: 'med' }, { kind: 'gpu', level: 'med' }],
+  vsync_group: [{ kind: 'lat' }],
+  rt_preset: [{ kind: 'gpu', level: 'high' }, { kind: 'vram', level: 'med' }, { kind: 'cpu', level: 'med' }],
+  draw_scale: [{ kind: 'cpu', level: 'high' }, { kind: 'gpu', level: 'med' }, { kind: 'vram', level: 'med' }],
+  traffic_density: [{ kind: 'cpu', level: 'high' }, { kind: 'vram', level: 'med' }, { kind: 'ram', level: 'med' }],
+  crowd_density: [{ kind: 'cpu', level: 'high' }, { kind: 'ram', level: 'med' }, { kind: 'vram', level: 'low' }],
+  texture_detail: [{ kind: 'vram', level: 'high' }, { kind: 'ram', level: 'med' }],
+  first_person: [{ kind: 'gpu', level: 'low' }],
+  first_person_fov: [{ kind: 'gpu', level: 'low' }],
+  depth_of_field: [{ kind: 'gpu', level: 'low' }, { kind: 'exp' }],
+  vignette: [{ kind: 'gpu', level: 'low' }, { kind: 'exp' }],
+  aim_vignette: [{ kind: 'gpu', level: 'low' }, { kind: 'exp' }],
+  dark_edges: [{ kind: 'gpu', level: 'low' }, { kind: 'exp' }],
+  heat_haze: [{ kind: 'gpu', level: 'low' }, { kind: 'exp' }],
+  scaling_mode: [{ kind: 'gpu', level: 'high' }, { kind: 'vram', level: 'med' }],
+  taa: [{ kind: 'gpu', level: 'low' }],
+  motion_blur: [{ kind: 'gpu', level: 'low' }],
+  motion_blur_limit: [{ kind: 'gpu', level: 'low' }],
+  motion_blur_scale: [{ kind: 'gpu', level: 'low' }],
+  gamma: [{ kind: 'gpu', level: 'low' }],
+  sync_interval: [{ kind: 'lat' }],
+  upscaler: [{ kind: 'gpu', level: 'high' }, { kind: 'vram', level: 'med' }],
+  dlss_preset: [{ kind: 'gpu', level: 'low' }],
+  dlss_int8: [{ kind: 'gpu', level: 'med' }, { kind: 'exp' }],
+  upscaler_sharpening: [{ kind: 'gpu', level: 'low' }],
+  upscaler_sharpener: [{ kind: 'gpu', level: 'low' }],
+  ray_reconstruction: [{ kind: 'gpu', level: 'med' }, { kind: 'vram', level: 'low' }],
+  reflex: [{ kind: 'lat' }],
+  neural_rendering: [{ kind: 'gpu', level: 'high' }, { kind: 'vram', level: 'med' }, { kind: 'exp' }],
+  frame_generation: [{ kind: 'vram', level: 'med' }, { kind: 'gpu', level: 'med' }, { kind: 'lat' }],
+  preload: [{ kind: 'ram', level: 'high' }, { kind: 'cpu', level: 'low' }],
+  lazy_pipelines: [{ kind: 'cpu', level: 'high' }, { kind: 'ram', level: 'low' }],
+  process_priority: [{ kind: 'cpu', level: 'low' }, { kind: 'lat' }],
+  audio_async: [{ kind: 'cpu', level: 'med' }],
+  stream_budget: [{ kind: 'vram', level: 'high' }, { kind: 'ram', level: 'high' }],
+}
+
+function inferImpacts(key: string, advanced: boolean): ImpactTag[] {
+  const explicit = EXPLICIT_IMPACTS[key]
+  if (explicit) return explicit
+  const k = key.toLowerCase()
+  const tags: ImpactTag[] = []
+  if (/(tex_|texture|mip|decoration_res|hair_gpu_memory)/.test(k)) {
+    tags.push({ kind: 'vram', level: 'high' })
+    if (/upgrade|streaming/.test(k)) tags.push({ kind: 'cpu', level: 'med' })
+  } else if (/(rt_|bvh|reflection|mirror|ssro|global_illumination|volumetric)/.test(k)) {
+    tags.push({ kind: 'gpu', level: 'high' }, { kind: 'vram', level: 'med' })
+    if (/bvh/.test(k)) tags.push({ kind: 'cpu', level: 'med' })
+  } else if (/(shadow|lighting|water|particle|tessellation|pom|subsurface|deepsurface|fur|alpha_transmission|vrs|msaa)/.test(k)) {
+    tags.push({ kind: 'gpu', level: 'med' })
+    if (/(shadow|water_reflection)/.test(k)) tags.push({ kind: 'vram', level: 'low' })
+  } else if (/(lod|cull|vehicle_hd|damage|tree|imposter|hair_simulation)/.test(k)) {
+    tags.push({ kind: 'cpu', level: 'med' }, { kind: 'gpu', level: 'med' })
+    if (/(vehicle_hd|lod)/.test(k)) tags.push({ kind: 'vram', level: 'low' })
+  } else if (/(async_compute|transfer_queues)/.test(k)) {
+    tags.push({ kind: 'gpu', level: 'low' }, { kind: 'cpu', level: 'low' })
+  } else {
+    tags.push({ kind: 'gpu', level: 'low' })
+  }
+  if (advanced) {
+    tags.push({ kind: 'exp' })
+  }
+  return tags
+}
+
+function renderImpactBadges(key: string, advanced: boolean, lang: 'pt-BR' | 'en'): string {
+  const tags = inferImpacts(key, advanced)
+  if (!tags.length) return ''
+  const lvlTxt = (l?: ImpactLevel) => {
+    if (!l) return ''
+    if (lang === 'en') return l === 'high' ? 'High' : l === 'med' ? 'Med' : 'Low'
+    return l === 'high' ? 'Alto' : l === 'med' ? 'Médio' : 'Baixo'
+  }
+  return tags
+    .map((t) => {
+      if (t.kind === 'exp') {
+        const lbl = advanced
+          ? lang === 'en'
+            ? 'Experimental · Untested'
+            : 'Experimental · Não testado'
+          : 'Experimental'
+        const tip = advanced
+          ? lang === 'en'
+            ? 'Engine setting not individually tested yet; keep Default for console fidelity.'
+            : 'Opção interna do motor ainda não testada individualmente; mantenha em Padrão para fidelidade de console.'
+          : lang === 'en'
+            ? 'Experimental visual/engine toggle.'
+            : 'Opção experimental.'
+        return `<span class="impact-pill exp" title="${esc(tip)}">${esc(lbl)}</span>`
+      }
+      if (t.kind === 'lat') {
+        return `<span class="impact-pill lat">${lang === 'en' ? 'Latency' : 'Latência'}</span>`
+      }
+      const name = t.kind.toUpperCase()
+      const lv = lvlTxt(t.level)
+      const tip =
+        lang === 'en'
+          ? `Primary hardware impact: ${name}${lv ? ` (${lv})` : ''}`
+          : `Impacto principal no hardware: ${name}${lv ? ` (${lv})` : ''}`
+      return `<span class="impact-pill ${t.kind} ${t.level ?? ''}" title="${esc(tip)}">${name}${lv ? ` · ${lv}` : ''}</span>`
+    })
+    .join('')
+}
+
+function renderImpactLegend(lang: 'pt-BR' | 'en'): string {
+  return `
+    <div class="impact-legend">
+      <span class="impact-legend-title">${lang === 'en' ? 'Hardware impact tags:' : 'Impacto no hardware:'}</span>
+      <span class="impact-pill gpu high">GPU</span>
+      <span class="impact-pill cpu high">CPU</span>
+      <span class="impact-pill vram high">VRAM</span>
+      <span class="impact-pill ram high">RAM</span>
+      <span class="impact-pill lat">${lang === 'en' ? 'Latency' : 'Latência'}</span>
+      <span class="impact-pill exp">${lang === 'en' ? 'Experimental · Untested' : 'Experimental · Não testado'}</span>
+    </div>
+  `
+}
+
+const KNOWN_TITLE_DEFAULTS: Record<string, { x: string; s: string }> = {
+  taa: { x: '1', s: '1' },
+  motion_blur: { x: 'on', s: 'on' },
+  motion_blur_limit: { x: '16', s: '16' },
+  motion_blur_scale: { x: '1', s: '1' },
+  gamma: { x: '15', s: '15' },
+  sync_interval: { x: '1', s: '1' },
+  scaling_mode: { x: 'Auto', s: 'Auto' },
+  desired_fps: { x: '30', s: '30' },
+  directional_shadow_quality: { x: 'high', s: 'medium' },
+  mirror_quality: { x: 'high', s: 'high' },
+  shadow_long_shadows: { x: 'off', s: 'off' },
+  tree_quality: { x: 'medium', s: 'low' },
+  water_lighting_quality: { x: 'high', s: 'high' },
+  water_reflection_ssr: { x: 'on', s: 'on' },
+  water_simulation_quality: { x: 'high', s: 'medium' },
+  water_surface_wave_sim_quality: { x: 'high', s: 'medium' },
+  water_tessellation_quality: { x: 'low', s: 'low' },
+}
+
+function formatSettingChoiceLabel(val: string, lang: 'pt-BR' | 'en'): string {
+  const k = val.trim().toLowerCase()
+  if (lang === 'en') {
+    switch (k) {
+      case 'low': return 'Low'
+      case 'medium': return 'Medium'
+      case 'high': return 'High'
+      case 'ultra': return 'Ultra'
+      case 'on': return 'On'
+      case 'off': return 'Off'
+      case 'full': return 'Full'
+      case 'rcas': return 'RCAS'
+      case 'cas': return 'CAS'
+      case 'boost': return 'Boost'
+      case 'game': return 'Game'
+      case 'borderless': return 'Borderless'
+      case 'performance': return 'Performance'
+      default: return val
+    }
+  }
+  switch (k) {
+    case 'low': return 'Baixo'
+    case 'medium': return 'Médio'
+    case 'high': return 'Alto'
+    case 'ultra': return 'Ultra'
+    case 'on': return 'Ligado'
+    case 'off': return 'Desligado'
+    case 'full': return 'Máximo (Full)'
+    case '1 level down': return '1 nível abaixo'
+    case '2 levels down': return '2 níveis abaixo'
+    case 'rcas': return 'RCAS'
+    case 'cas': return 'CAS'
+    case 'boost': return 'Boost'
+    case 'game': return 'Jogo'
+    case 'borderless': return 'Tela Cheia'
+    case 'performance': return 'Performance'
+    default: return val
+  }
+}
+
+function defaultOptionLabel(
+  d: { key: string; defaultDetail: string | null },
+  seriesS: boolean,
+  lang: 'pt-BR' | 'en',
+): string {
+  const base = lang === 'en' ? 'Default' : 'Padrão'
+  if (d.defaultDetail) {
+    return `${base} (${formatSettingChoiceLabel(d.defaultDetail, lang)})`
+  }
+  const known = KNOWN_TITLE_DEFAULTS[d.key]
+  if (known) {
+    const raw = seriesS ? known.s : known.x
+    return `${base} (${formatSettingChoiceLabel(raw, lang)})`
+  }
+  return `${base} (${seriesS ? 'Series S' : 'Series X'})`
+}
+
+function renderWorldDensityRow(s: AppState, lang: 'pt-BR' | 'en'): string {
+  const keys: [string, string, string][] = [
+    ['draw_scale', 'Draw', 'Distância'],
+    ['traffic_density', 'Traffic', 'Trânsito'],
+    ['crowd_density', 'Crowd', 'Multidão'],
+  ]
+  const defs = keys
+    .map(([k, en, pt]) => {
+      const def = s.definitions.find((d) => d.key === k)
+      return def ? { def, label: lang === 'en' ? en : pt, cur: s.settings[k] ?? 'default' } : null
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+  if (defs.length === 0) return ''
+  const summary = defs.map((x) => (x.cur === 'default' ? '100%' : x.cur)).join(' / ')
+  const isDefaultAll = defs.every((x) => x.cur === 'default' || x.cur === '100%')
+  const seriesS = s.config?.launch.console === 'series-s'
+  return `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'Draw Distance & Population' : 'Distância de Renderização & População'}
+            <span class="pill ${isDefaultAll ? 'ok' : 'info'}">${esc(summary)}</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Draw distance, vehicle traffic, and pedestrian crowd scales (100% / 100% / 100% = console fidelity; live-synced with F10).'
+              : 'Escala de distância de renderização, trânsito e multidão (100% / 100% / 100% = padrão do console; sincroniza ao vivo com F10).'
+          }</div>
+        </div>
+        <div class="setting-ctrl world-density-ctrls">
+          ${defs
+            .map(
+              (x) => `
+            <label class="inline-select-lbl">
+              <span>${esc(x.label)}</span>
+              <select data-action="setting-any" data-key="${esc(x.def.key)}">
+                <option value="default" ${x.cur === 'default' ? 'selected' : ''}>${esc(defaultOptionLabel(x.def, seriesS, lang))}</option>
+                ${x.def.choices.map((c) => `<option value="${esc(c)}" ${x.cur === c ? 'selected' : ''}>${esc(formatSettingChoiceLabel(c, lang))}</option>`).join('')}
+              </select>
+            </label>
+          `,
+            )
+            .join('')}
+        </div>
+      </div>
+  `
+}
+
 function renderRtPresetRow(s: AppState): string {
   const lang = getLang(s)
   const preset = detectRtPreset(s)
@@ -774,6 +1041,7 @@ function renderRtPresetRow(s: AppState): string {
         <div class="setting-label">
           Ray Tracing (RT)
           <span class="pill ${badgeCls}">${badgeTxt}</span>
+          ${s.tab === 'settings' ? renderImpactBadges('rt_preset', false, lang) : ''}
         </div>
         <div class="setting-desc">${hint}</div>
       </div>
@@ -1140,6 +1408,7 @@ function renderHome(s: AppState): string {
 
       ${renderRtPresetRow(s)}
       ${renderInlineDepAlerts(s, missingDeps, 'rt', lang)}
+      ${renderWorldDensityRow(s, lang)}
 
       <div class="setting-row">
         <div class="setting-info">
@@ -1226,21 +1495,35 @@ function renderHome(s: AppState): string {
             ${(() => {
               const rb = rebarDirectActive(s)
               const counts = countEnabledRemonoOpts(s)
-              return `<span class="pill ${rb.active ? 'ok' : ''}">${
-                rb.active
+              const biosPill =
+                rb.biosEnabled === true
+                  ? `<span class="pill ok">BIOS ReBAR ON${rb.barGb ? ` · ${rb.barGb} GB` : ''}</span>`
+                  : rb.biosEnabled === false
+                    ? `<span class="pill warn">BIOS ReBAR OFF</span>`
+                    : ''
+              const mainCls = rb.active ? 'ok' : rb.requested && rb.biosEnabled === false ? 'warn' : ''
+              const mainLbl = rb.active
+                ? lang === 'en'
+                  ? `Active (${rb.mode === 'auto' ? 'Auto' : 'Forced'}) · ${counts.on}/${counts.total}`
+                  : `Ativo (${rb.mode === 'auto' ? 'Auto' : 'Forçado'}) · ${counts.on}/${counts.total}`
+                : rb.requested && rb.biosEnabled === false
                   ? lang === 'en'
-                    ? `Active (${rb.mode === 'auto' ? 'Auto' : 'Forced'}) · ${counts.on}/${counts.total}`
-                    : `Ativo (${rb.mode === 'auto' ? 'Auto' : 'Forçado'}) · ${counts.on}/${counts.total}`
+                    ? `Waiting BIOS ReBAR · ${counts.on}/${counts.total}`
+                    : `Aguardando ReBAR na BIOS · ${counts.on}/${counts.total}`
                   : lang === 'en'
                     ? `Off (${rb.mode === 'auto' ? 'GPU < 12 GB' : 'Manual'}) · ${counts.on}/${counts.total}`
                     : `Off (${rb.mode === 'auto' ? 'GPU < 12 GB' : 'Manual'}) · ${counts.on}/${counts.total}`
-              }</span>`
+              return `<span class="pill ${mainCls}">${mainLbl}</span>${biosPill}`
             })()}
           </div>
           <div class="setting-desc">${
-            lang === 'en'
-              ? 'Writes GPU buffers directly over Resizable BAR (16 MiB slab pool) for higher FPS, lower CPU load, and lower VRAM usage on 12 GB+ GPUs. Falls back safely if ReBAR is unavailable.'
-              : 'Escreve buffers direto na VRAM via Resizable BAR (pool slab de 16 MiB) para mais FPS, menos uso de CPU e menos VRAM em GPUs de 12 GB+. Faz fallback seguro caso o PC não tenha ReBAR.'
+            rebarDirectActive(s).biosEnabled === false
+              ? lang === 'en'
+                ? 'Resizable BAR is OFF in your motherboard BIOS (256 MB BAR). Enable "Above 4G Decoding" + "Resizable BAR" in BIOS on 12 GB+ GPUs to unlock Direct Slab acceleration.'
+                : 'Resizable BAR está DESLIGADO na BIOS (BAR 256 MB). Em GPUs de 12 GB+, ative "Above 4G Decoding" + "Resizable BAR" na BIOS para liberar a aceleração Direct Slab.'
+              : lang === 'en'
+                ? 'Writes GPU buffers directly over Resizable BAR (16 MiB slab pool) for higher FPS, lower CPU load, and lower VRAM usage on 12 GB+ GPUs. Falls back safely if ReBAR is unavailable.'
+                : 'Escreve buffers direto na VRAM via Resizable BAR (pool slab de 16 MiB) para mais FPS, menos uso de CPU e menos VRAM em GPUs de 12 GB+. Faz fallback seguro caso o PC não tenha ReBAR.'
           }</div>
         </div>
         <div class="setting-ctrl">
@@ -2676,16 +2959,20 @@ function renderSettingsTab(s: AppState): string {
   const defByKey = (k: string) => s.definitions.find((d) => d.key === k)
   const renderDefRow = (d: (typeof s.definitions)[number], customLabel?: string, customDesc?: string) => {
     const cur = s.settings[d.key] ?? 'default'
+    const defLabel = defaultOptionLabel(d, seriesS, lang)
     return `
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">${esc(customLabel ?? d.label)}</div>
-          <div class="setting-desc">${esc(customDesc ?? d.description)}${d.defaultDetail ? ` (Padrão: ${esc(d.defaultDetail)})` : ''}</div>
+          <div class="setting-label">
+            ${esc(customLabel ?? d.label)}
+            ${renderImpactBadges(d.key, d.advanced, lang)}
+          </div>
+          <div class="setting-desc">${esc(customDesc ?? d.description)}</div>
         </div>
         <div class="setting-ctrl">
           <select data-action="setting-any" data-key="${esc(d.key)}">
-            <option value="default" ${cur === 'default' ? 'selected' : ''}>Padrão</option>
-            ${d.choices.map((c) => `<option value="${esc(c)}" ${cur === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+            <option value="default" ${cur === 'default' ? 'selected' : ''}>${esc(defLabel)}</option>
+            ${d.choices.map((c) => `<option value="${esc(c)}" ${cur === c ? 'selected' : ''}>${esc(formatSettingChoiceLabel(c, lang))}</option>`).join('')}
           </select>
         </div>
       </div>
@@ -2735,7 +3022,7 @@ function renderSettingsTab(s: AppState): string {
       <div class="card">
         <div class="card-title"><span>Tela, Resolução &amp; Console</span></div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Perfil de Console</div><div class="setting-desc">Series X entrega qualidade máxima; Series S economiza VRAM/CPU.</div></div>
+          <div class="setting-info"><div class="setting-label">Perfil de Console ${renderImpactBadges('console', false, lang)}</div><div class="setting-desc">Series X entrega qualidade máxima; Series S economiza VRAM/CPU.</div></div>
           <div class="setting-ctrl">
             ${segButtons('launch-console', cfg.launch.console, [
               { value: 'series-x', label: 'Xbox Series X' },
@@ -2744,7 +3031,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Resolução de Saída</div><div class="setting-desc">Define a resolução real da janela/tela (LARP_RESOLUTION).</div></div>
+          <div class="setting-info"><div class="setting-label">Resolução de Saída ${renderImpactBadges('resolution', false, lang)}</div><div class="setting-desc">Define a resolução real da janela/tela (LARP_RESOLUTION).</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-resolution">
               ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang))}</option>`).join('')}
@@ -2752,7 +3039,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Modo de Tela (Fullscreen / Janela)</div><div class="setting-desc">Tela Cheia sem Bordas usa Direct Flip com Alt+Tab instantâneo (Alt+Enter alterna no jogo).</div></div>
+          <div class="setting-info"><div class="setting-label">Modo de Tela (Fullscreen / Janela) ${renderImpactBadges('display_mode', false, lang)}</div><div class="setting-desc">Tela Cheia sem Bordas usa Direct Flip com Alt+Tab instantâneo (Alt+Enter alterna no jogo).</div></div>
           <div class="setting-ctrl">
             ${segButtons('setting-display_mode', displayMode, [
               { value: 'default', label: 'Padrão (Tela Cheia)' },
@@ -2762,7 +3049,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">HDR10</div><div class="setting-desc">Saída BT.2020 PQ (requer HDR ativado no Windows; volta para SDR se o monitor não suportar).</div></div>
+          <div class="setting-info"><div class="setting-label">HDR10 ${renderImpactBadges('hdr', false, lang)}</div><div class="setting-desc">Saída BT.2020 PQ (requer HDR ativado no Windows; volta para SDR se o monitor não suportar).</div></div>
           <div class="setting-ctrl">
             ${segButtons('setting-hdr', hdrMode, [
               { value: 'default', label: 'Padrão (Off)' },
@@ -2772,7 +3059,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Limite de FPS</div><div class="setting-desc"><strong>Console (30)</strong> mantém a trava do Xbox; <strong>60</strong> destrava para 60 FPS no PC.</div></div>
+          <div class="setting-info"><div class="setting-label">Limite de FPS ${renderImpactBadges('frame_rate', false, lang)}</div><div class="setting-desc"><strong>Console (30)</strong> mantém a trava do Xbox; <strong>60</strong> destrava para 60 FPS no PC.</div></div>
           <div class="setting-ctrl">
             ${segButtons(
               'setting-frame_rate',
@@ -2782,7 +3069,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">VSync · Allow Tearing (VRR) · Ultrawide</div><div class="setting-desc">Deixe VSync OFF + Tearing ON para menor latência em monitores G-Sync/FreeSync.</div></div>
+          <div class="setting-info"><div class="setting-label">VSync · Allow Tearing (VRR) · Ultrawide ${renderImpactBadges('vsync_group', false, lang)}</div><div class="setting-desc">Deixe VSync OFF + Tearing ON para menor latência em monitores G-Sync/FreeSync.</div></div>
           <div class="setting-ctrl">
             <span style="font-size:11.5px;color:var(--fg-muted)">VSync:</span>${toggleBtn('launch-toggle', cfg.launch.vsync, 'vsync')}
             <span style="font-size:11.5px;color:var(--fg-muted)">Tearing:</span>${toggleBtn('launch-toggle', cfg.launch.allowTearing, 'allowTearing')}
@@ -2815,6 +3102,7 @@ function renderSettingsTab(s: AppState): string {
             <div class="setting-label">
               ${lang === 'en' ? 'Upscaler & Quality' : 'Upscaler & Qualidade'}
               <span class="pill info render-est-pill">${esc(estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, Boolean(nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang)), lang))}</span>
+              ${renderImpactBadges('upscaler', false, lang)}
             </div>
             <div class="setting-desc">${lang === 'en' ? 'DLSS is recommended on GeForce RTX; Quality balances sharpness and FPS.' : 'DLSS é recomendado em GeForce RTX; Quality oferece a melhor relação entre nitidez e FPS.'}</div>
             ${nativeFallbackPill(upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
@@ -2832,10 +3120,17 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Preset DLSS</div><div class="setting-desc">Modelo interno do DLSS (K = Transformer estável, M = mais recente).</div></div>
+          <div class="setting-info"><div class="setting-label">Preset DLSS ${renderImpactBadges('dlss_preset', false, lang)}</div><div class="setting-desc">Modelo interno do DLSS (K = Transformer estável, M = mais recente).</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-select" data-key="dlssPreset">
-              ${['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'].map((p) => `<option value="${p}" ${cfg.launch.dlssPreset === p ? 'selected' : ''}>${p}</option>`).join('')}
+              ${['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A']
+                .map(
+                  (p) =>
+                    `<option value="${p}" ${cfg.launch.dlssPreset === p ? 'selected' : ''}>${
+                      p === 'default' ? (lang === 'en' ? 'Default (Auto)' : 'Padrão (Auto)') : p
+                    }</option>`,
+                )
+                .join('')}
             </select>
           </div>
         </div>
@@ -2844,10 +3139,17 @@ function renderSettingsTab(s: AppState): string {
           isAdvanced(s)
             ? `
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">DLSS INT8 (RTX 20/30)</div><div class="setting-desc">Aceleração INT8 em placas Turing/Ampere via dlssg_for_sm86.</div></div>
+          <div class="setting-info"><div class="setting-label">DLSS INT8 (RTX 20/30) ${renderImpactBadges('dlss_int8', false, lang)}</div><div class="setting-desc">Aceleração INT8 em placas Turing/Ampere via dlssg_for_sm86.</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-select" data-key="dlssInt8">
-              ${['off', 'auto-precision', 'auto-performance', 'm-int8', 'm-perf', 'l-int8', 'l-perf'].map((p) => `<option value="${p}" ${cfg.launch.dlssInt8 === p ? 'selected' : ''}>${p}</option>`).join('')}
+              ${['off', 'auto-precision', 'auto-performance', 'm-int8', 'm-perf', 'l-int8', 'l-perf']
+                .map(
+                  (p) =>
+                    `<option value="${p}" ${cfg.launch.dlssInt8 === p ? 'selected' : ''}>${
+                      p === 'off' ? (lang === 'en' ? 'Off (Default)' : 'Desligado (Padrão)') : p
+                    }</option>`,
+                )
+                .join('')}
             </select>
           </div>
         </div>
@@ -2859,7 +3161,7 @@ function renderSettingsTab(s: AppState): string {
       <div class="card">
         <div class="card-title"><span>DLSS 5 Neural Rendering, Frame Generation &amp; Ray Tracing</span></div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5)</div><div class="setting-desc">Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).</div>${renderInlineDepAlerts(s, upDeps, 'dlss5', lang)}</div>
+          <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5) ${renderImpactBadges('neural_rendering', false, lang)}</div><div class="setting-desc">Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).</div>${renderInlineDepAlerts(s, upDeps, 'dlss5', lang)}</div>
           <div class="setting-ctrl">
             ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
               { value: 'off', label: 'Off' },
@@ -2873,7 +3175,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Frame Generation &amp; Gerador</div><div class="setting-desc">DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.</div>${renderInlineDepAlerts(s, upDeps, 'fg', lang)}</div>
+          <div class="setting-info"><div class="setting-label">Frame Generation &amp; Gerador ${renderImpactBadges('frame_generation', false, lang)}</div><div class="setting-desc">DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.</div>${renderInlineDepAlerts(s, upDeps, 'fg', lang)}</div>
           <div class="setting-ctrl">
             ${segButtons(
               'setting-frame_generation',
@@ -2938,15 +3240,28 @@ function renderSettingsTab(s: AppState): string {
       <div class="card">
         <div class="card-title">
           <span>${lang === 'en' ? 'ReBAR Direct Slab Acceleration (GPU ≥ 12 GB)' : 'Aceleração ReBAR Direct Slab (GPU ≥ 12 GB)'}</span>
-          <span class="pill ${rb.active ? 'ok' : ''}">${
-            rb.active
-              ? lang === 'en'
-                ? 'ACTIVE'
-                : 'ATIVO'
-              : lang === 'en'
-                ? 'INACTIVE'
-                : 'DESATIVADO'
-          }</span>
+          <div class="card-title-pills">
+            ${
+              rb.biosEnabled === true
+                ? `<span class="pill ok">BIOS ReBAR ON${rb.barGb ? ` · ${rb.barGb} GB` : ''}</span>`
+                : rb.biosEnabled === false
+                  ? `<span class="pill warn">BIOS ReBAR OFF</span>`
+                  : ''
+            }
+            <span class="pill ${rb.active ? 'ok' : rb.requested && rb.biosEnabled === false ? 'warn' : ''}">${
+              rb.active
+                ? lang === 'en'
+                  ? 'ACTIVE'
+                  : 'ATIVO'
+                : rb.requested && rb.biosEnabled === false
+                  ? lang === 'en'
+                    ? 'NEEDS BIOS REBAR'
+                    : 'ATIVAR NA BIOS'
+                  : lang === 'en'
+                    ? 'INACTIVE'
+                    : 'DESATIVADO'
+            }</span>
+          </div>
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -3036,7 +3351,7 @@ function renderSettingsTab(s: AppState): string {
         <div class="card-title"><span>Memória, Pipelines &amp; HUD F9</span></div>
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label">Pré-carregamento de PSOs na RAM <span class="pill info">Recomendado: ${esc(preloadRec.toUpperCase())}</span></div>
+            <div class="setting-label">Pré-carregamento de PSOs na RAM <span class="pill info">Recomendado: ${esc(preloadRec.toUpperCase())}</span> ${renderImpactBadges('preload', false, lang)}</div>
             <div class="setting-desc">Carrega pipelines graphics_no_depth na RAM ao abrir o jogo para eliminar travamentos de sombras.</div>
           </div>
           <div class="setting-ctrl">
@@ -3048,11 +3363,11 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Modo Rápido (Lazy Pipelines)</div><div class="setting-desc">Deixe <strong>Desligado</strong> após pré-compilar shaders para evitar travamentos e áreas sem carregar ao dirigir rápido.</div></div>
+          <div class="setting-info"><div class="setting-label">Modo Rápido (Lazy Pipelines) ${renderImpactBadges('lazy_pipelines', false, lang)}</div><div class="setting-desc">Deixe <strong>Desligado</strong> após pré-compilar shaders para evitar travamentos e áreas sem carregar ao dirigir rápido.</div></div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.lazyPipelines, 'lazyPipelines')}</div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Prioridade do Processo (Windows)</div><div class="setting-desc">Normal é o mais seguro para Frame Generation, áudio e Parsec.</div></div>
+          <div class="setting-info"><div class="setting-label">Prioridade do Processo (Windows) ${renderImpactBadges('process_priority', false, lang)}</div><div class="setting-desc">Normal é o mais seguro para Frame Generation, áudio e Parsec.</div></div>
           <div class="setting-ctrl">
             ${segButtons('launch-priority', cfg.launch.processPriority || 'normal', [
               { value: 'normal', label: 'Normal' },
@@ -3104,7 +3419,7 @@ function renderSettingsTab(s: AppState): string {
         </div>
         ${panelScaleDef ? renderDefRow(panelScaleDef, 'Tamanho do HUD F9', 'Escala o texto e o painel de métricas do F9 (75% a 200%).') : ''}
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Áudio DSP Assíncrono (LARP_AUDIO_ASYNC)</div><div class="setting-desc">Mantém decodificação Opus e DSP/Reverb em threads dedicadas fora da thread principal.</div></div>
+          <div class="setting-info"><div class="setting-label">Áudio DSP Assíncrono (LARP_AUDIO_ASYNC) ${renderImpactBadges('audio_async', false, lang)}</div><div class="setting-desc">Mantém decodificação Opus e DSP/Reverb em threads dedicadas fora da thread principal.</div></div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.audioAsync, 'audioAsync')}</div>
         </div>
       </div>
@@ -3220,7 +3535,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Subrender Workers &amp; Stream Budget (MB)</div><div class="setting-desc">Tradução paralela (5–8). Em branco = automático (${cfg.launch.console === 'series-s' ? 3977 : 6236} MB nativo).</div></div>
+          <div class="setting-info"><div class="setting-label">Subrender Workers &amp; Stream Budget (MB) ${renderImpactBadges('stream_budget', false, lang)}</div><div class="setting-desc">Tradução paralela (5–8). Em branco = automático (${cfg.launch.console === 'series-s' ? 3977 : 6236} MB nativo).</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-subrender">
               ${[5, 6, 7, 8].map((n) => `<option value="${n}" ${cfg.launch.subrenderWorkers === n ? 'selected' : ''}>${n} workers</option>`).join('')}
@@ -3298,6 +3613,7 @@ function renderSettingsTab(s: AppState): string {
       <button type="button" class="subtab ${s.settingsSub === 'desempenho' ? 'active' : ''}" data-action="settings-sub" data-value="desempenho">${lang === 'en' ? 'Performance, HUD & Logs' : 'Desempenho, HUD & Logs'}</button>
       <button type="button" class="subtab ${s.settingsSub === 'avancado' ? 'active' : ''}" data-action="settings-sub" data-value="avancado">${lang === 'en' ? 'Advanced & Paths' : 'Avançado & Caminhos'}</button>
     </div>
+    ${s.settingsSub !== 'otimizacoes' ? renderImpactLegend(lang) : ''}
     ${body}
   `
 }

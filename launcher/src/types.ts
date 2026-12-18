@@ -130,6 +130,8 @@ export interface Hardware {
   osBuild: number
   recommendedPreload: string
   rebarRecommended: boolean
+  rebarBiosEnabled: boolean | null
+  rebarBarBytes: number | null
   desktopWidth: number | null
   desktopHeight: number | null
 }
