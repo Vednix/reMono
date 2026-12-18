@@ -601,7 +601,7 @@ mod sampler {
 
     use super::super::{
         Band, CornerOutput, OverlayItem, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, limiter, mark_shown,
-        perf_ui::{PerfRow, PerfTone, PerfView},
+        perf_ui::{PerfRow, PerfTone, PerfView, StackedBar},
         prepare_corner_item,
     };
     use crate::hostmem::{Place, Pool};
@@ -1462,7 +1462,7 @@ mod sampler {
 
             let mut rows = Vec::new();
             let mut graph = Vec::new();
-            let vram_stack = None;
+            let mut vram_stack = None;
             let mut pool_rows = Vec::new();
             let mut advanced = Vec::new();
             let graph_style = super::graph_style();
@@ -1669,17 +1669,14 @@ mod sampler {
                 let card = crate::cardmem::figures();
                 let warn = card.is_some_and(|f| g[0][1] > f.target()) || g[0][1] > g[0][0];
                 let vram_frac = if g[0][0] > 0 { (g[0][1] as f32 / g[0][0] as f32).clamp(0.0, 1.0) } else { 0.0 };
-                let target_mark = card
-                    .filter(|_| g[0][0] > 0)
-                    .map(|f| (f.target() as f32 / g[0][0] as f32).clamp(0.0, 1.0));
                 rows.push(PerfRow {
                     label: "VRAM Used".to_owned(),
                     value: fmt_mem_pair(g[0][1], g[0][0], use_gb),
                     label_tone: PerfTone::Muted,
                     value_tone: if warn { PerfTone::Warn } else { PerfTone::Accent },
                     bar: Some((vram_frac, if warn { [251, 191, 36] } else { [244, 114, 182] })),
-                    bar_mark: target_mark,
-                    bar_gradient: !warn,
+                    bar_mark: None,
+                    bar_gradient: false,
                     dot: None,
                     note: None,
                 });
@@ -1702,6 +1699,18 @@ mod sampler {
                     parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
                     let named = a.total(Place::Card);
                     let unnamed = g[0][1].saturating_sub(named);
+                    let scale = g[0][0].max(g[0][1]).max(named).max(1) as f32;
+                    let mut stacked: Vec<(f32, [u8; 3])> = parts
+                        .iter()
+                        .map(|&(_, bytes, col)| (bytes as f32 / scale, col))
+                        .collect();
+                    if unnamed > 0 {
+                        stacked.push((unnamed as f32 / scale, unnamed_c));
+                    }
+                    vram_stack = Some(StackedBar {
+                        parts: stacked,
+                        mark: Some((g[0][0] as f32 / scale).clamp(0.0, 1.0)),
+                    });
                     if unnamed > 0 {
                         let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
                         parts.insert(at, ("named by no pool", unnamed, unnamed_c));
@@ -1715,12 +1724,12 @@ mod sampler {
                         pool_rows.push(PerfRow {
                             label: format_pool_label(name).to_owned(),
                             value: size(bytes),
-                            label_tone: PerfTone::Muted,
+                            label_tone: if col == unnamed_c { PerfTone::Muted } else { PerfTone::Rgb(col) },
                             value_tone: PerfTone::Normal,
-                            bar: None,
+                            bar: Some(((bytes as f32 / scale).clamp(0.0, 1.0), col)),
                             bar_mark: None,
                             bar_gradient: false,
-                            dot: Some(col),
+                            dot: None,
                             note: None,
                         });
                     }

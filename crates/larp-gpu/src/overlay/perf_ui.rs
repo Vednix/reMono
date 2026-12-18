@@ -207,30 +207,29 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     let div_y = y + 4.5;
     y = div_y + 6.5;
 
-    let row_step = if view.compact { 19.5 } else { 18.2 };
+    let row_step = if view.compact { 19.5 } else { 18.5 };
     let rows_y = y;
     let note_w = (design_w - pad * 2.0) * 0.97;
     for r in &view.rows {
         y += row_step;
         if r.bar.is_some() {
-            y += 7.5;
+            y += 6.0;
         }
         if let Some(note) = &r.note {
             y += note_height(note, note_w);
         }
     }
 
-    let pools_div_y = if !view.pool_rows.is_empty() {
-        let at = y + 2.5;
-        y = at + 6.5;
+    let stack_y = if view.vram_stack.is_some() {
+        let at = y + 4.5;
+        y = at + 10.5;
         Some(at)
     } else {
         None
     };
     let pools_y = y;
-    let pool_step = 17.2;
     for _ in &view.pool_rows {
-        y += pool_step;
+        y += 22.8;
     }
     let right_h = rows_y + view.advanced.len() as f32 * row_step;
     let design_h = (y.max(right_h) + 9.0).max(96.0);
@@ -529,8 +528,8 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         if let Some((frac, col)) = row.bar {
             let bw = design_w - pad * 2.0;
             let bar_h = if row.bar_gradient { 3.6 } else { 2.8 };
-            let bar_y = cur_y + 0.4;
-            c.fill_rounded_rect(pad * k, bar_y * k, bw * k, bar_h * k, (bar_h * 0.5) * k, ROW_TRACK, 0.88);
+            let bar_y = cur_y - 1.2;
+            c.fill_rounded_rect(pad * k, bar_y * k, bw * k, bar_h * k, (bar_h * 0.5) * k, ROW_TRACK, 0.90);
             let fw = bw * frac.clamp(0.0, 1.0);
             if fw > 0.5 {
                 if row.bar_gradient {
@@ -543,7 +542,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
                 let mx = pad + bw * mark.clamp(0.0, 1.0);
                 c.fill_rect(mx * k, (bar_y - 1.1) * k, (1.4 * k).max(1.0), (bar_h + 2.2) * k, FG, 0.92);
             }
-            cur_y += 7.5;
+            cur_y += 6.0;
         }
         if let Some(note) = &row.note {
             cur_y -= NOTE_PULL;
@@ -556,42 +555,60 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         }
     }
 
-    // 6. Clean dot-coded VRAM pool breakdown (no harsh rainbow blocks or noisy per-row horizontal bars)
-    if let Some(dy) = pools_div_y {
-        c.fill_rect(pad * k, dy * k, (design_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.14);
+    // 6. Detailed stacked VRAM composition bar + color-coded per-pool breakdown with proportional bars
+    if let (Some(sy), Some(stack)) = (stack_y, &view.vram_stack) {
+        let bw = design_w - pad * 2.0;
+        c.fill_rounded_rect(pad * k, sy * k, bw * k, 4.6 * k, 2.2 * k, ROW_TRACK, 0.92);
+        let mut sx = pad;
+        for &(frac, col) in &stack.parts {
+            let seg = (bw * frac.clamp(0.0, 1.0)).min((pad + bw - sx).max(0.0));
+            if seg > 0.5 {
+                c.fill_rect(sx * k, sy * k, seg * k, 4.6 * k, col, 0.95);
+                sx += seg;
+            }
+        }
+        if let Some(mark) = stack.mark {
+            let mx = pad + bw * mark.clamp(0.0, 1.0);
+            c.fill_rect(mx * k, (sy - 1.3) * k, (1.5 * k).max(1.0), 7.2 * k, FG, 0.95);
+        }
     }
 
     let mut py = pools_y;
     for row in &view.pool_rows {
-        let dot_rgb = row.dot.unwrap_or_else(|| row.label_tone.rgb());
-        c.fill_circle((pad + 3.5) * k, (py + 7.6) * k, (3.0 * k).max(2.0), dot_rgb, 0.95);
-        let text_x = pad + 11.5;
-        let lbl_fit = Canvas::fit_text(Face::Ui, 12.2 * k, 600, &row.label, (design_w * 0.60) * k);
+        let lbl_fit = Canvas::fit_text(Face::Ui, 12.4 * k, 600, &row.label, (design_w * 0.62) * k);
         let lbl_w = c.text_ui(
             Face::Ui,
-            text_x * k,
+            pad * k,
             py * k,
-            12.2 * k,
+            12.4 * k,
             600,
-            FG_MUTED,
+            row.label_tone.rgb(),
             1.0,
             Align::Left,
             &lbl_fit,
         );
-        let val_max_w = ((design_w - pad) * k - text_x * k - lbl_w - 6.0 * k).max(design_w * 0.24 * k);
-        let val_fit = Canvas::fit_text(Face::Ui, 12.4 * k, 700, &row.value, val_max_w);
+        let val_max_w = ((design_w - pad * 2.0) * k - lbl_w - 6.0 * k).max(design_w * 0.25 * k);
+        let val_fit = Canvas::fit_text(Face::Ui, 12.8 * k, 700, &row.value, val_max_w);
         c.text_ui(
             Face::Ui,
             (design_w - pad) * k,
             py * k,
-            12.4 * k,
+            12.8 * k,
             700,
             row.value_tone.rgb(),
             1.0,
             Align::Right,
             &val_fit,
         );
-        py += pool_step;
+        if let Some((frac, col)) = row.bar {
+            let bw = design_w - pad * 2.0;
+            c.fill_rounded_rect(pad * k, (py + 17.6) * k, bw * k, 2.4 * k, 1.2 * k, ROW_TRACK, 0.90);
+            let fw = bw * frac.clamp(0.0, 1.0);
+            if fw > 0.5 {
+                c.fill_rounded_rect(pad * k, (py + 17.6) * k, fw * k, 2.4 * k, 1.2 * k, col, 0.92);
+            }
+        }
+        py += 22.8;
     }
 
     // Crisp outer glass border
@@ -748,17 +765,19 @@ mod tests {
                 },
                 PerfRow {
                     bar: Some((0.69, [244, 114, 182])),
-                    bar_mark: Some(0.92),
-                    bar_gradient: true,
                     ..mk("VRAM Used", "10.0 / 14.6 GB", PerfTone::Accent)
                 },
                 mk("Pipelines", "97364", PerfTone::Accent),
             ],
-            vram_stack: None,
+            vram_stack: Some(StackedBar {
+                parts: vec![(0.28, [245, 158, 11]), (0.20, [96, 165, 250]), (0.14, [74, 222, 128]), (0.09, [248, 113, 113])],
+                mark: Some(0.92),
+            }),
             pool_rows: vec![
-                PerfRow { dot: Some([245, 158, 11]), ..mk("Texture Objects", "2.4 GB", PerfTone::Normal) },
-                PerfRow { dot: Some([96, 165, 250]), ..mk("Streamed Textures", "1.8 GB", PerfTone::Normal) },
-                PerfRow { dot: Some([248, 113, 113]), ..mk("Ray Tracing", "612 MB", PerfTone::Normal) },
+                PerfRow { label_tone: PerfTone::Rgb([245, 158, 11]), bar: Some((0.28, [245, 158, 11])), ..mk("Texture Objects", "2.4 GB", PerfTone::Normal) },
+                PerfRow { label_tone: PerfTone::Rgb([96, 165, 250]), bar: Some((0.20, [96, 165, 250])), ..mk("Streamed Textures", "1.8 GB", PerfTone::Normal) },
+                PerfRow { label_tone: PerfTone::Rgb([74, 222, 128]), bar: Some((0.14, [74, 222, 128])), ..mk("Title Memory Copies", "1.2 GB", PerfTone::Normal) },
+                PerfRow { label_tone: PerfTone::Rgb([248, 113, 113]), bar: Some((0.09, [248, 113, 113])), ..mk("Ray Tracing", "612 MB", PerfTone::Normal) },
             ],
         };
         let mut sparkline = summary.clone();
