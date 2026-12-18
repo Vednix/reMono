@@ -697,10 +697,10 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// `LARP_REMONO_MIPS_BUDGET`: maximum mip operations drained per submission
-/// when a streaming burst queues >N ops (default 256; `0` disables slicing).
-/// Normal frames (<256 ops) take the whole queue with zero overhead; bursts
+/// when a streaming burst queues >N ops (default 64; `0` disables slicing).
+/// Normal frames (<64 ops) take the whole queue with zero overhead; bursts
 /// slice cleanly right after an `Op::Shows` boundary so per-submission mip
-/// resolve/record stays under ~2-3 ms instead of spiking 5-10 ms.
+/// resolve/record stays low instead of spiking 8-14 ms during high-speed streaming.
 fn mips_budget() -> usize {
     static BUDGET: OnceLock<usize> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -714,7 +714,7 @@ fn mips_budget() -> usize {
                     s.parse::<usize>().ok()
                 }
             })
-            .unwrap_or(256);
+            .unwrap_or(64);
         tracing::info!(
             enabled = max_ops > 0,
             max_ops,
@@ -728,7 +728,7 @@ fn slice_budget(ops: &mut Vec<Op>, budget: usize) -> Vec<Op> {
     if budget == 0 || ops.len() <= budget {
         return std::mem::take(ops);
     }
-    let hard_cap = (budget + 128).min(ops.len());
+    let hard_cap = (budget + 64).min(ops.len());
     let mut cut = budget;
     while cut < hard_cap {
         if matches!(ops[cut - 1], Op::Shows { .. }) {

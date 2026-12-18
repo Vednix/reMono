@@ -709,6 +709,19 @@ impl PriorityMode {
         }
     }
 
+    fn parse_for_cpus(asked: Option<&str>, cpus: usize) -> Self {
+        match asked.map(str::trim) {
+            Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
+            Some("demand" | "auto" | "DEMAND" | "AUTO") => Self::Demand,
+            Some(
+                "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
+                | "ALWAYS",
+            ) => Self::AboveNormal,
+            Some("") | None if cpus >= 16 => Self::AboveNormal,
+            _ => Self::Demand,
+        }
+    }
+
     #[cfg(test)]
     fn peak_priority(self) -> i32 {
         match self {
@@ -728,7 +741,10 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        PriorityMode::parse_for_cpus(std::env::var("LARP_THIN_PRIORITY").ok().as_deref(), cpus)
+    })
 }
 
 #[inline]
@@ -3223,6 +3239,10 @@ mod scheduler_tests {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
+        assert_eq!(PriorityMode::parse_for_cpus(None, 12), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for_cpus(None, 16), PriorityMode::AboveNormal);
+        assert_eq!(PriorityMode::parse_for_cpus(Some("demand"), 16), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for_cpus(Some("normal"), 16), PriorityMode::Normal);
     }
 
     #[test]
