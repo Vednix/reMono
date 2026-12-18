@@ -2,6 +2,24 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.2.0`
+
+Performance, visual fidelity, and launcher update release. Fully shader-cache compatible with `v1.1.0` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — no full shader rebuild needed).
+
+### Engine (`reMono.exe`)
+- **Direct3D 12 Submission & Frame Pacing:**
+  - Enabled **Send-as-Prepared (`LARP_SEND_AS_PREPARED=1`)** by default with tuned submission defaults (`min_weight=256`, `max_inflight=0`) and a bounded `2 ms` CPU-gate grace wait at `present()` to suppress late submission spikes (**0 frames > 50 ms** on the 4K reference city run).
+  - **Batched Texture SRV Remakes & Mixed Barrier Coalescing:** Reduces D3D12 transition overhead and descriptor churn during heavy draw passes.
+  - **Split Pending Upload Lock & Lazy Spare Lists:** Removes lock contention between background upload preparation and active command recording; adds `CUT_READBACK`, burst promotion, and bounded pager backoff.
+  - **Targeted VRAM Heap Isolation & Faster Streaming:** Improved texture staging, `fast-bcpack`, async audio, and `dstorage` concurrency with lower frame preparation time (`5.3 ms → 5.0 ms`).
+- **Visual Fidelity:** Console-faithful shadow, reflection, and weather rendering improvements with zero visual downgrades.
+
+### Launcher (`reMono-Launcher.exe`)
+- **1-Click Shader Update & Auto-Pruning:** When a future engine or driver update modifies translated shaders, a single button in the **Home** banner, footer dock, and **Shaders & Updates** tab automatically clears outdated/invalidated cache entries and compiles only what changed.
+- **Smoother Update Experience:** Clicking the top-bar update badge opens a fluid update modal directly, and the **Updates** card now sits prominently at the top of **Shaders & Updates** with smooth transitions.
+- **Default Optimization Alignment:** New installations and configs default to `sendAsPrepared: true` for best out-of-the-box frame pacing.
+- Bumped to `v1.2.0` for clean auto-updater parity with `reMono-v1.2.0-win64-update.zip`.
+
 ## `v1.1.0`
 
 First stable release of the 1.1 line. It includes everything from `v1.1.0-pre.6`, `-pre.7` and `-pre.8`.

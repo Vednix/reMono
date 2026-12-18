@@ -56,13 +56,20 @@
 
 ### Open-World Gameplay (PresentMon ETW — Native FPS, FG OFF)
 
-| Build | Resolution & Upscaling | Avg FPS | 1% Low | 0.1% Low | P99 Frame Time | Worst Frame | Frames >50 ms | CPU Avg | VRAM Avg |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Prior Community Ref | `1440p` DLSS Quality (`960p → 1440p`) | `28.16 FPS` | `14.63 FPS` | — | `60.6 ms` | — | `4.36%` | — | — |
-| **`reMono` v1.1 (CPU Core)** | **`4K` DLSS Quality (`1440p → 4K`)** | `28.88 FPS` | `14.73 FPS` | `9.40 FPS` | `57.5 ms` | `228.1 ms` | `3.55%` | `90.9%` | `12.6 GB` |
-| **`reMono` v1.1 (+ ReBAR Direct Slab)** | **`4K` DLSS Quality (`1440p → 4K`)** | **`31.15 FPS`** | **`15.26 FPS`** | **`10.43 FPS`** | **`56.1 ms`** | **`115.4 ms`** | **`2.31%`** | **`79.9%`** | **`11.5 GB`** |
+| Build | Resolution & Upscaling | Avg FPS | 1% Low | P99 Frame Time | Frames >50 ms | CPU Avg |
+|---|---|---:|---:|---:|---:|---:|
+| Prior Community Ref | `1440p` DLSS Quality (`960p → 1440p`) | `28.16 FPS` | `14.63 FPS` | `60.6 ms` | `4.36%` | — |
+| `reMono v1.1.0` (ReBAR Direct Slab) | `4K` DLSS Quality (`1440p → 4K`) | `31.15 FPS` | `15.26 FPS` | `56.1 ms` | `2.31%` | `79.9%` |
+| **`reMono v1.2.0`** | **`4K` DLSS Quality (`1440p → 4K`)** | **`33.86 FPS`** | **`24.75 FPS`** | **`38.5 ms`** | **`0`** | **`81.3%`** |
 
-*Even running at higher `1440p → 4K` output, `reMono` with ReBAR Direct Slab cut worst-frame hitches in half, lowered frames >50 ms by 35%, reduced CPU load by 11 percentage points, and saved ~1.1 GB of VRAM compared to CPU-only staging.*
+### Standardized 6-Zone Reference Track (`reMono v1.2.0` — Series X, RT ON, 60 FPS Cap, FG OFF)
+
+| Profile | 6-Zone Avg | Rural Road | Coast | Interior | Downtown | High-Speed (180 km/h) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`1080p` DLSS Quality** (`720p → 1080p`) | **`39.43 FPS`** | `57.16 FPS` | `41.04 FPS` | `35.80 FPS` | `33.61 FPS` | `29.28 FPS` |
+| **`4K` DLSS Quality** (`1440p → 4K`) | **`36.28 FPS`** | `44.07 FPS` | `37.30 FPS` | `35.15 FPS` | `33.03 FPS` | `29.19 FPS` |
+
+*Even at `1440p → 4K` with full Hardware Ray Tracing and Frame Generation OFF, `reMono v1.2.0` eliminates `>50 ms` spikes on standard city gameplay (`24.75 FPS` 1% low, `5.0 ms` frame prep).*
 
 ---
 
