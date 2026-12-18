@@ -1609,7 +1609,7 @@ fn progress() {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64)> = None;
+        let mut shown: Option<(u64, u64, u32)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let hold = HOLD.load(Ordering::Relaxed);
@@ -1658,9 +1658,10 @@ fn progress() {
                 } else {
                     crate::overlay::boot::progress(made, of, waiting == 0 && listed_done);
                 }
-            } else if visible && shown != Some((made, of)) {
-                shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
+            } else if visible {
+                let tick = shown.map_or(0u32, |(_, _, t)| t.wrapping_add(1));
+                shown = Some((made, of, tick));
+                crate::overlay::show_toast_at_top(progress_toast(made, of, tick));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -1672,28 +1673,16 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        floating: false,
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
-                ],
-            },
-            Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-                spans: Vec::new(),
-            },
-        ],
+/// Modern Neon Sunset Glass progress pill shown at top-center while pipelines compile.
+fn progress_toast(made: u64, of: u64, tick: u32) -> crate::overlay::perf_ui::PipelineToast {
+    let pt = std::env::var("LARP_LANGUAGE")
+        .ok()
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("pt"));
+    crate::overlay::perf_ui::PipelineToast {
+        label: if pt { "Compilando Pipelines".into() } else { "Compiling Pipelines".into() },
+        count: format!("{made} / {of}"),
+        fraction: if of == 0 { 1.0 } else { (made as f32 / of as f32).clamp(0.0, 1.0) },
+        tick,
     }
 }
 

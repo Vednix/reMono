@@ -9,11 +9,16 @@ use std::sync::Mutex;
 use super::FloatingPicture;
 use super::canvas::{Align, Canvas, Face};
 
-/// Compact virtual design dimensions of the F10 settings overlay.
+/// Compact virtual design dimensions of the Advanced F10 settings overlay.
 pub const DESIGN_W: f32 = 920.0;
 pub const DESIGN_H: f32 = 532.0;
-/// Maximum number of option rows shown simultaneously inside the list viewport.
+/// Sleek right-docked virtual design dimensions of the Simple F10 graphics drawer.
+pub const SIMPLE_W: f32 = 446.0;
+pub const SIMPLE_H: f32 = 668.0;
+/// Maximum number of option rows shown simultaneously inside the Advanced list viewport.
 pub const VISIBLE_ROWS: usize = 8;
+/// Maximum number of option rows shown simultaneously inside the Simple drawer viewport.
+pub const SIMPLE_VISIBLE_ROWS: usize = 9;
 /// Maximum items visible simultaneously inside an open mouse dropdown selector.
 pub const DROPDOWN_MAX_VISIBLE: usize = 7;
 
@@ -36,6 +41,17 @@ impl RowBadge {
             RowBadge::Restart => &strings.badge_restart,
             RowBadge::Env => &strings.badge_env,
             RowBadge::Info => &strings.badge_info,
+            RowBadge::Listening => &strings.badge_listening,
+        }
+    }
+
+    fn dot_label<'a>(self, strings: &'a UiStrings) -> &'a str {
+        match self {
+            RowBadge::Instant => &strings.dot_live,
+            RowBadge::Reloads => &strings.dot_reloads,
+            RowBadge::Restart => &strings.dot_restart,
+            RowBadge::Env => &strings.dot_env,
+            RowBadge::Info => &strings.dot_info,
             RowBadge::Listening => &strings.badge_listening,
         }
     }
@@ -105,6 +121,14 @@ pub struct UiStrings {
     pub desc_untested_pill: String,
     pub reset_btn: String,
     pub restart_pending_prefix: String,
+    pub mode_simple: String,
+    pub mode_advanced: String,
+    pub header_graphics: String,
+    pub dot_live: String,
+    pub dot_reloads: String,
+    pub dot_restart: String,
+    pub dot_env: String,
+    pub dot_info: String,
 }
 
 impl Default for UiStrings {
@@ -121,6 +145,14 @@ impl Default for UiStrings {
             desc_untested_pill: "UNTESTED · VERIFY IN GAME".into(),
             reset_btn: "Reset".into(),
             restart_pending_prefix: "Restart to Apply:".into(),
+            mode_simple: "Simple".into(),
+            mode_advanced: "Advanced".into(),
+            header_graphics: "Graphics".into(),
+            dot_live: "Live".into(),
+            dot_reloads: "Resets frame".into(),
+            dot_restart: "Restart".into(),
+            dot_env: "Env".into(),
+            dot_info: "Status".into(),
         }
     }
 }
@@ -128,6 +160,12 @@ impl Default for UiStrings {
 /// Complete semantic snapshot rendered by `menu_ui` into a premultiplied RGBA8 panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuView {
+    /// True = sleek right-docked Simple drawer (default); False = full centered Advanced panel.
+    pub simple_mode: bool,
+    /// Optional single-line live telemetry strip for Simple drawer header (`3840x2160 · 60 Hz · 52 FPS · 19.2 ms`).
+    pub live_telemetry: Option<String>,
+    /// Hover feedback on the header `[Simple | Advanced]` pill toggle (`Some(true)` = Simple, `Some(false)` = Advanced).
+    pub hovered_mode_toggle: Option<bool>,
     pub strings: UiStrings,
     pub profile_label: String,
     pub pipeline_render: Option<String>,
@@ -191,6 +229,8 @@ pub struct RowHit {
 pub struct MenuHitMap {
     pub panel: NormRect,
     pub close_btn: NormRect,
+    pub mode_simple_btn: NormRect,
+    pub mode_advanced_btn: NormRect,
     pub tabs: Vec<NormRect>,
     pub list_area: NormRect,
     pub rows: Vec<RowHit>,
@@ -204,6 +244,8 @@ pub enum MenuHit {
     Outside,
     Panel,
     Close,
+    ModeSimple,
+    ModeAdvanced,
     Tab(usize),
     RowPrev(usize),
     RowNext(usize),
@@ -242,6 +284,12 @@ pub fn hit_test(nx: f32, ny: f32) -> MenuHit {
     }
     if map.close_btn.contains(nx, ny) {
         return MenuHit::Close;
+    }
+    if map.mode_simple_btn.contains(nx, ny) {
+        return MenuHit::ModeSimple;
+    }
+    if map.mode_advanced_btn.contains(nx, ny) {
+        return MenuHit::ModeAdvanced;
     }
     for (i, r) in map.tabs.iter().enumerate() {
         if r.contains(nx, ny) {
@@ -304,9 +352,603 @@ pub fn responsive_scale(output_w: u32, output_h: u32) -> f32 {
         .clamp(0.55, 2.20)
 }
 
+/// Continuous responsive scale for the right-docked Simple F10 drawer across 720p–4K.
+pub fn simple_scale(output_w: u32, output_h: u32) -> f32 {
+    if output_w == 0 || output_h == 0 {
+        return 1.0;
+    }
+    let target_h = output_h as f32 * 0.84;
+    let target_w = output_w as f32 * 0.34;
+    (target_h / SIMPLE_H)
+        .min(target_w / SIMPLE_W)
+        .clamp(0.55, 2.25)
+}
+
+/// Draws the single header `[Simple | Advanced]` segmented pill toggle and returns
+/// `(simple_rect, advanced_rect)` in normalized coordinates.
+#[allow(clippy::too_many_arguments)]
+fn draw_mode_toggle(
+    c: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    k: f32,
+    simple_active: bool,
+    hovered: Option<bool>,
+    strings: &UiStrings,
+    to_norm: &impl Fn(f32, f32, f32, f32) -> NormRect,
+) -> (NormRect, NormRect) {
+    const WELL: [u8; 3] = [8, 12, 23];
+    const HOV: [u8; 3] = [27, 38, 64];
+    const CYAN: [u8; 3] = [56, 189, 248];
+    const PINK: [u8; 3] = [244, 114, 182];
+    const FG: [u8; 3] = [241, 245, 249];
+    const FG_MUTED: [u8; 3] = [148, 163, 184];
+    const BORDER: [u8; 3] = [148, 163, 184];
+
+    c.fill_rounded_rect(x * k, y * k, w * k, h * k, (h * 0.5) * k, WELL, 0.92);
+    c.stroke_rounded_rect(x * k, y * k, w * k, h * k, (h * 0.5) * k, 1.0 * k, BORDER, BORDER, 0.28);
+
+    let pad = 2.2;
+    let half_w = (w - pad * 2.0) * 0.5;
+    let inner_h = h - pad * 2.0;
+    let sx = x + pad;
+    let ax = sx + half_w;
+    let iy = y + pad;
+    let r = (inner_h * 0.5) * k;
+
+    for (is_simple, bx, label) in [
+        (true, sx, strings.mode_simple.as_str()),
+        (false, ax, strings.mode_advanced.as_str()),
+    ] {
+        let active = simple_active == is_simple;
+        let is_hov = hovered == Some(is_simple);
+        if active {
+            c.fill_rounded_rect(bx * k, iy * k, half_w * k, inner_h * k, r, CYAN, 0.22);
+            c.stroke_rounded_rect(bx * k, iy * k, half_w * k, inner_h * k, r, 1.0 * k, CYAN, PINK, 0.85);
+        } else if is_hov {
+            c.fill_rounded_rect(bx * k, iy * k, half_w * k, inner_h * k, r, HOV, 0.78);
+        }
+        let fs = 9.8 * k;
+        let weight = if active { 700 } else { 600 };
+        let fit = Canvas::fit_text(Face::Ui, fs, weight, label, (half_w - 6.0) * k);
+        let (_, th) = Canvas::measure(Face::Ui, fs, weight, &fit);
+        c.text_ui(
+            Face::Ui,
+            (bx + half_w * 0.5) * k,
+            iy * k + (inner_h * k - th) * 0.5 - 0.3 * k,
+            fs,
+            weight,
+            if active || is_hov { FG } else { FG_MUTED },
+            1.0,
+            Align::Center,
+            &fit,
+        );
+    }
+
+    (to_norm(sx, y, half_w, h), to_norm(ax, y, half_w, h))
+}
+
 /// Renders `view` for swapchain resolution `(output_w, output_h)` and updates the
 /// global normalized `MenuHitMap` when `publish_hits` is true.
 pub(crate) fn render(view: &MenuView, output_w: u32, output_h: u32, publish_hits: bool) -> FloatingPicture {
+    if view.simple_mode {
+        return render_simple(view, output_w, output_h, publish_hits);
+    }
+    render_advanced(view, output_w, output_h, publish_hits)
+}
+
+/// Renders the sleek right-docked Neon Sunset Glass Simple F10 drawer (default mode).
+fn render_simple(view: &MenuView, output_w: u32, output_h: u32, publish_hits: bool) -> FloatingPicture {
+    let k = simple_scale(output_w, output_h);
+    let pw = (SIMPLE_W * k).round().max(1.0) as u32;
+    let ph = (SIMPLE_H * k).round().max(1.0) as u32;
+    let pw = pw.min(output_w.max(1));
+    let ph = ph.min(output_h.max(1));
+
+    let inset = ((20.0 * output_h as f32 / 1080.0).round() as u32).clamp(10, 44);
+    let ox = output_w.saturating_sub(pw + inset) as f32;
+    let oy = (output_h.saturating_sub(ph) / 2) as f32;
+    let inv_w = 1.0 / (output_w.max(1) as f32);
+    let inv_h = 1.0 / (output_h.max(1) as f32);
+
+    let to_norm = |x: f32, y: f32, w: f32, h: f32| NormRect {
+        x0: (ox + x * k) * inv_w,
+        y0: (oy + y * k) * inv_h,
+        x1: (ox + (x + w) * k) * inv_w,
+        y1: (oy + (y + h) * k) * inv_h,
+    };
+
+    let strings = &view.strings;
+    const BG_DARK: [u8; 3] = [10, 15, 27];
+    const HEADER_BG: [u8; 3] = [13, 19, 34];
+    const ROW_BG: [u8; 3] = [17, 25, 43];
+    const ROW_HOVER: [u8; 3] = [25, 36, 61];
+    const ROW_SEL: [u8; 3] = [22, 34, 60];
+    const DESC_BG: [u8; 3] = [7, 11, 20];
+    const POP_BG: [u8; 3] = [11, 17, 31];
+    const CYAN: [u8; 3] = [56, 189, 248];
+    const PINK: [u8; 3] = [244, 114, 182];
+    const FG: [u8; 3] = [241, 245, 249];
+    const FG_MUTED: [u8; 3] = [148, 163, 184];
+    const FG_SUBTLE: [u8; 3] = [100, 116, 139];
+    const OK: [u8; 3] = [52, 211, 153];
+    const WARN: [u8; 3] = [251, 191, 36];
+    const BORDER: [u8; 3] = [148, 163, 184];
+
+    let mut c = Canvas::new(pw, ph);
+    c.k = k;
+
+    let r_outer = 12.0 * k;
+    c.fill_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r_outer, BG_DARK, 0.93);
+    c.radial_glow(pw as f32 * 0.90, ph as f32 * 0.05, 170.0 * k, PINK, 0.13, r_outer);
+    c.radial_glow(pw as f32 * 0.10, ph as f32 * 0.95, 170.0 * k, CYAN, 0.09, r_outer);
+
+    // Header band + top Neon Sunset accent bar
+    c.fill_rounded_rect(1.0 * k, 1.0 * k, pw as f32 - 2.0 * k, 70.0 * k, 11.0 * k, HEADER_BG, 0.88);
+    c.fill_rect(1.0 * k, 46.0 * k, pw as f32 - 2.0 * k, 25.0 * k, HEADER_BG, 0.88);
+    c.fill_gradient_h(10.0 * k, 1.0 * k, pw as f32 - 20.0 * k, 2.6 * k, CYAN, PINK, 0.98);
+
+    // Left: reMono micro-brand + bold "Graphics" title
+    let pad = 16.0;
+    let w_re = c.text_ui(Face::Ui, pad * k, 8.5 * k, 9.6 * k, 800, FG_MUTED, 1.0, Align::Left, "re");
+    c.text_ui(Face::Ui, pad * k + (w_re - 3.0).max(0.0), 8.5 * k, 9.6 * k, 800, CYAN, 1.0, Align::Left, "Mono");
+    c.text_ui(Face::Ui, pad * k, 20.5 * k, 20.5 * k, 800, FG, 1.0, Align::Left, &strings.header_graphics);
+
+    // Right: Close X button + SINGLE [Simple | Advanced] pill toggle
+    let close_sz = 23.0;
+    let close_x = SIMPLE_W - pad - close_sz;
+    let close_y = 18.0;
+    let close_rect = to_norm(close_x, close_y, close_sz, close_sz);
+    c.fill_rounded_rect(
+        close_x * k,
+        close_y * k,
+        close_sz * k,
+        close_sz * k,
+        6.0 * k,
+        if view.hovered_close { [225, 29, 72] } else { ROW_BG },
+        if view.hovered_close { 0.92 } else { 0.85 },
+    );
+    c.stroke_rounded_rect(
+        close_x * k,
+        close_y * k,
+        close_sz * k,
+        close_sz * k,
+        6.0 * k,
+        1.0 * k,
+        if view.hovered_close { [251, 113, 133] } else { BORDER },
+        if view.hovered_close { [251, 113, 133] } else { BORDER },
+        if view.hovered_close { 0.85 } else { 0.25 },
+    );
+    c.text_ui(Face::Ui, (close_x + close_sz * 0.5) * k, (close_y + 3.8) * k, 11.2 * k, 700, FG, 1.0, Align::Center, "X");
+
+    let toggle_w = 148.0;
+    let toggle_h = 24.0;
+    let toggle_x = close_x - 8.0 - toggle_w;
+    let toggle_y = 17.5;
+    let (mode_simple_btn, mode_advanced_btn) = draw_mode_toggle(
+        &mut c,
+        toggle_x,
+        toggle_y,
+        toggle_w,
+        toggle_h,
+        k,
+        true,
+        view.hovered_mode_toggle,
+        strings,
+        &to_norm,
+    );
+
+    // Live telemetry strip (`3840x2160 · 60 Hz · 52 FPS · 19.2 ms`)
+    let tele = view
+        .live_telemetry
+        .as_deref()
+        .unwrap_or(view.profile_label.as_str());
+    let tele_max = if view.restart_pending > 0 { SIMPLE_W - pad * 2.0 - 94.0 } else { SIMPLE_W - pad * 2.0 };
+    let tele_fit = Canvas::fit_text(Face::Ui, 10.6 * k, 600, tele, tele_max * k);
+    c.text_ui(Face::Ui, pad * k, 50.5 * k, 10.6 * k, 600, FG_MUTED, 1.0, Align::Left, &tele_fit);
+
+    if view.restart_pending > 0 {
+        let txt = format!("{} {}", strings.dot_restart, view.restart_pending);
+        let rw = (Canvas::measure(Face::Ui, 9.0 * k, 700, &txt).0 / k + 14.0).max(74.0);
+        c.pill(
+            (SIMPLE_W - pad - rw) * k,
+            49.0 * k,
+            rw * k,
+            16.5 * k,
+            WARN,
+            0.16,
+            WARN,
+            0.65,
+            [253, 230, 138],
+            9.0 * k,
+            700,
+            &txt,
+        );
+    }
+
+    c.fill_rect(1.0 * k, 71.0 * k, pw as f32 - 2.0 * k, 1.0 * k, BORDER, 0.16);
+
+    // 4-tab sleek navigation bar
+    let tab_count = view.tabs.len().max(1);
+    let tab_y = 78.0;
+    let tab_h = 26.0;
+    let nav_gap = 4.0;
+    let avail_w = SIMPLE_W - pad * 2.0 - nav_gap * (tab_count.saturating_sub(1) as f32);
+    let tab_w = avail_w / (tab_count as f32);
+    let mut tab_hits = Vec::with_capacity(view.tabs.len());
+
+    for (i, label) in view.tabs.iter().enumerate() {
+        let tx = pad + i as f32 * (tab_w + nav_gap);
+        tab_hits.push(to_norm(tx, tab_y, tab_w, tab_h));
+        let is_active = i == view.active_tab;
+        let is_hover = view.hovered_tab == Some(i);
+        if is_active {
+            c.fill_rounded_rect(tx * k, tab_y * k, tab_w * k, tab_h * k, 7.0 * k, CYAN, 0.16);
+            c.stroke_rounded_rect(tx * k, tab_y * k, tab_w * k, tab_h * k, 7.0 * k, 1.0 * k, CYAN, PINK, 0.72);
+            c.fill_gradient_h((tx + 8.0) * k, (tab_y + tab_h - 2.2) * k, (tab_w - 16.0) * k, 2.2 * k, CYAN, PINK, 0.96);
+        } else if is_hover {
+            c.fill_rounded_rect(tx * k, tab_y * k, tab_w * k, tab_h * k, 7.0 * k, ROW_HOVER, 0.78);
+        } else {
+            c.fill_rounded_rect(tx * k, tab_y * k, tab_w * k, tab_h * k, 7.0 * k, ROW_BG, 0.42);
+        }
+        let col = if is_active || is_hover { FG } else { FG_MUTED };
+        let fs = 10.2 * k;
+        let wt = if is_active { 700 } else { 600 };
+        let fitted = Canvas::fit_text(Face::Ui, fs, wt, label, (tab_w - 6.0) * k);
+        let (_, th) = Canvas::measure(Face::Ui, fs, wt, &fitted);
+        c.text_ui(
+            Face::Ui,
+            (tx + tab_w * 0.5) * k,
+            tab_y * k + (tab_h * k - th) * 0.5 - 0.3 * k,
+            fs,
+            wt,
+            col,
+            1.0,
+            Align::Center,
+            &fitted,
+        );
+    }
+
+    // Option Rows Viewport (9 sleek rows)
+    let list_x = pad;
+    let list_y = 112.0;
+    let has_scroll = view.total_rows > SIMPLE_VISIBLE_ROWS;
+    let row_w = SIMPLE_W - pad * 2.0 - if has_scroll { 8.0 } else { 0.0 };
+    let row_h = 40.0;
+    let row_gap = 4.0;
+    let list_h = SIMPLE_VISIBLE_ROWS as f32 * (row_h + row_gap) - row_gap;
+    let list_area = to_norm(list_x, list_y, row_w + 8.0, list_h);
+
+    let val_arrow_w = 22.0;
+    let val_box_w = 132.0;
+    let val_next_x = list_x + row_w - 8.0 - val_arrow_w;
+    let val_box_x = val_next_x - 3.0 - val_box_w;
+    let val_prev_x = val_box_x - 3.0 - val_arrow_w;
+    let val_center_x = val_box_x + val_box_w * 0.5;
+
+    let mut row_hits = Vec::with_capacity(view.rows.len());
+
+    for (slot, row) in view.rows.iter().enumerate().take(SIMPLE_VISIBLE_ROWS) {
+        let ry = list_y + slot as f32 * (row_h + row_gap);
+        let is_sel = row.selected;
+        let is_hov = view.dropdown.is_none() && view.hovered_row == Some(slot);
+        let is_dd_anchor = view.dropdown.as_ref().is_some_and(|d| d.anchor_slot == slot);
+
+        let bg_col = if is_sel || is_dd_anchor { ROW_SEL } else if is_hov { ROW_HOVER } else { ROW_BG };
+        let bg_a = if is_sel || is_dd_anchor { 0.96 } else if is_hov { 0.88 } else { 0.64 };
+        c.fill_rounded_rect(list_x * k, ry * k, row_w * k, row_h * k, 8.0 * k, bg_col, bg_a);
+        if is_sel || is_dd_anchor {
+            let (b_left, b_right) = if row.editing || is_dd_anchor { (WARN, PINK) } else { (CYAN, PINK) };
+            c.stroke_rounded_rect(list_x * k, ry * k, row_w * k, row_h * k, 8.0 * k, 1.3 * k, b_left, b_right, 0.92);
+            c.fill_rounded_rect((list_x + 2.0) * k, (ry + 7.0) * k, 2.6 * k, (row_h - 14.0) * k, 1.3 * k, b_left, 0.98);
+        } else if is_hov {
+            c.stroke_rounded_rect(list_x * k, ry * k, row_w * k, row_h * k, 8.0 * k, 1.0 * k, CYAN, CYAN, 0.34);
+        } else {
+            c.stroke_rounded_rect(list_x * k, ry * k, row_w * k, row_h * k, 8.0 * k, 0.9 * k, BORDER, BORDER, 0.10);
+        }
+
+        // Left: Setting Label + subtle apply-mode dot (`● Live` / `● Resets frame` / `● Restart`)
+        let label_max_w = (val_prev_x - (list_x + 18.0)).max(110.0);
+        let label_fit = Canvas::fit_text(Face::Ui, 12.0 * k, if is_sel { 700 } else { 600 }, &row.label, label_max_w * k);
+        c.text_ui(
+            Face::Ui,
+            (list_x + 12.0) * k,
+            (ry + 5.5) * k,
+            12.0 * k,
+            if is_sel { 700 } else { 600 },
+            if is_sel { FG } else { [224, 232, 242] },
+            1.0,
+            Align::Left,
+            &label_fit,
+        );
+
+        let (_, dot_col, dot_txt) = row.badge.colors();
+        let dot_y = ry + 27.5;
+        c.fill_circle((list_x + 15.0) * k, dot_y * k, (2.6 * k).max(1.8), dot_col, 0.95);
+        let status_lbl = if row.modified_restart {
+            format!("{} · {}", row.badge.dot_label(strings), strings.badge_saved)
+        } else {
+            row.badge.dot_label(strings).to_owned()
+        };
+        c.text_ui(
+            Face::Ui,
+            (list_x + 21.5) * k,
+            (ry + 21.5) * k,
+            9.2 * k,
+            600,
+            dot_txt,
+            0.88,
+            Align::Left,
+            &status_lbl,
+        );
+
+        // Right: Interactive control (`< Value v >` / Slider / Action)
+        let mut prev_rect = None;
+        let mut next_rect = None;
+        let mut value_box_rect = None;
+        let mut slider_rect = None;
+        let mut reset_rect = None;
+
+        match &row.control {
+            RowControl::Choice { value, editable } => {
+                if *editable {
+                    let arrow_col = if is_sel { PINK } else if is_hov { CYAN } else { FG_MUTED };
+                    c.fill_rounded_rect(val_box_x * k, (ry + 7.0) * k, val_box_w * k, (row_h - 14.0) * k, 6.0 * k, BG_DARK, 0.62);
+                    c.stroke_rounded_rect(
+                        val_box_x * k,
+                        (ry + 7.0) * k,
+                        val_box_w * k,
+                        (row_h - 14.0) * k,
+                        6.0 * k,
+                        0.9 * k,
+                        if is_dd_anchor { CYAN } else { BORDER },
+                        if is_dd_anchor { PINK } else { BORDER },
+                        if is_dd_anchor { 0.88 } else { 0.22 },
+                    );
+                    if is_sel || is_hov || is_dd_anchor {
+                        c.fill_rounded_rect(val_prev_x * k, (ry + 7.0) * k, val_arrow_w * k, (row_h - 14.0) * k, 5.0 * k, BG_DARK, 0.58);
+                        c.fill_rounded_rect(val_next_x * k, (ry + 7.0) * k, val_arrow_w * k, (row_h - 14.0) * k, 5.0 * k, BG_DARK, 0.58);
+                    }
+                    let (_, ah) = Canvas::measure(Face::Ui, 11.5 * k, 700, "<");
+                    let ay = ry * k + (row_h * k - ah) * 0.5 - 0.3 * k;
+                    c.text_ui(Face::Ui, (val_prev_x + val_arrow_w * 0.5) * k, ay, 11.5 * k, 700, arrow_col, 1.0, Align::Center, "<");
+                    c.text_ui(Face::Ui, (val_next_x + val_arrow_w * 0.5) * k, ay, 11.5 * k, 700, arrow_col, 1.0, Align::Center, ">");
+                    let chev = if is_dd_anchor { "^" } else { "v" };
+                    c.text_ui(
+                        Face::Ui,
+                        (val_box_x + val_box_w - 9.0) * k,
+                        ry * k + (row_h * k - ah) * 0.5 - 0.3 * k,
+                        8.8 * k,
+                        700,
+                        if is_dd_anchor { CYAN } else { FG_SUBTLE },
+                        1.0,
+                        Align::Center,
+                        chev,
+                    );
+                    prev_rect = Some(to_norm(val_prev_x, ry + 4.0, val_arrow_w + 2.0, row_h - 8.0));
+                    next_rect = Some(to_norm(val_next_x - 2.0, ry + 4.0, val_arrow_w + 2.0, row_h - 8.0));
+                    value_box_rect = Some(to_norm(val_box_x, ry + 4.0, val_box_w, row_h - 8.0));
+                }
+                let val_col = if row.editing || !*editable {
+                    WARN
+                } else if is_sel || is_dd_anchor {
+                    FG
+                } else {
+                    [203, 213, 225]
+                };
+                let max_val_w = if *editable { val_box_w - 20.0 } else { 170.0 };
+                let val_fit = Canvas::fit_text(Face::Ui, 10.8 * k, 700, value, max_val_w * k);
+                let (_, vh) = Canvas::measure(Face::Ui, 10.8 * k, 700, &val_fit);
+                c.text_ui(
+                    Face::Ui,
+                    (val_center_x - if *editable { 4.5 } else { 0.0 }) * k,
+                    ry * k + (row_h * k - vh) * 0.5 - 0.3 * k,
+                    10.8 * k,
+                    700,
+                    val_col,
+                    1.0,
+                    Align::Center,
+                    &val_fit,
+                );
+            }
+            RowControl::Slider { value, fraction, can_reset } => {
+                let sx = val_prev_x;
+                let sw = 104.0;
+                let sy = ry + row_h * 0.5;
+                c.fill_rounded_rect(sx * k, (sy - 2.6) * k, sw * k, 5.2 * k, 2.6 * k, BG_DARK, 0.90);
+                let frac = fraction.clamp(0.0, 1.0);
+                if frac > 0.01 {
+                    c.fill_rounded_gradient_h(sx * k, (sy - 2.6) * k, (sw * frac) * k, 5.2 * k, 2.6 * k, CYAN, PINK, 0.96);
+                }
+                c.fill_circle((sx + sw * frac) * k, sy * k, 5.6 * k, if is_sel { FG } else { CYAN }, 1.0);
+                slider_rect = Some(to_norm(sx - 4.0, ry + 4.0, sw + 8.0, row_h - 8.0));
+
+                let (_, vh) = Canvas::measure(Face::Ui, 10.6 * k, 700, value);
+                c.text_ui(
+                    Face::Ui,
+                    (list_x + row_w - 10.0) * k,
+                    ry * k + (row_h * k - vh) * 0.5 - 0.3 * k,
+                    10.6 * k,
+                    700,
+                    if is_sel { CYAN } else { FG },
+                    1.0,
+                    Align::Right,
+                    value,
+                );
+                if *can_reset {
+                    reset_rect = Some(to_norm(list_x + row_w - 64.0, ry + 6.0, 56.0, row_h - 12.0));
+                }
+            }
+            RowControl::Action { value, listening } => {
+                let val_fit = Canvas::fit_text(Face::Ui, 10.8 * k, 700, value, 168.0 * k);
+                let (_, vh) = Canvas::measure(Face::Ui, 10.8 * k, 700, &val_fit);
+                let col = if *listening { PINK } else if is_sel { CYAN } else { [203, 213, 225] };
+                c.text_ui(
+                    Face::Ui,
+                    (list_x + row_w - 12.0) * k,
+                    ry * k + (row_h * k - vh) * 0.5 - 0.3 * k,
+                    10.8 * k,
+                    700,
+                    col,
+                    1.0,
+                    Align::Right,
+                    &val_fit,
+                );
+            }
+        }
+
+        row_hits.push(RowHit {
+            slot,
+            full: to_norm(list_x, ry, row_w, row_h),
+            prev: prev_rect,
+            next: next_rect,
+            value_box: value_box_rect,
+            slider: slider_rect,
+            reset: reset_rect,
+        });
+    }
+
+    if has_scroll {
+        let sb_x = list_x + row_w + 4.0;
+        let sb_w = 3.8;
+        c.fill_rounded_rect(sb_x * k, list_y * k, sb_w * k, list_h * k, 1.9 * k, ROW_BG, 0.80);
+        let frac_h = (SIMPLE_VISIBLE_ROWS as f32 / view.total_rows as f32).clamp(0.14, 1.0);
+        let thumb_h = list_h * frac_h;
+        let max_scroll = (view.total_rows - SIMPLE_VISIBLE_ROWS).max(1) as f32;
+        let scroll_t = (view.scroll_top as f32 / max_scroll).clamp(0.0, 1.0);
+        c.fill_rounded_rect(sb_x * k, (list_y + (list_h - thumb_h) * scroll_t) * k, sb_w * k, thumb_h * k, 1.9 * k, CYAN, 0.80);
+    }
+
+    // Bottom Description Glass Card (NO duplicate Advanced button!)
+    let desc_x = pad;
+    let desc_y = 514.0;
+    let desc_w = SIMPLE_W - pad * 2.0;
+    let desc_h = 108.0;
+    c.fill_rounded_rect(desc_x * k, desc_y * k, desc_w * k, desc_h * k, 9.0 * k, DESC_BG, 0.90);
+    c.stroke_rounded_rect(desc_x * k, desc_y * k, desc_w * k, desc_h * k, 9.0 * k, 1.0 * k, BORDER, BORDER, 0.18);
+    c.fill_gradient_h((desc_x + 12.0) * k, desc_y * k, 76.0 * k, 2.0 * k, CYAN, PINK, 0.88);
+
+    c.text_ui(Face::Ui, (desc_x + 12.0) * k, (desc_y + 9.0) * k, 11.8 * k, 700, CYAN, 1.0, Align::Left, &view.desc_title);
+    let body_lines = Canvas::wrap_text(Face::Ui, 10.2 * k, 400, &view.desc_body, (desc_w - 24.0) * k, 3);
+    for (idx, line) in body_lines.iter().enumerate() {
+        c.text_ui(
+            Face::Ui,
+            (desc_x + 12.0) * k,
+            (desc_y + 27.5 + idx as f32 * 14.0) * k,
+            10.2 * k,
+            400,
+            [203, 213, 225],
+            1.0,
+            Align::Left,
+            line,
+        );
+    }
+    let eff_col = if view.effect_is_fixed { WARN } else if view.effect_is_now { OK } else { WARN };
+    let eff_fit = Canvas::fit_text(Face::Ui, 9.8 * k, 600, &view.effect_text, (desc_w - 24.0) * k);
+    c.text_ui(Face::Ui, (desc_x + 12.0) * k, (desc_y + 72.5) * k, 9.8 * k, 600, eff_col, 1.0, Align::Left, &eff_fit);
+    if !view.status_line.is_empty() {
+        let st_fit = Canvas::fit_text(Face::Ui, 9.4 * k, 400, &view.status_line, (desc_w - 24.0) * k);
+        c.text_ui(Face::Ui, (desc_x + 12.0) * k, (desc_y + 88.0) * k, 9.4 * k, 400, FG_MUTED, 1.0, Align::Left, &st_fit);
+    }
+
+    // Minimal Footer Hotkey Bar
+    let mut hx = pad;
+    let hy = 634.0;
+    for (cap, desc) in &view.hints {
+        let cw = (Canvas::measure(Face::Ui, 9.2 * k, 700, cap).0 / k + 10.0).max(22.0);
+        if hx + cw + 34.0 > SIMPLE_W - pad {
+            break;
+        }
+        c.pill(hx * k, hy * k, cw * k, 18.0 * k, ROW_BG, 0.90, CYAN, 0.40, [186, 230, 253], 9.2 * k, 700, cap);
+        hx += cw + 4.0;
+        let dw = c.text_ui(Face::Ui, hx * k, (hy + 2.4) * k, 9.5 * k, 400, FG_MUTED, 1.0, Align::Left, desc) / k;
+        hx += dw + 10.0;
+    }
+
+    // Optional Click-to-Open Dropdown Selector Popover
+    let mut dropdown_box = None;
+    let mut dropdown_items = Vec::new();
+    if let Some(dd) = &view.dropdown
+        && !dd.items.is_empty()
+    {
+        let visible_n = dd.items.len().min(DROPDOWN_MAX_VISIBLE);
+        let item_h = 26.0;
+        let item_gap = 2.0;
+        let pad_dd = 6.0;
+        let dd_w = 220.0f32.min(SIMPLE_W - 28.0);
+        let dd_h = pad_dd * 2.0 + visible_n as f32 * item_h + (visible_n.saturating_sub(1) as f32) * item_gap;
+        let dd_x = (SIMPLE_W - pad - dd_w).clamp(pad, SIMPLE_W - dd_w - pad);
+        let anchor_ry = list_y + dd.anchor_slot.min(SIMPLE_VISIBLE_ROWS.saturating_sub(1)) as f32 * (row_h + row_gap);
+        let dd_y = if anchor_ry + row_h + 4.0 + dd_h <= SIMPLE_H - 14.0 {
+            anchor_ry + row_h + 4.0
+        } else {
+            (anchor_ry - dd_h - 4.0).max(list_y)
+        };
+        c.fill_rounded_rect((dd_x - 3.0) * k, (dd_y + 3.0) * k, (dd_w + 6.0) * k, (dd_h + 4.0) * k, 10.0 * k, [2, 5, 12], 0.76);
+        c.fill_rounded_rect(dd_x * k, dd_y * k, dd_w * k, dd_h * k, 8.5 * k, POP_BG, 0.98);
+        c.stroke_rounded_rect(dd_x * k, dd_y * k, dd_w * k, dd_h * k, 8.5 * k, 1.2 * k, CYAN, PINK, 0.88);
+        c.fill_gradient_h((dd_x + 8.0) * k, (dd_y + 0.5) * k, (dd_w - 16.0) * k, 2.0 * k, CYAN, PINK, 0.95);
+
+        let dd_scroll = dd.items.len() > DROPDOWN_MAX_VISIBLE;
+        let item_w = dd_w - pad_dd * 2.0 - if dd_scroll { 8.0 } else { 0.0 };
+        let start = dd.scroll_top.min(dd.items.len().saturating_sub(visible_n));
+        for pos in 0..visible_n {
+            let idx = start + pos;
+            let iy = dd_y + pad_dd + pos as f32 * (item_h + item_gap);
+            let ix = dd_x + pad_dd;
+            let is_cur = idx == dd.selected_idx;
+            let is_hov = dd.hovered_idx == Some(idx);
+            if is_hov {
+                c.fill_rounded_rect(ix * k, iy * k, item_w * k, item_h * k, 5.5 * k, ROW_HOVER, 0.95);
+                c.stroke_rounded_rect(ix * k, iy * k, item_w * k, item_h * k, 5.5 * k, 0.9 * k, CYAN, CYAN, 0.55);
+            } else if is_cur {
+                c.fill_rounded_rect(ix * k, iy * k, item_w * k, item_h * k, 5.5 * k, CYAN, 0.16);
+                c.stroke_rounded_rect(ix * k, iy * k, item_w * k, item_h * k, 5.5 * k, 0.9 * k, CYAN, PINK, 0.65);
+            }
+            if is_cur {
+                c.fill_circle((ix + 10.0) * k, (iy + item_h * 0.5) * k, 3.0 * k, CYAN, 1.0);
+            }
+            let fit = Canvas::fit_text(Face::Ui, 10.6 * k, if is_cur || is_hov { 700 } else { 600 }, &dd.items[idx], (item_w - 26.0) * k);
+            let (_, th) = Canvas::measure(Face::Ui, 10.6 * k, if is_cur || is_hov { 700 } else { 600 }, &fit);
+            c.text_ui(
+                Face::Ui,
+                (ix + 18.0) * k,
+                iy * k + (item_h * k - th) * 0.5 - 0.3 * k,
+                10.6 * k,
+                if is_cur || is_hov { 700 } else { 600 },
+                if is_cur { CYAN } else if is_hov { FG } else { [218, 226, 238] },
+                1.0,
+                Align::Left,
+                &fit,
+            );
+            dropdown_items.push((idx, to_norm(ix, iy, item_w, item_h)));
+        }
+        dropdown_box = Some(to_norm(dd_x, dd_y, dd_w, dd_h));
+    }
+
+    c.stroke_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r_outer, (1.1 * k).max(1.0), BORDER, BORDER, 0.28);
+
+    if publish_hits {
+        *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuHitMap {
+            panel: to_norm(0.0, 0.0, SIMPLE_W, SIMPLE_H),
+            close_btn: close_rect,
+            mode_simple_btn,
+            mode_advanced_btn,
+            tabs: tab_hits,
+            list_area,
+            rows: row_hits,
+            dropdown_box,
+            dropdown_items,
+        });
+    }
+
+    c.into_floating()
+}
+
+/// Renders the full centered 9-tab Advanced F10 panel with the same single header `[Simple | Advanced]` pill.
+fn render_advanced(view: &MenuView, output_w: u32, output_h: u32, publish_hits: bool) -> FloatingPicture {
     let k = responsive_scale(output_w, output_h);
     let pw = (DESIGN_W * k).round().max(1.0) as u32;
     let ph = (DESIGN_H * k).round().max(1.0) as u32;
@@ -415,8 +1057,26 @@ pub(crate) fn render(view: &MenuView, output_w: u32, output_h: u32, publish_hits
         "X",
     );
 
-    // Pipeline pills (right-aligned before Close button)
-    let mut rx = close_x - 10.0;
+    // Single [Simple | Advanced] pill toggle in Advanced header (right beside Close X)
+    let mode_w = 148.0;
+    let mode_h = 24.0;
+    let mode_x = close_x - 10.0 - mode_w;
+    let mode_y = 13.0;
+    let (mode_simple_btn, mode_advanced_btn) = draw_mode_toggle(
+        &mut c,
+        mode_x,
+        mode_y,
+        mode_w,
+        mode_h,
+        k,
+        false,
+        view.hovered_mode_toggle,
+        strings,
+        &to_norm,
+    );
+
+    // Pipeline pills (right-aligned before Mode toggle)
+    let mut rx = mode_x - 12.0;
     if let Some(out_s) = &view.pipeline_output {
         let w = (Canvas::measure(Face::Ui, 9.8 * k, 700, out_s).0 / k + 14.0).max(60.0);
         rx -= w;
@@ -439,7 +1099,7 @@ pub(crate) fn render(view: &MenuView, output_w: u32, output_h: u32, publish_hits
     if view.restart_pending > 0 {
         let txt = format!("{} {}", strings.restart_pending_prefix, view.restart_pending);
         let rw = (Canvas::measure(Face::Ui, 9.2 * k, 700, &txt).0 / k + 16.0).max(106.0);
-        let px = close_x - 10.0 - rw;
+        let px = mode_x - 12.0 - rw;
         c.pill(px * k, 31.0 * k, rw * k, 16.0 * k, WARN, 0.16, WARN, 0.65, [253, 230, 138], 9.2 * k, 700, &txt);
     }
 
@@ -998,6 +1658,8 @@ pub(crate) fn render(view: &MenuView, output_w: u32, output_h: u32, publish_hits
         *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuHitMap {
             panel: to_norm(0.0, 0.0, DESIGN_W, DESIGN_H),
             close_btn: close_rect,
+            mode_simple_btn,
+            mode_advanced_btn,
             tabs: tab_hits,
             list_area,
             rows: row_hits,
@@ -1015,6 +1677,9 @@ mod tests {
 
     fn sample_view() -> MenuView {
         MenuView {
+            simple_mode: false,
+            live_telemetry: Some("3840x2160 · 60 Hz · 52 FPS · 19.2 ms".into()),
+            hovered_mode_toggle: None,
             strings: UiStrings::default(),
             profile_label: "Engine Settings · Xbox Series X".into(),
             pipeline_render: Some("2560x1440".into()),
@@ -1132,6 +1797,10 @@ mod tests {
             let mid = |r: NormRect| ((r.x0 + r.x1) * 0.5, (r.y0 + r.y1) * 0.5);
             let (cx, cy) = mid(map.close_btn);
             assert_eq!(hit_test(cx, cy), MenuHit::Close);
+            let (sx, sy) = mid(map.mode_simple_btn);
+            assert_eq!(hit_test(sx, sy), MenuHit::ModeSimple);
+            let (ax, ay) = mid(map.mode_advanced_btn);
+            assert_eq!(hit_test(ax, ay), MenuHit::ModeAdvanced);
             for (i, tr) in map.tabs.iter().enumerate() {
                 let (tx, ty) = mid(*tr);
                 assert_eq!(hit_test(tx, ty), MenuHit::Tab(i));
@@ -1141,21 +1810,33 @@ mod tests {
             let (dx, dy) = mid(dr);
             assert_eq!(hit_test(dx, dy), MenuHit::DropdownItem(di));
 
+            // Also verify Simple right-docked drawer scales & hit-tests cleanly
+            let mut simple = view.clone();
+            simple.simple_mode = true;
+            simple.dropdown = None;
+            simple.tabs = vec!["Quick".into(), "Upscaling".into(), "Display".into(), "Controls & HUD".into()];
+            simple.active_tab = 0;
+            simple.hovered_tab = None;
+            simple.total_rows = 11;
+            let spic = render(&simple, w, h, true);
+            assert!(spic.width <= w / 2 && spic.height < h, "{w}x{h}: {}x{}", spic.width, spic.height);
+            let smap = HIT_MAP.lock().unwrap().clone().unwrap();
+            let (smx, smy) = mid(smap.mode_advanced_btn);
+            assert_eq!(hit_test(smx, smy), MenuHit::ModeAdvanced);
+
             if let Ok(dir) = std::env::var("REMONO_OVERLAY_PREVIEW")
                 && matches!((w, h), (1280, 720) | (2560, 1440))
             {
-                let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
-                for p in &pic.pixels {
-                    let bg = [44u16, 78, 108];
-                    for (ch, b) in p[..3].iter().zip(bg) {
-                        ppm.push(ch.saturating_add((b * u16::from(255 - p[3]) / 255) as u8));
+                for (fname, img) in [(format!("f10-adv-{w}x{h}.ppm"), &pic), (format!("f10-simple-{w}x{h}.ppm"), &spic)] {
+                    let mut ppm = format!("P6\n{} {}\n255\n", img.width, img.height).into_bytes();
+                    for p in &img.pixels {
+                        let bg = [44u16, 78, 108];
+                        for (ch, b) in p[..3].iter().zip(bg) {
+                            ppm.push(ch.saturating_add((b * u16::from(255 - p[3]) / 255) as u8));
+                        }
                     }
+                    std::fs::write(std::path::Path::new(&dir).join(fname), ppm).unwrap();
                 }
-                std::fs::write(
-                    std::path::Path::new(&dir).join(format!("f10-{w}x{h}.ppm")),
-                    ppm,
-                )
-                .unwrap();
             }
         }
         clear_hit_map();

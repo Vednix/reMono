@@ -16,8 +16,10 @@ use larp_gpu::overlay::{
     self,
     menu_ui::{
         self, DROPDOWN_MAX_VISIBLE, DropdownView, MenuHit, MenuRow, MenuView, RowBadge, RowControl,
-        VISIBLE_ROWS,
+        SIMPLE_VISIBLE_ROWS, VISIBLE_ROWS,
     },
+    perf as perf_hud,
+    perf_ui::GraphStyle,
 };
 
 use crate::modules::gameinput::{
@@ -49,10 +51,86 @@ const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
 const VISIBLE: usize = VISIBLE_ROWS;
+const SIMPLE_VISIBLE: usize = SIMPLE_VISIBLE_ROWS;
 
 const PAGE_COUNT: usize = 9;
 const DUALSENSE_PAGE: usize = 7;
 const CONTROLS_PAGE: usize = 8;
+
+const SIMPLE_PAGE_COUNT: usize = 4;
+const SIMPLE_CONTROLS_HUD_PAGE: usize = 3;
+
+/// Curated most-used graphics & performance settings shown on Simple Tab 0 ("Quick").
+const SIMPLE_QUICK_KEYS: &[&str] = &[
+    "upscaler",
+    "upscaler_mode",
+    "ray_reconstruction",
+    "frame_generation",
+    "frame_generator",
+    "reflex",
+    "frame_rate",
+    "hdr",
+    "motion_blur",
+    "reflection_quality",
+    "global_illumination_quality",
+];
+
+/// Curated display, image & camera settings shown on Simple Tab 2 ("Display").
+const SIMPLE_DISPLAY_KEYS: &[&str] = &[
+    "display_mode",
+    "hdr",
+    "frame_rate",
+    "sync_interval",
+    "panel_scale",
+    "scaling_mode",
+    "taa",
+    "gamma",
+    "motion_blur",
+    "depth_of_field",
+    "lighting_quality",
+    "reflection_quality",
+    "global_illumination_quality",
+    "directional_shadow_quality",
+    "first_person",
+    "first_person_fov",
+];
+
+/// Unified rows shown on Simple Tab 3 ("Controls & HUD"): live F9 HUD controls,
+/// live DualSense / DualShock 4 controls (no restart), and quick mouse/keyboard controls.
+#[derive(Clone, Copy, Debug)]
+enum SimpleHudRow {
+    PerfHudMode,
+    PerfGraphStyle,
+    DualSense(DualSenseRow),
+    Control(ControlRow),
+}
+
+const SIMPLE_HUD_ROWS: &[SimpleHudRow] = &[
+    SimpleHudRow::PerfHudMode,
+    SimpleHudRow::PerfGraphStyle,
+    SimpleHudRow::DualSense(DualSenseRow::ConnectionStatus),
+    SimpleHudRow::DualSense(DualSenseRow::TriggerIntensity),
+    SimpleHudRow::DualSense(DualSenseRow::LightBar),
+    SimpleHudRow::DualSense(DualSenseRow::HapticsMode),
+    SimpleHudRow::DualSense(DualSenseRow::HapticsGain),
+    SimpleHudRow::DualSense(DualSenseRow::TouchpadMode),
+    SimpleHudRow::Control(ControlRow::AimSensitivity),
+    SimpleHudRow::Control(ControlRow::StickSensitivity),
+    SimpleHudRow::Control(ControlRow::InvertY),
+    SimpleHudRow::Control(ControlRow::SprintMode),
+    SimpleHudRow::Control(ControlRow::PromptStyle),
+];
+
+const PERF_HUD_MODES: &[perf_hud::Size] = &[
+    perf_hud::Size::Off,
+    perf_hud::Size::MiniLarp,
+    perf_hud::Size::MiniStrip,
+    perf_hud::Size::Summary,
+    perf_hud::Size::Full,
+    perf_hud::Size::Advanced,
+];
+
+const PERF_GRAPH_STYLES: &[GraphStyle] = &[GraphStyle::Equalizer, GraphStyle::Sparkline];
 
 /// Maps each `SETTINGS` key to one of the 7 settings categories (`0..DUALSENSE_PAGE`).
 pub(super) fn page_of_key(key: &str) -> usize {
@@ -290,10 +368,19 @@ impl OpenDropdown {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// False = sleek right-docked Simple drawer (default); True = full 9-tab Advanced panel.
+    pub(super) advanced_mode: bool,
     page: usize,
     /// Per category: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
     top: [usize; PAGE_COUNT],
+    /// Preserved page/cursor/scroll state of the inactive mode (`Simple` <-> `Advanced`).
+    other_page: usize,
+    other_cursor: [usize; PAGE_COUNT],
+    other_top: [usize; PAGE_COUNT],
+    /// Edge-detection for `M` (mode toggle) and `Tab` (next tab) while open.
+    m_held: bool,
+    tab_held: bool,
     /// While a value is being chosen via keyboard/gamepad: its index in the option's picks.
     edit: Option<usize>,
     /// Active mouse click-to-open dropdown option picker.
@@ -306,6 +393,7 @@ pub(super) struct Menu {
     hovered_tab: Option<usize>,
     hovered_row: Option<usize>,
     hovered_close: bool,
+    hovered_mode_toggle: Option<bool>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
     rebind: Option<Rebind>,
     /// Swallow keys until all keys are released after a rebind finishes.
@@ -318,6 +406,67 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
+}
+
+fn active_page_count(s: &State) -> usize {
+    if s.menu.advanced_mode { PAGE_COUNT } else { SIMPLE_PAGE_COUNT }
+}
+
+fn active_visible(s: &State) -> usize {
+    if s.menu.advanced_mode { VISIBLE } else { SIMPLE_VISIBLE }
+}
+
+fn set_advanced_mode(s: &mut State, advanced: bool) {
+    if s.menu.advanced_mode == advanced {
+        return;
+    }
+    fov::cancel(s);
+    s.menu.slider = None;
+    s.menu.slider_drag_slot = None;
+    s.menu.edit = None;
+    s.menu.dropdown = None;
+    s.menu.note = None;
+    s.menu.hovered_tab = None;
+    s.menu.hovered_row = None;
+    s.menu.hovered_mode_toggle = None;
+    std::mem::swap(&mut s.menu.page, &mut s.menu.other_page);
+    std::mem::swap(&mut s.menu.cursor, &mut s.menu.other_cursor);
+    std::mem::swap(&mut s.menu.top, &mut s.menu.other_top);
+    s.menu.advanced_mode = advanced;
+    let count = active_page_count(s);
+    s.menu.page %= count;
+}
+
+/// Curated option indices for Simple mode tabs `0..=2`.
+fn on_simple_page(s: &State, page: usize) -> Vec<usize> {
+    match page {
+        0 => SIMPLE_QUICK_KEYS
+            .iter()
+            .filter_map(|&key| {
+                s.opts
+                    .iter()
+                    .position(|o| !o.def.at_launch() && !o.def.ini_only() && o.def.key == key)
+            })
+            .collect(),
+        1 => on_page(s, 1),
+        2 => SIMPLE_DISPLAY_KEYS
+            .iter()
+            .filter_map(|&key| {
+                s.opts
+                    .iter()
+                    .position(|o| !o.def.at_launch() && !o.def.ini_only() && o.def.key == key)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn active_setting_list(s: &State, page: usize) -> Vec<usize> {
+    if s.menu.advanced_mode {
+        on_page(s, page)
+    } else {
+        on_simple_page(s, page)
+    }
 }
 
 /// The options of settings category `page` (tested options first, then untested).
@@ -488,6 +637,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             s.menu.hovered_tab = None;
             s.menu.hovered_row = None;
             s.menu.hovered_close = false;
+            s.menu.hovered_mode_toggle = None;
+            s.menu.m_held = raw_vks.contains(&0x4D);
+            s.menu.tab_held = raw_vks.contains(&0x09);
             mnk::clear_menu_mouse();
             show(s);
         }
@@ -502,8 +654,20 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return false;
     }
 
+    let m_down = raw_vks.contains(&0x4D);
+    let m_pressed = m_down && !s.menu.m_held;
+    s.menu.m_held = m_down;
+
+    let tab_down = raw_vks.contains(&0x09);
+    let tab_pressed = tab_down && !s.menu.tab_held;
+    s.menu.tab_held = tab_down;
+
     let now = Instant::now();
     let mut act = pressed;
+    if tab_pressed && (act & (PREV_PAGE | NEXT_PAGE)) == 0 {
+        let shift = raw_vks.iter().any(|&vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
+        act |= if shift { PREV_PAGE } else { NEXT_PAGE };
+    }
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
             let d = pressed & DIRECTIONS;
@@ -518,6 +682,10 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
 
     let mut dirty = false;
+    if m_pressed {
+        set_advanced_mode(s, !s.menu.advanced_mode);
+        dirty = true;
+    }
     if act != 0 {
         act_on(s, act);
         dirty = true;
@@ -532,7 +700,8 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 }
 
 fn switch_page(s: &mut State, new_page: usize) {
-    let new_page = new_page % PAGE_COUNT;
+    let count = active_page_count(s);
+    let new_page = new_page % count;
     if s.menu.page == new_page {
         return;
     }
@@ -598,16 +767,133 @@ fn step_control_immediate(s: &mut State, row: ControlRow, forward: bool) {
 }
 
 fn keep_cursor_in_view(s: &mut State, total: usize) {
+    let vis = active_visible(s);
     let page = s.menu.page;
     let at = s.menu.cursor[page].min(total.saturating_sub(1));
     s.menu.cursor[page] = at;
     let top = &mut s.menu.top[page];
-    let max_top = total.saturating_sub(VISIBLE);
+    let max_top = total.saturating_sub(vis);
     *top = (*top).min(max_top);
     if at < *top {
         *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
+    } else if at >= *top + vis {
+        *top = at + 1 - vis;
+    }
+}
+
+fn simple_hud_choice_count(row: SimpleHudRow) -> usize {
+    match row {
+        SimpleHudRow::PerfHudMode => PERF_HUD_MODES.len(),
+        SimpleHudRow::PerfGraphStyle => PERF_GRAPH_STYLES.len(),
+        SimpleHudRow::DualSense(r) => dualsense_choice_count(r),
+        SimpleHudRow::Control(r) => control_choice_count(r),
+    }
+}
+
+fn simple_hud_current_idx(row: SimpleHudRow) -> usize {
+    match row {
+        SimpleHudRow::PerfHudMode => {
+            let cur = perf_hud::current_mode();
+            PERF_HUD_MODES.iter().position(|&m| m == cur).unwrap_or(0)
+        }
+        SimpleHudRow::PerfGraphStyle => match perf_hud::graph_style() {
+            GraphStyle::Equalizer => 0,
+            GraphStyle::Sparkline => 1,
+        },
+        SimpleHudRow::DualSense(r) => dualsense_current_idx(r),
+        SimpleHudRow::Control(r) => control_current_idx(r),
+    }
+}
+
+fn simple_hud_choice_text(row: SimpleHudRow, idx: usize, lang: Lang) -> String {
+    match row {
+        SimpleHudRow::PerfHudMode => match (PERF_HUD_MODES.get(idx).copied().unwrap_or(perf_hud::Size::Off), lang) {
+            (perf_hud::Size::Off, Lang::En) => "Off".into(),
+            (perf_hud::Size::Off, Lang::PtBr) => "Desligado".into(),
+            (perf_hud::Size::MiniLarp, _) => "Mini Strip".into(),
+            (perf_hud::Size::MiniStrip, _) => "Mini reMono".into(),
+            (perf_hud::Size::Summary, Lang::En) => "Summary".into(),
+            (perf_hud::Size::Summary, Lang::PtBr) => "Resumido".into(),
+            (perf_hud::Size::Full, Lang::En) => "Detailed".into(),
+            (perf_hud::Size::Full, Lang::PtBr) => "Detalhado".into(),
+            (perf_hud::Size::Advanced, Lang::En) => "Advanced".into(),
+            (perf_hud::Size::Advanced, Lang::PtBr) => "Avançado".into(),
+        },
+        SimpleHudRow::PerfGraphStyle => match (PERF_GRAPH_STYLES.get(idx).copied().unwrap_or_default(), lang) {
+            (GraphStyle::Equalizer, Lang::En) => "Equalizer (Default)".into(),
+            (GraphStyle::Equalizer, Lang::PtBr) => "Equalizador (Padrão)".into(),
+            (GraphStyle::Sparkline, Lang::En) => "Neon Sparkline".into(),
+            (GraphStyle::Sparkline, Lang::PtBr) => "Linha Neon".into(),
+        },
+        SimpleHudRow::DualSense(r) => dualsense_choice_text(r, idx, lang),
+        SimpleHudRow::Control(r) => control_choice_text(r, idx, lang),
+    }
+}
+
+fn apply_simple_hud_choice(s: &mut State, row: SimpleHudRow, idx: usize) {
+    let lang = Lang::current();
+    match row {
+        SimpleHudRow::PerfHudMode => {
+            let mode = PERF_HUD_MODES.get(idx).copied().unwrap_or(perf_hud::Size::Off);
+            perf_hud::set_mode(mode);
+            let lbl = simple_hud_choice_text(row, idx, lang);
+            s.menu.note = Some(match lang {
+                Lang::En => format!("Perf HUD -> {lbl} (applied live; F9 cycles)."),
+                Lang::PtBr => format!("HUD de Desempenho -> {lbl} (aplicado ao vivo; F9 alterna)."),
+            });
+        }
+        SimpleHudRow::PerfGraphStyle => {
+            let style = PERF_GRAPH_STYLES.get(idx).copied().unwrap_or_default();
+            perf_hud::set_graph_style(style);
+            let lbl = simple_hud_choice_text(row, idx, lang);
+            s.menu.note = Some(match lang {
+                Lang::En => format!("Frametime Graph -> {lbl} (applied live)."),
+                Lang::PtBr => format!("Gráfico de Frametime -> {lbl} (aplicado ao vivo)."),
+            });
+        }
+        SimpleHudRow::DualSense(r) => apply_dualsense_choice(s, r, idx),
+        SimpleHudRow::Control(r) => apply_control_choice(s, r, idx),
+    }
+}
+
+fn step_simple_hud_immediate(s: &mut State, row: SimpleHudRow, forward: bool) {
+    let n = simple_hud_choice_count(row);
+    if n == 0 {
+        return;
+    }
+    let cur = simple_hud_current_idx(row);
+    let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+    s.menu.edit = None;
+    s.menu.dropdown = None;
+    apply_simple_hud_choice(s, row, next);
+}
+
+fn simple_hud_row_meta(row: SimpleHudRow, lang: Lang) -> (String, String, RowBadge, &'static str) {
+    match row {
+        SimpleHudRow::PerfHudMode => (
+            match lang { Lang::En => "Perf HUD (F9)", Lang::PtBr => "HUD de Desempenho (F9)" }.into(),
+            simple_hud_choice_text(row, simple_hud_current_idx(row), lang),
+            RowBadge::Instant,
+            match lang {
+                Lang::En => "Live performance overlay mode (FPS, lows, frametime, VRAM & RAM). Press F9 anytime to cycle.",
+                Lang::PtBr => "Modo do overlay de desempenho ao vivo (FPS, lows, frametime, VRAM e RAM). F9 alterna a qualquer momento.",
+            },
+        ),
+        SimpleHudRow::PerfGraphStyle => (
+            match lang { Lang::En => "F9 Frametime Graph", Lang::PtBr => "Gráfico do F9" }.into(),
+            simple_hud_choice_text(row, simple_hud_current_idx(row), lang),
+            RowBadge::Instant,
+            match lang {
+                Lang::En => "Switch between Soft Gradient Equalizer bars (default) and smooth Neon Glass Sparkline live.",
+                Lang::PtBr => "Alterna ao vivo entre barras Equalizer suaves (padrão) e curva Neon Sparkline.",
+            },
+        ),
+        SimpleHudRow::DualSense(r) => {
+            let (lbl, badge, about) = dualsense_row_meta(r, lang);
+            let val = dualsense_choice_text(r, dualsense_current_idx(r), lang);
+            (lbl.to_owned(), val, badge, about)
+        }
+        SimpleHudRow::Control(r) => control_row_view(r, lang),
     }
 }
 
@@ -633,7 +919,22 @@ fn toggle_dropdown_for_row(s: &mut State, slot: usize) -> bool {
     let mut items = Vec::new();
     let mut current_pos = 0usize;
 
-    if page == CONTROLS_PAGE {
+    if !s.menu.advanced_mode && page == SIMPLE_CONTROLS_HUD_PAGE {
+        let Some(&item) = SIMPLE_HUD_ROWS.get(row_idx) else {
+            return false;
+        };
+        let n = simple_hud_choice_count(item);
+        if n == 0 {
+            s.menu.dropdown = None;
+            return false;
+        }
+        let cur = simple_hud_current_idx(item);
+        for i in 0..n {
+            choice_indices.push(i);
+            items.push(simple_hud_choice_text(item, i, lang));
+        }
+        current_pos = cur.min(items.len().saturating_sub(1));
+    } else if s.menu.advanced_mode && page == CONTROLS_PAGE {
         if !mnk::enabled() {
             s.menu.note = Some(match lang {
                 Lang::En => "Mouse & Keyboard inactive.".to_owned(),
@@ -657,7 +958,7 @@ fn toggle_dropdown_for_row(s: &mut State, slot: usize) -> bool {
             items.push(control_choice_text(item, i, lang));
         }
         current_pos = cur.min(items.len().saturating_sub(1));
-    } else if page == DUALSENSE_PAGE {
+    } else if s.menu.advanced_mode && page == DUALSENSE_PAGE {
         let Some(&item) = DUALSENSE_ROWS.get(row_idx) else {
             return false;
         };
@@ -673,7 +974,7 @@ fn toggle_dropdown_for_row(s: &mut State, slot: usize) -> bool {
         }
         current_pos = cur.min(items.len().saturating_sub(1));
     } else {
-        let list = on_page(s, page);
+        let list = active_setting_list(s, page);
         let Some(&o) = list.get(row_idx) else {
             return false;
         };
@@ -728,17 +1029,21 @@ fn commit_dropdown_item(s: &mut State, item_idx: usize) {
     let Some(&choice_idx) = dd.choice_indices.get(item_idx) else {
         return;
     };
-    if dd.page == CONTROLS_PAGE {
+    if !s.menu.advanced_mode && dd.page == SIMPLE_CONTROLS_HUD_PAGE {
+        if let Some(&item) = SIMPLE_HUD_ROWS.get(dd.row_idx) {
+            apply_simple_hud_choice(s, item, choice_idx);
+        }
+    } else if s.menu.advanced_mode && dd.page == CONTROLS_PAGE {
         let list = control_rows();
         if let Some(&item) = list.get(dd.row_idx) {
             apply_control_choice(s, item, choice_idx);
         }
-    } else if dd.page == DUALSENSE_PAGE {
+    } else if s.menu.advanced_mode && dd.page == DUALSENSE_PAGE {
         if let Some(&item) = DUALSENSE_ROWS.get(dd.row_idx) {
             apply_dualsense_choice(s, item, choice_idx);
         }
     } else {
-        let list = on_page(s, dd.page);
+        let list = active_setting_list(s, dd.page);
         if let Some(&o) = list.get(dd.row_idx)
             && !hidden(s.opts[o].def, choice_idx)
         {
@@ -781,26 +1086,30 @@ fn process_mouse_events(s: &mut State) -> bool {
                     }
                     continue;
                 }
-                let (ntab, nrow, nclose) = match hit {
-                    MenuHit::Close => (None, None, true),
-                    MenuHit::Tab(t) => (Some(t), None, false),
+                let (ntab, nrow, nclose, nmode) = match hit {
+                    MenuHit::Close => (None, None, true, None),
+                    MenuHit::ModeSimple => (None, None, false, Some(true)),
+                    MenuHit::ModeAdvanced => (None, None, false, Some(false)),
+                    MenuHit::Tab(t) => (Some(t), None, false, None),
                     MenuHit::RowPrev(slot)
                     | MenuHit::RowNext(slot)
                     | MenuHit::RowValue(slot)
                     | MenuHit::RowSlider(slot, _)
                     | MenuHit::RowReset(slot)
-                    | MenuHit::RowBody(slot) => (None, Some(slot), false),
+                    | MenuHit::RowBody(slot) => (None, Some(slot), false, None),
                     MenuHit::Panel | MenuHit::Outside | MenuHit::DropdownItem(_) | MenuHit::DropdownBox => {
-                        (None, None, false)
+                        (None, None, false, None)
                     }
                 };
                 if s.menu.hovered_tab != ntab
                     || s.menu.hovered_row != nrow
                     || s.menu.hovered_close != nclose
+                    || s.menu.hovered_mode_toggle != nmode
                 {
                     s.menu.hovered_tab = ntab;
                     s.menu.hovered_row = nrow;
                     s.menu.hovered_close = nclose;
+                    s.menu.hovered_mode_toggle = nmode;
                     dirty = true;
                 }
             }
@@ -847,8 +1156,9 @@ fn process_mouse_events(s: &mut State) -> bool {
                 }
                 let page = s.menu.page;
                 let total = page_row_count(s, page);
-                if total > VISIBLE {
-                    let max_top = total - VISIBLE;
+                let vis = active_visible(s);
+                if total > vis {
+                    let max_top = total - vis;
                     let step = ((delta.abs() / 120).max(1) as usize) * 2;
                     let old_top = s.menu.top[page];
                     let new_top = if delta > 0 {
@@ -860,8 +1170,8 @@ fn process_mouse_events(s: &mut State) -> bool {
                         s.menu.top[page] = new_top;
                         if s.menu.cursor[page] < new_top {
                             s.menu.cursor[page] = new_top;
-                        } else if s.menu.cursor[page] >= new_top + VISIBLE {
-                            s.menu.cursor[page] = new_top + VISIBLE - 1;
+                        } else if s.menu.cursor[page] >= new_top + vis {
+                            s.menu.cursor[page] = new_top + vis - 1;
                         }
                         dirty = true;
                     }
@@ -889,6 +1199,14 @@ fn process_mouse_events(s: &mut State) -> bool {
                         close(s);
                         return false;
                     }
+                    MenuHit::ModeSimple => {
+                        set_advanced_mode(s, false);
+                        dirty = true;
+                    }
+                    MenuHit::ModeAdvanced => {
+                        set_advanced_mode(s, true);
+                        dirty = true;
+                    }
                     MenuHit::Tab(t) => {
                         switch_page(s, t);
                         dirty = true;
@@ -912,21 +1230,27 @@ fn process_mouse_events(s: &mut State) -> bool {
                         let forward = matches!(hit, MenuHit::RowNext(_));
                         let page = s.menu.page;
                         let row_idx = s.menu.top[page] + slot;
-                        if page == CONTROLS_PAGE {
+                        if !s.menu.advanced_mode && page == SIMPLE_CONTROLS_HUD_PAGE {
+                            if let Some(&item) = SIMPLE_HUD_ROWS.get(row_idx) {
+                                s.menu.cursor[page] = row_idx;
+                                step_simple_hud_immediate(s, item, forward);
+                                dirty = true;
+                            }
+                        } else if s.menu.advanced_mode && page == CONTROLS_PAGE {
                             let list = control_rows();
                             if let Some(&item) = list.get(row_idx) {
                                 s.menu.cursor[page] = row_idx;
                                 step_control_immediate(s, item, forward);
                                 dirty = true;
                             }
-                        } else if page == DUALSENSE_PAGE {
+                        } else if s.menu.advanced_mode && page == DUALSENSE_PAGE {
                             if let Some(&item) = DUALSENSE_ROWS.get(row_idx) {
                                 s.menu.cursor[page] = row_idx;
                                 step_dualsense_immediate(s, item, forward);
                                 dirty = true;
                             }
                         } else {
-                            let list = on_page(s, page);
+                            let list = active_setting_list(s, page);
                             if let Some(&o) = list.get(row_idx) {
                                 s.menu.cursor[page] = row_idx;
                                 step_setting_immediate(s, o, forward);
@@ -943,7 +1267,16 @@ fn process_mouse_events(s: &mut State) -> bool {
                         let page = s.menu.page;
                         let row_idx = s.menu.top[page] + slot;
                         let was_selected = s.menu.cursor[page] == row_idx;
-                        if page == CONTROLS_PAGE {
+                        if !s.menu.advanced_mode && page == SIMPLE_CONTROLS_HUD_PAGE {
+                            if let Some(&item) = SIMPLE_HUD_ROWS.get(row_idx) {
+                                s.menu.cursor[page] = row_idx;
+                                s.menu.edit = None;
+                                if was_selected && simple_hud_choice_count(item) > 0 {
+                                    let _ = toggle_dropdown_for_row(s, slot);
+                                }
+                                dirty = true;
+                            }
+                        } else if s.menu.advanced_mode && page == CONTROLS_PAGE {
                             let list = control_rows();
                             if let Some(&item) = list.get(row_idx) {
                                 s.menu.cursor[page] = row_idx;
@@ -975,7 +1308,7 @@ fn process_mouse_events(s: &mut State) -> bool {
                                 }
                                 dirty = true;
                             }
-                        } else if page == DUALSENSE_PAGE {
+                        } else if s.menu.advanced_mode && page == DUALSENSE_PAGE {
                             if let Some(&item) = DUALSENSE_ROWS.get(row_idx) {
                                 s.menu.cursor[page] = row_idx;
                                 s.menu.edit = None;
@@ -985,7 +1318,7 @@ fn process_mouse_events(s: &mut State) -> bool {
                                 dirty = true;
                             }
                         } else {
-                            let list = on_page(s, page);
+                            let list = active_setting_list(s, page);
                             if let Some(&o) = list.get(row_idx) {
                                 s.menu.cursor[page] = row_idx;
                                 s.menu.edit = None;
@@ -1005,7 +1338,13 @@ fn process_mouse_events(s: &mut State) -> bool {
 }
 
 fn page_row_count(s: &State, page: usize) -> usize {
-    if page == CONTROLS_PAGE {
+    if !s.menu.advanced_mode {
+        if page == SIMPLE_CONTROLS_HUD_PAGE {
+            SIMPLE_HUD_ROWS.len()
+        } else {
+            on_simple_page(s, page).len()
+        }
+    } else if page == CONTROLS_PAGE {
         control_rows().len()
     } else if page == DUALSENSE_PAGE {
         DUALSENSE_ROWS.len()
@@ -1022,6 +1361,7 @@ fn close(s: &mut State) {
     s.menu.hovered_tab = None;
     s.menu.hovered_row = None;
     s.menu.hovered_close = false;
+    s.menu.hovered_mode_toggle = None;
     mnk::set_capturing_rebind(false);
     mnk::clear_menu_mouse();
     s.menu.open = false;
@@ -1563,6 +1903,64 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s, list.len());
 }
 
+fn act_on_simple_hud(s: &mut State, act: u32) {
+    let list = SIMPLE_HUD_ROWS;
+    let at = s.menu.cursor[SIMPLE_CONTROLS_HUD_PAGE].min(list.len().saturating_sub(1));
+    let Some(&row) = list.get(at) else { return };
+    s.menu.note = None;
+
+    if let Some(e) = s.menu.edit {
+        let n = simple_hud_choice_count(row).max(1);
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            apply_simple_hud_choice(s, row, e);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+
+    let count = active_page_count(s);
+    if act & UP != 0 {
+        s.menu.cursor[SIMPLE_CONTROLS_HUD_PAGE] = (at + list.len() - 1) % list.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[SIMPLE_CONTROLS_HUD_PAGE] = (at + 1) % list.len();
+    } else if act & PREV_PAGE != 0 {
+        switch_page(s, (s.menu.page + count - 1) % count);
+        return;
+    } else if act & NEXT_PAGE != 0 {
+        switch_page(s, (s.menu.page + 1) % count);
+        return;
+    } else if act & LEFT != 0 {
+        if simple_hud_choice_count(row) > 0 {
+            step_simple_hud_immediate(s, row, false);
+        } else {
+            switch_page(s, (s.menu.page + count - 1) % count);
+            return;
+        }
+    } else if act & RIGHT != 0 {
+        if simple_hud_choice_count(row) > 0 {
+            step_simple_hud_immediate(s, row, true);
+        } else {
+            switch_page(s, (s.menu.page + 1) % count);
+            return;
+        }
+    } else if act & CONFIRM != 0 {
+        if simple_hud_choice_count(row) > 0 {
+            s.menu.edit = Some(simple_hud_current_idx(row));
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+
+    keep_cursor_in_view(s, list.len());
+}
+
 fn act_on(s: &mut State, act: u32) {
     // Handle keyboard/gamepad navigation while a mouse dropdown picker is open.
     if let Some(dd) = &mut s.menu.dropdown {
@@ -1585,21 +1983,26 @@ fn act_on(s: &mut State, act: u32) {
     }
 
     let page = s.menu.page;
-    if page == CONTROLS_PAGE {
+    let count = active_page_count(s);
+    if !s.menu.advanced_mode && page == SIMPLE_CONTROLS_HUD_PAGE {
+        act_on_simple_hud(s, act);
+        return;
+    }
+    if s.menu.advanced_mode && page == CONTROLS_PAGE {
         act_on_controls(s, act);
         return;
     }
-    if page == DUALSENSE_PAGE {
+    if s.menu.advanced_mode && page == DUALSENSE_PAGE {
         act_on_dualsense(s, act);
         return;
     }
-    let list = on_page(s, page);
+    let list = active_setting_list(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else {
         if act & (LEFT | PREV_PAGE) != 0 {
-            switch_page(s, (page + PAGE_COUNT - 1) % PAGE_COUNT);
+            switch_page(s, (page + count - 1) % count);
         } else if act & (RIGHT | NEXT_PAGE) != 0 {
-            switch_page(s, (page + 1) % PAGE_COUNT);
+            switch_page(s, (page + 1) % count);
         } else if act & BACK != 0 {
             close(s);
         }
@@ -1632,10 +2035,10 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
-        switch_page(s, (page + PAGE_COUNT - 1) % PAGE_COUNT);
+        switch_page(s, (page + count - 1) % count);
         return;
     } else if act & NEXT_PAGE != 0 {
-        switch_page(s, (page + 1) % PAGE_COUNT);
+        switch_page(s, (page + 1) % count);
         return;
     } else if act & LEFT != 0 {
         if s.opts[o].def.target == Target::FirstPersonFov {
@@ -1861,6 +2264,125 @@ fn control_row_view(r: ControlRow, lang: Lang) -> (String, String, RowBadge, &'s
     }
 }
 
+fn live_telemetry_line(
+    pipeline_render: Option<&str>,
+    pipeline_output: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+    match (pipeline_render, pipeline_output) {
+        (Some(r), Some(o)) if r != o => parts.push(format!("{r} > {o}")),
+        (_, Some(o)) => parts.push(o.to_owned()),
+        _ => {}
+    }
+    if let Some((fps, ms)) = perf_hud::live_fps_ms() {
+        parts.push(format!("{fps:.0} FPS"));
+        parts.push(format!("{ms:.1} ms"));
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" · ")) }
+}
+
+fn show_simple_hud(s: &State, lang: Lang) {
+    let cats = i18n::simple_categories(lang);
+    let list = SIMPLE_HUD_ROWS;
+    let at = s.menu.cursor[SIMPLE_CONTROLS_HUD_PAGE].min(list.len().saturating_sub(1));
+    let top = s.menu.top[SIMPLE_CONTROLS_HUD_PAGE].min(list.len().saturating_sub(SIMPLE_VISIBLE));
+    let (profile_label, pipeline_render, pipeline_upscaler, pipeline_output, restart_pending) =
+        header_meta(s, lang);
+    let live_telemetry = live_telemetry_line(pipeline_render.as_deref(), pipeline_output.as_deref());
+
+    let mut rows = Vec::with_capacity(SIMPLE_VISIBLE);
+    for slot in 0..SIMPLE_VISIBLE {
+        let Some(&item) = list.get(top + slot) else {
+            break;
+        };
+        let selected = top + slot == at;
+        let is_editing = selected && s.menu.edit.is_some();
+        let (label, value, badge, _) = simple_hud_row_meta(item, lang);
+        let editable = simple_hud_choice_count(item) > 0;
+        let display_val = s
+            .menu
+            .edit
+            .filter(|_| selected && editable)
+            .map(|e| simple_hud_choice_text(item, e, lang))
+            .unwrap_or(value);
+        rows.push(MenuRow {
+            label,
+            control: RowControl::Choice {
+                value: display_val,
+                editable,
+            },
+            badge,
+            untested: false,
+            selected,
+            editing: is_editing,
+            modified_restart: false,
+        });
+    }
+
+    let (desc_title, desc_body) = list
+        .get(at)
+        .map(|&item| {
+            let (lbl, _, _, about) = simple_hud_row_meta(item, lang);
+            (lbl, about.to_owned())
+        })
+        .unwrap_or_default();
+
+    let effect_text = match lang {
+        Lang::En => "Applies live with no restart required.".to_owned(),
+        Lang::PtBr => "Aplica ao vivo sem precisar reiniciar.".to_owned(),
+    };
+    let status_line = s.menu.note.clone().unwrap_or_else(|| {
+        if playstation::present() {
+            match lang {
+                Lang::En => "PlayStation controller detected via native HID.".to_owned(),
+                Lang::PtBr => "Controle PlayStation detectado via HID nativo.".to_owned(),
+            }
+        } else {
+            String::new()
+        }
+    });
+    let hints = if s.menu.dropdown.is_some() {
+        i18n::hints_dropdown(lang)
+    } else if s.menu.edit.is_some() {
+        i18n::hints_edit(lang)
+    } else {
+        i18n::hints_simple(lang)
+    };
+
+    let cat = cats[SIMPLE_CONTROLS_HUD_PAGE];
+    overlay::show_menu(MenuView {
+        simple_mode: true,
+        live_telemetry,
+        hovered_mode_toggle: s.menu.hovered_mode_toggle,
+        strings: i18n::ui_strings(lang),
+        profile_label,
+        pipeline_render,
+        pipeline_upscaler,
+        pipeline_output,
+        restart_pending,
+        tabs: cats.iter().map(|c| c.tab.to_owned()).collect(),
+        active_tab: SIMPLE_CONTROLS_HUD_PAGE,
+        hovered_tab: s.menu.hovered_tab,
+        category_title: cat.title.to_owned(),
+        category_subtitle: cat.subtitle.to_owned(),
+        rows,
+        hovered_row: s.menu.hovered_row,
+        hovered_close: s.menu.hovered_close,
+        scroll_top: top,
+        cursor_index: at,
+        total_rows: list.len(),
+        desc_title,
+        desc_untested: false,
+        desc_body,
+        effect_text,
+        effect_is_now: true,
+        effect_is_fixed: false,
+        status_line,
+        hints,
+        dropdown: s.menu.dropdown.as_ref().map(OpenDropdown::to_view),
+    });
+}
+
 fn show_dualsense(s: &State, lang: Lang) {
     let cats = i18n::categories(lang);
     let list = DUALSENSE_ROWS;
@@ -1934,6 +2456,9 @@ fn show_dualsense(s: &State, lang: Lang) {
 
     let cat = cats[DUALSENSE_PAGE];
     overlay::show_menu(MenuView {
+        simple_mode: false,
+        live_telemetry: None,
+        hovered_mode_toggle: s.menu.hovered_mode_toggle,
         strings: i18n::ui_strings(lang),
         profile_label,
         pipeline_render,
@@ -2074,6 +2599,9 @@ fn show_controls(s: &State, lang: Lang) {
 
     let cat = cats[CONTROLS_PAGE];
     overlay::show_menu(MenuView {
+        simple_mode: false,
+        live_telemetry: None,
+        hovered_mode_toggle: s.menu.hovered_mode_toggle,
         strings: i18n::ui_strings(lang),
         profile_label,
         pipeline_render,
@@ -2106,25 +2634,35 @@ fn show_controls(s: &State, lang: Lang) {
 /// Builds and submits the current F10 `MenuView` to `larp_gpu::overlay::show_menu`.
 fn show(s: &mut State) {
     let lang = Lang::current();
-    let cats = i18n::categories(lang);
-    let page = s.menu.page;
+    let simple = !s.menu.advanced_mode;
+    let page = s.menu.page % active_page_count(s);
     let mut previous = s.menu.slider.take();
-    if page == CONTROLS_PAGE {
+    if simple && page == SIMPLE_CONTROLS_HUD_PAGE {
+        show_simple_hud(s, lang);
+        return;
+    }
+    if !simple && page == CONTROLS_PAGE {
         show_controls(s, lang);
         return;
     }
-    if page == DUALSENSE_PAGE {
+    if !simple && page == DUALSENSE_PAGE {
         show_dualsense(s, lang);
         return;
     }
-    let list = on_page(s, page);
+    let vis = active_visible(s);
+    let list = active_setting_list(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page].min(list.len().saturating_sub(VISIBLE));
+    let top = s.menu.top[page].min(list.len().saturating_sub(vis));
     let (profile_label, pipeline_render, pipeline_upscaler, pipeline_output, restart_pending) =
         header_meta(s, lang);
+    let live_telemetry = if simple {
+        live_telemetry_line(pipeline_render.as_deref(), pipeline_output.as_deref())
+    } else {
+        None
+    };
 
-    let mut rows = Vec::with_capacity(VISIBLE);
-    for slot in 0..VISIBLE {
+    let mut rows = Vec::with_capacity(vis);
+    for slot in 0..vis {
         let Some(&o) = list.get(top + slot) else {
             break;
         };
@@ -2244,23 +2782,44 @@ fn show(s: &mut State) {
         i18n::hints_fov(lang)
     } else if s.menu.edit.is_some() {
         i18n::hints_edit(lang)
+    } else if simple {
+        i18n::hints_simple(lang)
     } else {
         i18n::hints_browse(lang)
     };
 
-    let cat = cats[page];
+    let (tabs, category_title, category_subtitle) = if simple {
+        let scats = i18n::simple_categories(lang);
+        let cat = scats[page];
+        (
+            scats.iter().map(|c| c.tab.to_owned()).collect(),
+            cat.title.to_owned(),
+            cat.subtitle.to_owned(),
+        )
+    } else {
+        let cats = i18n::categories(lang);
+        let cat = cats[page];
+        (
+            cats.iter().map(|c| c.tab.to_owned()).collect(),
+            cat.title.to_owned(),
+            cat.subtitle.to_owned(),
+        )
+    };
     overlay::show_menu(MenuView {
+        simple_mode: simple,
+        live_telemetry,
+        hovered_mode_toggle: s.menu.hovered_mode_toggle,
         strings: i18n::ui_strings(lang),
         profile_label,
         pipeline_render,
         pipeline_upscaler,
         pipeline_output,
         restart_pending,
-        tabs: cats.iter().map(|c| c.tab.to_owned()).collect(),
+        tabs,
         active_tab: page,
         hovered_tab: s.menu.hovered_tab,
-        category_title: cat.title.to_owned(),
-        category_subtitle: cat.subtitle.to_owned(),
+        category_title,
+        category_subtitle,
         rows,
         hovered_row: s.menu.hovered_row,
         hovered_close: s.menu.hovered_close,
@@ -2369,6 +2928,7 @@ mod tests {
                 let mut guard = state();
                 let s = guard.as_mut().unwrap();
                 s.live = true;
+                s.menu.advanced_mode = true;
                 s.menu.page = refl_page;
                 let rows = on_page(s, refl_page);
                 let row = rows
@@ -2417,5 +2977,36 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert_eq!(page_of_key(key), 3, "{key} should be in Image & Effects");
         }
+    }
+
+    #[test]
+    fn simple_mode_exposes_quick_and_controls_hud_with_live_graph_style() {
+        let mut s = State {
+            path: std::env::temp_dir().join("larp-simple-mode-test.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+        assert!(!s.menu.advanced_mode);
+        assert_eq!(active_page_count(&s), 4);
+        // Switch to Controls & HUD (tab 3) and toggle F9 frametime graph style live.
+        switch_page(&mut s, SIMPLE_CONTROLS_HUD_PAGE);
+        assert_eq!(s.menu.page, SIMPLE_CONTROLS_HUD_PAGE);
+        let initial = perf_hud::graph_style();
+        step_simple_hud_immediate(&mut s, SimpleHudRow::PerfGraphStyle, true);
+        let toggled = perf_hud::graph_style();
+        assert_ne!(initial, toggled);
+        perf_hud::set_graph_style(initial);
+        // Toggle Simple -> Advanced -> Simple preserving independent tab state.
+        set_advanced_mode(&mut s, true);
+        assert!(s.menu.advanced_mode);
+        assert_eq!(active_page_count(&s), PAGE_COUNT);
+        switch_page(&mut s, DUALSENSE_PAGE);
+        set_advanced_mode(&mut s, false);
+        assert!(!s.menu.advanced_mode);
+        assert_eq!(s.menu.page, SIMPLE_CONTROLS_HUD_PAGE);
     }
 }

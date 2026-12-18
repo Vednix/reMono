@@ -28,6 +28,15 @@ impl PerfTone {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphStyle {
+    /// Option B (default): soft rounded-top vertical bars fading downward.
+    #[default]
+    Equalizer,
+    /// Option A (opt-in): anti-aliased glowing cyan polyline with translucent gradient area fill.
+    Sparkline,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PerfRow {
     pub label: String,
@@ -36,8 +45,22 @@ pub struct PerfRow {
     pub value_tone: PerfTone,
     /// Optional inline progress meter beneath this row (fraction `0..1`, fill color).
     pub bar: Option<(f32, [u8; 3])>,
+    /// Optional white target tick on the progress bar (`0..1`) and Cyan->Pink gradient styling.
+    pub bar_mark: Option<f32>,
+    pub bar_gradient: bool,
+    /// Optional colored dot indicator to the left of the row label (used for VRAM pool breakdown).
+    pub dot: Option<[u8; 3]>,
     /// Optional short tip in small type beneath the row (wrapped to two lines).
     pub note: Option<String>,
+}
+
+/// Top-of-screen Neon Sunset Glass translucent toast for shader/pipeline compilation progress.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PipelineToast {
+    pub label: String,
+    pub count: String,
+    pub fraction: f32,
+    pub tick: u32,
 }
 
 const NOTE_FONT: f32 = 11.2;
@@ -123,7 +146,11 @@ pub struct PerfView {
     pub frametime_text: String,
     pub fg_pill: Option<String>,
     pub render_line: Option<String>,
-    /// Frametime graph bars: `(height 0..1, is_hitch)`. Empty in Compact mode.
+    /// Frametime graph style: Option B (`Equalizer`, default) or Option A (`Sparkline`).
+    pub graph_style: GraphStyle,
+    /// Frametime scale ceiling in ms (at least 33.3 ms), used for 16.6 / 33.3 ms guide lines.
+    pub graph_top_ms: f32,
+    /// Frametime graph samples: `(height 0..1, is_hitch)`. Empty in Compact mode.
     pub graph: Vec<(f32, bool)>,
     pub rows: Vec<PerfRow>,
     pub vram_stack: Option<StackedBar>,
@@ -172,7 +199,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     };
     let graph_y = if !view.graph.is_empty() {
         let at = y + 4.0;
-        if !wide { y = at + 28.0; }
+        if !wide { y = at + 36.0; }
         Some(at)
     } else {
         None
@@ -180,29 +207,30 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     let div_y = y + 4.5;
     y = div_y + 6.5;
 
-    let row_step = if view.compact { 19.5 } else { 18.5 };
+    let row_step = if view.compact { 19.5 } else { 18.2 };
     let rows_y = y;
     let note_w = (design_w - pad * 2.0) * 0.97;
     for r in &view.rows {
         y += row_step;
         if r.bar.is_some() {
-            y += 6.0;
+            y += 7.5;
         }
         if let Some(note) = &r.note {
             y += note_height(note, note_w);
         }
     }
 
-    let stack_y = if view.vram_stack.is_some() {
-        let at = y + 4.5;
-        y = at + 10.5;
+    let pools_div_y = if !view.pool_rows.is_empty() {
+        let at = y + 2.5;
+        y = at + 6.5;
         Some(at)
     } else {
         None
     };
     let pools_y = y;
+    let pool_step = 17.2;
     for _ in &view.pool_rows {
-        y += 22.8;
+        y += pool_step;
     }
     let right_h = rows_y + view.advanced.len() as f32 * row_step;
     let design_h = (y.max(right_h) + 9.0).max(96.0);
@@ -347,30 +375,108 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         c.text_ui(Face::Ui, (design_w - pad) * k, ry * k, 12.4 * k, 700, FG, 1.0, Align::Right, &fit);
     }
 
-    // 4. Optional Frametime bar graph (integer device-pixel pitch so every bar stays distinct)
+    // 4. Optional Frametime chart (Option B: Soft Gradient Equalizer default; Option A: Neon Glass Sparkline)
     if let Some(gy) = graph_y {
         let gx = if wide { design_w + pad } else { pad };
         let gy = if wide { hero_y } else { gy };
         let gw = design_w - pad * 2.0;
-        let gh = 26.0;
-        c.fill_rounded_rect(gx * k, gy * k, gw * k, gh * k, 5.0 * k, WELL_BG, 0.88);
-        c.stroke_rounded_rect(gx * k, gy * k, gw * k, gh * k, 5.0 * k, 0.8 * k, BORDER, BORDER, 0.16);
-        let inner_px = ((gw - 6.0) * k).floor().max(1.0);
-        let gap_px = (1.0 * k).round().max(1.0);
-        let bar_px = (2.0 * k).round().max(1.0);
-        let step_px = bar_px + gap_px;
-        let max_bars = (inner_px / step_px).floor() as usize;
-        let shown = view.graph.len().min(max_bars);
-        let start = view.graph.len().saturating_sub(shown);
-        let right_px = ((gx + gw - 3.0) * k).floor();
-        let bottom_px = ((gy + gh - 2.5) * k).floor();
-        let max_bh_px = ((gh - 5.0) * k).max(2.0);
-        let mut bx_px = right_px - shown as f32 * step_px;
-        for &(frac, hitch) in &view.graph[start..] {
-            let bh_px = (frac.clamp(0.0, 1.0) * max_bh_px).round().max(if frac > 0.0 { 2.0 } else { 0.0 });
-            let col = if hitch { WARN } else { CYAN };
-            c.fill_rect(bx_px, bottom_px - bh_px, bar_px, bh_px, col, 0.92);
-            bx_px += step_px;
+        let gh = 34.0;
+        // Whisper-soft glass band (no harsh rectangular border box)
+        c.fill_rounded_rect(gx * k, gy * k, gw * k, gh * k, 6.0 * k, WELL_BG, 0.56);
+
+        let top_ms = view.graph_top_ms.max(33.3);
+        let plot_l = gx + 28.0;
+        let plot_r = gx + gw - 4.0;
+        let plot_w = (plot_r - plot_l).max(16.0);
+        let plot_t = gy + 4.0;
+        let plot_b = gy + gh - 3.0;
+        let plot_h = (plot_b - plot_t).max(8.0);
+
+        // Subtle dotted 16.6 ms (60 FPS) & 33.3 ms (30 FPS) reference guide lines
+        for &(ref_ms, lbl) in &[(33.3f32, "33.3"), (16.6f32, "16.6")] {
+            let frac = (ref_ms / top_ms).clamp(0.0, 1.0);
+            if frac > 0.08 && frac < 0.98 {
+                let ly = plot_b - frac * plot_h;
+                c.text_ui(
+                    Face::Ui,
+                    (gx + 3.0) * k,
+                    (ly - 5.2) * k,
+                    8.6 * k,
+                    600,
+                    FG_SUBTLE,
+                    0.82,
+                    Align::Left,
+                    lbl,
+                );
+                let mut dx = plot_l;
+                while dx < plot_r - 2.0 {
+                    c.fill_rect(dx * k, ly * k, 2.2 * k, (0.8 * k).max(1.0), BORDER, 0.16);
+                    dx += 5.2;
+                }
+            }
+        }
+
+        match view.graph_style {
+            GraphStyle::Equalizer => {
+                // Option B (default): sleek rounded-top vertical bars fading downward
+                let gap_px = (1.3 * k).round().max(1.0);
+                let bar_px = (2.6 * k).round().max(2.0);
+                let step_px = bar_px + gap_px;
+                let max_bars = ((plot_w * k) / step_px).floor() as usize;
+                let shown = view.graph.len().min(max_bars);
+                let start = view.graph.len().saturating_sub(shown);
+                let right_px = (plot_r * k).floor();
+                let bottom_px = (plot_b * k).floor();
+                let max_bh_px = (plot_h * k).max(4.0);
+                let mut bx_px = right_px - shown as f32 * step_px;
+                for &(frac, hitch) in &view.graph[start..] {
+                    let bh_px = (frac.clamp(0.0, 1.0) * max_bh_px).max(if frac > 0.0 { 2.5 * k } else { 0.0 });
+                    let col = if hitch { WARN } else { CYAN };
+                    c.fill_vertical_fade(bx_px, bottom_px - bh_px, bottom_px, bar_px, col, 0.94, 0.16, true);
+                    bx_px += step_px;
+                }
+            }
+            GraphStyle::Sparkline => {
+                // Option A: smooth anti-aliased glowing cyan polyline + translucent vertical gradient area fill
+                let n = view.graph.len();
+                if n >= 2 {
+                    let step_x = plot_w / (n - 1).max(1) as f32;
+                    let pt = |i: usize| -> (f32, f32, bool) {
+                        let (frac, hitch) = view.graph[i];
+                        let px = (plot_l + i as f32 * step_x) * k;
+                        let py = (plot_b - frac.clamp(0.0, 1.0) * plot_h) * k;
+                        (px, py, hitch)
+                    };
+                    let bottom_px = plot_b * k;
+                    // Area fill under the curve (column-wise vertical fade)
+                    let x_start = (plot_l * k).floor() as i32;
+                    let x_end = (plot_r * k).ceil() as i32;
+                    let denom = ((plot_r - plot_l) * k).max(1.0);
+                    for px_i in x_start..x_end {
+                        let u = ((px_i as f32 + 0.5 - plot_l * k) / denom).clamp(0.0, 1.0) * (n - 1) as f32;
+                        let i0 = (u.floor() as usize).min(n - 1);
+                        let i1 = (i0 + 1).min(n - 1);
+                        let f = u - i0 as f32;
+                        let frac = view.graph[i0].0 * (1.0 - f) + view.graph[i1].0 * f;
+                        let hitch = view.graph[i0].1 || view.graph[i1].1;
+                        let top_px = (plot_b - frac.clamp(0.0, 1.0) * plot_h) * k;
+                        let col = if hitch { WARN } else { CYAN };
+                        c.fill_vertical_fade(px_i as f32, top_px, bottom_px, 1.0, col, 0.28, 0.02, false);
+                    }
+                    // Soft glow + crisp polyline
+                    for i in 0..n - 1 {
+                        let (x0, y0, h0) = pt(i);
+                        let (x1, y1, h1) = pt(i + 1);
+                        let col = if h0 || h1 { WARN } else { CYAN };
+                        c.draw_line(x0, y0, x1, y1, (3.2 * k).max(2.0), col, 0.22);
+                        c.draw_line(x0, y0, x1, y1, (1.5 * k).max(1.2), col, 0.96);
+                    }
+                    let (lx, ly, lh) = pt(n - 1);
+                    let tip_col = if lh { WARN } else { CYAN };
+                    c.fill_circle(lx, ly, (3.4 * k).max(2.2), tip_col, 0.30);
+                    c.fill_circle(lx, ly, (1.8 * k).max(1.3), FG, 0.95);
+                }
+            }
         }
     }
 
@@ -422,12 +528,22 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         cur_y += row_step;
         if let Some((frac, col)) = row.bar {
             let bw = design_w - pad * 2.0;
-            c.fill_rounded_rect(pad * k, (cur_y - 1.2) * k, bw * k, 2.8 * k, 1.4 * k, ROW_TRACK, 0.90);
+            let bar_h = if row.bar_gradient { 3.6 } else { 2.8 };
+            let bar_y = cur_y + 0.4;
+            c.fill_rounded_rect(pad * k, bar_y * k, bw * k, bar_h * k, (bar_h * 0.5) * k, ROW_TRACK, 0.88);
             let fw = bw * frac.clamp(0.0, 1.0);
             if fw > 0.5 {
-                c.fill_rounded_rect(pad * k, (cur_y - 1.2) * k, fw * k, 2.8 * k, 1.4 * k, col, 0.95);
+                if row.bar_gradient {
+                    c.fill_rounded_gradient_h(pad * k, bar_y * k, fw * k, bar_h * k, (bar_h * 0.5) * k, CYAN, PINK, 0.96);
+                } else {
+                    c.fill_rounded_rect(pad * k, bar_y * k, fw * k, bar_h * k, (bar_h * 0.5) * k, col, 0.95);
+                }
             }
-            cur_y += 6.0;
+            if let Some(mark) = row.bar_mark {
+                let mx = pad + bw * mark.clamp(0.0, 1.0);
+                c.fill_rect(mx * k, (bar_y - 1.1) * k, (1.4 * k).max(1.0), (bar_h + 2.2) * k, FG, 0.92);
+            }
+            cur_y += 7.5;
         }
         if let Some(note) = &row.note {
             cur_y -= NOTE_PULL;
@@ -440,64 +556,99 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         }
     }
 
-    // 6. Detailed stacked VRAM bar + per-pool breakdown
-    if let (Some(sy), Some(stack)) = (stack_y, &view.vram_stack) {
-        let bw = design_w - pad * 2.0;
-        c.fill_rounded_rect(pad * k, sy * k, bw * k, 4.6 * k, 2.2 * k, ROW_TRACK, 0.92);
-        let mut sx = pad;
-        for &(frac, col) in &stack.parts {
-            let seg = (bw * frac.clamp(0.0, 1.0)).min((pad + bw - sx).max(0.0));
-            if seg > 0.5 {
-                c.fill_rect(sx * k, sy * k, seg * k, 4.6 * k, col, 0.95);
-                sx += seg;
-            }
-        }
-        if let Some(mark) = stack.mark {
-            let mx = pad + bw * mark.clamp(0.0, 1.0);
-            c.fill_rect(mx * k, (sy - 1.3) * k, 1.5 * k, 7.2 * k, FG, 0.95);
-        }
+    // 6. Clean dot-coded VRAM pool breakdown (no harsh rainbow blocks or noisy per-row horizontal bars)
+    if let Some(dy) = pools_div_y {
+        c.fill_rect(pad * k, dy * k, (design_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.14);
     }
 
     let mut py = pools_y;
     for row in &view.pool_rows {
-        let lbl_fit = Canvas::fit_text(Face::Ui, 12.4 * k, 600, &row.label, (design_w * 0.62) * k);
+        let dot_rgb = row.dot.unwrap_or_else(|| row.label_tone.rgb());
+        c.fill_circle((pad + 3.5) * k, (py + 7.6) * k, (3.0 * k).max(2.0), dot_rgb, 0.95);
+        let text_x = pad + 11.5;
+        let lbl_fit = Canvas::fit_text(Face::Ui, 12.2 * k, 600, &row.label, (design_w * 0.60) * k);
         let lbl_w = c.text_ui(
             Face::Ui,
-            pad * k,
+            text_x * k,
             py * k,
-            12.4 * k,
+            12.2 * k,
             600,
-            row.label_tone.rgb(),
+            FG_MUTED,
             1.0,
             Align::Left,
             &lbl_fit,
         );
-        let val_max_w = ((design_w - pad * 2.0) * k - lbl_w - 6.0 * k).max(design_w * 0.25 * k);
-        let val_fit = Canvas::fit_text(Face::Ui, 12.8 * k, 700, &row.value, val_max_w);
+        let val_max_w = ((design_w - pad) * k - text_x * k - lbl_w - 6.0 * k).max(design_w * 0.24 * k);
+        let val_fit = Canvas::fit_text(Face::Ui, 12.4 * k, 700, &row.value, val_max_w);
         c.text_ui(
             Face::Ui,
             (design_w - pad) * k,
             py * k,
-            12.8 * k,
+            12.4 * k,
             700,
             row.value_tone.rgb(),
             1.0,
             Align::Right,
             &val_fit,
         );
-        if let Some((frac, col)) = row.bar {
-            let bw = design_w - pad * 2.0;
-            c.fill_rounded_rect(pad * k, (py + 17.6) * k, bw * k, 2.4 * k, 1.2 * k, ROW_TRACK, 0.90);
-            let fw = bw * frac.clamp(0.0, 1.0);
-            if fw > 0.5 {
-                c.fill_rounded_rect(pad * k, (py + 17.6) * k, fw * k, 2.4 * k, 1.2 * k, col, 0.92);
-            }
-        }
-        py += 22.8;
+        py += pool_step;
     }
 
     // Crisp outer glass border
     c.stroke_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r_outer, (1.1 * k).max(1.0), BORDER, BORDER, 0.25);
+
+    c.into_floating()
+}
+
+/// Renders the modern top-center Neon Sunset Glass "Compiling Pipelines" pill toast.
+pub(crate) fn render_toast(toast: &PipelineToast, output_w: u32, output_h: u32) -> FloatingPicture {
+    const BG_DARK: [u8; 3] = [10, 15, 27];
+    const TRACK: [u8; 3] = [26, 36, 58];
+    const CYAN: [u8; 3] = [56, 189, 248];
+    const PINK: [u8; 3] = [244, 114, 182];
+    const FG: [u8; 3] = [241, 245, 249];
+    const BORDER: [u8; 3] = [148, 163, 184];
+
+    let design_w: f32 = 304.0;
+    let design_h: f32 = 42.0;
+    let k = (output_h as f32 / 1080.0).clamp(0.72, 2.15).min((output_w as f32 * 0.45) / design_w);
+    let pw = (design_w * k).round().max(1.0) as u32;
+    let ph = (design_h * k).round().max(1.0) as u32;
+
+    let mut c = Canvas::new(pw, ph);
+    c.k = k;
+
+    let r = 13.0 * k;
+    c.fill_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r, BG_DARK, 0.90);
+    c.radial_glow(pw as f32 * 0.12, ph as f32 * 0.5, 68.0 * k, CYAN, 0.16, r);
+    c.radial_glow(pw as f32 * 0.90, ph as f32 * 0.5, 68.0 * k, PINK, 0.12, r);
+    c.stroke_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r, (1.0 * k).max(1.0), CYAN, PINK, 0.34);
+
+    // Animated glowing cyan spinner ring on the left
+    let spin_cx = 21.0 * k;
+    let spin_cy = 18.5 * k;
+    let spin_r = 6.5 * k;
+    c.stroke_arc(spin_cx, spin_cy, spin_r, (1.8 * k).max(1.2), 0.0, std::f32::consts::TAU, BORDER, 0.18);
+    let phase = (toast.tick as f32) * 0.45;
+    c.stroke_arc(spin_cx, spin_cy, spin_r, (2.2 * k).max(1.4), phase, std::f32::consts::TAU * 0.72, CYAN, 0.96);
+
+    // Label + right-aligned tabular count
+    let lbl_x = 35.0 * k;
+    let lbl_y = 10.5 * k;
+    let cnt_w = c.text_ui(Face::Ui, (design_w - 14.0) * k, lbl_y, 13.0 * k, 700, CYAN, 1.0, Align::Right, &toast.count);
+    let lbl_fit = Canvas::fit_text(Face::Ui, 13.0 * k, 600, &toast.label, (design_w - 56.0) * k - cnt_w);
+    c.text_ui(Face::Ui, lbl_x, lbl_y, 13.0 * k, 600, FG, 1.0, Align::Left, &lbl_fit);
+
+    // Ultra-thin rounded Cyan -> Pink progress bar tucked cleanly along the bottom
+    let bar_x = 14.0 * k;
+    let bar_y = 33.0 * k;
+    let bar_w = (design_w - 28.0) * k;
+    let bar_h = (3.0 * k).max(2.0);
+    c.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, TRACK, 0.90);
+    let fill_w = (bar_w * toast.fraction.clamp(0.0, 1.0)).max(if toast.fraction > 0.0 { bar_h } else { 0.0 });
+    if fill_w > 0.5 {
+        c.fill_rounded_gradient_h(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, CYAN, PINK, 0.98);
+    }
 
     c.into_floating()
 }
@@ -525,30 +676,39 @@ mod tests {
 
     #[test]
     fn perf_cards_render_cleanly_across_resolutions() {
+        let mk = |label: &str, value: &str, value_tone: PerfTone| PerfRow {
+            label: label.into(),
+            value: value.into(),
+            label_tone: PerfTone::Muted,
+            value_tone,
+            bar: None,
+            bar_mark: None,
+            bar_gradient: false,
+            dot: None,
+            note: None,
+        };
         let compact = PerfView {
             compact: true,
             advanced: Vec::new(),
             gpu_vendor: Some(GpuVendor::Nvidia),
-            badge_text: "REMONO-X 1.1.0-PRE.8".into(),
+            badge_text: "REMONO-X 1.2.1".into(),
             fps_text: "108".into(),
             native_fps_text: Some("(54)".into()),
             frametime_text: "18.5 ms".into(),
             fg_pill: Some("FG 2x".into()),
             render_line: Some("2560x1440 > 3840x2160".into()),
+            graph_style: GraphStyle::Equalizer,
+            graph_top_ms: 40.0,
             graph: Vec::new(),
             rows: vec![
-                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None, note: None },
-                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                mk("FPS Native AVG 60s", "52.4 FPS", PerfTone::Normal),
+                mk("1% Low", "34 FPS  29.4 ms", PerfTone::Accent),
                 PerfRow {
-                    label: "Limiter".into(),
-                    value: "CPU (GPU 70%)".into(),
-                    label_tone: PerfTone::Muted,
-                    value_tone: PerfTone::Warn,
-                    bar: None,
                     note: Some("Close CPU-heavy apps first.".into()),
+                    ..mk("Limiter", "CPU (GPU 70%)", PerfTone::Warn)
                 },
-                PerfRow { label: "GPU".into(), value: "70%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
-                PerfRow { label: "CPU".into(), value: "66% | Thr 89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None, note: None },
+                mk("GPU", "70%", PerfTone::Accent),
+                mk("CPU", "66% | Thr 89%", PerfTone::Warn),
             ],
             vram_stack: None,
             pool_rows: Vec::new(),
@@ -557,70 +717,92 @@ mod tests {
             compact: false,
             advanced: Vec::new(),
             gpu_vendor: Some(GpuVendor::Nvidia),
-            badge_text: "REMONO-X 1.1.0-PRE.8".into(),
-            fps_text: "108".into(),
-            native_fps_text: Some("(54)".into()),
+            badge_text: "REMONO-X 1.2.1".into(),
+            fps_text: "54".into(),
+            native_fps_text: None,
             frametime_text: "18.5 ms".into(),
-            fg_pill: Some("FG 2x".into()),
+            fg_pill: None,
             render_line: Some("2560x1440 > 3840x2160".into()),
-            graph: (0..90).map(|i| (0.45 + ((i * 19) % 35) as f32 / 100.0, i == 31 || i == 67)).collect(),
+            graph_style: GraphStyle::Equalizer,
+            graph_top_ms: 48.0,
+            graph: (0..90).map(|i| (0.36 + ((i * 19) % 28) as f32 / 100.0, i == 31 || i == 67)).collect(),
             rows: vec![
-                PerfRow { label: "Gameplay".into(), value: "00:05:01".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
-                PerfRow { label: "FPS Native AVG 60s".into(), value: "52.4 FPS".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None, note: None },
-                PerfRow { label: "1% Low".into(), value: "34 FPS  29.4 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
-                PerfRow { label: "0.1% Low".into(), value: "27 FPS  37.0 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
-                PerfRow { label: "Longest Frame".into(), value: "18 FPS  54.1 ms".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Muted, bar: None, note: None },
+                mk("Gameplay", "00:05:01", PerfTone::Accent),
+                mk("FPS Native AVG 60s", "52.4 FPS", PerfTone::Normal),
+                mk("FPS Native AVG Total", "51.8 FPS", PerfTone::Normal),
+                mk("Min / Max (60s)", "38 / 60 FPS (26.3 / 16.6 ms)", PerfTone::Normal),
+                mk("1% Low", "34 FPS  29.4 ms", PerfTone::Accent),
+                mk("0.1% Low", "27 FPS  37.0 ms", PerfTone::Accent),
+                mk("Longest Frame", "18 FPS  54.1 ms", PerfTone::Muted),
                 PerfRow {
-                    label: "Limiter".into(),
-                    value: "Mixed".into(),
-                    label_tone: PerfTone::Muted,
-                    value_tone: PerfTone::Warn,
-                    bar: None,
                     note: Some("Compare GPU and busiest thread.".into()),
+                    ..mk("Limiter", "Mixed", PerfTone::Warn)
                 },
-                PerfRow { label: "GPU".into(), value: "88%  1.42 MB/f".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
-                PerfRow { label: "CPU".into(), value: "66% Game | 71% PC".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
-                PerfRow { label: "Busiest Thread".into(), value: "89%".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Warn, bar: None, note: None },
-                PerfRow { label: "RAM Private".into(), value: "8.9 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
-                PerfRow { label: "Stream Pool".into(), value: "4.7 / 6.1 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.77, [56, 189, 248])), note: None },
-                PerfRow { label: "VRAM Used".into(), value: "10.0 / 14.6 GB".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: Some((0.69, [244, 114, 182])), note: None },
-                PerfRow { label: "Pipelines".into(), value: "97364".into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Accent, bar: None, note: None },
+                mk("GPU", "96%  0.54 MB/f", PerfTone::Accent),
+                mk("CPU", "66% Game | 71% PC", PerfTone::Accent),
+                mk("Busiest Thread", "84%", PerfTone::Accent),
+                mk("RAM Private", "8.9 GB", PerfTone::Accent),
+                PerfRow {
+                    bar: Some((0.77, [56, 189, 248])),
+                    ..mk("Stream Pool", "4.7 / 6.1 GB", PerfTone::Accent)
+                },
+                PerfRow {
+                    bar: Some((0.69, [244, 114, 182])),
+                    bar_mark: Some(0.92),
+                    bar_gradient: true,
+                    ..mk("VRAM Used", "10.0 / 14.6 GB", PerfTone::Accent)
+                },
+                mk("Pipelines", "97364", PerfTone::Accent),
             ],
-            vram_stack: Some(StackedBar {
-                parts: vec![(0.28, [245, 158, 11]), (0.20, [96, 165, 250]), (0.14, [74, 222, 128]), (0.09, [248, 113, 113])],
-                mark: Some(0.92),
-            }),
+            vram_stack: None,
             pool_rows: vec![
-                PerfRow { label: "Texture Objects".into(), value: "2.4 GB".into(), label_tone: PerfTone::Rgb([245, 158, 11]), value_tone: PerfTone::Normal, bar: Some((0.28, [245, 158, 11])), note: None },
-                PerfRow { label: "Streamed Textures".into(), value: "1.8 GB".into(), label_tone: PerfTone::Rgb([96, 165, 250]), value_tone: PerfTone::Normal, bar: Some((0.20, [96, 165, 250])), note: None },
-                PerfRow { label: "Ray Tracing".into(), value: "612 MB".into(), label_tone: PerfTone::Rgb([248, 113, 113]), value_tone: PerfTone::Normal, bar: Some((0.09, [248, 113, 113])), note: None },
+                PerfRow { dot: Some([245, 158, 11]), ..mk("Texture Objects", "2.4 GB", PerfTone::Normal) },
+                PerfRow { dot: Some([96, 165, 250]), ..mk("Streamed Textures", "1.8 GB", PerfTone::Normal) },
+                PerfRow { dot: Some([248, 113, 113]), ..mk("Ray Tracing", "612 MB", PerfTone::Normal) },
             ],
         };
+        let mut sparkline = summary.clone();
+        sparkline.graph_style = GraphStyle::Sparkline;
 
         let mut advanced = summary.clone();
-        advanced.badge_text = "REMONO-X 1.1.0-PRE.8".into();
         for (label, value) in [
             ("HARDWARE", ""), ("CPU", "Ryzen 7 5700X  8C/16T"), ("GPU", "RTX 5070 Ti  610.74"),
             ("Submit / GPU wait", "6.4 / 0.8 ms"), ("GPU Temp", "64 °C"), ("GPU Clock", "2715 MHz  mem 14001"),
             ("GPU Power", "208 / 300 W"), ("DXGI / physical", "14.9 / 16.0 GB"), ("PC RAM", "24.0 / 64.0 GB"),
             ("Commit Charge", "29.2 / 80.0 GB"), ("CONFIGURATION", ""), ("Profile / cap", "Series X  ·  60 FPS"),
-            ("Upscaling", "DLSS  66.7%"), ("Reflex", "On"), ("Frame generation", "FG 2x"),
+            ("Upscaling", "DLSS  66.7%"), ("Reflex", "On"), ("Frame generation", "Off"),
             ("FRAME PACING", ""), ("Window", "60.0 s  ·  3144 fr"), ("Median", "18.9 ms"), ("Frames > 50 ms", "1"),
-            ("Min / Max", "14.8 / 54.1 ms"), ("Held 30 / 60 FPS", "98% / 34%"),
+            ("Min / Max", "38 / 60 FPS (26.3 / 16.6 ms)"), ("Held 30 / 60 FPS", "98% / 34%"),
         ] {
-            advanced.advanced.push(PerfRow { label: label.into(), value: value.into(), label_tone: PerfTone::Muted, value_tone: PerfTone::Normal, bar: None, note: None });
+            advanced.advanced.push(mk(label, value, PerfTone::Normal));
         }
+        let toast = PipelineToast {
+            label: "Compiling Pipelines".into(),
+            count: "142 / 260".into(),
+            fraction: 142.0 / 260.0,
+            tick: 7,
+        };
         for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let pc = render(&compact, w, h, 100);
             let ps = render(&summary, w, h, 100);
+            let psp = render(&sparkline, w, h, 100);
             let pa = render(&advanced, w, h, 100);
+            let pt = render_toast(&toast, w, h);
             assert!(pa.width > ps.width && pa.width <= w * 2 / 5 && pa.height < h);
             assert!(pc.width <= w / 3 && pc.height < h / 2);
             assert!(ps.width <= w / 3 && ps.height < h);
+            assert!(psp.width == ps.width && psp.height == ps.height);
+            assert!(pt.width < w / 2 && pt.height < h / 8);
             if let Ok(dir) = std::env::var("REMONO_OVERLAY_PREVIEW")
                 && (w, h) == (2560, 1440)
             {
-                for (name, pic) in [("f9-compact-1440p.ppm", &pc), ("f9-detailed-1440p.ppm", &ps), ("f9-advanced-1440p.ppm", &pa)] {
+                for (name, pic) in [
+                    ("f9-compact-1440p.ppm", &pc),
+                    ("f9-equalizer-1440p.ppm", &ps),
+                    ("f9-sparkline-1440p.ppm", &psp),
+                    ("f9-advanced-1440p.ppm", &pa),
+                    ("toast-pipelines-1440p.ppm", &pt),
+                ] {
                     let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
                     for p in &pic.pixels {
                         let bg = [44u16, 78, 108];

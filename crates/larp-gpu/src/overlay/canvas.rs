@@ -399,6 +399,184 @@ impl Canvas {
         }
     }
 
+    /// Anti-aliased horizontal linear gradient clipped to a rounded rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_gradient_h(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        left: [u8; 3],
+        right: [u8; 3],
+        alpha: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let hx = w * 0.5 - r;
+        let hy = h * 0.5 - r;
+        let x0 = ((x - 1.0).floor() as i32).max(0);
+        let y0 = ((y - 1.0).floor() as i32).max(0);
+        let x1 = ((x + w + 1.0).ceil() as i32).min(self.w as i32);
+        let y1 = ((y + h + 1.0).ceil() as i32).min(self.h as i32);
+        let denom = w.max(1.0);
+        for px in x0..x1 {
+            let t = ((px as f32 + 0.5 - x) / denom).clamp(0.0, 1.0);
+            let col = [
+                (f32::from(left[0]) + (f32::from(right[0]) - f32::from(left[0])) * t).round() as u8,
+                (f32::from(left[1]) + (f32::from(right[1]) - f32::from(left[1])) * t).round() as u8,
+                (f32::from(left[2]) + (f32::from(right[2]) - f32::from(left[2])) * t).round() as u8,
+            ];
+            let dx = (px as f32 + 0.5 - cx).abs() - hx;
+            for py in y0..y1 {
+                let dy = (py as f32 + 0.5 - cy).abs() - hy;
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased circular arc stroke with smooth fade along the tail (progress spinner).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if radius <= 0.0 || thickness <= 0.0 || sweep_rad <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let half = thickness * 0.5;
+        let reach = radius + half + 1.5;
+        let x0 = ((cx - reach).floor() as i32).max(0);
+        let y0 = ((cy - reach).floor() as i32).max(0);
+        let x1 = ((cx + reach).ceil() as i32).min(self.w as i32);
+        let y1 = ((cy + reach).ceil() as i32).min(self.h as i32);
+        let tau = std::f32::consts::TAU;
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let r = dx.hypot(dy);
+                let ring_cov = (0.5 - ((r - radius).abs() - half)).clamp(0.0, 1.0);
+                if ring_cov <= 0.0 {
+                    continue;
+                }
+                let ang = (dy.atan2(dx) - start_rad).rem_euclid(tau);
+                if ang <= sweep_rad {
+                    let frac = (ang / sweep_rad).clamp(0.0, 1.0);
+                    let tail = 0.20 + 0.80 * frac;
+                    self.put(px, py, color, alpha * ring_cov * tail);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased line segment with rounded caps (Neon Glass Sparkline curve).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if thickness <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let half = thickness * 0.5;
+        let pad = half + 1.5;
+        let bx0 = (x0.min(x1) - pad).floor().max(0.0) as i32;
+        let by0 = (y0.min(y1) - pad).floor().max(0.0) as i32;
+        let bx1 = ((x0.max(x1) + pad).ceil() as i32).min(self.w as i32);
+        let by1 = ((y0.max(y1) + pad).ceil() as i32).min(self.h as i32);
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len2 = vx * vx + vy * vy;
+        for py in by0..by1 {
+            let fy = py as f32 + 0.5;
+            for px in bx0..bx1 {
+                let fx = px as f32 + 0.5;
+                let t = if len2 > 1e-6 {
+                    (((fx - x0) * vx + (fy - y0) * vy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = x0 + vx * t;
+                let cy = y0 + vy * t;
+                let dist = (fx - cx).hypot(fy - cy) - half;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Vertical alpha-fading column fill with optional soft rounded top (Equalizer bars & Sparkline area).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_vertical_fade(
+        &mut self,
+        x: f32,
+        top_y: f32,
+        bottom_y: f32,
+        w: f32,
+        color: [u8; 3],
+        top_alpha: f32,
+        bottom_alpha: f32,
+        round_top: bool,
+    ) {
+        let h = bottom_y - top_y;
+        if w <= 0.0 || h <= 0.0 || (top_alpha <= 0.0 && bottom_alpha <= 0.0) {
+            return;
+        }
+        let x0 = (x.floor() as i32).max(0);
+        let x1 = ((x + w).ceil() as i32).min(self.w as i32);
+        let y0 = (top_y.floor() as i32).max(0);
+        let y1 = (bottom_y.ceil() as i32).min(self.h as i32);
+        let rad = if round_top { (w * 0.5).min(h * 0.5) } else { 0.0 };
+        let cx = x + w * 0.5;
+        let inv_h = 1.0 / h.max(1.0);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let t = ((fy - top_y) * inv_h).clamp(0.0, 1.0);
+            let a = top_alpha + (bottom_alpha - top_alpha) * t;
+            if a <= 0.004 {
+                continue;
+            }
+            if round_top && fy < top_y + rad {
+                let dy = (top_y + rad) - fy;
+                for px in x0..x1 {
+                    let dx = (px as f32 + 0.5 - cx).abs();
+                    let dist = dx.hypot(dy) - rad;
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.put(px, py, color, a * cov);
+                    }
+                }
+            } else {
+                self.blend_span(py, x0, x1, color, a);
+            }
+        }
+    }
+
     /// Anti-aliased SDF rounded rectangle fill (interior uses fast integer spans; SDF only on corners/edges).
     #[allow(clippy::too_many_arguments)]
     pub fn fill_rounded_rect(

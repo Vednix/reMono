@@ -1255,6 +1255,9 @@ mod tests {
                 .unwrap()
         };
         press(TOGGLE);
+        // Switch from default Simple drawer into Advanced mode (`M`) to exercise `page_of_key`.
+        assert!(input_with_keys(0, true, &[0x4D]));
+        assert!(input_with_keys(0, false, &[]));
         for _ in 0..page {
             press(NEXT_PAGE);
         }

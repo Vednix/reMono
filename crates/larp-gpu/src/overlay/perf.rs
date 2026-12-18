@@ -121,6 +121,89 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// Frametime graph style for F9 HUD: `0` = Equalizer (Option B default), `1` = Sparkline (Option A), `u32::MAX` = unread.
+static GRAPH_STYLE: AtomicU32 = AtomicU32::new(UNREAD);
+
+pub fn graph_style() -> super::perf_ui::GraphStyle {
+    let raw = GRAPH_STYLE.load(Ordering::Acquire);
+    let val = if raw != UNREAD {
+        raw
+    } else {
+        let initial = match std::env::var("LARP_PERF_GRAPH_STYLE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "sparkline" | "line" | "a" => 1u32,
+            _ => 0u32,
+        };
+        let _ = GRAPH_STYLE.compare_exchange(UNREAD, initial, Ordering::AcqRel, Ordering::Acquire);
+        GRAPH_STYLE.load(Ordering::Acquire)
+    };
+    if val == 1 {
+        super::perf_ui::GraphStyle::Sparkline
+    } else {
+        super::perf_ui::GraphStyle::Equalizer
+    }
+}
+
+/// Switches F9 frametime graph style live (called from F10 Controls & HUD).
+pub fn set_graph_style(style: super::perf_ui::GraphStyle) {
+    let v = match style {
+        super::perf_ui::GraphStyle::Equalizer => 0u32,
+        super::perf_ui::GraphStyle::Sparkline => 1u32,
+    };
+    GRAPH_STYLE.store(v, Ordering::Release);
+    let mut held = sampler::lock();
+    if let Some(s) = held.as_mut() {
+        let cur = toggles();
+        s.switch_session(cur);
+    }
+}
+
+/// Current active F9 Perf HUD size mode.
+pub fn current_mode() -> Size {
+    Size::of(toggles())
+}
+
+/// Switches F9 Perf HUD mode live to `target` (called from F10 Controls & HUD).
+pub fn set_mode(target: Size) {
+    toggles();
+    let mut held = sampler::lock();
+    let cur = TOGGLES.load(Ordering::Acquire);
+    let cur_mod = cur % PANELS;
+    let want = target as u32;
+    if cur_mod == want {
+        return;
+    }
+    let delta = (want + PANELS - cur_mod) % PANELS;
+    let next = TOGGLES.fetch_add(delta, Ordering::AcqRel).wrapping_add(delta);
+    match target {
+        Size::Off => {
+            *held = None;
+            sampler::clear();
+            super::hide_corner();
+        }
+        _ => {
+            if let Some(s) = held.as_mut() {
+                s.switch_session(next);
+            }
+        }
+    }
+}
+
+/// Latest rolling native FPS and frametime (ms) packed as f32 bits (`0` until measured),
+/// used by F10's live header telemetry strip.
+static LIVE_FPS: AtomicU32 = AtomicU32::new(0);
+static LIVE_MS: AtomicU32 = AtomicU32::new(0);
+
+pub fn live_fps_ms() -> Option<(f32, f32)> {
+    let fps = f32::from_bits(LIVE_FPS.load(Ordering::Relaxed));
+    let ms = f32::from_bits(LIVE_MS.load(Ordering::Relaxed));
+    (fps.is_finite() && fps > 0.5 && ms.is_finite() && ms > 0.1).then_some((fps, ms))
+}
+
 /// Cycles the performance overlay: Off -> MiniLarp -> MiniStrip -> Summary -> Full -> Advanced -> Off.
 pub fn toggle() {
     toggles();
@@ -518,7 +601,7 @@ mod sampler {
 
     use super::super::{
         Band, CornerOutput, OverlayItem, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, limiter, mark_shown,
-        perf_ui::{PerfRow, PerfTone, PerfView, StackedBar},
+        perf_ui::{PerfRow, PerfTone, PerfView},
         prepare_corner_item,
     };
     use crate::hostmem::{Place, Pool};
@@ -555,6 +638,10 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Last observed foreground focus transition epoch (`host::focus_epoch()`).
+        focus_epoch: u64,
+        /// Remaining post-Alt-Tab recovery frames to exclude from rolling low-FPS metrics.
+        focus_settle: u8,
     }
 
     fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
@@ -590,6 +677,8 @@ mod sampler {
                 camera_seen: false,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                focus_epoch: crate::host::focus_epoch(),
+                focus_settle: 0,
             }
         }
 
@@ -610,6 +699,8 @@ mod sampler {
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
+            self.focus_epoch = from.focus_epoch;
+            self.focus_settle = from.focus_settle;
         }
     }
 
@@ -778,6 +869,9 @@ mod sampler {
             label_tone: PerfTone::Muted,
             value_tone: tone,
             bar: None,
+            bar_mark: None,
+            bar_gradient: false,
+            dot: None,
             note: None,
         };
         rows.push(row("HARDWARE", String::new(), PerfTone::Accent));
@@ -918,18 +1012,36 @@ mod sampler {
             s.camera_seen = true;
         }
         let count = PRESENTS.load(Ordering::Relaxed);
-        s.output_counts.push_back(count);
-        if s.refreshed.is_some() {
-            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            if s.times.len() > GRAPH {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += f64::from(ms);
-            while s.minute.len() > 1 && s.minute_ms - f64::from(s.minute[0]) >= LOWS_OVER_MS {
-                s.minute_ms -= f64::from(s.minute.pop_front().unwrap_or(0.0));
-                s.output_counts.pop_front();
+        let focused = crate::host::window_focused();
+        let epoch = crate::host::focus_epoch();
+        if epoch != s.focus_epoch {
+            s.focus_epoch = epoch;
+            // Skip the focus-transition gap + first 2 recovery presents so Alt-Tab
+            // never poisons rolling 1% Low, 0.1% Low, Longest Frame, or graph spikes.
+            s.focus_settle = 2;
+        }
+        let skip_sample = !focused || s.focus_settle > 0;
+        if focused && s.focus_settle > 0 {
+            s.focus_settle -= 1;
+        }
+        if !skip_sample {
+            s.output_counts.push_back(count);
+            if s.refreshed.is_some() {
+                let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
+                s.times.push_back(ms);
+                if s.times.len() > GRAPH {
+                    s.times.pop_front();
+                }
+                s.minute.push_back(ms);
+                s.minute_ms += f64::from(ms);
+                while s.minute.len() > 1 && s.minute_ms - f64::from(s.minute[0]) >= LOWS_OVER_MS {
+                    s.minute_ms -= f64::from(s.minute.pop_front().unwrap_or(0.0));
+                    s.output_counts.pop_front();
+                }
+                if ms > 0.1 && ms < 2000.0 {
+                    super::LIVE_FPS.store((1000.0 / ms).to_bits(), Ordering::Relaxed);
+                    super::LIVE_MS.store(ms.to_bits(), Ordering::Relaxed);
+                }
             }
         }
         s.last = now;
@@ -950,7 +1062,7 @@ mod sampler {
             match s.overlay_item() {
                 OverlayItem::Classic(p) => super::super::show_in_corner(p),
                 OverlayItem::Perf(v) => super::super::show_perf_in_corner(v),
-                OverlayItem::Menu(_) => {}
+                OverlayItem::Menu(_) | OverlayItem::Toast(_) => {}
             }
         }
     }
@@ -1256,6 +1368,9 @@ mod sampler {
                 label_tone: PerfTone::Muted,
                 value_tone: tone,
                 bar: None,
+                bar_mark: None,
+                bar_gradient: false,
+                dot: None,
                 note: tip.map(str::to_owned),
             }
         }
@@ -1339,14 +1454,18 @@ mod sampler {
                 label_tone: PerfTone::Muted,
                 value_tone,
                 bar: None,
+                bar_mark: None,
+                bar_gradient: false,
+                dot: None,
                 note: None,
             };
 
             let mut rows = Vec::new();
             let mut graph = Vec::new();
-            let mut vram_stack = None;
+            let vram_stack = None;
             let mut pool_rows = Vec::new();
             let mut advanced = Vec::new();
+            let graph_style = super::graph_style();
             let cpu = super::cpu_percent();
             let memory = crate::host::host().and_then(|h| h.video_memory_groups());
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
@@ -1405,6 +1524,8 @@ mod sampler {
                     frametime_text,
                     fg_pill,
                     render_line,
+                    graph_style,
+                    graph_top_ms: 33.3,
                     graph,
                     rows,
                     vram_stack,
@@ -1467,6 +1588,22 @@ mod sampler {
                 }
             }
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+                if detailed && !self.minute.is_empty() {
+                    let (min_ms, max_ms) = self
+                        .minute
+                        .iter()
+                        .copied()
+                        .fold((f32::INFINITY, 0.0f32), |(lo, hi), ms| (lo.min(ms), hi.max(ms)));
+                    if min_ms.is_finite() && min_ms > 0.0 && max_ms > 0.0 {
+                        let lo_fps = (1000.0 / max_ms).round() as u32;
+                        let hi_fps = (1000.0 / min_ms).round() as u32;
+                        rows.push(prow(
+                            "Min / Max (60s)",
+                            format!("{lo_fps} / {hi_fps} FPS ({max_ms:.1} / {min_ms:.1} ms)"),
+                            PerfTone::Normal,
+                        ));
+                    }
+                }
                 rows.push(prow("1% Low", rate_and_time(one).trim().to_owned(), PerfTone::Accent));
                 rows.push(prow("0.1% Low", rate_and_time(tenth).trim().to_owned(), PerfTone::Accent));
                 rows.push(prow("Longest Frame", rate_and_time(longest).trim().to_owned(), PerfTone::Muted));
@@ -1518,6 +1655,9 @@ mod sampler {
                     label_tone: PerfTone::Muted,
                     value_tone: if frac > 0.92 { PerfTone::Warn } else { PerfTone::Accent },
                     bar: Some((frac, if frac > 0.92 { [251, 191, 36] } else { [56, 189, 248] })),
+                    bar_mark: None,
+                    bar_gradient: false,
+                    dot: None,
                     note: None,
                 });
                 if detailed && refused > 0 {
@@ -1529,12 +1669,18 @@ mod sampler {
                 let card = crate::cardmem::figures();
                 let warn = card.is_some_and(|f| g[0][1] > f.target()) || g[0][1] > g[0][0];
                 let vram_frac = if g[0][0] > 0 { (g[0][1] as f32 / g[0][0] as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let target_mark = card
+                    .filter(|_| g[0][0] > 0)
+                    .map(|f| (f.target() as f32 / g[0][0] as f32).clamp(0.0, 1.0));
                 rows.push(PerfRow {
                     label: "VRAM Used".to_owned(),
                     value: fmt_mem_pair(g[0][1], g[0][0], use_gb),
                     label_tone: PerfTone::Muted,
                     value_tone: if warn { PerfTone::Warn } else { PerfTone::Accent },
                     bar: Some((vram_frac, if warn { [251, 191, 36] } else { [244, 114, 182] })),
+                    bar_mark: target_mark,
+                    bar_gradient: !warn,
+                    dot: None,
                     note: None,
                 });
                 if let Some(f) = card {
@@ -1556,18 +1702,6 @@ mod sampler {
                     parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
                     let named = a.total(Place::Card);
                     let unnamed = g[0][1].saturating_sub(named);
-                    let scale = g[0][0].max(g[0][1]).max(named).max(1) as f32;
-                    let mut stacked: Vec<(f32, [u8; 3])> = parts
-                        .iter()
-                        .map(|&(_, bytes, col)| (bytes as f32 / scale, col))
-                        .collect();
-                    if unnamed > 0 {
-                        stacked.push((unnamed as f32 / scale, unnamed_c));
-                    }
-                    vram_stack = Some(StackedBar {
-                        parts: stacked,
-                        mark: Some((g[0][0] as f32 / scale).clamp(0.0, 1.0)),
-                    });
                     if unnamed > 0 {
                         let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
                         parts.insert(at, ("named by no pool", unnamed, unnamed_c));
@@ -1581,9 +1715,12 @@ mod sampler {
                         pool_rows.push(PerfRow {
                             label: format_pool_label(name).to_owned(),
                             value: size(bytes),
-                            label_tone: if col == unnamed_c { PerfTone::Muted } else { PerfTone::Rgb(col) },
+                            label_tone: PerfTone::Muted,
                             value_tone: PerfTone::Normal,
-                            bar: Some(((bytes as f32 / scale).clamp(0.0, 1.0), col)),
+                            bar: None,
+                            bar_mark: None,
+                            bar_gradient: false,
+                            dot: Some(col),
                             note: None,
                         });
                     }
@@ -1637,7 +1774,9 @@ mod sampler {
                     advanced.push(prow(if pt { "Janela" } else { "Window" }, format!("{:.1} s  ·  {} fr", self.minute_ms / 1000.0, samples.len()), PerfTone::Normal));
                     advanced.push(prow(if pt { "Mediana" } else { "Median" }, format!("{median:.1} ms"), PerfTone::Normal));
                     let (min, max) = samples.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &ms| (lo.min(ms), hi.max(ms)));
-                    advanced.push(prow("Min / Max", format!("{min:.1} / {max:.1} ms"), PerfTone::Normal));
+                    let lo_fps = if max > 0.0 { (1000.0 / max).round() as u32 } else { 0 };
+                    let hi_fps = if min.is_finite() && min > 0.0 { (1000.0 / min).round() as u32 } else { 0 };
+                    advanced.push(prow("Min / Max", format!("{lo_fps} / {hi_fps} FPS ({max:.1} / {min:.1} ms)"), PerfTone::Normal));
                     advanced.push(prow(if pt { "Quadros > 50 ms" } else { "Frames > 50 ms" }, hitches.to_string(), if hitches > 0 { PerfTone::Warn } else { PerfTone::Ok }));
                     advanced.push(prow(if pt { "Meta 30 / 60 FPS" } else { "Held 30 / 60 FPS" }, format!("{:.0}% / {:.0}%", held(30.0), held(60.0)), PerfTone::Accent));
                 }
@@ -1653,6 +1792,8 @@ mod sampler {
                 frametime_text,
                 fg_pill,
                 render_line,
+                graph_style,
+                graph_top_ms: top,
                 graph,
                 rows,
                 vram_stack,

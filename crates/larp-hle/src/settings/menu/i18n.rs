@@ -169,6 +169,55 @@ pub(super) fn categories(lang: Lang) -> [CategoryMeta; 9] {
     }
 }
 
+pub(super) fn simple_categories(lang: Lang) -> [CategoryMeta; 4] {
+    match lang {
+        Lang::En => [
+            CategoryMeta {
+                tab: "Quick",
+                title: "QUICK",
+                subtitle: "Most-used graphics, upscaling, frame generation, and performance settings.",
+            },
+            CategoryMeta {
+                tab: "Upscaling",
+                title: "UPSCALING & FG",
+                subtitle: "Upscaler, quality preset, Ray Reconstruction, and frame generation.",
+            },
+            CategoryMeta {
+                tab: "Display",
+                title: "DISPLAY & VISUALS",
+                subtitle: "Display mode, HDR10, frame cap, lighting, reflections, and FOV.",
+            },
+            CategoryMeta {
+                tab: "Controls & HUD",
+                title: "CONTROLS & HUD",
+                subtitle: "F9 HUD mode, frametime graph style, live DualSense / DS4, and mouse sensitivity.",
+            },
+        ],
+        Lang::PtBr => [
+            CategoryMeta {
+                tab: "Rápido",
+                title: "RÁPIDO",
+                subtitle: "Ajustes mais usados de gráficos, upscaling, geração de quadros e desempenho.",
+            },
+            CategoryMeta {
+                tab: "Upscaling",
+                title: "UPSCALING & FG",
+                subtitle: "Upscaler, qualidade, Ray Reconstruction e geração de quadros.",
+            },
+            CategoryMeta {
+                tab: "Tela",
+                title: "TELA & VISUAL",
+                subtitle: "Modo de janela, HDR10, limite de FPS, iluminação, reflexos e FOV.",
+            },
+            CategoryMeta {
+                tab: "Controles & HUD",
+                title: "CONTROLES & HUD",
+                subtitle: "Modo da HUD F9, estilo do gráfico, DualSense / DS4 ao vivo e sensibilidade.",
+            },
+        ],
+    }
+}
+
 pub(super) fn ui_strings(lang: Lang) -> UiStrings {
     match lang {
         Lang::En => UiStrings {
@@ -183,6 +232,14 @@ pub(super) fn ui_strings(lang: Lang) -> UiStrings {
             desc_untested_pill: "UNTESTED · VERIFY IN GAME".into(),
             reset_btn: "Reset".into(),
             restart_pending_prefix: "Restart to Apply:".into(),
+            mode_simple: "Simple".into(),
+            mode_advanced: "Advanced".into(),
+            header_graphics: "Graphics".into(),
+            dot_live: "Live".into(),
+            dot_reloads: "Resets frame".into(),
+            dot_restart: "Restart".into(),
+            dot_env: "Env".into(),
+            dot_info: "Status".into(),
         },
         Lang::PtBr => UiStrings {
             badge_instant: "AO VIVO".into(),
@@ -196,6 +253,14 @@ pub(super) fn ui_strings(lang: Lang) -> UiStrings {
             desc_untested_pill: "NÃO TESTADO · TESTE EM JOGO".into(),
             reset_btn: "Padrão".into(),
             restart_pending_prefix: "Reiniciar p/ Aplicar:".into(),
+            mode_simple: "Simples".into(),
+            mode_advanced: "Avançado".into(),
+            header_graphics: "Gráficos".into(),
+            dot_live: "Ao vivo".into(),
+            dot_reloads: "Reinicia quadro".into(),
+            dot_restart: "Reiniciar".into(),
+            dot_env: "Env".into(),
+            dot_info: "Status".into(),
         },
     }
 }
@@ -523,6 +588,23 @@ pub(super) fn hints_browse(lang: Lang) -> Vec<(String, String)> {
             ("Tab / LB RB".into(), "Aba".into()),
             ("Esc / F10".into(), "Fechar".into()),
             ("Mouse".into(), "Clique no Valor p/ Lista · Scroll · Botão Dir.".into()),
+        ],
+    }
+}
+
+pub(super) fn hints_simple(lang: Lang) -> Vec<(String, String)> {
+    match lang {
+        Lang::En => vec![
+            ("Enter".into(), "Change".into()),
+            ("Esc".into(), "Close".into()),
+            ("M".into(), "Simple / Adv".into()),
+            ("Tab".into(), "Tabs".into()),
+        ],
+        Lang::PtBr => vec![
+            ("Enter".into(), "Alterar".into()),
+            ("Esc".into(), "Fechar".into()),
+            ("M".into(), "Modo".into()),
+            ("Tab".into(), "Abas".into()),
         ],
     }
 }

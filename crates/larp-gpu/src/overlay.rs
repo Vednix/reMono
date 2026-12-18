@@ -111,13 +111,14 @@ enum Place {
 
 const PLACES: [Place; 4] = [Place::Start, Place::Top, Place::Corner, Place::Middle];
 
-/// Content stored in an overlay slot: either a classic grid `Panel`,
-/// the modern Neon Sunset Glass F10 `MenuView`, or a modern F9 `PerfView`.
+/// Content stored in an overlay slot: classic grid `Panel`, Neon Sunset Glass
+/// F10 `MenuView`, F9 `PerfView`, or top-center `PipelineToast`.
 #[derive(Clone)]
 pub(crate) enum OverlayItem {
     Classic(Panel),
     Menu(menu_ui::MenuView),
     Perf(perf_ui::PerfView),
+    Toast(perf_ui::PipelineToast),
 }
 
 /// A place's panel: whether it shows, and the panel with its number (one
@@ -232,10 +233,9 @@ fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], d
     None
 }
 
-/// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+/// Shows a modern Neon Sunset Glass progress pill at top center.
+pub(crate) fn show_toast_at_top(toast: perf_ui::PipelineToast) {
+    put_item(Place::Top, OverlayItem::Toast(toast));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -544,6 +544,7 @@ fn palette() -> &'static OverlayPalette {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn accent_rgb() -> [u8; 3] {
     palette().accent
 }
@@ -1115,7 +1116,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 /// and the look it was drawn with, unless it is already `drawn`.
 enum DrawnContent {
     Opaque(Picture),
-    Floating(FloatingPicture),
+    /// `(picture, dock_right)` — `dock_right` anchors the F10 Simple drawer on the right edge.
+    Floating(FloatingPicture, bool),
 }
 
 fn picture(
@@ -1136,19 +1138,29 @@ fn picture(
     match item {
         OverlayItem::Menu(view) => {
             let pic = menu_ui::render(&view, width, height, true);
-            Some((number, DrawnContent::Floating(pic), 0))
+            let inset = if view.simple_mode {
+                ((20.0 * height as f32 / 1080.0).round() as u32).clamp(10, 44)
+            } else {
+                0
+            };
+            Some((number, DrawnContent::Floating(pic, view.simple_mode), inset))
         }
         OverlayItem::Perf(view) => {
             let scale_pct = panel_scale();
             let pic = perf_ui::render(&view, width, height, scale_pct);
             let inset = ((16.0 * height as f32 / 1080.0).round() as u32).clamp(8, 32);
-            Some((number, DrawnContent::Floating(pic), inset))
+            Some((number, DrawnContent::Floating(pic, false), inset))
+        }
+        OverlayItem::Toast(toast) => {
+            let pic = perf_ui::render_toast(&toast, width, height);
+            let inset = ((18.0 * height as f32 / 1080.0).round() as u32).clamp(10, 36);
+            Some((number, DrawnContent::Floating(pic, false), inset))
         }
         OverlayItem::Classic(panel) => {
             let look = look_of(&panel)?;
             let inset = if place == Place::Middle { 0 } else { look.px(16) };
             let content = if panel.floating {
-                DrawnContent::Floating(raster_floating(&panel, look))
+                DrawnContent::Floating(raster_floating(&panel, look), false)
             } else {
                 DrawnContent::Opaque(raster(&panel, look))
             };
@@ -1199,6 +1211,8 @@ mod copy {
         floating: Option<FloatingTarget>,
         /// True ONLY for the Mini LARP compact top strip so it anchors cleanly at the top edge.
         top_strip: bool,
+        /// True for the F10 Simple right-docked drawer so it anchors cleanly on the right edge.
+        dock_right: bool,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1269,7 +1283,7 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode(picture, texel, data, pitch as usize) };
-        Some(Prepared { buffer, footprint, inset, floating: None, top_strip: false })
+        Some(Prepared { buffer, footprint, inset, floating: None, top_strip: false, dock_right: false })
     }
 
     fn prepare_floating(
@@ -1277,6 +1291,7 @@ mod copy {
         picture: &FloatingPicture,
         inset: u32,
         top_strip: bool,
+        dock_right: bool,
     ) -> Option<Prepared> {
         let pitch = (u64::from(picture.width) * 4)
             .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -1334,6 +1349,7 @@ mod copy {
                 uploaded: Arc::new(AtomicBool::new(false)),
             }),
             top_strip,
+            dock_right,
         })
     }
 
@@ -1343,20 +1359,20 @@ mod copy {
             OverlayItem::Perf(view) => {
                 let pic = perf_ui::render(view, width, height, scale_pct);
                 let inset = ((16.0 * height as f32 / 1080.0).round() as u32).clamp(8, 32);
-                prepare_floating(host, &pic, inset, false)
+                prepare_floating(host, &pic, inset, false, false)
             }
             OverlayItem::Classic(panel) => {
                 let look = corner_look(panel, width, height, scale_pct as f32 / 100.0)?;
                 let inset = look.px(CORNER_INSET);
                 if panel.floating {
                     let picture = raster_floating(panel, look);
-                    prepare_floating(host, &picture, inset, true)
+                    prepare_floating(host, &picture, inset, true, false)
                 } else {
                     let picture = raster(panel, look);
                     prepare(host, &picture, format, texel(format)?, inset)
                 }
             }
-            OverlayItem::Menu(_) => None,
+            OverlayItem::Menu(_) | OverlayItem::Toast(_) => None,
         }
     }
 
@@ -1451,7 +1467,7 @@ mod copy {
         if let Some((number, content, inset)) = picture(place, d.number, width, height, look_of) {
             let prepared = match content {
                 DrawnContent::Opaque(pic) => prepare(host, &pic, format, texel, inset),
-                DrawnContent::Floating(pic) => prepare_floating(host, &pic, inset, false),
+                DrawnContent::Floating(pic, dock_right) => prepare_floating(host, &pic, inset, false, dock_right),
             };
             if let Some(p) = prepared {
                 d.panel = Some(p);
@@ -1476,7 +1492,7 @@ mod copy {
         panel: &Prepared,
         out_buffers: &mut Vec<ID3D12Resource>,
     ) {
-        let Prepared { buffer, footprint, inset, floating, top_strip } = panel;
+        let Prepared { buffer, footprint, inset, floating, top_strip, dock_right } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
@@ -1490,6 +1506,10 @@ mod copy {
             })
         };
         let (x, y) = match place {
+            Place::Middle if *dock_right => (
+                width.saturating_sub(f.Width + inset),
+                (height.saturating_sub(f.Height)) / 2,
+            ),
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner if *top_strip => {
                 let tx = if corner_left() { inset } else { width.saturating_sub(f.Width + inset) };

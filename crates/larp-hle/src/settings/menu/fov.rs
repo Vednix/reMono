@@ -121,6 +121,7 @@ mod tests {
             }],
             menu: Menu {
                 open: true,
+                advanced_mode: true,
                 page: page_of_key("first_person_fov"),
                 ..Menu::default()
             },
