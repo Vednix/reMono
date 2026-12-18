@@ -565,6 +565,64 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
     ])
 }
 
+/// Sustained 1-second sliding-window minimum and maximum frame rate (FPS)
+/// over the rolling 60 s frame-time history. Using ~1 s windows prevents
+/// single-frame present-jitter pairs (e.g. a delayed frame followed by a 4 ms
+/// catch-up present) from reporting bogus 200+ FPS maxima or duplicating
+/// `Longest Frame` as the minimum.
+pub(super) fn window_min_max_fps(minute: &std::collections::VecDeque<f32>) -> Option<(f32, f32)> {
+    const WINDOW_MS: f64 = 1000.0;
+    const MIN_FULL_WINDOW_MS: f64 = 950.0;
+    if minute.is_empty() {
+        return None;
+    }
+    let mut left = 0usize;
+    let mut win_ms = 0.0f64;
+    let mut win_frames = 0usize;
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0f64;
+    let mut total_ms = 0.0f64;
+    let mut total_frames = 0usize;
+
+    for right in 0..minute.len() {
+        let ms = f64::from(minute[right]);
+        if !ms.is_finite() || ms <= 0.0 {
+            continue;
+        }
+        total_ms += ms;
+        total_frames += 1;
+        win_ms += ms;
+        win_frames += 1;
+        while win_frames > 1 && left < right {
+            let lms = f64::from(minute[left]);
+            if !lms.is_finite() || lms <= 0.0 {
+                left += 1;
+                continue;
+            }
+            if win_ms - lms >= WINDOW_MS {
+                win_ms -= lms;
+                win_frames -= 1;
+                left += 1;
+            } else {
+                break;
+            }
+        }
+        if win_ms >= MIN_FULL_WINDOW_MS && win_frames > 0 {
+            let fps = win_frames as f64 * 1000.0 / win_ms;
+            lo = lo.min(fps);
+            hi = hi.max(fps);
+        }
+    }
+    if lo.is_finite() && hi > 0.0 {
+        return Some((lo as f32, hi as f32));
+    }
+    if total_ms >= 250.0 && total_frames > 0 {
+        let fps = (total_frames as f64 * 1000.0 / total_ms) as f32;
+        return Some((fps, fps));
+    }
+    None
+}
+
 #[cfg(test)]
 #[test]
 fn perf_size_cycles_through_all_five_hud_modes() {
@@ -592,6 +650,34 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
         let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
         assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn window_min_max_fps_ignores_single_frame_present_jitter_spikes() {
+    use std::collections::VecDeque;
+    // Simulate a 60 FPS capped stream with a single delayed frame (29 ms)
+    // followed by a 4.3 ms catch-up present (previously reported ~233 FPS max!).
+    let mut minute = VecDeque::new();
+    for _ in 0..60 {
+        minute.push_back(16.666);
+    }
+    minute.push_back(29.0);
+    minute.push_back(4.333);
+    for _ in 0..60 {
+        minute.push_back(16.666);
+    }
+    let (lo, hi) = window_min_max_fps(&minute).expect("full 1s windows present");
+    assert!(hi <= 61.0, "present catch-up jitter must not inflate max FPS: got {hi}");
+    assert!(lo >= 58.0, "single paired jitter must not tank 1s min FPS: got {lo}");
+
+    // Add 2 seconds of 25 FPS (40 ms/frame) to verify real drops are tracked accurately.
+    for _ in 0..50 {
+        minute.push_back(40.0);
+    }
+    let (lo2, hi2) = window_min_max_fps(&minute).unwrap();
+    assert!((lo2 - 25.0).abs() < 0.6, "expected ~25 FPS sustained min, got {lo2}");
+    assert!((hi2 - 60.0).abs() < 1.0, "expected ~60 FPS sustained max, got {hi2}");
 }
 
 mod sampler {
@@ -1599,18 +1685,13 @@ mod sampler {
                 }
             }
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
-                if detailed && !self.minute.is_empty() {
-                    let (min_ms, max_ms) = self
-                        .minute
-                        .iter()
-                        .copied()
-                        .fold((f32::INFINITY, 0.0f32), |(lo, hi), ms| (lo.min(ms), hi.max(ms)));
-                    if min_ms.is_finite() && min_ms > 0.0 && max_ms > 0.0 {
-                        let lo_fps = (1000.0 / max_ms).round() as u32;
-                        let hi_fps = (1000.0 / min_ms).round() as u32;
+                if detailed {
+                    if let Some((lo_fps, hi_fps)) = super::window_min_max_fps(&self.minute) {
+                        let lo_ms = 1000.0 / lo_fps;
+                        let hi_ms = 1000.0 / hi_fps;
                         rows.push(prow(
                             "Min / Max (60s)",
-                            format!("{lo_fps} / {hi_fps} FPS ({max_ms:.1} / {min_ms:.1} ms)"),
+                            format!("{lo_fps:.0} / {hi_fps:.0} FPS ({lo_ms:.1} / {hi_ms:.1} ms)"),
                             PerfTone::Normal,
                         ));
                     }
