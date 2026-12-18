@@ -25,7 +25,7 @@
   - **Saves & Checkpoints Manager:** Instant checkpoints with inline renaming, separate Checkpoint & Game Save timestamps, automatic exit backups (last 20), safe "New Save (Reset)" with mandatory backup, and portable `.zip` import/export (save + configs).
   - **Controls & Mods:** Native PS5 DualSense / PS4 DualShock 4 HID support (adaptive triggers, USB haptics, light bar, touchpad), Xbox/PC keyboard+mouse remapping, and GitHub-backed Mod Manager with fork override support.
 - **Redesigned In-Game Overlays (`F9`, `F10` & `Compiling Pipelines`):**
-  - **`F9` Performance HUD** (`Off → Mini Top Strip → Compact → Summary → Detailed → Advanced`): Selectable **Equalizer** (default) or **Neon Sparkline** frametime graph, `Min / Max (60s)` FPS + ms, Alt-Tab spike filtering, GPU vendor badge (`NVIDIA` / `AMD` / `INTEL`), Frame Generation output + native FPS readout (`108 FPS (54)`), `CPU Game | PC` clarity, configurable `GB` / `MB` memory units, single Cyan→Pink `VRAM Used` bar, and dot-coded VRAM pool breakdown.
+  - **`F9` Performance HUD** (`Off → Mini Top Strip → Compact → Summary → Detailed → Advanced`): Selectable **Equalizer** (default) or **Neon Sparkline** frametime graph, `Min / Max (60s)` FPS + ms, `FPS Native AVG Total`, Alt-Tab spike filtering, GPU vendor badge (`NVIDIA` / `AMD` / `INTEL`), Frame Generation output + native FPS readout (`108 FPS (54)`), `CPU Game | PC` clarity, configurable `GB` / `MB` memory units, solid neon-pink `VRAM Used` bar, and color-coded stacked VRAM composition bar with proportional pool underlines.
   - **`F10` Dual-Mode Graphics Overlay:** Default **`Simple`** drawer (`Quick`, `Upscaling`, `Display`, `Controls & HUD` with live DualSense/DS4 & F9 Graph Style controls; auto-docks opposite F9 for zero overlap) + full 9-tab **`Advanced`** panel via one header `[Simple | Advanced]` toggle (`M` key or click), fast mouse dropdowns, and Launcher language sync.
 - **In-Memory CPU & D3D12 Optimizations (`LARP_REMONO_*`):**
   - Never modifies any executable on disk. Includes verified TEB TLS inlining, UMA cache-flush/NT-store removal, TTAS lock upgrades, AVX2 sparse job helpers, async blended pipeline compilation, configurable RAM PSO preloading, and console-faithful shadow & reflection fixes.
@@ -62,16 +62,17 @@
 | `reMono v1.1.0` (ReBAR Direct Slab) | `4K` DLSS Quality (`1440p → 4K`) | `31.15 FPS` | `15.26 FPS` | `56.1 ms` | `2.31%` | `79.9%` |
 | **`reMono v1.2.0`** | **`4K` DLSS Quality (`1440p → 4K`)** | **`33.86 FPS`** | **`24.75 FPS`** | **`38.5 ms`** | **`0`** | **`81.3%`** |
 
-### Standardized 6-Zone Reference Track (`v1.2.0 → v1.2.1` — Series X, RT ON, 60 FPS Cap, FG OFF)
+### Standardized 6-Zone Reference Track (`v1.2.0 → v1.2.1` — RT ON, 60 FPS Cap, FG OFF)
 
 | Version & Profile | Overall Avg | 1% Low | P99 Frame Time | Frames `≥50 ms` | High-Speed (180 km/h) | Downtown | Interior |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `v1.2.0` · `1080p` DLSS Quality (`720p → 1080p`) | `37.00 FPS` | `16.2 FPS` | `54.1 ms` | `308` (`7 ≥100ms`) | `29.28 FPS` | `33.61 FPS` | `35.80 FPS` |
-| **`v1.2.1` · `1080p` DLSS Quality (`720p → 1080p`)** | **`39.93 FPS` (+7.9%)** | **`19.8 FPS` (+22.2%)** | **`45.9 ms` (-8.2 ms)** | **`73` (-76.3% · `0 ≥100ms`)** | **`32.73 FPS` (+11.8%)** | **`35.48 FPS` (+5.6%)** | **`39.63 FPS` (+10.7%)** |
-| `v1.2.0` · `4K` DLSS Quality (`1440p → 4K`) | `34.49 FPS` | `15.5 FPS` | `55.1 ms` | `314` (`4 ≥100ms`) | `29.19 FPS` | `33.03 FPS` | `35.15 FPS` |
-| **`v1.2.1` · `4K` DLSS Quality (`1440p → 4K`)** | **`35.14 FPS` (+1.9%)** | **`17.2 FPS` (+11.0%)** | **`52.2 ms` (-2.9 ms)** | **`201` (-36.0%)** | **`30.31 FPS` (+3.8%)** | **`33.89 FPS` (+2.6%)** | **`36.53 FPS` (+3.9%)** |
+| `v1.2.0` · Series X · `1080p` DLSS Quality (`720p → 1080p`) | `37.00 FPS` | `16.2 FPS` | `54.1 ms` | `308` (`7 ≥100ms`) | `29.28 FPS` | `33.61 FPS` | `35.80 FPS` |
+| **`v1.2.1` · Series X · `1080p` DLSS Quality (`720p → 1080p`)** | **`40.50 FPS` (+9.5%)** | **`21.2 FPS` (+30.8%)** | **`42.5 ms` (-11.6 ms)** | **`36` (-88.3%)** | **`32.97 FPS` (+12.6%)** | **`36.56 FPS` (+8.8%)** | **`40.41 FPS` (+12.9%)** |
+| `v1.2.0` · Series X · `4K` DLSS Quality (`1440p → 4K`) | `34.49 FPS` | `15.5 FPS` | `55.1 ms` | `314` (`4 ≥100ms`) | `29.19 FPS` | `33.03 FPS` | `35.15 FPS` |
+| **`v1.2.1` · Series X · `4K` DLSS Quality (`1440p → 4K`)** | **`36.06 FPS` (+4.6%)** | **`19.1 FPS` (+23.3%)** | **`46.2 ms` (-8.8 ms)** | **`88` (-72.0%)** | **`31.79 FPS` (+8.9%)** | **`35.35 FPS` (+7.0%)** | **`37.23 FPS` (+5.9%)** |
+| **`v1.2.1` · Series S · `1080p` DLSS Quality (`720p → 1080p`)** | **`44.39 FPS`** (`46.69` pass avg) | **`23.8 FPS`** | **`38.2 ms`** | **`9` (`0 ≥100ms`)** | **`37.00 FPS`** | **`45.46 FPS`** | **`42.63 FPS`** |
 
-*Every non-high-speed zone in `1080p` Quality now sustains `≥ 29.2 FPS` P99 (`29.2–40.3 FPS`), while high-speed 180 km/h streaming drops `≥ 50 ms` hitches by `76.3%` with zero `≥ 100 ms` stalls and full shader-cache compatibility with `v1.1.0` / `v1.2.0`.*
+*Every non-high-speed zone on Series X `1080p` Quality sustains `≥ 29.6 FPS` P99 (`29.6–43.7 FPS`), while cooperative `heap_buffers()` work-stealing, O(1) `HeldBatch` reference sharing, and lock-free memory/descriptor fast paths slash `≥ 50 ms` hitches by `88.3%` at `1080p` and `72.0%` at `4K` with full shader-cache compatibility with `v1.1.0` / `v1.2.0`.*
 
 ---
 
