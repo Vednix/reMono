@@ -1470,14 +1470,25 @@ mod sampler {
             let memory = crate::host::host().and_then(|h| h.video_memory_groups());
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let fg_mult = if let Some(shown_each) = xess {
+                shown_each.max(1)
+            } else if each > 0 {
+                each + 1
+            } else {
+                1
+            };
             let diagnosis = Self::limiter_row(limiter::Readings {
                 fps: native_fps.filter(|_| sum >= 900.0),
+                output_fps: shown.filter(|_| sum >= 900.0).map(|v| v as f32),
+                fg_mult,
+                vsync: crate::host::vsync_requested(),
                 cap: crate::frame::cap_fps(),
                 longest_ms: peak,
                 gpu: busy.is_finite().then_some(busy),
                 pc: cpu.map(|v| v.1),
                 busiest: cpu.map(|v| v.2),
                 vram: memory.map(|g| (g[0][1], g[0][0])),
+                shared_vram: memory.map(|g| g[1][1]),
                 compiling: making.min(u32::MAX as u64) as u32,
             });
 
