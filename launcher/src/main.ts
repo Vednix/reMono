@@ -11,6 +11,8 @@ import type {
   Bootstrap,
   CacheRepairReport,
   CacheVerifyReport,
+  Config,
+  ConfigSnapshotInfo,
   ExportZipReply,
   Hardware,
   ImportZipReply,
@@ -247,10 +249,23 @@ function patchConsoleLogsDom(added: { source: string; text: string; category: 'g
 function render(): void {
   const main = root.querySelector('.main-scroll')
   const prevScroll = main ? main.scrollTop : 0
+  const hadModal = Boolean(root.querySelector('.modal-backdrop'))
+  const prevModalBody = root.querySelector('.bench-modal-body')
+  const prevModalScroll = prevModalBody ? prevModalBody.scrollTop : 0
   root.innerHTML = renderApp(state)
   const newMain = root.querySelector('.main-scroll')
   if (newMain && prevScroll > 0) {
     newMain.scrollTop = prevScroll
+  }
+  if (hadModal) {
+    const bd = root.querySelector('.modal-backdrop')
+    const md = root.querySelector('.modal')
+    if (bd) bd.classList.add('no-anim')
+    if (md) md.classList.add('no-anim')
+    const newModalBody = root.querySelector('.bench-modal-body')
+    if (newModalBody && prevModalScroll > 0) {
+      newModalBody.scrollTop = prevModalScroll
+    }
   }
   if (state.consoleOpen && state.consoleAutoScroll) {
     const body = document.getElementById('console-body')
@@ -486,8 +501,64 @@ async function refreshBenchmarkStatus(refreshHw = false): Promise<void> {
   render()
 }
 
-async function applyReference4kProfile(): Promise<void> {
-  if (!state.config) return
+async function refreshConfigSnapshot(): Promise<void> {
+  try {
+    state.configSnapshot = await invoke<ConfigSnapshotInfo | null>('config_snapshot_info')
+  } catch {
+    // non-fatal
+  }
+  render()
+}
+
+function isReference4kActive(): boolean {
+  if (!state.config) return false
+  const gpuLower = (state.hardware?.gpu ?? '').toLowerCase()
+  const isIntel = gpuLower.includes('intel') && !gpuLower.includes('nvidia') && !gpuLower.includes('radeon')
+  const expectedUpMode = isIntel ? 'ultra quality' : 'quality'
+  const fg = (state.settings.frame_generation ?? 'default').toLowerCase()
+  const upMode = (state.settings.upscaler_mode ?? 'quality').toLowerCase()
+  return (
+    state.config.launch.console === 'series-x' &&
+    state.config.launch.resolution === '3840x2160' &&
+    state.config.launch.streamBudget == null &&
+    state.config.launch.rt !== 'off' &&
+    (fg === 'off' || fg === 'default') &&
+    upMode === expectedUpMode
+  )
+}
+
+function ensureShadersReadyForPlay(): boolean {
+  if (!state.shaderCache) return true
+  if (!state.shaderCache.hasMinimumShaders && !state.allowBypassShaderGate) {
+    state.showBenchmarkModal = false
+    state.tab = 'shaders'
+    render()
+    showToast(
+      getLang(state) === 'en'
+        ? 'Compile at least the Quick tier in Shaders & Updates before launching the game.'
+        : 'Compile pelo menos o nível Rápido em Shaders & Updates antes de iniciar o jogo.',
+      true,
+    )
+    return false
+  }
+  return true
+}
+
+async function applyReference4kProfile(): Promise<{ backedUp: boolean }> {
+  if (!state.config) return { backedUp: false }
+  let backedUp = false
+  if (!isReference4kActive()) {
+    try {
+      state.configSnapshot = await invoke<ConfigSnapshotInfo>('save_config_snapshot', {
+        config: state.config,
+        settings: state.settings,
+        reason: 'auto-pre-benchmark',
+      })
+      backedUp = true
+    } catch {
+      // non-fatal
+    }
+  }
   const hw = await invoke<Hardware>('hardware_info').catch(() => state.hardware)
   if (hw) state.hardware = hw
   const gpuLower = (hw?.gpu ?? '').toLowerCase()
@@ -512,6 +583,7 @@ async function applyReference4kProfile(): Promise<void> {
     frame_rate: '60',
     ray_reconstruction: 'default',
   })
+  return { backedUp }
 }
 
 async function ensurePresentmonInstalled(): Promise<boolean> {
@@ -605,6 +677,7 @@ async function checkUpdates(silent = false): Promise<void> {
   try {
     state.updateInfo = await invoke<UpdateInfo>('check_update', {
       gitUrl: state.config.community.gitUrl,
+      includePrereleases: Boolean(state.config.launch.includePrereleases),
     })
     state.updateCheckError = null
   } catch (err) {
@@ -1007,19 +1080,17 @@ async function handleClick(el: HTMLElement): Promise<void> {
         })
         showToast('Preset Qualidade Series X (60 FPS) aplicado!')
       } else if (value === 'ref-4k') {
-        await applyReference4kProfile()
-        const dw = state.hardware?.desktopWidth ?? null
-        const dh = state.hardware?.desktopHeight ?? null
-        const below4k = dw != null && dh != null && (dw < 3840 || dh < 2160)
-        showToast(
+        const { backedUp } = await applyReference4kProfile()
+        const msg =
           getLang(state) === 'en'
-            ? below4k
-              ? `Reference 4K Benchmark Mode applied (desktop ${dw}×${dh} — reMono still renders real 1440p → 4K internally; DSR/VSR is optional).`
+            ? backedUp
+              ? 'Reference 4K Benchmark Mode applied! Your previous settings were saved — click "Restore My Config" anytime to go back.'
               : 'Reference 4K Benchmark Mode applied (Series X · 3840×2160 · RT ON · FG OFF · F9 Detailed)!'
-            : below4k
-              ? `Modo Benchmark 4K de Referência aplicado (monitor ${dw}×${dh} — o reMono já renderiza a carga real 1440p → 4K; DSR/VSR é opcional).`
-              : 'Modo Benchmark 4K de Referência aplicado (Series X · 3840×2160 · RT ON · FG OFF · HUD F9 Detalhado)!',
-        )
+            : backedUp
+              ? 'Modo Benchmark 4K aplicado! Sua configuração anterior foi salva — clique em "Restaurar Minha Config" quando quiser voltar.'
+              : 'Modo Benchmark 4K aplicado (Series X · 3840×2160 · RT ON · FG OFF · HUD F9 Detalhado)!'
+        state.benchmarkNotice = { text: msg, tone: 'ok' }
+        showToast(msg)
       } else if (value === 'series-s-fps') {
         state.config.launch.console = 'series-s'
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
@@ -1075,12 +1146,13 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'record-reference-test': {
       if (state.benchmarkBusy) return
+      const gameRunning = Boolean(state.processStatus?.active && state.processStatus.kind === 'play')
+      if (!gameRunning && !ensureShadersReadyForPlay()) return
       state.benchmarkBusy = true
       render()
       try {
         const pmOk = await ensurePresentmonInstalled()
         if (!pmOk) return
-        const gameRunning = Boolean(state.processStatus?.active && state.processStatus.kind === 'play')
         if (gameRunning) {
           const outCsv = await invoke<string>('start_benchmark_capture', {
             config: state.config,
@@ -1096,20 +1168,26 @@ async function handleClick(el: HTMLElement): Promise<void> {
           }, 70_000)
         } else {
           await applyReference4kProfile()
-          state.config.launch.diagnosticCapture = true
-          state.config.launch.diagnosticPresentmon = true
-          await persistConfigNow()
           state.showBenchmarkModal = false
           render()
+          const oneShotConfig: Config = {
+            ...state.config,
+            launch: {
+              ...state.config.launch,
+              keepGameplayLogs: true,
+              diagnosticCapture: true,
+              diagnosticPresentmon: true,
+            },
+          }
           await invoke('start_process', {
-            config: state.config,
+            config: oneShotConfig,
             kind: 'play',
             changes: state.settings,
           })
           showToast(
             getLang(state) === 'en'
-              ? 'Reference 4K Benchmark launched with PresentMon ETW recording (play 60s+ and close for summary)!'
-              : 'Teste Benchmark 4K iniciado com gravação PresentMon ETW (jogue 60s+ e feche para ver o resumo)!',
+              ? 'Reference 4K Benchmark launched (one-shot PresentMon ETW recording). Play 60s+ and close for summary!'
+              : 'Teste Benchmark 4K iniciado (gravação PresentMon ETW só nesta sessão). Jogue 60s+ e feche para ver o resumo!',
           )
         }
       } catch (err) {
@@ -1178,10 +1256,19 @@ async function handleClick(el: HTMLElement): Promise<void> {
       return
 
     case 'play-game':
+      if (!ensureShadersReadyForPlay()) return
       try {
         await persistConfigNow()
+        const cleanPlayConfig: Config = {
+          ...state.config,
+          launch: {
+            ...state.config.launch,
+            diagnosticCapture: false,
+            diagnosticPresentmon: false,
+          },
+        }
         await invoke('start_process', {
-          config: state.config,
+          config: cleanPlayConfig,
           kind: 'play',
           changes: state.settings,
         })
@@ -1280,27 +1367,117 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'modal-surface':
       return
     case 'open-benchmark-modal':
+      state.benchmarkNotice = null
       state.showBenchmarkModal = true
       render()
       void refreshBenchmarkStatus(false)
+      void refreshConfigSnapshot()
       return
+    case 'toggle-diag-presentmon': {
+      const next = !state.diagIncludePresentmon
+      if (next) {
+        const pmOk = await ensurePresentmonInstalled()
+        if (!pmOk) return
+        state.diagIncludePresentmon = true
+        state.benchmarkNotice = {
+          text:
+            getLang(state) === 'en'
+              ? 'PresentMon enabled for the next "Play with Diagnostics" session (will prompt Admin/UAC).'
+              : 'PresentMon ativado para a próxima sessão em "Jogar c/ Diagnóstico" (vai pedir permissão Admin/UAC).',
+          tone: 'info',
+        }
+      } else {
+        state.diagIncludePresentmon = false
+        state.benchmarkNotice = null
+      }
+      render()
+      return
+    }
+    case 'save-config-snapshot': {
+      try {
+        await persistConfigNow()
+        state.configSnapshot = await invoke<ConfigSnapshotInfo>('save_config_snapshot', {
+          config: state.config,
+          settings: state.settings,
+          reason: 'manual',
+        })
+        const msg =
+          getLang(state) === 'en'
+            ? 'Current configuration saved! You can restore it anytime in 1 click.'
+            : 'Configuração atual salva com sucesso! Você pode restaurá-la quando quiser em 1 clique.'
+        state.benchmarkNotice = { text: msg, tone: 'ok' }
+        showToast(msg)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'restore-config-snapshot': {
+      try {
+        const res = await invoke<{ config: Config; settings: Values; info: ConfigSnapshotInfo }>(
+          'restore_config_snapshot',
+          { config: state.config },
+        )
+        state.config = res.config
+        state.settings = res.settings
+        state.configSnapshot = res.info
+        const msg =
+          getLang(state) === 'en'
+            ? `Your saved configuration (${res.info.console === 'series-s' ? 'Series S' : 'Series X'} · ${res.info.resolution}) was restored!`
+            : `Sua configuração salva (${res.info.console === 'series-s' ? 'Series S' : 'Series X'} · ${res.info.resolution}) foi restaurada!`
+        state.benchmarkNotice = { text: msg, tone: 'ok' }
+        showToast(msg)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'toggle-prereleases': {
+      state.config.launch.includePrereleases = !state.config.launch.includePrereleases
+      await persistConfigNow()
+      state.updateInfo = null
+      render()
+      showToast(
+        state.config.launch.includePrereleases
+          ? getLang(state) === 'en'
+            ? 'Beta updates enabled — checking pre-releases...'
+            : 'Atualizações Beta ativadas — consultando pre-releases...'
+          : getLang(state) === 'en'
+            ? 'Switched to Stable releases only — checking...'
+            : 'Voltou para apenas versões Estáveis — consultando...',
+      )
+      void checkUpdates(false)
+      return
+    }
     case 'play-with-diagnostics': {
       if (state.processStatus?.active || state.shaderProgress?.active) return
+      if (!ensureShadersReadyForPlay()) return
       try {
-        state.config.launch.keepGameplayLogs = true
-        state.config.launch.diagnosticCapture = true
+        if (state.diagIncludePresentmon) {
+          const pmOk = await ensurePresentmonInstalled()
+          if (!pmOk) return
+        }
         await persistConfigNow()
         state.showBenchmarkModal = false
         render()
+        const oneShotConfig: Config = {
+          ...state.config,
+          launch: {
+            ...state.config.launch,
+            keepGameplayLogs: true,
+            diagnosticCapture: true,
+            diagnosticPresentmon: state.diagIncludePresentmon,
+          },
+        }
         await invoke('start_process', {
-          config: state.config,
+          config: oneShotConfig,
           kind: 'play',
           changes: state.settings,
         })
         showToast(
           getLang(state) === 'en'
-            ? 'Launched with Diagnostics ON (your settings preserved). Play 2–5 min, close the game, then click Benchmark → Export Logs (.zip).'
-            : 'Jogo iniciado com Diagnóstico ATIVO (suas configs mantidas). Jogue 2–5 min, feche e clique em Benchmark → Exportar Logs (.zip).',
+            ? 'Launched with one-shot Diagnostics ON (your settings preserved). Play at least 5 min, close, then click Benchmark & Diagnostics → Export Logs (.zip).'
+            : 'Jogo iniciado com Diagnóstico só nesta sessão (suas configs mantidas). Jogue pelo menos 5 min, feche e clique em Benchmark & Diagnósticos → Exportar Logs (.zip).',
         )
       } catch (err) {
         showToast(String(err), true)
@@ -1391,6 +1568,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         await invoke('install_update', {
           larpExe: state.config.paths.larpExe,
           gitUrl: state.config.community.gitUrl,
+          includePrereleases: Boolean(state.config.launch.includePrereleases),
         })
       } catch (err) {
         showToast(`Erro na atualização: ${err}`, true)
@@ -2358,6 +2536,7 @@ async function init(): Promise<void> {
 
   // First paint immediately shows hardware, settings, and live shader gate (< 50 ms).
   render()
+  void refreshConfigSnapshot()
 
   await listen<ProcessStatus>('process-status', (ev) => {
     const wasActive = Boolean(state.processStatus?.active)

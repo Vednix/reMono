@@ -795,6 +795,9 @@ impl Runner {
         let write_disk_logs = kind != Kind::Play
             || config.launch.keep_gameplay_logs
             || config.launch.diagnostic_capture;
+        if kind == Kind::Play {
+            prune_old_logs(base);
+        }
         let mut diag_session_dir: Option<PathBuf> = None;
         let (log, session_log) = if write_disk_logs {
             let logs = base.join("logs");
@@ -1369,6 +1372,89 @@ pub fn zip_logs(base: &Path, config: &Config) -> Result<PathBuf> {
 
     zip.finish()?;
     Ok(out_path)
+}
+
+/// Automatically prunes old gameplay session logs and exported log archives older than
+/// 7 days so disk usage stays bounded while keeping the newest sessions for crash reports.
+pub fn prune_old_logs(base: &Path) {
+    const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    const KEEP_MIN_SESSIONS: usize = 3;
+    const KEEP_MIN_ZIPS: usize = 2;
+    const MAX_LAUNCHER_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    const TRIM_LAUNCHER_LOG_KEEP: usize = 1024 * 1024;
+
+    let logs_dir = base.join("logs");
+    if !logs_dir.is_dir() {
+        return;
+    }
+
+    // 1. Prune sessions older than 7 days (always preserve the 3 newest sessions).
+    let sessions_dir = logs_dir.join("sessions");
+    if let Ok(rd) = fs::read_dir(&sessions_dir) {
+        let mut entries: Vec<(PathBuf, Option<std::time::SystemTime>)> = rd
+            .flatten()
+            .map(|e| {
+                let p = e.path();
+                let m = p.metadata().and_then(|meta| meta.modified()).ok();
+                (p, m)
+            })
+            .collect();
+        entries.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
+        for (idx, (path, modified)) in entries.into_iter().enumerate() {
+            if idx < KEEP_MIN_SESSIONS {
+                continue;
+            }
+            if modified.is_some_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE)) {
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    // 2. Prune exported reMono-logs-*.zip archives older than 7 days (keep newest 2).
+    if let Ok(rd) = fs::read_dir(&logs_dir) {
+        let mut zips: Vec<(PathBuf, Option<std::time::SystemTime>)> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("reMono-logs-") && n.ends_with(".zip"))
+            })
+            .map(|p| {
+                let m = p.metadata().and_then(|meta| meta.modified()).ok();
+                (p, m)
+            })
+            .collect();
+        zips.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
+        for (idx, (path, modified)) in zips.into_iter().enumerate() {
+            if idx < KEEP_MIN_ZIPS {
+                continue;
+            }
+            if modified.is_some_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE)) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    // 3. Cap launcher.log at 5 MiB (retain newest 1 MiB tail).
+    let main_log = logs_dir.join("launcher.log");
+    if let Ok(meta) = fs::metadata(&main_log)
+        && meta.len() > MAX_LAUNCHER_LOG_BYTES
+        && let Ok(bytes) = fs::read(&main_log)
+        && bytes.len() > TRIM_LAUNCHER_LOG_KEEP
+    {
+        let start = bytes.len() - TRIM_LAUNCHER_LOG_KEEP;
+        let slice = match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(off) => &bytes[start + off + 1..],
+            None => &bytes[start..],
+        };
+        let _ = fs::write(&main_log, slice);
+    }
 }
 
 fn write_diagnostic_profile(dir: &Path, config: &Config, changes: &Values) {

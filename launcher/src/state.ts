@@ -4,6 +4,7 @@ import type {
   Bootstrap,
   CacheVerifyReport,
   Config,
+  ConfigSnapshotInfo,
   Definition,
   Hardware,
   Lang,
@@ -118,6 +119,9 @@ export interface AppState {
   lastSettingsMtime: number
   benchmarkStatus: BenchmarkStatus | null
   benchmarkBusy: boolean
+  diagIncludePresentmon: boolean
+  benchmarkNotice: { text: string; tone: 'ok' | 'info' } | null
+  configSnapshot: ConfigSnapshotInfo | null
 }
 
 export function createInitialState(): AppState {
@@ -188,6 +192,9 @@ export function createInitialState(): AppState {
     lastSettingsMtime: 0,
     benchmarkStatus: null,
     benchmarkBusy: false,
+    diagIncludePresentmon: false,
+    benchmarkNotice: null,
+    configSnapshot: null,
   }
 }
 

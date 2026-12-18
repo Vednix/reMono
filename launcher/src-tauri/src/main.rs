@@ -93,6 +93,8 @@ struct Bootstrap {
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
+    let base_for_prune = state.base.clone();
+    std::thread::spawn(move || process::prune_old_logs(&base_for_prune));
     let pre = state
         .prewarmed
         .lock()
@@ -399,8 +401,12 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update(git_url: Option<String>) -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(move || reply(updater::check(git_url.as_deref())))
+async fn check_update(
+    git_url: Option<String>,
+    include_prereleases: Option<bool>,
+) -> Reply<updater::UpdateInfo> {
+    let beta = include_prereleases.unwrap_or(false);
+    async_runtime::spawn_blocking(move || reply(updater::check(git_url.as_deref(), beta)))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -411,8 +417,10 @@ async fn install_update(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
     git_url: Option<String>,
+    include_prereleases: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
+    let beta = include_prereleases.unwrap_or(false);
     async_runtime::spawn_blocking(move || {
         reply((|| {
             let _operation = state
@@ -423,7 +431,7 @@ async fn install_update(
                 !state.runner.busy() && !state.shader_compiler.busy(),
                 "Feche o jogo e a compilação de shaders antes de atualizar o reMono."
             );
-            updater::install_and_restart(&app, &state.base, &larp_exe, git_url.as_deref())
+            updater::install_and_restart(&app, &state.base, &larp_exe, git_url.as_deref(), beta)
         })())
     })
     .await
@@ -769,13 +777,79 @@ fn spawn_explorer_select(path: &Path) -> Result<()> {
         .map(PathBuf::from)
         .context("The Windows folder could not be located")?
         .join("explorer.exe");
-    let mut arg = std::ffi::OsString::from("/select,");
-    arg.push(path.as_os_str());
-    process::command(explorer)
-        .arg(arg)
-        .spawn()
+    let clean = path.to_string_lossy();
+    let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+    let mut cmd = process::command(explorer);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("/select,\"{clean}\""));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg(format!("/select,{clean}"));
+    }
+    cmd.spawn()
         .context("Highlighting file in Windows Explorer")?;
     Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoredConfig {
+    config: Config,
+    settings: Values,
+    info: config::ConfigSnapshotInfo,
+}
+
+#[tauri::command]
+fn config_snapshot_info(state: State<'_, Launcher>) -> Option<config::ConfigSnapshotInfo> {
+    config::snapshot_info(&state.base)
+}
+
+#[tauri::command]
+fn save_config_snapshot(
+    state: State<'_, Launcher>,
+    config: Config,
+    settings: Values,
+    reason: Option<String>,
+) -> Reply<config::ConfigSnapshotInfo> {
+    reply(config::save_snapshot(
+        &state.base,
+        &config.launch,
+        &settings,
+        reason.as_deref().unwrap_or("manual"),
+    ))
+}
+
+#[tauri::command]
+fn restore_config_snapshot(
+    state: State<'_, Launcher>,
+    mut config: Config,
+) -> Reply<RestoredConfig> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        let snap = config::load_snapshot(&state.base)?;
+        let info = snap.info();
+        let keep_first_boot = config.launch.first_boot_done;
+        let keep_ui_mode = config.launch.ui_mode.clone();
+        let keep_lang = config.launch.language.clone();
+        config.launch = snap.launch;
+        config.launch.first_boot_done = keep_first_boot;
+        if config.launch.ui_mode.is_empty() {
+            config.launch.ui_mode = keep_ui_mode;
+        }
+        if config.launch.language.is_empty() {
+            config.launch.language = keep_lang;
+        }
+        config.save(&state.base)?;
+        settings::save(&config.paths.data_dir, &snap.settings)?;
+        Ok(RestoredConfig {
+            config,
+            settings: snap.settings,
+            info,
+        })
+    })())
 }
 
 #[tauri::command]
@@ -962,6 +1036,9 @@ fn main() {
             benchmark_status,
             start_benchmark_capture,
             open_benchmarks_folder,
+            config_snapshot_info,
+            save_config_snapshot,
+            restore_config_snapshot,
             pc_checks,
             pc_fix,
             find_saves,

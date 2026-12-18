@@ -79,6 +79,7 @@ export interface LaunchOptions {
   language: string
   uiMode: 'simple' | 'advanced' | string
   autoSaveBackupCount: number
+  includePrereleases: boolean
 }
 
 export interface Theme {
@@ -159,6 +160,13 @@ export interface BenchmarkStatus {
   presentmonPath: string | null
   benchmarksDir: string
   latest: BenchmarkSummary | null
+}
+
+export interface ConfigSnapshotInfo {
+  savedAt: number
+  reason: string
+  console: string
+  resolution: string
 }
 
 export interface ProcessStatus {

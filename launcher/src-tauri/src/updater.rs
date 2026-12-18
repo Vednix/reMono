@@ -339,29 +339,42 @@ fn no_release_info(repo: &str) -> UpdateInfo {
     }
 }
 
-pub fn check(git_url: Option<&str>) -> Result<UpdateInfo> {
+fn pick_best_release(releases: Vec<GitHubRelease>, include_prereleases: bool) -> Option<GitHubRelease> {
+    let mut best: Option<(Option<SemVer>, GitHubRelease)> = None;
+    for rel in releases {
+        if rel.draft || (!include_prereleases && rel.prerelease) {
+            continue;
+        }
+        let ver = parse_semver(&rel.tag_name);
+        let replace = match &best {
+            None => true,
+            Some((best_ver, _)) => match (&ver, best_ver) {
+                (Some(a), Some(b)) => a > b,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if replace {
+            best = Some((ver, rel));
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateInfo> {
     let repo = git_url
         .and_then(parse_github_repo)
         .unwrap_or_else(|| DEFAULT_REPO.to_owned());
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let client = http_client(Duration::from_secs(20))?;
-    let response = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .with_context(|| format!("Checking GitHub ({repo}) for reMono updates"))?;
 
-    if response.status().as_u16() == 404 {
-        // GitHub returns 404 on `/releases/latest` both when zero releases exist AND when
-        // only pre-releases exist. Fall back to `/releases?per_page=5` so pre-releases work live.
-        let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    if include_prereleases {
+        let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
         let list_resp = client
             .get(&list_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
-            .with_context(|| format!("Checking GitHub ({repo}) pre-releases"))?;
+            .with_context(|| format!("Checking GitHub ({repo}) releases (beta channel)"))?;
         if list_resp.status().as_u16() == 404 {
             return Ok(no_release_info(&repo));
         }
@@ -373,11 +386,23 @@ pub fn check(git_url: Option<&str>) -> Result<UpdateInfo> {
         let list_body = list_resp.text().context("Reading GitHub releases list")?;
         let releases: Vec<GitHubRelease> =
             serde_json::from_str(&list_body).context("Parsing releases list JSON")?;
-        let first = releases.into_iter().find(|r| !r.draft);
-        return Ok(match first {
+        return Ok(match pick_best_release(releases, true) {
             Some(rel) => build_release_info(&repo, rel),
             None => no_release_info(&repo),
         });
+    }
+
+    // Default stable channel: `/releases/latest` only returns published non-prerelease releases.
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let response = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .with_context(|| format!("Checking GitHub ({repo}) for stable reMono updates"))?;
+
+    if response.status().as_u16() == 404 {
+        return Ok(no_release_info(&repo));
     }
     ensure!(
         response.status().is_success(),
@@ -386,6 +411,9 @@ pub fn check(git_url: Option<&str>) -> Result<UpdateInfo> {
     );
     let body = response.text().context("Reading GitHub release response")?;
     let release: GitHubRelease = serde_json::from_str(&body).context("Parsing release JSON")?;
+    if release.draft || release.prerelease {
+        return Ok(no_release_info(&repo));
+    }
     Ok(build_release_info(&repo, release))
 }
 
@@ -523,8 +551,14 @@ fn write_member_safe(target: &Path, reader: &mut impl Read, expected_size: u64) 
     Ok(())
 }
 
-pub fn install_and_restart(app: &AppHandle, base: &Path, larp_exe: &Path, git_url: Option<&str>) -> Result<UpdateInfo> {
-    let info = check(git_url)?;
+pub fn install_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    larp_exe: &Path,
+    git_url: Option<&str>,
+    include_prereleases: bool,
+) -> Result<UpdateInfo> {
+    let info = check(git_url, include_prereleases)?;
     if !info.update_available {
         return Ok(info);
     }

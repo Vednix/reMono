@@ -220,6 +220,8 @@ pub struct LaunchOptions {
     pub ui_mode: String,
     /// Number of automatic save backups retained when closing the game (0 = disabled, default = 20).
     pub auto_save_backup_count: u32,
+    /// Opt-in to beta/pre-release GitHub builds in the auto-updater (default: false = stable releases only).
+    pub include_prereleases: bool,
 }
 
 impl Default for LaunchOptions {
@@ -280,6 +282,7 @@ impl Default for LaunchOptions {
             language: detect_system_language().into(),
             ui_mode: "simple".into(),
             auto_save_backup_count: 20,
+            include_prereleases: false,
         }
     }
 }
@@ -1062,6 +1065,79 @@ pub fn auto_detect_game_dir(base: &Path, max_ms: u64) -> Option<PathBuf> {
         return Some(found);
     }
     scan_roots(&drive_roots, 1)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSnapshot {
+    pub saved_at: u64,
+    pub reason: String,
+    pub launch: LaunchOptions,
+    pub settings: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSnapshotInfo {
+    pub saved_at: u64,
+    pub reason: String,
+    pub console: String,
+    pub resolution: String,
+}
+
+impl ConfigSnapshot {
+    pub fn info(&self) -> ConfigSnapshotInfo {
+        ConfigSnapshotInfo {
+            saved_at: self.saved_at,
+            reason: self.reason.clone(),
+            console: self.launch.console.clone(),
+            resolution: self.launch.resolution.clone(),
+        }
+    }
+}
+
+pub fn snapshot_path(base: &Path) -> PathBuf {
+    base.join("config-backup.json")
+}
+
+pub fn save_snapshot(
+    base: &Path,
+    launch: &LaunchOptions,
+    settings: &BTreeMap<String, String>,
+    reason: &str,
+) -> Result<ConfigSnapshotInfo> {
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let snap = ConfigSnapshot {
+        saved_at,
+        reason: reason.to_owned(),
+        launch: launch.clone(),
+        settings: settings.clone(),
+    };
+    let path = snapshot_path(base);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(&snap)?;
+    fs::write(&tmp, bytes)?;
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        fs::rename(&tmp, &path)?;
+    }
+    Ok(snap.info())
+}
+
+pub fn load_snapshot(base: &Path) -> Result<ConfigSnapshot> {
+    let path = snapshot_path(base);
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("No saved configuration backup found at {}", path.display()))?;
+    serde_json::from_str(&raw).context("Parsing saved configuration backup")
+}
+
+pub fn snapshot_info(base: &Path) -> Option<ConfigSnapshotInfo> {
+    load_snapshot(base).ok().map(|s| s.info())
 }
 
 #[cfg(test)]

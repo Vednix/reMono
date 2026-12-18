@@ -77,6 +77,109 @@ function outdatedReasonText(reason: string | null | undefined, lang: 'pt-BR' | '
   return reason ?? null
 }
 
+function formatShaderTierLabel(tier: string, lang: 'pt-BR' | 'en'): string {
+  const k = tier.trim().toLowerCase()
+  if (k === 'quick' || k === 'basic' || k === 'fast') return lang === 'en' ? 'Quick' : 'Rápido'
+  if (k === 'recommended') return lang === 'en' ? 'Recommended' : 'Recomendado'
+  if (k === 'complete' || k === 'full') return lang === 'en' ? 'Complete' : 'Completo'
+  return tier
+}
+
+/** Safe Markdown-to-HTML renderer for GitHub release notes (escapes HTML first). */
+function renderReleaseNotesHtml(raw: string): string {
+  const inline = (line: string): string => {
+    let s = esc(line)
+    const codes: string[] = []
+    s = s.replace(/`([^`]+)`/g, (_m, g1) => {
+      codes.push(`<code>${g1}</code>`)
+      return `\u0000CODE${codes.length - 1}\u0000`
+    })
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<strong>$1</strong>')
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    s = s.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>')
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codes[Number(i)] ?? '')
+    return s
+  }
+
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  const out: string[] = []
+  let inList = false
+  let inTable = false
+
+  const closeList = () => {
+    if (inList) {
+      out.push('</ul>')
+      inList = false
+    }
+  }
+  const closeTable = () => {
+    if (inTable) {
+      out.push('</tbody></table>')
+      inTable = false
+    }
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (!trimmed) {
+      closeList()
+      closeTable()
+      continue
+    }
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length > 2) {
+      closeList()
+      const cells = trimmed
+        .slice(1, -1)
+        .split('|')
+        .map((c) => c.trim())
+      const isSep = cells.every((c) => /^:?-{2,}:?$/.test(c))
+      if (isSep) continue
+      if (!inTable) {
+        inTable = true
+        out.push(`<table><thead><tr>${cells.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>`)
+      } else {
+        out.push(`<tr>${cells.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`)
+      }
+      continue
+    }
+    closeTable()
+
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      closeList()
+      out.push('<hr>')
+      continue
+    }
+    const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/)
+    if (hMatch) {
+      closeList()
+      const lvl = hMatch[1].length
+      out.push(`<h${lvl}>${inline(hMatch[2])}</h${lvl}>`)
+      continue
+    }
+    if (trimmed.startsWith('>')) {
+      closeList()
+      const body = trimmed.replace(/^>\s?/, '')
+      if (/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.test(body)) continue
+      out.push(`<blockquote>${inline(body)}</blockquote>`)
+      continue
+    }
+    const liMatch = trimmed.match(/^[-*•]\s+(.+)$/)
+    if (liMatch) {
+      if (!inList) {
+        out.push('<ul>')
+        inList = true
+      }
+      out.push(`<li>${inline(liMatch[1])}</li>`)
+      continue
+    }
+    closeList()
+    out.push(`<p>${inline(trimmed)}</p>`)
+  }
+  closeList()
+  closeTable()
+  return out.join('')
+}
+
 function outdatedShortLabel(reason: string | null | undefined, lang: 'pt-BR' | 'en'): string {
   if (reason === 'engine-updated' || reason === 'schema-updated') {
     return lang === 'en' ? 'reMono shaders updated' : 'Shaders do reMono atualizados'
@@ -709,9 +812,10 @@ function renderTitlebar(s: AppState): string {
           <button type="button" class="${!adv ? 'active' : ''}" data-action="launch-ui-mode" data-value="simple">${lang === 'en' ? 'Simple' : 'Simples'}</button>
           <button type="button" class="${adv ? 'active' : ''}" data-action="launch-ui-mode" data-value="advanced">${lang === 'en' ? 'Advanced' : 'Avançado'}</button>
         </div>
-        <button type="button" class="win-btn console-toggle ${s.showBenchmarkModal || s.config?.launch.diagnosticCapture ? 'active' : ''}" data-action="open-benchmark-modal" title="${lang === 'en' ? 'Reference 4K Benchmark & Diagnostic Logs' : 'Benchmark 4K de Referência e Logs de Diagnóstico'}">
-          ${s.benchmarkBusy || s.config?.launch.diagnosticCapture ? '<span class="pulse-dot"></span>' : ''}
-          <span>${lang === 'en' ? 'Benchmark' : 'Benchmark'}</span>
+        <button type="button" class="win-btn bench-toggle ${s.showBenchmarkModal ? 'active' : ''}" data-action="open-benchmark-modal" title="${lang === 'en' ? 'Reference 4K Benchmark & Diagnostic Logs' : 'Benchmark 4K de Referência e Logs de Diagnóstico'}">
+          ${s.benchmarkBusy ? '<span class="pulse-dot"></span>' : ''}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+          <span>${lang === 'en' ? 'Benchmark & Diagnostics' : 'Benchmark & Diagnósticos'}</span>
         </button>
         <button type="button" class="win-btn console-toggle ${s.consoleOpen ? 'active' : ''}" data-action="toggle-console" title="${esc(t(lang, 'title.console'))}">
           ${busy ? '<span class="pulse-dot"></span>' : ''}
@@ -1321,8 +1425,8 @@ function renderShadersTab(s: AppState): string {
         : 'Escolha o nível abaixo e clique no botão ao lado. O botão Jogar libera automaticamente ao concluir.'
       : sc?.checkpoint && !compiling
         ? lang === 'en'
-          ? `Last run: <strong>${esc(sc.checkpoint.tier)}</strong> (${fmtNum(sc.checkpoint.done)} / ${fmtNum(sc.checkpoint.total)} · ${sc.checkpoint.completed ? 'Completed' : 'Paused'}). Existing files are skipped automatically.`
-          : `Último preparo: <strong>${esc(sc.checkpoint.tier)}</strong> (${fmtNum(sc.checkpoint.done)} / ${fmtNum(sc.checkpoint.total)} · ${sc.checkpoint.completed ? 'Concluído' : 'Pausado'}). Arquivos já prontos são pulados automaticamente.`
+          ? `Last run: <strong>${esc(formatShaderTierLabel(sc.checkpoint.tier, lang))}</strong> (${fmtNum(sc.checkpoint.done)} / ${fmtNum(sc.checkpoint.total)} · ${sc.checkpoint.completed ? 'Completed' : 'Paused'}). Existing files are skipped automatically.`
+          : `Último preparo: <strong>${esc(formatShaderTierLabel(sc.checkpoint.tier, lang))}</strong> (${fmtNum(sc.checkpoint.done)} / ${fmtNum(sc.checkpoint.total)} · ${sc.checkpoint.completed ? 'Concluído' : 'Pausado'}). Arquivos já prontos são pulados automaticamente.`
         : lang === 'en'
           ? 'Select a level below to expand your cache anytime. Existing compiled files are skipped automatically.'
           : 'Escolha um nível abaixo para expandir o cache quando quiser. Arquivos já prontos são pulados automaticamente.'
@@ -1447,7 +1551,29 @@ function renderShadersTab(s: AppState): string {
             : ''
         }
       </div>
-      ${u?.notes ? `<div class="mod-guide" style="margin-top:12px;max-height:140px;overflow-y:auto">${esc(u.notes)}</div>` : ''}
+      <div class="setting-row" style="margin-top:10px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'Include Beta Updates (Pre-releases)' : 'Receber Atualizações Beta (Pre-releases)'}
+            <span class="pill ${s.config?.launch.includePrereleases ? 'warn' : ''}">${
+              s.config?.launch.includePrereleases
+                ? lang === 'en'
+                  ? 'Beta Channel'
+                  : 'Canal Beta'
+                : lang === 'en'
+                  ? 'Stable Only (Default)'
+                  : 'Somente Estáveis (Padrão)'
+            }</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'By default, reMono only notifies about stable releases. Enable this option to test beta pre-release builds early.'
+              : 'Por padrão, o launcher busca apenas versões estáveis. Ative esta opção se quiser receber versões beta (pre-releases) antecipadamente.'
+          }</div>
+        </div>
+        <div class="setting-ctrl">${toggleBtn('toggle-prereleases', Boolean(s.config?.launch.includePrereleases), 'includePrereleases')}</div>
+      </div>
+      ${u?.notes ? `<div class="release-notes-md">${renderReleaseNotesHtml(u.notes)}</div>` : ''}
     </div>
   `
 
@@ -2983,66 +3109,51 @@ function renderSettingsTab(s: AppState): string {
 
       <div class="card">
         <div class="card-title">
-          <span>Logs de Gameplay &amp; Diagnóstico para Melhorias</span>
-          <div style="display:flex;gap:6px">
-            <button type="button" class="btn sm" data-action="zip-logs">Compactar Logs (.zip)</button>
-            <button type="button" class="btn sm" data-action="open-logs">Abrir Pasta Logs</button>
+          <span>${lang === 'en' ? 'Personal Config Backup & Gameplay Logs' : 'Backup da Configuração & Logs de Gameplay'}</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn sm" data-action="open-benchmark-modal">${lang === 'en' ? 'Benchmark & Diagnostics' : 'Benchmark & Diagnósticos'}</button>
+            <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'}</button>
+            <button type="button" class="btn sm" data-action="open-logs">${lang === 'en' ? 'Open Logs Folder' : 'Abrir Pasta Logs'}</button>
           </div>
         </div>
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label">
-              Manter arquivos .log das gameplays
-              <span class="pill ok">~0% impacto · Sem Admin</span>
-            </div>
-            <div class="setting-desc">Salva <code>logs/sessions/*.log</code> com resumo a cada 5s (FPS, draws, tempo de preparo, coordenadas e velocidade) para depuração de erros.</div>
-          </div>
-          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.keepGameplayLogs, 'keepGameplayLogs')}</div>
-        </div>
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label">
-              ${lang === 'en' ? 'Advanced Diagnostics Capture' : 'Coleta Avançada de Diagnóstico (para otimizações)'}
-              <span class="pill info">${lang === 'en' ? '~0.5–1.5% CPU (<0.3 FPS) · No Admin' : '~0,5–1,5% CPU (&lt;0,3 FPS) · Sem Admin'}</span>
-            </div>
-            <div class="setting-desc">${
-              lang === 'en'
-                ? 'Creates a structured <code>logs/sessions/session-*/</code> folder with <code>LARP_STREAM_TIMING=1</code> (streaming/mips/heap/GPU stalls in <code>game.log</code>), <code>profile.json</code> (hardware + config), and <code>metrics.csv</code> (RAM/CPU 1 Hz).'
-                : 'Cria pasta estruturada <code>logs/sessions/session-*/</code> com <code>LARP_STREAM_TIMING=1</code> (stalls de streaming/mips/heap/GPU no <code>game.log</code>), <code>profile.json</code> (hardware + config) e <code>metrics.csv</code> (RAM/CPU 1 Hz).'
-            }</div>
-          </div>
-          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.diagnosticCapture, 'diagnosticCapture')}</div>
-        </div>
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label">
-              ${lang === 'en' ? 'PresentMon ETW Per-Frame Capture (frames.csv)' : 'Captura quadro-a-quadro PresentMon ETW (frames.csv)'}
-              <span class="pill uac">${lang === 'en' ? '🛡 Requires Admin (UAC)' : '🛡 Requer Admin (UAC)'}</span>
-              <span class="pill warn">${lang === 'en' ? '~1–2% CPU (~0.5–1 FPS)' : '~1–2% CPU (~0,5–1 FPS)'}</span>
+              ${lang === 'en' ? 'My Saved Configuration Snapshot' : 'Backup da Minha Configuração Atual'}
               ${
-                s.benchmarkStatus?.presentmonInstalled || s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified')
-                  ? `<span class="pill ok">PresentMon 2.6.1 OK</span>`
-                  : `<span class="pill">${lang === 'en' ? 'Not installed (~1 MB)' : 'Não instalado (~1 MB)'}</span>`
+                s.configSnapshot
+                  ? `<span class="pill ok">${lang === 'en' ? 'Saved' : 'Salva'}: ${esc(s.configSnapshot.console === 'series-s' ? 'Series S' : 'Series X')} · ${esc(s.configSnapshot.resolution)}</span>`
+                  : `<span class="pill">${lang === 'en' ? 'Not saved yet' : 'Nenhum backup salvo'}</span>`
               }
             </div>
             <div class="setting-desc">${
               lang === 'en'
-                ? 'Records per-frame ETW frametimes into the session folder for exact 1% low and P99 analysis. Automatically downloads official Intel PresentMon 2.6.1 (SHA-256 verified) in 1 click if missing.'
-                : 'Grava frametime real quadro-a-quadro dentro da pasta da sessão para calcular 1% low e P99 exatos. Baixa automaticamente o Intel PresentMon 2.6.1 oficial (verificado por SHA-256) em 1 clique se estiver ausente.'
+                ? 'Save your current graphics & launcher setup before experimenting (or before applying Reference 4K) so you can restore it anytime in 1 click.'
+                : 'Salve suas configurações gráficas e do launcher antes de testar ajustes (também salvo automaticamente ao aplicar o 4K Referência) para restaurar em 1 clique.'
             }</div>
           </div>
-          <div class="setting-ctrl">
+          <div class="setting-ctrl" style="gap:6px">
+            <button type="button" class="btn sm" data-action="save-config-snapshot">${lang === 'en' ? 'Save Current Config' : 'Salvar Config Atual'}</button>
             ${
-              !(s.benchmarkStatus?.presentmonInstalled || s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified'))
-                ? `<button type="button" class="btn primary sm" data-action="install-runtime" data-id="presentmon" ${s.downloadingRuntime ? 'disabled' : ''}>${
-                    s.downloadingRuntime === 'presentmon'
-                      ? (lang === 'en' ? 'Installing...' : 'Instalando...')
-                      : (lang === 'en' ? 'Install PresentMon (1 MB)' : 'Instalar PresentMon (1 MB)')
-                  }</button>`
+              s.configSnapshot
+                ? `<button type="button" class="btn sm primary" data-action="restore-config-snapshot">${lang === 'en' ? 'Restore Saved Config' : 'Restaurar Config Salva'}</button>`
                 : ''
             }
-            ${toggleBtn('toggle-presentmon', cfg.launch.diagnosticPresentmon, 'diagnosticPresentmon')}
           </div>
+        </div>
+        <div class="setting-row" style="border-bottom:none">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Keep lightweight gameplay logs' : 'Manter logs leves de gameplay'}
+              <span class="pill ok">${lang === 'en' ? '~0% impact · Auto-cleaned after 7 days' : '~0% impacto · Auto-limpeza em 7 dias'}</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Saves lightweight 5s FPS/draw summaries for crash troubleshooting (oldest sessions are auto-pruned after 7 days; crash details in <code>crashes.log</code> are always captured automatically). For deep CPU/GPU optimization telemetry, use <strong>Benchmark & Diagnostics → Play with Diagnostics</strong>.'
+                : 'Salva logs leves com resumo a cada 5s para investigar crashes (sessões com mais de 7 dias são apagadas automaticamente; erros fatais em <code>crashes.log</code> são sempre registrados). Para telemetria profunda de CPU/GPU, use <strong>Benchmark & Diagnósticos → Jogar c/ Diagnóstico</strong>.'
+            }</div>
+          </div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.keepGameplayLogs, 'keepGameplayLogs')}</div>
         </div>
       </div>
 
@@ -3607,9 +3718,6 @@ function renderModals(s: AppState): string {
   if (s.showBenchmarkModal && s.config) {
     const cfg = s.config
     const hw = s.hardware
-    const dw = hw?.desktopWidth ?? null
-    const dh = hw?.desktopHeight ?? null
-    const desktopIs4k = dw != null && dh != null && dw >= 3840 && dh >= 2160
     const gpuLower = (hw?.gpu ?? '').toLowerCase()
     const isIntelGpu = gpuLower.includes('intel') && !gpuLower.includes('nvidia') && !gpuLower.includes('radeon')
     const expectedUpMode = isIntelGpu ? 'ultra quality' : 'quality'
@@ -3629,159 +3737,141 @@ function renderModals(s: AppState): string {
     const latest = s.benchmarkStatus?.latest ?? null
     const gameRunning = Boolean(s.processStatus?.active && s.processStatus.kind === 'play')
     const busyAny = Boolean(s.processStatus?.active || s.shaderProgress?.active)
+    const snap = s.configSnapshot
 
     return `
       <div class="modal-backdrop" data-action="close-modals">
         <div class="modal bench-modal" data-action="modal-surface">
-          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-shrink:0">
             <div>
-              <h2 style="margin:0">${lang === 'en' ? 'Benchmark & Diagnostics' : 'Benchmark & Diagnóstico'}</h2>
+              <h2 style="margin:0">${lang === 'en' ? 'Benchmark & Diagnostics' : 'Benchmark & Diagnósticos'}</h2>
               <p class="modal-sub" style="margin:4px 0 0">${
                 lang === 'en'
-                  ? 'Standardized 4K testing and 1-click gameplay log bundles for CPU/GPU optimization support.'
+                  ? 'Standardized 4K testing and 1-click diagnostic sessions for CPU/GPU optimization support.'
                   : 'Testes padronizados em 4K e coleta de logs em 1 clique para suporte e otimizações de CPU/GPU.'
               }</p>
             </div>
             <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
           </div>
 
-          <div class="bench-modal-section primary-sec">
-            <div class="ref-bench-head">
-              <div style="min-width:0;flex:1">
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                  <strong style="font-size:14px">${lang === 'en' ? 'Reference 4K Benchmark Mode' : 'Modo Benchmark 4K de Referência'}</strong>
-                  ${refActive ? `<span class="pill ok">${lang === 'en' ? 'Active Profile' : 'Perfil Ativo'}</span>` : `<span class="pill info">Series X · 4K · RT ON · FG OFF</span>`}
+          ${
+            s.benchmarkNotice
+              ? `<div class="bench-inline-notice ${s.benchmarkNotice.tone}"><span>${s.benchmarkNotice.tone === 'ok' ? '✓' : 'ℹ'}</span><span>${esc(s.benchmarkNotice.text)}</span></div>`
+              : ''
+          }
+
+          <div class="bench-modal-body">
+            <div class="bench-modal-section primary-sec">
+              <div class="ref-bench-head">
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <strong style="font-size:14px">${lang === 'en' ? 'Reference 4K Benchmark Mode' : 'Modo Benchmark 4K de Referência'}</strong>
+                    ${refActive ? `<span class="pill ok">✓ ${lang === 'en' ? 'Active Profile' : 'Perfil 4K Ativo'}</span>` : `<span class="pill info">Series X · 4K · RT ON · FG OFF</span>`}
+                    <span class="pill ${pmReady ? 'ok' : ''}">PresentMon: ${pmReady ? 'OK' : (lang === 'en' ? 'Auto-install (~1 MB)' : 'Auto-instalar (~1 MB)')}</span>
+                  </div>
+                  <div style="font-size:12px;color:var(--fg-muted);margin-top:4px">${
+                    lang === 'en'
+                      ? 'Applies the standard comparison preset (Series X, 3840×2160, 6236 MB stream pool, Quality upscaling, Hardware RT ON, FG OFF, Detailed F9 HUD). Your current settings are backed up automatically so you can restore them anytime.'
+                      : 'Aplica o preset padrão de comparação (Series X, 3840×2160, stream pool 6236 MB, upscaling Quality, RT Hardware ON, FG OFF, HUD F9 Detalhado). Suas configs atuais são salvas automaticamente para restaurar quando quiser.'
+                  }</div>
+                </div>
+                <div class="ref-bench-actions">
+                  <button type="button" class="btn sm" data-action="apply-preset" data-value="ref-4k" ${s.benchmarkBusy ? 'disabled' : ''}>${
+                    refActive
+                      ? (lang === 'en' ? '✓ 4K Active' : '✓ 4K Ativo')
+                      : (lang === 'en' ? 'Apply Reference 4K' : 'Aplicar 4K Referência')
+                  }</button>
                   ${
-                    dw != null && dh != null
-                      ? `<span class="pill ${desktopIs4k ? 'ok' : ''}">${lang === 'en' ? 'Desktop' : 'Monitor'}: ${dw}×${dh}${desktopIs4k ? ' ✓' : ''}</span>`
+                    snap
+                      ? `<button type="button" class="btn sm" data-action="restore-config-snapshot" ${s.benchmarkBusy ? 'disabled' : ''}>${
+                          lang === 'en' ? 'Restore My Config' : 'Restaurar Minha Config'
+                        }</button>`
                       : ''
                   }
-                  <span class="pill ${pmReady ? 'ok' : ''}">PresentMon: ${pmReady ? 'OK' : (lang === 'en' ? 'Auto-install (~1 MB)' : 'Auto-instalar (~1 MB)')}</span>
+                  <button type="button" class="btn primary sm" data-action="record-reference-test" ${s.benchmarkBusy || pmDownloading ? 'disabled' : ''}>${
+                    pmDownloading
+                      ? (lang === 'en' ? 'Installing PresentMon...' : 'Instalando PresentMon...')
+                      : gameRunning
+                        ? (lang === 'en' ? 'Capture 65s PresentMon CSV' : 'Capturar 65s PresentMon CSV')
+                        : (lang === 'en' ? 'Record Reference Test (60s+)' : 'Gravar Teste de Referência (60s+)')
+                  }</button>
                 </div>
-                <div style="font-size:12px;color:var(--fg-muted);margin-top:4px">${
-                  lang === 'en'
-                    ? 'Applies the standard comparison preset (Series X, 3840×2160, 6236 MB stream pool, Quality upscaling, Hardware RT ON, FG OFF, Detailed F9 HUD) and optionally records a PresentMon ETW CSV.'
-                    : 'Aplica o preset padrão de comparação (Series X, 3840×2160, stream pool 6236 MB, upscaling Quality, RT Hardware ON, FG OFF, HUD F9 Detalhado) e opcionalmente grava um CSV no PresentMon ETW.'
-                }</div>
               </div>
-              <div class="ref-bench-actions">
-                <button type="button" class="btn sm" data-action="apply-preset" data-value="ref-4k" ${s.benchmarkBusy ? 'disabled' : ''}>${
-                  lang === 'en' ? 'Apply Reference 4K' : 'Aplicar 4K Referência'
-                }</button>
-                <button type="button" class="btn primary sm" data-action="record-reference-test" ${s.benchmarkBusy || pmDownloading ? 'disabled' : ''}>${
-                  pmDownloading
-                    ? (lang === 'en' ? 'Installing PresentMon...' : 'Instalando PresentMon...')
-                    : gameRunning
-                      ? (lang === 'en' ? 'Capture 65s PresentMon CSV' : 'Capturar 65s PresentMon CSV')
-                      : (lang === 'en' ? 'Record Reference Test (60s+)' : 'Gravar Teste de Referência (60s+)')
-                }</button>
-              </div>
-            </div>
-            ${
-              dw != null && dh != null && !desktopIs4k
-                ? `
-              <div class="ref-bench-warn">
-                <strong>${lang === 'en' ? 'Monitor note' : 'Nota sobre o monitor'} (${dw}×${dh}):</strong>
-                ${
-                  lang === 'en'
-                    ? 'reMono already renders the real 1440p → 4K workload internally even on 1080p/1440p displays. Enabling NVIDIA DSR or AMD VSR is optional and only needed if you want native 4K desktop output.'
-                    : 'o reMono já renderiza a carga real de 1440p → 4K internamente mesmo em monitores 1080p/1440p. Ativar NVIDIA DSR ou AMD VSR é opcional caso queira a área de trabalho em 4K nativo.'
-                }
-              </div>
-            `
-                : ''
-            }
-            ${
-              latest
-                ? `
-              <div class="ref-bench-summary">
-                <div class="ref-bench-summary-head">
-                  <span><strong>${lang === 'en' ? 'Last PresentMon Capture:' : 'Última Captura PresentMon:'}</strong> <code>${esc(latest.fileName)}</code> · reMono v${esc(latest.appVersion)} · ${esc(latest.resolution)} · ${esc(latest.upscaler)}</span>
-                  <div style="display:flex;gap:6px">
-                    <button type="button" class="btn sm" data-action="refresh-benchmark">${lang === 'en' ? 'Refresh' : 'Atualizar'}</button>
-                    <button type="button" class="btn sm" data-action="open-benchmarks-folder">${lang === 'en' ? 'Open Folder' : 'Abrir Pasta'}</button>
+              ${
+                latest
+                  ? `
+                <div class="ref-bench-summary">
+                  <div class="ref-bench-summary-head">
+                    <span><strong>${lang === 'en' ? 'Last PresentMon Capture:' : 'Última Captura PresentMon:'}</strong> <code>${esc(latest.fileName)}</code> · reMono v${esc(latest.appVersion)} · ${esc(latest.resolution)} · ${esc(latest.upscaler)}</span>
+                    <div style="display:flex;gap:6px">
+                      <button type="button" class="btn sm" data-action="refresh-benchmark">${lang === 'en' ? 'Refresh' : 'Atualizar'}</button>
+                      <button type="button" class="btn sm" data-action="open-benchmarks-folder">${lang === 'en' ? 'Open Folder' : 'Abrir Pasta'}</button>
+                    </div>
+                  </div>
+                  <div class="ref-bench-metrics">
+                    <div class="ref-bench-metric"><div class="k">AVG FPS</div><div class="v accent">${latest.avgFps.toFixed(1)}</div></div>
+                    <div class="ref-bench-metric"><div class="k">1% Low</div><div class="v ok">${latest.low1Fps.toFixed(1)}</div></div>
+                    <div class="ref-bench-metric"><div class="k">0.1% Low</div><div class="v">${latest.low01Fps.toFixed(1)}</div></div>
+                    <div class="ref-bench-metric"><div class="k">Min / Max</div><div class="v">${latest.minFps.toFixed(0)} / ${latest.maxFps.toFixed(0)}</div></div>
+                    <div class="ref-bench-metric"><div class="k">${lang === 'en' ? 'Duration' : 'Duração'}</div><div class="v">${latest.durationSecs.toFixed(1)}s</div></div>
+                    ${
+                      latest.peakRamGb != null
+                        ? `<div class="ref-bench-metric"><div class="k">RAM Peak</div><div class="v">${latest.peakRamGb.toFixed(1)} GB</div></div>`
+                        : `<div class="ref-bench-metric"><div class="k">&gt;50 ms</div><div class="v">${latest.hitches50ms}</div></div>`
+                    }
                   </div>
                 </div>
-                <div class="ref-bench-metrics">
-                  <div class="ref-bench-metric"><div class="k">AVG FPS</div><div class="v accent">${latest.avgFps.toFixed(1)}</div></div>
-                  <div class="ref-bench-metric"><div class="k">1% Low</div><div class="v ok">${latest.low1Fps.toFixed(1)}</div></div>
-                  <div class="ref-bench-metric"><div class="k">0.1% Low</div><div class="v">${latest.low01Fps.toFixed(1)}</div></div>
-                  <div class="ref-bench-metric"><div class="k">Min / Max</div><div class="v">${latest.minFps.toFixed(0)} / ${latest.maxFps.toFixed(0)}</div></div>
-                  <div class="ref-bench-metric"><div class="k">${lang === 'en' ? 'Duration' : 'Duração'}</div><div class="v">${latest.durationSecs.toFixed(1)}s</div></div>
-                  ${
-                    latest.peakRamGb != null
-                      ? `<div class="ref-bench-metric"><div class="k">RAM Peak</div><div class="v">${latest.peakRamGb.toFixed(1)} GB</div></div>`
-                      : `<div class="ref-bench-metric"><div class="k">&gt;50 ms</div><div class="v">${latest.hitches50ms}</div></div>`
-                  }
-                </div>
-              </div>
-            `
-                : ''
-            }
-          </div>
+              `
+                  : ''
+              }
+            </div>
 
-          <div class="bench-modal-section">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="bench-modal-section">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
                 <strong style="font-size:14px">${lang === 'en' ? 'Diagnostic & Support Logs (CPU/GPU Tuning)' : 'Logs de Diagnóstico (Otimização & Suporte)'}</strong>
-                ${cfg.launch.diagnosticCapture ? `<span class="pill ok">${lang === 'en' ? 'Active' : 'Ativo'}</span>` : ''}
-              </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                ${
-                  !gameRunning
-                    ? `<button type="button" class="btn primary sm" data-action="play-with-diagnostics" ${busyAny ? 'disabled' : ''}>${
-                        lang === 'en' ? 'Play with Diagnostics' : 'Jogar c/ Diagnóstico'
-                      }</button>`
-                    : ''
-                }
-                <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'}</button>
-                <button type="button" class="btn sm" data-action="open-logs">${lang === 'en' ? 'Open Logs Folder' : 'Abrir Pasta Logs'}</button>
-              </div>
-            </div>
-            <ol class="bench-steps">
-              <li>${
-                lang === 'en'
-                  ? 'Click <strong>Play with Diagnostics</strong> (keeps your own graphics settings and turns on detailed CPU/streaming/RAM telemetry without needing Admin).'
-                  : 'Clique em <strong>Jogar c/ Diagnóstico</strong> (mantém suas configurações atuais e ativa telemetria detalhada de CPU/streaming/RAM sem precisar de Admin).'
-              }</li>
-              <li>${
-                lang === 'en'
-                  ? 'Play for <strong>2–5 minutes</strong> in the area where FPS drops or stutters occur, then close the game.'
-                  : 'Jogue por <strong>2 a 5 minutos</strong> no trecho com queda de FPS ou travamentos e depois feche o jogo.'
-              }</li>
-              <li>${
-                lang === 'en'
-                  ? 'Open <strong>Benchmark</strong> again and click <strong>Export Logs (.zip)</strong> — Windows Explorer opens with the ready-to-share <code>.zip</code> selected.'
-                  : 'Abra <strong>Benchmark</strong> novamente e clique em <strong>Exportar Logs (.zip)</strong> — o Windows Explorer já abre com o <code>.zip</code> selecionado pronto para enviar.'
-              }</li>
-            </ol>
-            <div class="setting-row" style="padding:8px 0">
-              <div class="setting-info">
-                <div class="setting-label">
-                  ${lang === 'en' ? 'Advanced Diagnostics Capture' : 'Coleta Avançada de Diagnóstico'}
-                  <span class="pill info">${lang === 'en' ? '~0.5% CPU · No Admin' : '~0,5% CPU · Sem Admin'}</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${
+                    !gameRunning
+                      ? `<button type="button" class="btn primary sm" data-action="play-with-diagnostics" ${busyAny ? 'disabled' : ''}>${
+                          lang === 'en' ? 'Play with Diagnostics' : 'Jogar c/ Diagnóstico'
+                        }</button>`
+                      : ''
+                  }
+                  <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'}</button>
+                  <button type="button" class="btn sm" data-action="open-logs">${lang === 'en' ? 'Open Logs Folder' : 'Abrir Pasta Logs'}</button>
                 </div>
-                <div class="setting-desc">${
-                  lang === 'en'
-                    ? 'Saves <code>game.log</code> (<code>LARP_STREAM_TIMING=1</code>), <code>profile.json</code> (CPU/GPU/config), and <code>metrics.csv</code> (RAM/CPU 1 Hz).'
-                    : 'Salva <code>game.log</code> (<code>LARP_STREAM_TIMING=1</code>), <code>profile.json</code> (CPU/GPU/config) e <code>metrics.csv</code> (RAM/CPU 1 Hz).'
-                }</div>
               </div>
-              <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.diagnosticCapture, 'diagnosticCapture')}</div>
-            </div>
-            <div class="setting-row" style="padding:8px 0 0;border-bottom:none">
-              <div class="setting-info">
-                <div class="setting-label">
-                  ${lang === 'en' ? 'PresentMon ETW Per-Frame CSV (Optional)' : 'PresentMon ETW Quadro-a-Quadro (Opcional)'}
-                  <span class="pill uac">${lang === 'en' ? 'Admin (UAC)' : 'Admin (UAC)'}</span>
+              <ol class="bench-steps">
+                <li>${
+                  lang === 'en'
+                    ? 'Click <strong>Play with Diagnostics</strong> — runs <em>only this session</em> with detailed CPU/streaming/RAM telemetry while keeping your own graphics settings (normal Play stays untouched).'
+                    : 'Clique em <strong>Jogar c/ Diagnóstico</strong> — grava telemetria detalhada de CPU/streaming/RAM <em>somente nesta sessão</em> mantendo suas configs atuais (o botão Jogar normal continua sem impacto).'
+                }</li>
+                <li>${
+                  lang === 'en'
+                    ? 'Play for <strong>at least 5 minutes</strong> in the area where FPS drops or stutters occur, then close the game.'
+                    : 'Jogue por <strong>pelo menos 5 minutos</strong> no trecho com queda de FPS ou travamentos e depois feche o jogo.'
+                }</li>
+                <li>${
+                  lang === 'en'
+                    ? 'Open <strong>Benchmark & Diagnostics</strong> and click <strong>Export Logs (.zip)</strong> — Windows Explorer opens directly with the ready-to-share <code>.zip</code> selected.'
+                    : 'Abra <strong>Benchmark & Diagnósticos</strong> e clique em <strong>Exportar Logs (.zip)</strong> — o Windows Explorer abre direto na pasta com o <code>.zip</code> selecionado pronto para enviar.'
+                }</li>
+              </ol>
+              <div class="setting-row" style="padding:8px 0 0;border-bottom:none">
+                <div class="setting-info">
+                  <div class="setting-label">
+                    ${lang === 'en' ? 'Include per-frame PresentMon CSV (Optional)' : 'Incluir frametime quadro-a-quadro PresentMon (Opcional)'}
+                    <span class="pill uac">${lang === 'en' ? 'Admin (UAC)' : 'Admin (UAC)'}</span>
+                  </div>
+                  <div class="setting-desc">${
+                    lang === 'en'
+                      ? 'Applies only when launching via <strong>Play with Diagnostics</strong>. Auto-installs official Intel PresentMon 2.6.1 (~1 MB) if missing.'
+                      : 'Usado apenas ao clicar em <strong>Jogar c/ Diagnóstico</strong>. Instala automaticamente o Intel PresentMon 2.6.1 (~1 MB) se necessário.'
+                  }</div>
                 </div>
-                <div class="setting-desc">${
-                  lang === 'en'
-                    ? 'Also captures exact per-frame <code>frames.csv</code> (1% low / P99). Auto-installs Intel PresentMon 2.6.1 (~1 MB) if missing.'
-                    : 'Também grava <code>frames.csv</code> quadro-a-quadro (1% low / P99 exatos). Instala automaticamente o Intel PresentMon 2.6.1 (~1 MB) se necessário.'
-                }</div>
+                <div class="setting-ctrl">${toggleBtn('toggle-diag-presentmon', s.diagIncludePresentmon, 'diagIncludePresentmon')}</div>
               </div>
-              <div class="setting-ctrl">${toggleBtn('toggle-presentmon', cfg.launch.diagnosticPresentmon, 'diagnosticPresentmon')}</div>
             </div>
           </div>
         </div>
@@ -3828,7 +3918,7 @@ function renderModals(s: AppState): string {
 
           ${
             u.notes
-              ? `<div class="mod-guide" style="margin-top:0;max-height:210px;overflow-y:auto">${esc(u.notes)}</div>`
+              ? `<div class="release-notes-md" style="margin-top:0;max-height:220px">${renderReleaseNotesHtml(u.notes)}</div>`
               : `<div class="mod-guide" style="margin-top:0">${
                   lang === 'en'
                     ? 'Ready to download and verify the latest release directly from GitHub.'
