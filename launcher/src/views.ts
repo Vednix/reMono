@@ -1203,6 +1203,36 @@ function renderWorldDensityRow(s: AppState, lang: 'pt-BR' | 'en'): string {
 
 function renderRtPresetRow(s: AppState): string {
   const lang = getLang(s)
+  const rtSupported = s.hardware ? s.hardware.supportsRt : true
+  if (!rtSupported) {
+    return `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            Ray Tracing (RT)
+            <span class="pill warn">${lang === 'en' ? 'Unavailable on this GPU (DXR < 1.1)' : 'Indisponível nesta GPU (DXR < 1.1)'}</span>
+            <span class="pill info">SM 6.6 Non-RT</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Hardware Ray Tracing requires DXR Tier 1.1 (RTX 20+, RX 6000+, Intel Arc). Disabled automatically — reMono uses clean SM 6.6 non-RT lighting shaders.'
+              : 'Ray Tracing em hardware exige DXR Tier 1.1 (RTX 20+, RX 6000+, Intel Arc). Desativado automaticamente — o reMono usa os shaders SM 6.6 sem RT com iluminação limpa.'
+          }</div>
+        </div>
+        <div class="setting-ctrl">
+          <div class="seg-group" title="${
+            lang === 'en'
+              ? 'Hardware Ray Tracing is not supported by this GPU'
+              : 'Ray Tracing em hardware não é suportado por esta placa de vídeo'
+          }">
+            <button type="button" class="seg active" disabled>${lang === 'en' ? 'Off (Auto)' : 'Desligado (Auto)'}</button>
+            <button type="button" class="seg" disabled>${lang === 'en' ? 'RT Console' : 'RT Console'}</button>
+            <button type="button" class="seg" disabled>Ray Recon</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
   const preset = detectRtPreset(s)
   const rrOk = s.runtimes.find((r) => r.id === 'dlss-rr')?.status === 'Verified'
   const badgeCls = preset === 'off' ? 'warn' : preset === 'rr' && !rrOk ? 'warn' : 'ok'
@@ -1544,7 +1574,15 @@ function renderHome(s: AppState): string {
       </div>
       <div class="header-actions">
         <span class="pill info">${cfg.launch.console === 'series-x' ? 'Xbox Series X' : 'Xbox Series S'}</span>
-        <span class="pill ${cfg.launch.rt === 'off' ? 'warn' : 'ok'}">${cfg.launch.rt === 'off' ? 'RT: OFF' : 'RT: ON'}</span>
+        <span class="pill ${hw && !hw.supportsRt ? 'info' : cfg.launch.rt === 'off' ? 'warn' : 'ok'}">${
+          hw && !hw.supportsRt
+            ? lang === 'en'
+              ? 'Non-RT (SM 6.6)'
+              : 'Sem RT (SM 6.6)'
+            : cfg.launch.rt === 'off'
+              ? 'RT: OFF'
+              : 'RT: ON'
+        }</span>
         <span class="pill ${cfg.launch.keepGameplayLogs ? 'ok' : ''}">${cfg.launch.keepGameplayLogs ? (lang === 'en' ? 'Logs: ON' : 'Logs: Ativados') : (lang === 'en' ? 'Logs: RAM only' : 'Logs: Só RAM')}</span>
       </div>
     </div>
@@ -1685,8 +1723,8 @@ function renderHome(s: AppState): string {
       const recSummary =
         vramGb < 5.5
           ? lang === 'en'
-            ? `Series S · 1080p · ${autoUp} Performance · 30 FPS · Textures -2 (fits <3 GB VRAM).`
-            : `Series S · 1080p · ${autoUp} Performance · 30 FPS · Texturas -2 (foco <3 GB VRAM).`
+            ? `Series S · 1080p · ${autoUp} Performance · 70/50/50% · Textures -2 · 30 FPS (<3 GB VRAM).`
+            : `Series S · 1080p · ${autoUp} Performance · 70/50/50% · Texturas -2 · 30 FPS (<3 GB VRAM).`
           : vramGb < 11.5
             ? lang === 'en'
               ? `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Direct OFF).`

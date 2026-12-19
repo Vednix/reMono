@@ -676,6 +676,9 @@ async function applyReference4kProfile(): Promise<{ backedUp: boolean }> {
     upscaler,
     upscaler_mode: upscalerMode,
     texture_detail: 'default',
+    draw_scale: 'default',
+    traffic_density: 'default',
+    crowd_density: 'default',
     frame_generation: 'off',
     frame_rate: '60',
     ray_reconstruction: 'default',
@@ -1093,6 +1096,15 @@ async function handleClick(el: HTMLElement): Promise<void> {
       render()
       return
     case 'apply-rt-preset': {
+      if (state.hardware && !state.hardware.supportsRt && value !== 'off') {
+        showToast(
+          getLang(state) === 'en'
+            ? 'Hardware Ray Tracing is not supported on this GPU (DXR < 1.1). Keeping SM 6.6 Non-RT mode active.'
+            : 'Ray Tracing em hardware não é suportado nesta GPU (DXR < 1.1). Mantendo o modo SM 6.6 sem RT ativo.',
+          true,
+        )
+        return
+      }
       if (value === 'off') {
         state.config.launch.rt = 'off'
         await persistConfigNow()
@@ -1184,14 +1196,18 @@ async function handleClick(el: HTMLElement): Promise<void> {
             upscaler,
             upscaler_mode: 'performance',
             texture_detail: '2 levels down',
+            draw_scale: '70%',
+            traffic_density: '50%',
+            crowd_density: '50%',
             frame_rate: '30',
             frame_generation: 'off',
+            frame_generator: supportsDlss ? 'dlss' : 'fsr',
             ray_reconstruction: 'off',
           })
           showToast(
             lang === 'en'
-              ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · ${state.config.launch.resolution === 'default' ? 'Native' : '1080p'} · ${upscaler.toUpperCase()} Performance · 30 FPS · Textures -2)!`
-              : `Preset Recomendado 4 GB VRAM aplicado (Series S · ${state.config.launch.resolution === 'default' ? 'Nativa' : '1080p'} · ${upscaler.toUpperCase()} Performance · 30 FPS · Texturas -2)!`,
+              ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · ${state.config.launch.resolution === 'default' ? 'Native' : '1080p'} · ${upscaler.toUpperCase()} Performance · 70/50/50% · 30 FPS · Textures -2)!`
+              : `Preset Recomendado 4 GB VRAM aplicado (Series S · ${state.config.launch.resolution === 'default' ? 'Nativa' : '1080p'} · ${upscaler.toUpperCase()} Performance · 70/50/50% · 30 FPS · Texturas -2)!`,
           )
         } else if (vramGb < 11.5) {
           // 6-10 GB GPUs: Series S + capped resolution so VRAM stays comfortably under budget
@@ -1212,6 +1228,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
             upscaler,
             upscaler_mode: defaultUpMode,
             texture_detail: 'default',
+            draw_scale: 'default',
+            traffic_density: 'default',
+            crowd_density: 'default',
             frame_rate: '60',
           })
           const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : state.config.launch.resolution
@@ -1232,6 +1251,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
             upscaler,
             upscaler_mode: defaultUpMode,
             texture_detail: 'default',
+            draw_scale: 'default',
+            traffic_density: 'default',
+            crowd_density: 'default',
             frame_rate: '60',
           })
           showToast(
@@ -1254,6 +1276,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
           upscaler,
           upscaler_mode: defaultUpMode,
           texture_detail: 'default',
+          draw_scale: 'default',
+          traffic_density: 'default',
+          crowd_density: 'default',
           frame_rate: '60',
         })
         showToast(
@@ -1289,6 +1314,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
           upscaler,
           upscaler_mode: upMode,
           texture_detail: vramGb < 5.5 ? '2 levels down' : 'default',
+          draw_scale: vramGb < 5.5 ? '70%' : 'default',
+          traffic_density: vramGb < 5.5 ? '50%' : 'default',
+          crowd_density: vramGb < 5.5 ? '50%' : 'default',
+          frame_generator: supportsDlss ? 'dlss' : 'fsr',
           frame_rate: fps,
         })
         const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : '1920×1080'

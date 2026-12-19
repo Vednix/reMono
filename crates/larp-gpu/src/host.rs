@@ -17571,9 +17571,10 @@ impl Host {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
+                let copies_spill_pct = if crate::dlssfg::generated_each() > 0 { 70 } else { 85 };
                 let spill_l0 = crate::cardmem::ultra_tight_budget()
                     && !is_uma()
-                    && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * 85 / 100);
+                    && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * copies_spill_pct / 100);
                 let mut heap = if spill_l0 {
                     D3D12_HEAP_PROPERTIES {
                         Type: D3D12_HEAP_TYPE_CUSTOM,
