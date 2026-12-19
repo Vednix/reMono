@@ -541,7 +541,7 @@ fn busiest_thread_detects_cpu_work() {
     assert!(cpu_percent().unwrap().2 > 0.0);
 }
 
-pub(crate) use sampler::frame;
+pub(crate) use sampler::{frame, note_world_draws};
 pub(super) use sampler::{drawn, off_present};
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
@@ -1058,6 +1058,16 @@ mod sampler {
     // One session per process, independent of F9's sampler and rolling windows.
     static GAMEPLAY_START: OnceLock<Instant> = OnceLock::new();
     static GAMEPLAY_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WORLD_DRAWS_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Called on each presented frame with that frame's draw count. Once world
+    /// rendering begins (>= 500 draws/frame), gameplay timing starts even when
+    /// no PC upscaler hook (DLSS/FSR/XeSS) is supplying camera coordinates.
+    pub(crate) fn note_world_draws(frame_draws: u64) {
+        if frame_draws >= 500 && !WORLD_DRAWS_SEEN.swap(true, Ordering::Relaxed) {
+            GAMEPLAY_START.get_or_init(Instant::now);
+        }
+    }
 
     fn gameplay_time(seconds: u64) -> String {
         format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
@@ -1075,7 +1085,9 @@ mod sampler {
     pub(crate) fn frame() {
         if GAMEPLAY_START.get().is_some() {
             GAMEPLAY_FRAMES.fetch_add(1, Ordering::Relaxed);
-        } else if crate::dlssfg::latest_camera_pos().is_some() {
+        } else if crate::dlssfg::latest_camera_pos().is_some()
+            || WORLD_DRAWS_SEEN.load(Ordering::Relaxed)
+        {
             GAMEPLAY_START.get_or_init(Instant::now);
         }
         if Size::of(toggles()) == Size::Off {
@@ -1831,6 +1843,10 @@ mod sampler {
                             fmt_mem_pair(g[1][1], g[1][0], use_gb),
                             if g[1][1] > g[1][0] { PerfTone::Warn } else { PerfTone::Muted },
                         ));
+                    }
+                    let l0_tex = crate::texheap::l0_bytes();
+                    if l0_tex >= 1 << 20 {
+                        rows.push(prow("Textures in RAM", size(l0_tex), PerfTone::Accent));
                     }
                 }
             }

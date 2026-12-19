@@ -587,13 +587,17 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
     let tight = crate::cardmem::tight_budget();
+    let spill_l0 = pool == PoolKind::Owned
+        && crate::cardmem::ultra_tight_budget()
+        && !crate::host::is_uma()
+        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * 85 / 100);
     let slot = REUSE_SLABS.allocate(
         pool,
         size,
         reuse_capacity(tight),
         !matches!(ZERO_SOURCE.get(), Some(None)),
-        |cap| growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
-        |cap| make(false, cap),
+        |cap| spill_l0 || growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
+        |cap| make(spill_l0, cap),
     )?;
     let needs_zero = slot.needs_zero;
     if needs_zero {

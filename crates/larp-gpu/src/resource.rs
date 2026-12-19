@@ -1509,6 +1509,44 @@ pub(crate) fn shadow_probe_enabled() -> bool {
     })
 }
 
+/// Opt-in high-resolution solar CSM atlas multiplier (`LARP_CSM_SCALE=2`, default `1` = off).
+/// Scales the standalone 1024x4096 R16_TYPELESS directional shadow cascade atlas to
+/// 2048x8192 (4x texels) and scales viewports/scissors while that DSV is bound.
+#[inline]
+pub(crate) fn csm_scale() -> u32 {
+    static SCALE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        match std::env::var("LARP_CSM_SCALE").ok().as_deref().map(str::trim) {
+            Some("2") => 2,
+            _ => 1,
+        }
+    })
+}
+
+#[inline]
+fn is_solar_csm_atlas(d: &ResourceDesc) -> bool {
+    const DEPTH_FLAG: u32 = 0x2;
+    (d.flags & DEPTH_FLAG) != 0
+        && d.dimension == 3
+        && d.width == 1024
+        && d.height == 4096
+        && d.depth_or_array_size == 1
+        && d.mip_levels == 1
+        && d.sample_count == 1
+        && d.format == 53
+}
+
+/// Viewport/scissor scale factor for `this` when bound as a depth target (`2` only for
+/// the solar CSM atlas under `LARP_CSM_SCALE=2`, `1` for everything else).
+#[inline]
+pub(crate) fn csm_scale_of(this: This) -> u32 {
+    let scale = csm_scale();
+    if scale <= 1 || this.is_null() {
+        return 1;
+    }
+    if is_solar_csm_atlas(&resource(this).desc) { scale } else { 1 }
+}
+
 /// Texture `this`'s description as a line names it: dimension, width x
 /// height x depth or layers, levels, format, flags, samples.
 pub(crate) fn shape(this: This) -> String {
@@ -2283,10 +2321,27 @@ fn host_texture(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
+    let heap = std::cell::Cell::new(D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
-    };
+    });
+    // On 4 GB-class discrete GPUs (`ultra_tight_budget`), place overflow read-only
+    // texture objects (`!TARGET && !DEPTH && !UNORDERED`) in PC RAM (`L0`) once
+    // VRAM passes 50% of budget so active render targets and shaders stay resident
+    // below the ~3.0 GB WDDM ceiling. Falls back to `DEFAULT` if refused.
+    let try_l0_tex = title.is_some()
+        && d.flags & (TARGET | DEPTH | UNORDERED) == 0
+        && crate::cardmem::ultra_tight_budget()
+        && !crate::host::is_uma()
+        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * 35 / 100);
+    if try_l0_tex {
+        heap.set(D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        });
+    }
     // For `crate::host::note_texture`: a title's texture object, or one made
     // for a texture the title placed in memory itself.
     let what = if title.is_some() { "texture" } else { "placed texture" };
@@ -2325,7 +2380,7 @@ fn host_texture(
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
-    let desc1 = D3D12_RESOURCE_DESC1 {
+    let mut desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: plain.Dimension,
         Alignment: plain.Alignment,
         Width: plain.Width,
@@ -2340,11 +2395,23 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let csm_upscale = csm_scale();
+    if csm_upscale > 1 && in_pool.is_none() && is_solar_csm_atlas(&d) {
+        desc1.Width = desc1.Width.saturating_mul(u64::from(csm_upscale));
+        desc1.Height = desc1.Height.saturating_mul(csm_upscale);
+        tracing::info!(
+            from_w = d.width,
+            from_h = d.height,
+            to_w = desc1.Width,
+            to_h = desc1.Height,
+            "high-res solar CSM atlas active (LARP_CSM_SCALE={csm_upscale})"
+        );
+    }
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
     // does not wait for the paging on the title's thread.
-    let heap_flags = std::cell::Cell::new(if d.flags & (TARGET | DEPTH | UNORDERED) == 0 {
+    let heap_flags = std::cell::Cell::new(if d.flags & (TARGET | DEPTH | UNORDERED) == 0 && !try_l0_tex {
         crate::residency::texture_heap_flag(&host.device)
     } else {
         D3D12_HEAP_FLAG_NONE
@@ -2421,9 +2488,10 @@ fn host_texture(
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
+        let props = heap.get();
         let made = unsafe {
             device.CreateCommittedResource3(
-                &heap,
+                &props,
                 heap_flags.get(),
                 &desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
@@ -2436,6 +2504,14 @@ fn host_texture(
         made.map(|()| texture)
     };
     let mut made = make(&casts);
+    // If an L0 custom heap texture was refused by the driver, fall back to DEFAULT VRAM.
+    if heap.get().Type == D3D12_HEAP_TYPE_CUSTOM && !matches!(made, Ok(Some(_))) {
+        heap.set(D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        });
+        made = make(&casts);
+    }
     // A host that refuses a texture not resident makes it resident, as before.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !matches!(made, Ok(Some(_))) {
         heap_flags.set(D3D12_HEAP_FLAG_NONE);
@@ -2471,7 +2547,8 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                let props = heap.get();
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &props, &t);
             }
             if shadow_probe_enabled() && (d.flags & DEPTH) != 0 && (d.width >= 1024 || d.height >= 1024) {
                 tracing::info!(

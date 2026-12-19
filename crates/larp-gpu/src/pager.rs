@@ -509,6 +509,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
 /// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
+/// Automatic streaming category ceiling on 4 GB-class GPUs (effective budget
+/// under 5 GiB) when the launch did not pass an explicit `--stream-budget`.
+const ULTRA_TIGHT_STREAM_MOST: u64 = 384 << 20;
+
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
     if asked != 0 {
         return asked;
@@ -516,12 +520,16 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let effective = if process_budget != 0 { process_budget.min(physical) } else { physical };
+    let third = (effective / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
     if physical >= (10 << 30) {
         return 0;
+    }
+    if effective < (5 << 30) {
+        return third.min(ULTRA_TIGHT_STREAM_MOST);
     }
     third
 }
@@ -573,9 +581,27 @@ fn configure_streaming() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    // When `--card-budget` explicitly caps VRAM below physical (e.g. simulating a
+    // 4 GB / 8 GB card on larger hardware), reflect that cap in `physical` so
+    // automatic streaming scaling matches the simulated hardware tier.
+    let effective_physical = if crate::cardmem::asked_budget() != 0 && physical != 0 {
+        physical.min(crate::cardmem::asked_budget())
+    } else {
+        physical
+    };
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
-    let asked = auto_category_target(asked, process, physical, nvidia_wine);
+    // On 4 GB-class cards (`ultra_tight_budget`), default streamed texture detail
+    // to 2 mip levels below console choice unless the user already requested a
+    // drop or explicitly disabled automatic mip drop (`LARP_ULTRA_TIGHT_MIP_DROP=0`).
+    if crate::cardmem::ultra_tight_budget()
+        && crate::cardmem::texture_drop() == 0
+        && !std::env::var("LARP_ULTRA_TIGHT_MIP_DROP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        crate::cardmem::ask_texture_drop(2);
+    }
+    let asked = auto_category_target(asked, process, effective_physical, nvidia_wine);
     if asked == 0 {
         return;
     }

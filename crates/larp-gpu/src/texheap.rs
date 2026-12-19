@@ -56,6 +56,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_l0_bytes(heaps: *mut c_void, bytes: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     // upstream PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
@@ -75,6 +76,7 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const L0_POOL: u32 = 4;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -90,7 +92,9 @@ fn narrow_search() -> bool {
 }
 
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    u32::from(info_cache()) * INFO_CACHE
+        | u32::from(narrow_search()) * NARROW_SEARCH
+        | u32::from(!crate::host::is_uma()) * L0_POOL
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -98,6 +102,7 @@ fn allocator_flags() -> u32 {
 // The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
+const BLOCK_ULTRA_COMPACT: u64 = 16 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
@@ -109,6 +114,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
+        Some(f) if f.budget > 0 && f.budget < 5 << 30 => BLOCK_ULTRA_COMPACT,
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -189,7 +195,15 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(allocator.block);
+    let grow: i32 = if crate::cardmem::ultra_tight_budget() && crate::cardmem::should_spill_streamed_l0() {
+        2
+    } else if crate::cardmem::may_grow(allocator.block) {
+        1
+    } else if crate::cardmem::should_spill_streamed_l0() {
+        2
+    } else {
+        0
+    };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -198,7 +212,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            grow,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -219,6 +233,7 @@ pub(crate) fn texture(
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        3 => crate::cardmem::note_l0_placed(bytes),
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
@@ -229,6 +244,18 @@ pub(crate) fn texture(
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// Live bytes of streamed textures currently resident in the PC RAM (`L0`)
+/// overflow pool (0 when no textures have spilled or on UMA GPUs).
+pub(crate) fn l0_bytes() -> u64 {
+    let Some(a) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    let mut bytes = 0u64;
+    // SAFETY: `a.raw` lives for the process; `bytes` is our out pointer.
+    unsafe { larp_d3d12ma_l0_bytes(a.raw, &mut bytes) };
+    bytes
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

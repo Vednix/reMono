@@ -103,7 +103,20 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        let explicit = env.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let mut mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        // On 4-6 GB VRAM cards, keeping ~18k-108k graphics PSOs resident bloats
+        // driver unpooled VRAM (~200-400 MB) and RAM commit charge. Downgrade
+        // automatic mode to previously drawn pipelines only unless overridden.
+        if !explicit
+            && mode == PreloadNoDepthMode::Auto
+            && crate::cardmem::effective_budget().is_some_and(|b| b < (7 << 30))
+        {
+            mode = PreloadNoDepthMode::Drawn;
+            tracing::info!(
+                "pipelines: VRAM budget < 7 GiB; defaulting graphics_no_depth startup preload to Drawn"
+            );
+        }
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
         mode
     })

@@ -79,6 +79,7 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_L0_POOL = 4;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -127,6 +128,10 @@ struct Heaps {
     // In compact mode the xlarge pool still covers a full 4K BC7 mip chain (~21 MiB).
     // With larger blocks, non-RT textures above 16 MiB use dedicated heaps.
     D3D12MA::Pool* pools[5];
+    // Optional L0 (PC system RAM) overflow pool for non-RT/non-DS streamed textures
+    // when VRAM is at/above budget on discrete GPUs (`grow == 2`).
+    D3D12MA::Pool* l0_pool = nullptr;
+    std::atomic<UINT64> l0_bytes{0};
     UINT64 block;
     // Each pool's heap size, by pool.
     UINT64 sizes[5];
@@ -178,12 +183,14 @@ struct Piece final : IUnknown {
     int pool;
 
     Piece(Heaps* h, D3D12MA::Allocation* a, int p) : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {
-        if (pool >= 0) {
+        if (pool >= 0 && pool < 5) {
             std::lock_guard<std::mutex> g(heaps->lock);
             growth();
             Heaps::Held& held = heaps->taken[heap];
             held.taken += size;
             held.pool = pool;
+        } else if (pool == 5) {
+            heaps->l0_bytes.fetch_add(size, std::memory_order_relaxed);
         }
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -199,13 +206,15 @@ struct Piece final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs;
         if (left == 0) {
-            if (pool >= 0) {
+            if (pool >= 0 && pool < 5) {
                 std::lock_guard<std::mutex> g(heaps->lock);
                 auto it = heaps->taken.find(heap);
                 if (it != heaps->taken.end()) {
                     it->second.taken -= (std::min)(it->second.taken, size);
                     if (it->second.taken == 0) heaps->taken.erase(it);
                 }
+            } else if (pool == 5) {
+                heaps->l0_bytes.fetch_sub(size, std::memory_order_relaxed);
             }
             allocation->Release();
             delete this;
@@ -258,7 +267,20 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         pool.BlockSize = made->sizes[i];
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
+    if (SUCCEEDED(hr) && (flags & LARP_D3D12MA_L0_POOL) != 0) {
+        D3D12MA::POOL_DESC l0 = {};
+        l0.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
+        l0.HeapProperties.Type = D3D12_HEAP_TYPE_CUSTOM;
+        l0.HeapProperties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+        l0.HeapProperties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        l0.HeapFlags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        l0.BlockSize = (std::min)(block, 16ULL << 20);
+        if (FAILED(made->allocator->CreatePool(&l0, &made->l0_pool))) {
+            made->l0_pool = nullptr;
+        }
+    }
     if (FAILED(hr)) {
+        if (made->l0_pool) made->l0_pool->Release();
         for (D3D12MA::Pool* pool : made->pools)
             if (pool) pool->Release();
         if (made->allocator) made->allocator->Release();
@@ -381,13 +403,27 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         pool = pool_for(target, on_small, info->SizeInBytes);
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
+        const bool can_grow_vram = (grow == 1);
+        const bool spill_l0 = (grow == 2) && !target && heaps->l0_pool != nullptr;
         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
-                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+                   (can_grow_vram ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
-            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            *how = 1;
+        if (FAILED(hr) && !can_grow_vram) {
+            if (spill_l0) {
+                D3D12MA::ALLOCATION_DESC l0_in = {};
+                l0_in.CustomPool = heaps->l0_pool;
+                l0_in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+                hr = heaps->allocator->AllocateMemory(&l0_in, info, &allocation);
+                if (SUCCEEDED(hr)) {
+                    pool = 5;
+                    *how = 3;
+                }
+            }
+            if (FAILED(hr)) {
+                in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+                hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+                *how = 1;
+            }
         }
     }
     if (FAILED(hr)) return hr;
@@ -441,6 +477,10 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
+extern "C" void larp_d3d12ma_l0_bytes(Heaps* heaps, UINT64* bytes) {
+    *bytes = heaps ? heaps->l0_bytes.load(std::memory_order_relaxed) : 0;
+}
+
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
 // placed here), the bytes taken in that heap, and the heap's size. (upstream PR #5691.)
 extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* taken, UINT64* size) {
@@ -451,7 +491,7 @@ extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64
     if (!piece) return;
     // A lock that cannot be taken answers as for a texture not placed here.
     guarded([&]() -> HRESULT {
-        if (piece->pool >= 0) {
+        if (piece->pool >= 0 && piece->pool < 5) {
             std::lock_guard<std::mutex> g(heaps->lock);
             auto it = heaps->taken.find(piece->heap);
             *heap = reinterpret_cast<UINT64>(piece->heap);

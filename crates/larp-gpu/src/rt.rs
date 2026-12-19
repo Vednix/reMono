@@ -197,6 +197,16 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// Diagnostic/testing override (`LARP_SIMULATE_NO_RT=1`): treat this GPU as having
+/// DXR Tier 0.0 so non-RT miss-stub shaders and paths can be validated on RTX hardware.
+pub(crate) fn simulate_no_rt() -> bool {
+    static SIM: OnceLock<bool> = OnceLock::new();
+    *SIM.get_or_init(|| {
+        std::env::var("LARP_SIMULATE_NO_RT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -249,6 +259,11 @@ fn made() -> Option<&'static Ready> {
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
+    if simulate_no_rt() {
+        TIER.store(0, Ordering::Relaxed);
+        tracing::info!("host ray tracing: simulated absent (LARP_SIMULATE_NO_RT=1)");
+        return None;
+    }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {

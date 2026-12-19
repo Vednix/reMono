@@ -1907,12 +1907,29 @@ extern "system" fn clear_dsv(
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let csm_scale = crate::resource::csm_scale_of(record.resource) as i32;
+    let scaled_storage: Vec<windows::Win32::Foundation::RECT>;
+    let clear_rects: Option<&[windows::Win32::Foundation::RECT]> = match rects {
+        Some(rs) if csm_scale > 1 => {
+            scaled_storage = rs
+                .iter()
+                .map(|r: &windows::Win32::Foundation::RECT| windows::Win32::Foundation::RECT {
+                    left: r.left.saturating_mul(csm_scale),
+                    top: r.top.saturating_mul(csm_scale),
+                    right: r.right.saturating_mul(csm_scale),
+                    bottom: r.bottom.saturating_mul(csm_scale),
+                })
+                .collect();
+            Some(&scaled_storage)
+        }
+        other => other,
+    };
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list()
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, clear_rects)
     };
 }
 

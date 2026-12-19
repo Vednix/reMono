@@ -126,12 +126,15 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
+/// The newest include under `dir`, by modification time (excluding `no_rt_stub.hlsli`,
+/// which is only included by the `no-rt/` sidecar variants).
 fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
             newest_include(&path, newest);
+        } else if path.file_name().and_then(|n| n.to_str()) == Some("no_rt_stub.hlsli") {
+            continue;
         } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
             *newest = (*newest).max(modified(&path));
         }
@@ -162,10 +165,14 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, includes: &[PathBuf]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+    let mut cmd = Command::new(dxc);
+    cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"]);
+    for inc in includes {
+        cmd.arg("-I").arg(inc);
+    }
+    let run = cmd
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -177,10 +184,66 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// Rewrites an RT replacement shader's HLSL source into a plain SM 6.6 non-RT
+/// miss-stub source that compiles cleanly without `RAYTRACING_TIER_1_1` or
+/// `RaytracingAccelerationStructure` / RT-position UAV bindings.
+fn rewrite_no_rt_hlsl(source: &str) -> String {
+    let mut out = String::with_capacity(source.len() + 128);
+    out.push_str("#include \"no_rt_stub.hlsli\"\n");
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        // Global TLAS binding: `[uniform] RaytracingAccelerationStructure <name> : register(t..., space1);`
+        let rest_as = trimmed
+            .strip_prefix("uniform ")
+            .unwrap_or(trimmed)
+            .strip_prefix("RaytracingAccelerationStructure ");
+        if let Some(after_ty) = rest_as {
+            if let Some((before_colon, after_colon)) = after_ty.split_once(':')
+                && after_colon.contains("register(")
+                && after_colon.contains("space1")
+            {
+                let ident = before_colon.trim();
+                let indent = &line[..line.len() - trimmed.len()];
+                out.push_str(&format!("{indent}static const LarpNoRtAs {ident} = {{ 0u }};\n"));
+                continue;
+            }
+            if let Some((before_eq, after_eq)) = after_ty.split_once('=')
+                && after_eq.contains("ResourceDescriptorHeap")
+            {
+                let ident = before_eq.trim();
+                let indent = &line[..line.len() - trimmed.len()];
+                out.push_str(&format!("{indent}LarpNoRtAs {ident} = {{ 0u }};\n"));
+                continue;
+            }
+        }
+        // Global RT position / instance / counter UAVs: `RWByteAddressBuffer <name> : register(u248..254, space1);`
+        if let Some(after_ty) = trimmed.strip_prefix("RWByteAddressBuffer ")
+            && let Some((before_colon, after_colon)) = after_ty.split_once(':')
+            && after_colon.contains("space1")
+            && ["u248", "u249", "u250", "u251", "u252", "u253", "u254"]
+                .iter()
+                .any(|reg| after_colon.contains(reg))
+        {
+            let ident = before_colon.trim();
+            let indent = &line[..line.len() - trimmed.len()];
+            out.push_str(&format!("{indent}static LarpZeroRwBab {ident};\n"));
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+fn stage_replacements(out: &Path, built: &[PathBuf], no_rt_built: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -205,13 +268,16 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        if !no_rt_built.is_empty() {
+            stage(&dir.join("no-rt"), no_rt_built);
+        }
     }
 }
 
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(PathBuf, PathBuf, &str, &str, Vec<PathBuf>)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -225,7 +291,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt, includes)| compile(&compiler, &from, &to, profile, opt, &includes).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -261,9 +327,18 @@ fn replacements() {
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
+    let no_rt_stub_time = modified(&shaders.join("no_rt_stub.hlsli"));
+    let no_rt_include = include.max(no_rt_stub_time);
+    let no_rt_out = out.join("no-rt");
+    std::fs::create_dir_all(&no_rt_out).unwrap_or_else(|e| panic!("{}: {e}", no_rt_out.display()));
+    println!("cargo:rerun-if-changed={}", no_rt_out.display());
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let no_rt_src_dir = cargo_out.join("no-rt-hlsl");
+    std::fs::create_dir_all(&no_rt_src_dir).unwrap_or_else(|e| panic!("{}: {e}", no_rt_src_dir.display()));
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
+    let mut no_rt_built = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -291,7 +366,7 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+            jobs.push((path.clone(), to, profile, "-O3", Vec::new()));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -299,11 +374,38 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+                jobs.push((path.clone(), od, profile, "-Od", Vec::new()));
+            }
+        }
+        // Non-RT miss-stub sidecar for every shader that declares RT structure views.
+        if sources.join(format!("{name}.views")).is_file() {
+            let no_rt_dxil = no_rt_out.join(format!("{name}.dxil"));
+            no_rt_built.push(no_rt_dxil.clone());
+            let no_rt_fresh =
+                modified(&no_rt_dxil).is_some_and(|made| Some(made) >= from && Some(made) >= no_rt_include);
+            if !no_rt_fresh {
+                match std::fs::read_to_string(path) {
+                    Ok(src) => {
+                        let rewritten = rewrite_no_rt_hlsl(&src);
+                        let gen_path = no_rt_src_dir.join(format!("{name}.hlsl"));
+                        if let Err(e) = std::fs::write(&gen_path, rewritten) {
+                            failed.push(format!("{}: {e}", gen_path.display()));
+                        } else {
+                            jobs.push((
+                                gen_path,
+                                no_rt_dxil,
+                                profile,
+                                "-O3",
+                                vec![shaders.clone(), sources.clone()],
+                            ));
+                        }
+                    }
+                    Err(e) => failed.push(format!("{}: {e}", path.display())),
+                }
             }
         }
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    stage_replacements(&out, &built, &no_rt_built);
 }

@@ -272,6 +272,8 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+    rt_absent: bool,
+    uma: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1981,6 +1983,18 @@ pub(crate) fn shadow_od() -> bool {
     HOST.get().and_then(Option::as_ref).is_some_and(|host| host.shadow_od)
 }
 
+/// Whether the selected adapter lacks DXR Tier 1.1 (or `LARP_SIMULATE_NO_RT=1` is active),
+/// requiring plain SM 6.6 miss-stub shader replacements instead of inline ray queries.
+pub(crate) fn rt_absent() -> bool {
+    crate::rt::simulate_no_rt()
+        || HOST.get().and_then(Option::as_ref).is_some_and(|host| host.rt_absent)
+}
+
+/// Whether the selected adapter uses Unified Memory Architecture (integrated GPU / APU).
+pub(crate) fn is_uma() -> bool {
+    HOST.get().and_then(Option::as_ref).is_some_and(|host| host.uma)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostUse {
     Gameplay,
@@ -2326,6 +2340,36 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
+        let mut rt_opts = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let rt_tier = if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut rt_opts).cast(),
+                size_of_val(&rt_opts) as u32,
+            )
+            .is_ok()
+        {
+            rt_opts.RaytracingTier.0
+        } else {
+            0
+        };
+        let rt_absent = crate::rt::simulate_no_rt() || rt_tier < D3D12_RAYTRACING_TIER_1_1.0;
+        let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let uma = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut arch1).cast(),
+                size_of_val(&arch1) as u32,
+            )
+            .is_ok()
+            && arch1.UMA.as_bool();
+        if rt_absent {
+            tracing::info!(
+                tier = format_args!("{}.{}", rt_tier / 10, rt_tier % 10),
+                simulated = crate::rt::simulate_no_rt(),
+                "host ray tracing: absent (DXR tier < 1.1); using non-RT SM 6.6 miss-stub replacements"
+            );
+        }
         tracing::info!(
             name,
             vendor = format_args!("{:#06x}", desc.VendorId),
@@ -2436,6 +2480,8 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             shadow_od,
+            rt_absent,
+            uma,
         })
     }
 }
@@ -15986,6 +16032,7 @@ impl Meter {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        crate::overlay::perf::note_world_draws(frame_draws);
         let thresh = hitch_threshold_us();
         let [copies, back] = if thresh != 0 {
             [
@@ -17524,8 +17571,20 @@ impl Host {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
+                let spill_l0 = crate::cardmem::ultra_tight_budget()
+                    && !is_uma()
+                    && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * 85 / 100);
+                let mut heap = if spill_l0 {
+                    D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    }
+                } else {
+                    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+                };
+                let mut res = device.CreateCommittedResource3(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -17534,7 +17593,22 @@ impl Host {
                     None,
                     None,
                     &mut buffer,
-                ).map(|()| {
+                );
+                if spill_l0 && res.is_err() {
+                    buffer = None;
+                    heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    res = device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    );
+                }
+                res.map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         note_buffer("unordered access", buffer, size);

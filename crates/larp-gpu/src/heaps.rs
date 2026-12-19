@@ -85,6 +85,14 @@ fn geometry_heap_size(tight: bool) -> u64 {
     GEOMETRY_CHUNK * if tight { 4 } else { 8 }
 }
 
+fn geometry_heap_size_for(tight: bool, ultra_tight: bool) -> u64 {
+    if ultra_tight {
+        GEOMETRY_CHUNK * 2
+    } else {
+        geometry_heap_size(tight)
+    }
+}
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -144,7 +152,9 @@ fn heap_size() -> u64 {
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
-        Kind::CardGeometryTiles => geometry_heap_size(heap_size() <= SMALL_CARD_HEAP),
+        Kind::CardGeometryTiles => {
+            geometry_heap_size_for(heap_size() <= SMALL_CARD_HEAP, crate::cardmem::ultra_tight_budget())
+        }
         Kind::Card => heap_size(),
         // Preserve system memory heap sizing and the upload refill window.
         Kind::Upload | Kind::ReadBack | Kind::Shared => heap_size().max(64 << 20),
@@ -167,6 +177,8 @@ struct Heap {
     heap: ID3D12Heap,
     /// Its size ([`heap_size_of`] its kind).
     size: u64,
+    /// Where this heap lives (Card VRAM vs PC L0 overflow on 4 GB cards).
+    place: crate::hostmem::Place,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -407,27 +419,47 @@ fn take_or_grow<T>(
 // heap must never blacklist normal allocations.
 fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let size = heap_size_of(kind);
-    let desc = D3D12_HEAP_DESC {
+    let spill_geom_l0 = kind == Kind::CardGeometryTiles
+        && crate::cardmem::ultra_tight_budget()
+        && !crate::host::is_uma()
+        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * 40 / 100);
+    let mut place = if spill_geom_l0 { crate::hostmem::Place::Pc } else { kind.place() };
+    let make_desc = |props: D3D12_HEAP_PROPERTIES| D3D12_HEAP_DESC {
         SizeInBytes: size,
-        Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles => {
-                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
-            }
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
+        Properties: props,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
+    let props = match kind {
+        Kind::CardGeometryTiles if spill_geom_l0 => D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles => {
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+        }
+        Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+        Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+        Kind::Shared => D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+    };
+    let desc = make_desc(props);
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let mut made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    if spill_geom_l0 && (made.is_err() || heap.is_none()) {
+        place = kind.place();
+        heap = None;
+        let fallback = make_desc(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
+        // SAFETY: plain creation.
+        made = unsafe { device.CreateHeap(&fallback, &mut heap) };
+    }
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         if len == 0 {
@@ -444,7 +476,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         return None;
     };
     crate::made::at("heap of placed buffers", size);
-    crate::hostmem::heap_of_pieces(kind.place(), size);
+    crate::hostmem::heap_of_pieces(place, size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     if kind == Kind::CardTilesFixed
         && let Some(host) = crate::host::host()
@@ -455,7 +487,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if size > len {
         free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: (len == 0).then(crate::host::now_ms) };
+    let made = Heap { heap: heap.clone(), size, place, free, free_bytes: size - len, empty_since: (len == 0).then(crate::host::now_ms) };
     let mut pool = pool(kind);
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
         pool.growth = Growth::Ready;
@@ -519,9 +551,9 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     release(kind, released);
 }
 
-fn release(kind: Kind, released: Option<Heap>) {
+fn release(_kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
+        crate::hostmem::heap_of_pieces_gone(h.place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -804,6 +836,7 @@ pub(crate) struct Tiles {
     at: u64,
     len: u64,
     kind: Kind,
+    place: crate::hostmem::Place,
     pool: crate::hostmem::Pool,
 }
 
@@ -826,7 +859,7 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
-        crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
+        crate::hostmem::piece_back(self.pool, self.place, self.len);
         put_back(self.kind, self.number, self.at, self.len);
     }
 }
@@ -840,8 +873,15 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     }
     let kind = fixed_kind(kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
-    crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    let place = {
+        let p = self::pool(kind);
+        p.heaps
+            .get(number)
+            .and_then(|h| h.as_ref().map(|h| h.place))
+            .unwrap_or_else(|| kind.place())
+    };
+    crate::hostmem::piece(pool, place, len);
+    Some(Tiles { heap, number, at, len, kind, place, pool })
 }
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's

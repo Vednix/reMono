@@ -415,6 +415,9 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// Shift applied to viewports/scissors when a scaled depth target (e.g.
+    /// opt-in `LARP_CSM_SCALE=2` solar CSM atlas) is bound (`0` = 1x, `1` = 2x).
+    depth_scale_shift: u8,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -3207,6 +3210,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            depth_scale_shift,
             viewports,
             scissors,
             blend,
@@ -3283,6 +3287,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *depth_scale_shift = 0;
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -3749,16 +3754,22 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let mut gb_depth_fmt = 0u32;
+        let mut next_scale_shift = 0u8;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
+            if crate::resource::csm_scale_of(record.resource) == 2 {
+                next_scale_shift = 1;
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
+        let scale_changed = self.depth_scale_shift != next_scale_shift;
+        self.depth_scale_shift = next_scale_shift;
         if collect_rr {
             // Missing records and unrepresentable null views shift the host slots.
             // Still show the binding to a probe, but never use it as a mapped pass.
@@ -3775,6 +3786,14 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        if scale_changed && !self.pending_replay {
+            if !self.viewports.is_empty() {
+                crate::draw::viewports_scaled(list, &self.viewports, self.depth_scale_shift);
+            }
+            if !self.scissors.is_empty() {
+                crate::draw::scissors_scaled(list, &self.scissors, self.depth_scale_shift);
+            }
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -3806,7 +3825,7 @@ impl State {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         if !self.pending_replay {
-            crate::draw::viewports(list, viewports);
+            crate::draw::viewports_scaled(list, viewports, self.depth_scale_shift);
         }
     }
 
@@ -3817,7 +3836,7 @@ impl State {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if !self.pending_replay {
-            crate::draw::scissors(list, rects);
+            crate::draw::scissors_scaled(list, rects, self.depth_scale_shift);
         }
     }
 
@@ -3917,10 +3936,10 @@ impl State {
         }
         self.dirty_targets = false;
         if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
+            crate::draw::viewports_scaled(list, &self.viewports, self.depth_scale_shift);
         }
         if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
+            crate::draw::scissors_scaled(list, &self.scissors, self.depth_scale_shift);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -4445,7 +4464,11 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if plan.memory
+                && !plan.structures
+                && !(crate::host::rt_absent() && crate::shader_replace::has(&stage.shader.hash, "compute"))
+                && !crate::rt::walks_unbuilt(&stage.shader.hash)
+            {
                 return false;
             }
             STORES.set(t.stores);
@@ -9739,9 +9762,48 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     unsafe { list.list().RSSetViewports(viewports) };
 }
 
+pub(crate) fn viewports_scaled(list: &HostList, viewports: &[D3D12_VIEWPORT], shift: u8) {
+    if shift == 0 {
+        crate::draw::viewports(list, viewports);
+        return;
+    }
+    let scale = f32::from(1u16 << shift);
+    let mut scaled = [D3D12_VIEWPORT::default(); 16];
+    let n = viewports.len().min(scaled.len());
+    for (dst, src) in scaled[..n].iter_mut().zip(&viewports[..n]) {
+        *dst = D3D12_VIEWPORT {
+            TopLeftX: src.TopLeftX * scale,
+            TopLeftY: src.TopLeftY * scale,
+            Width: src.Width * scale,
+            Height: src.Height * scale,
+            MinDepth: src.MinDepth,
+            MaxDepth: src.MaxDepth,
+        };
+    }
+    crate::draw::viewports(list, &scaled[..n]);
+}
+
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
     unsafe { list.list().RSSetScissorRects(rects) };
+}
+
+pub(crate) fn scissors_scaled(list: &HostList, rects: &[RECT], shift: u8) {
+    if shift == 0 {
+        crate::draw::scissors(list, rects);
+        return;
+    }
+    let mut scaled = [RECT::default(); 16];
+    let n = rects.len().min(scaled.len());
+    for (dst, src) in scaled[..n].iter_mut().zip(&rects[..n]) {
+        *dst = RECT {
+            left: src.left.saturating_mul(1i32 << shift),
+            top: src.top.saturating_mul(1i32 << shift),
+            right: src.right.saturating_mul(1i32 << shift),
+            bottom: src.bottom.saturating_mul(1i32 << shift),
+        };
+    }
+    crate::draw::scissors(list, &scaled[..n]);
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {

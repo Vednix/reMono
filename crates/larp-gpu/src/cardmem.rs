@@ -709,6 +709,11 @@ pub(crate) fn tight_budget() -> bool {
     }
 }
 
+/// Explicit `--card-budget` override in bytes (0 when unset).
+pub(crate) fn asked_budget() -> u64 {
+    ASKED.load(Relaxed)
+}
+
 /// Effective card budget in bytes (lowest of DXGI budget and `--card-budget`),
 /// falling back to `--card-budget` before the first DXGI query.
 pub(crate) fn effective_budget() -> Option<u64> {
@@ -719,6 +724,46 @@ pub(crate) fn effective_budget() -> Option<u64> {
     }
     let asked = ASKED.load(Relaxed);
     (asked > 0).then_some(asked)
+}
+
+/// True on 4 GB-class GPUs (effective DXGI or `--card-budget` under 5 GiB).
+/// Enables aggressive VRAM conservation (16 MiB texture blocks, 8 MiB geometry
+/// heaps, early copy placement in PC RAM, lower streaming category cap) to stay
+/// near/under the ~3.0 GB usable VRAM ceiling without touching 6+ GB GPUs.
+pub(crate) fn ultra_tight_budget() -> bool {
+    effective_budget().is_some_and(|b| b < (5 << 30))
+}
+
+static L0_PLACED_COUNT: AtomicU64 = AtomicU64::new(0);
+static L0_PLACED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Records a streamed texture placed in the PC RAM (`L0`) overflow pool.
+pub(crate) fn note_l0_placed(bytes: u64) {
+    let n = L0_PLACED_COUNT.fetch_add(1, Relaxed);
+    L0_PLACED_BYTES.fetch_add(bytes, Relaxed);
+    if n == 0 {
+        tracing::info!(
+            first_kib = bytes >> 10,
+            "card memory: VRAM at ceiling, spilling overflow streamed textures to PC RAM (L0)"
+        );
+    }
+}
+
+/// Whether overflow streamed textures may spill to PC RAM (`L0`) instead of
+/// growing VRAM heaps past budget (`LARP_STREAM_L0_SPILL=0` disables; default on).
+pub(crate) fn should_spill_streamed_l0() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_STREAM_L0_SPILL")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    if !on || crate::host::is_uma() {
+        return false;
+    }
+    figures().is_some_and(|f| {
+        f.budget != 0
+            && (f.used >= f.target() || (ultra_tight_budget() && f.used >= f.budget * 45 / 100))
+    })
 }
 
 /// Percentage of DXGI card budget above which `LARP_OBJECT_DIRECT` backs off

@@ -195,7 +195,7 @@ Assert-BuildId 'reMono-Launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $bu
 $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
 $latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
-    Where-Object Extension -In '.hlsli', '.h' |
+    Where-Object { $_.Extension -in '.hlsli', '.h' -and $_.Name -ne 'no_rt_stub.hlsli' } |
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
@@ -260,8 +260,19 @@ if (Test-Path -LiteralPath $release) {
         }
         if ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
             foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
-                if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                    $file.Name -notmatch $subfolders[$item.Name]) {
+                if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Move '$($file.FullName)' out of the release folder before rebuilding."
+                }
+                if ($file.PSIsContainer -and $item.Name -eq 'shader-replace' -and $file.Name -in @('no-rt', 'nvidia-od')) {
+                    foreach ($sub in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($sub.PSIsContainer -or ($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $sub.Name -notmatch '^[0-9a-f]{16}\.compute\.dxil$') {
+                            throw "Move '$($sub.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
+                if ($file.PSIsContainer -or $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
                 }
             }
@@ -284,12 +295,27 @@ try {
     foreach ($shader in $shaderFiles) {
         Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
     }
+    $sidecarEntries = @()
+    foreach ($sidecarName in @('no-rt', 'nvidia-od')) {
+        $sidecarSrc = Join-Path $shaderOutput $sidecarName
+        if (Test-Path -LiteralPath $sidecarSrc) {
+            $sidecarFiles = @(Get-ChildItem -LiteralPath $sidecarSrc -File -Filter '*.dxil' | Sort-Object Name)
+            if ($sidecarFiles.Count -gt 0) {
+                $sidecarDst = Join-Path (Join-Path $payload 'shader-replace') $sidecarName
+                New-Item -ItemType Directory -Path $sidecarDst -Force | Out-Null
+                foreach ($sf in $sidecarFiles) {
+                    Copy-Item -LiteralPath $sf.FullName -Destination $sidecarDst
+                    $sidecarEntries += "shader-replace/$sidecarName/$($sf.Name)"
+                }
+            }
+        }
+    }
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
     $entryNames = @('reMono.exe', 'reMono-Launcher.exe') + @($copies.Keys) +
-        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" })
+        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + $sidecarEntries
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entryName in $entryNames) {

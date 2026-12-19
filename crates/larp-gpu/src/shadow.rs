@@ -329,6 +329,13 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // On 4 GB-class cards (`ultra_tight_budget`), keep Title Memory Copies in
+    // PC RAM (`L0`) from frame 0 so buffer copies never lock up ~414-650 MB of
+    // local VRAM ahead of render targets and active textures.
+    if crate::cardmem::ultra_tight_budget() {
+        *spilled = true;
+        return None;
+    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -2637,9 +2644,11 @@ impl Shadow {
             Some((buffer, map, slab)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), slab),
             None => {
                 // Only spill hot buffer-object copies to PC shared memory when VRAM
-                // is genuinely at/above target() (imminent WDDM paging), keeping them
-                // in standard DEFAULT VRAM slabs while headroom remains.
-                let spill_shared = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target());
+                // is genuinely at/above target() (imminent WDDM paging), or on 4 GB-class
+                // cards (`ultra_tight_budget`) from frame 0, keeping them in standard
+                // DEFAULT VRAM slabs while headroom remains on 6+ GB cards.
+                let spill_shared = crate::cardmem::ultra_tight_budget()
+                    || crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target());
                 match crate::ownedslab::shadow_buffer(size, spill_shared) {
                     Some((buffer, placed)) => (buffer, None, Some(placed)),
                     None if spill_shared => (

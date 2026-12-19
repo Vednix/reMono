@@ -213,8 +213,9 @@ pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnO
 
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
-    // The folder opens before adapter selection. Only the affected host reads this file.
+    // The folder opens before adapter selection. Only the affected host reads these sidecars.
     shadow_od: OnceLock<Option<File>>,
+    no_rt: OnceLock<HashMap<ReplacementKey, File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -252,7 +253,7 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
-    files().active(key, crate::host::shadow_od())
+    files().active(key, crate::host::shadow_od(), crate::host::rt_absent())
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -271,7 +272,7 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        Some(Ok(files)) => files.identity(crate::host::shadow_od(), crate::host::rt_absent()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -281,10 +282,52 @@ impl Replacements {
         key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
     }
 
+    fn no_rt_files(&self) -> &HashMap<ReplacementKey, File> {
+        self.no_rt.get_or_init(|| {
+            let mut map = HashMap::new();
+            let Some(root) = self.files.values().next().and_then(|f| f.path.parent()) else {
+                return map;
+            };
+            let dir = root.join("no-rt");
+            let mut loaded = 0usize;
+            let mut missing = 0usize;
+            for (&key, base) in &self.files {
+                if base.views.is_empty() && !base.heap {
+                    continue;
+                }
+                let Some(file_name) = base.path.file_name() else { continue };
+                let path = dir.join(file_name);
+                match load(&path) {
+                    Ok((_, mut stub)) => {
+                        stub.interface.clone_from(&base.interface);
+                        stub.views.clear();
+                        stub.heap = false;
+                        map.insert(key, stub);
+                        loaded += 1;
+                    }
+                    Err(why) => {
+                        missing += 1;
+                        tracing::warn!(file = %path.display(), %why, "no-rt shader replacement missing or unusable");
+                    }
+                }
+            }
+            tracing::info!(
+                folder = %dir.display(),
+                loaded,
+                missing,
+                "shader replacements: non-RT miss-stub sidecar folder loaded"
+            );
+            map
+        })
+    }
+
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
-    fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
+    fn active(&self, key: ReplacementKey, use_od: bool, rt_absent: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if rt_absent && (!base.views.is_empty() || base.heap) {
+            return self.no_rt_files().get(&key);
+        }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
         }
@@ -309,13 +352,17 @@ impl Replacements {
             .as_ref()
     }
 
-    fn identity(&self, use_od: bool) -> [u8; 32] {
+    fn identity(&self, use_od: bool, rt_absent: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         let mut keys: Vec<_> = self.files.keys().copied().collect();
         keys.sort_unstable_by_key(|k| (k.0.0, k.1));
         hash.update(&(keys.len() as u64).to_le_bytes());
         for key in keys {
-            let file = self.active(key, use_od);
+            let file = self.active(key, use_od, rt_absent);
+            if rt_absent && self.files.get(&key).is_some_and(|b| !b.views.is_empty() || b.heap) {
+                hash.update(b"no-rt");
+                hash.update(&[u8::from(file.is_some())]);
+            }
             if self.needs_sidecar(key, use_od) {
                 hash.update(b"nvidia-od");
                 hash.update(&[u8::from(file.is_some())]);
@@ -470,7 +517,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), no_rt: OnceLock::new() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -770,7 +817,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -783,6 +830,27 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    if crate::host::rt_absent() && file.views.is_empty() {
+        // Non-RT miss-stub replacement: strip leftover RTAS / positions / RT-counter
+        // slots inherited from the translated console shader so `draw.rs` never drops
+        // these dispatches waiting for a DXR 1.1 device (`rt::ready() == None`).
+        with.root_srvs.retain(|&s| !is_rtas_slot(s));
+        with.root_uavs.retain(|&s| !crate::rt::is_positions_slot(s) && s != SLOT_RT_COUNTS);
+        with.user_data.retain(|u| {
+            !matches!(
+                u.root,
+                RootType::Other(k) if k >= USER_RTAS && k < USER_RTAS + u32::from(RTAS_VIEWS)
+            )
+        });
+        let binds_memory = file.bindings.iter().any(|b| {
+            b.kind == 4
+                && b.space == ROOT_CBV_SPACE
+                && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_MEMORY))
+        });
+        if !binds_memory {
+            with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_MEMORY);
+        }
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1044,8 +1112,8 @@ mod tests {
             needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
         };
         let name = "191ecaed66eea3b1.compute.dxil";
-        let guarded = replacements.active(SHADOW, selected(1692));
-        let normal = replacements.active(SHADOW, selected(2147)).expect("load standard shader");
+        let guarded = replacements.active(SHADOW, selected(1692), false);
+        let normal = replacements.active(SHADOW, selected(2147), false).expect("load standard shader");
         assert_eq!(normal.path, dir.join(name));
         // Pin both DXC 1.8.2502.11 release fixtures independently of the
         // selection logic. A stale allowlist must fail the structured case.
@@ -1053,7 +1121,7 @@ mod tests {
             40_636 => {
                 assert_eq!(normal.bytes[4..20], 0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
                 assert_eq!(guarded.expect("structured shader").path, normal.path);
-                assert_eq!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
+                assert_eq!(replacements.identity(selected(1692), false), replacements.identity(selected(2147), false));
                 assert!(replacements.shadow_od.get().is_none());
             }
             173_416 => {
@@ -1069,7 +1137,7 @@ mod tests {
                 } else {
                     assert!(guarded.is_none());
                 }
-                assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
+                assert_ne!(replacements.identity(selected(1692), false), replacements.identity(selected(2147), false));
                 check_rejected_shadow_variants(&normal.bytes, name);
             }
             size => panic!("unexpected shadow fixture ({size} bytes), verify compiler version"),
@@ -1088,10 +1156,10 @@ mod tests {
                 std::fs::write(dir.join("nvidia-od").join(name), data).unwrap();
             }
             let files = super::read(&dir).unwrap();
-            assert!(files.active(SHADOW, true).is_none());
-            assert_eq!(files.active(SHADOW, false).unwrap().bytes, legacy);
-            let identity = files.identity(true);
-            assert_ne!(identity, files.identity(false));
+            assert!(files.active(SHADOW, true, false).is_none());
+            assert_eq!(files.active(SHADOW, false, false).unwrap().bytes, legacy);
+            let identity = files.identity(true, false);
+            assert_ne!(identity, files.identity(false, false));
             assert_eq!(*skipped.get_or_insert(identity), identity);
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1115,37 +1183,38 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            no_rt: OnceLock::new(),
         };
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);
         base.bytes[4..20].copy_from_slice(&0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
         assert!(std::ptr::eq(
-            structured.active(SHADOW, true).unwrap(),
-            structured.active(SHADOW, false).unwrap()
+            structured.active(SHADOW, true, false).unwrap(),
+            structured.active(SHADOW, false, false).unwrap()
         ));
-        assert_eq!(structured.identity(true), structured.identity(false));
+        assert_eq!(structured.identity(true, false), structured.identity(false, false));
         assert!(structured.shadow_od.get().is_none());
         structured.files.get_mut(&SHADOW).unwrap().bytes[4] ^= 1;
-        assert!(structured.active(SHADOW, true).is_none());
-        assert_ne!(structured.identity(true), structured.identity(false));
+        assert!(structured.active(SHADOW, true, false).is_none());
+        assert_ne!(structured.identity(true, false), structured.identity(false, false));
 
         let ready = folder(1, Some(2));
         let missing = folder(1, None);
-        assert_eq!(ready.active(SHADOW, false).unwrap().bytes, [1]);
-        assert_eq!(ready.active(SHADOW, true).unwrap().bytes, [2]);
-        assert_eq!(ready.active(pixel, true).unwrap().bytes, [3]);
-        assert_eq!(ready.active(other, true).unwrap().bytes, [4]);
-        assert_eq!(missing.active(SHADOW, false).unwrap().bytes, [1]);
-        assert_eq!(ready.identity(false), missing.identity(false));
+        assert_eq!(ready.active(SHADOW, false, false).unwrap().bytes, [1]);
+        assert_eq!(ready.active(SHADOW, true, false).unwrap().bytes, [2]);
+        assert_eq!(ready.active(pixel, true, false).unwrap().bytes, [3]);
+        assert_eq!(ready.active(other, true, false).unwrap().bytes, [4]);
+        assert_eq!(missing.active(SHADOW, false, false).unwrap().bytes, [1]);
+        assert_eq!(ready.identity(false, false), missing.identity(false, false));
         assert!(missing.shadow_od.get().is_none());
-        assert!(missing.active(SHADOW, true).is_none());
+        assert!(missing.active(SHADOW, true, false).is_none());
         assert!(matches!(missing.shadow_od.get(), Some(None)));
-        assert_ne!(ready.identity(true), ready.identity(false));
-        assert_ne!(ready.identity(true), missing.identity(true));
-        assert_ne!(missing.identity(true), missing.identity(false));
-        assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
-        assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+        assert_ne!(ready.identity(true, false), ready.identity(false, false));
+        assert_ne!(ready.identity(true, false), missing.identity(true, false));
+        assert_ne!(missing.identity(true, false), missing.identity(false, false));
+        assert_eq!(ready.identity(true, false), folder(5, Some(2)).identity(true, false));
+        assert_ne!(ready.identity(true, false), folder(1, Some(5)).identity(true, false));
     }
 
     #[test]
