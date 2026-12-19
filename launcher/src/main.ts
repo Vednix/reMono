@@ -236,7 +236,7 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
     errEl.textContent = sp.error ?? ''
     errEl.style.display = sp.error ? 'block' : 'none'
   }
-  // Live-update "Efeitos Prontos p/ GPU" without rescanning disk or rebuilding the page!
+  // Live-update "Efeitos Prontos p/ GPU" and Status tile without rescanning disk or rebuilding the page!
   const gpuCountEl = document.getElementById('live-gpu-effects-count')
   const gpuSubEl = document.getElementById('live-gpu-effects-sub')
   if (gpuCountEl && sp.stage === 'warm') {
@@ -244,8 +244,16 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
     const liveEst = Math.max(base + sp.made, sp.cached + sp.made)
     gpuCountEl.textContent = fmtNum(liveEst)
     if (gpuSubEl && sp.made > 0) {
-      gpuSubEl.textContent = `+${fmtNum(sp.made)} novos nesta sessão`
+      gpuSubEl.textContent = `+${fmtNum(sp.made)} ${lang === 'en' ? 'new this session' : 'novos nesta sessão'}`
     }
+  }
+  const statusSubEl = document.getElementById('live-shader-status-sub')
+  if (statusSubEl && sp.active) {
+    statusSubEl.textContent = indet
+      ? lang === 'en'
+        ? 'Preparing... · see progress above'
+        : 'Preparando... · veja o progresso acima'
+      : `${pct}% · ${lang === 'en' ? 'see progress above' : 'veja o progresso acima'}`
   }
   return true
 }
@@ -1269,7 +1277,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
         state.config.launch.cardBudget = null
         state.config.launch.rebarDirectMode = vramGb >= 11.5 ? 'auto' : 'off'
-        state.config.launch.preloadNoDepth = vramGb < 7 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
+        state.config.launch.preloadNoDepth = vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
         state.config.launch.rt = supportsRt ? state.config.launch.rt : 'off'
         state.config.launch.lazyPipelines = false
         const upMode = vramGb < 5.5 ? 'performance' : defaultUpMode
@@ -1760,11 +1768,19 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       void refreshShaderCacheQuick()
       return
-    case 'update-shaders-now':
+    case 'update-shaders-now': {
+      // When only shader-replace / GPU driver changed (base DXIL valid), force the fast
+      // observed-pipelines tier (`basic`, ~1-3 min) so users never accidentally kick off
+      // multi-hour predicted phases on a quick shader-replace update.
+      const sc = state.shaderCache
+      if (sc?.cacheOutdated && !sc.cacheNeedsRetranslate) {
+        state.shaderTier = 'basic'
+      }
       state.tab = 'shaders'
       render()
       await startShadersCompilation()
       return
+    }
     case 'close-modals':
       state.showPhasesModal = false
       state.showFaqModal = false
@@ -1833,6 +1849,55 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast(`Erro na atualização: ${err}`, true)
       }
       return
+    case 'load-releases': {
+      if (state.loadingReleases) return
+      state.loadingReleases = true
+      render()
+      try {
+        const list = await invoke<import('./types').ReleaseEntry[]>('list_releases', {
+          gitUrl: state.config.community.gitUrl,
+          includePrereleases: true,
+        })
+        state.releasesList = list
+        const firstOther = list.find((r) => r.installable && !r.isCurrent) ?? list.find((r) => r.installable)
+        if (!state.selectedReleaseTag && firstOther) {
+          state.selectedReleaseTag = firstOther.tag
+        }
+      } catch (err) {
+        showToast(`Falha ao listar versões no GitHub: ${err}`, true)
+      } finally {
+        state.loadingReleases = false
+        render()
+      }
+      return
+    }
+    case 'select-release-tag':
+      state.selectedReleaseTag = value
+      render()
+      return
+    case 'install-release-tag': {
+      const tag = state.selectedReleaseTag
+      if (!tag) return
+      const lang = getLang(state)
+      state.installingReleaseTag = tag
+      render()
+      try {
+        await invoke('install_release_tag', {
+          larpExe: state.config.paths.larpExe,
+          gitUrl: state.config.community.gitUrl,
+          tag,
+        })
+      } catch (err) {
+        showToast(
+          lang === 'en' ? `Version switch failed: ${err}` : `Erro ao trocar versão: ${err}`,
+          true,
+        )
+      } finally {
+        state.installingReleaseTag = null
+        render()
+      }
+      return
+    }
 
     case 'check-mods-updates':
       await checkModsUpdates(false)
@@ -2601,6 +2666,10 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
     }
     case 'shader-jobs':
       state.shaderJobs = el.value ? Number(el.value) : null
+      return
+    case 'select-release-tag':
+      state.selectedReleaseTag = el.value
+      render()
       return
     case 'mod-cfg-field': {
       const modId = el.dataset.id ?? ''

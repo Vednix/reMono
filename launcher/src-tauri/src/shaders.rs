@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::{
+    AppHandle, Emitter, Manager,
+    window::{ProgressBarState, ProgressBarStatus},
+};
 
 use crate::{config::Config, process};
 
@@ -927,6 +930,15 @@ fn phase_at(weights: &[u64], done: u64, total: u64) -> Option<u32> {
     Some(weights.len() as u32)
 }
 
+fn set_taskbar_progress(app: &AppHandle, status: ProgressBarStatus, progress: Option<u64>) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_progress_bar(ProgressBarState {
+            status: Some(status),
+            progress,
+        });
+    }
+}
+
 fn emit_console(app: &AppHandle, text: impl Into<String>) {
     let line = process::Line {
         source: "shaders",
@@ -1148,6 +1160,7 @@ impl ShaderCompiler {
                     } else {
                         config.paths.game_dir.clone()
                     };
+                    set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);
                     let _ = app.emit(
                         "shader-progress",
                         ShaderProgressEvent {
@@ -1212,6 +1225,7 @@ impl ShaderCompiler {
                     }
 
                     let t0 = Instant::now();
+                    let mut last_tb_pct: Option<u64> = None;
                     if let Some(out) = stdout {
                         let reader = BufReader::new(out);
                         for line in reader.lines().map_while(Result::ok) {
@@ -1226,6 +1240,13 @@ impl ShaderCompiler {
                                     } else {
                                         None
                                     };
+                                    if t > 0 {
+                                        let pct = ((d.saturating_mul(100)) / t).min(100);
+                                        if last_tb_pct != Some(pct) {
+                                            last_tb_pct = Some(pct);
+                                            set_taskbar_progress(&app, ProgressBarStatus::Normal, Some(pct));
+                                        }
+                                    }
                                     let _ = app.emit(
                                         "shader-progress",
                                         ShaderProgressEvent {
@@ -1272,6 +1293,7 @@ impl ShaderCompiler {
                 }
 
                 // STAGE 2: Build tier catalog & warm D3D12 PSO blobs offline via warm-pipelines
+                set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);
                 let _ = app.emit(
                     "shader-progress",
                     ShaderProgressEvent {
@@ -1367,6 +1389,7 @@ impl ShaderCompiler {
                 let mut last_made = 0u64;
                 let mut last_cached = 0u64;
                 let mut last_failed = 0u64;
+                let mut last_warm_tb_pct: Option<u64> = None;
 
                 if let Some(out) = wout {
                     let reader = BufReader::new(out);
@@ -1387,6 +1410,13 @@ impl ShaderCompiler {
                                         "failed" => last_failed = v.parse().unwrap_or(last_failed),
                                         _ => {}
                                     }
+                                }
+                            }
+                            if last_total > 0 {
+                                let pct = ((last_done.saturating_mul(100)) / last_total).min(100);
+                                if last_warm_tb_pct != Some(pct) {
+                                    last_warm_tb_pct = Some(pct);
+                                    set_taskbar_progress(&app, ProgressBarStatus::Normal, Some(pct));
                                 }
                             }
                             let dt = t1.elapsed().as_secs_f64().max(0.05);
@@ -1491,6 +1521,13 @@ impl ShaderCompiler {
                 st.cancelled
             };
             let err = run_result.err().map(|e| format!("{e:#}"));
+            if err.is_some() {
+                set_taskbar_progress(&app, ProgressBarStatus::Error, Some(100));
+            } else if cancelled {
+                set_taskbar_progress(&app, ProgressBarStatus::None, None);
+            } else {
+                set_taskbar_progress(&app, ProgressBarStatus::None, None);
+            }
             let _ = app.emit(
                 "shader-progress",
                 ShaderProgressEvent {

@@ -18,6 +18,9 @@ pub struct Hardware {
     pub rebar_bar_bytes: Option<u64>,
     pub supports_rt: bool,
     pub supports_dlss: bool,
+    pub supports_mesh_shaders: bool,
+    pub supports_rebar: bool,
+    pub is_intel_arc: bool,
     pub desktop_width: Option<u32>,
     pub desktop_height: Option<u32>,
 }
@@ -26,6 +29,90 @@ pub fn gpu_supports_dlss(gpu: Option<&str>) -> bool {
     let Some(name) = gpu else { return false };
     let lower = name.to_ascii_lowercase();
     lower.contains("nvidia") && lower.contains("rtx")
+}
+
+pub fn gpu_is_intel_arc(gpu: Option<&str>) -> bool {
+    let Some(name) = gpu else { return false };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("intel") && lower.contains("arc")
+}
+
+/// Fallback heuristic for hardware Mesh Shaders (DX12 Tier 1 + SM 6.6) when a
+/// live D3D12 probe is unavailable. Pascal (GTX 1000), Maxwell (GTX 900),
+/// Polaris (RX 400/500), Vega, and RDNA 1 (RX 5000) lack hardware Mesh Shaders.
+pub fn gpu_supports_mesh_shaders(gpu: Option<&str>) -> bool {
+    let Some(name) = gpu else { return true };
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") {
+        if lower.contains("rtx") || lower.contains("gtx 16") {
+            return true;
+        }
+        if lower.contains("gtx 10")
+            || lower.contains("gtx 9")
+            || lower.contains("gtx 7")
+            || lower.contains("gt 10")
+            || lower.contains("titan x")
+            || lower.contains("titan xp")
+            || lower.contains("mx1")
+            || lower.contains("mx2")
+            || lower.contains("mx3")
+        {
+            return false;
+        }
+        return true;
+    }
+    if lower.contains("amd") || lower.contains("radeon") {
+        if lower.contains("rx 5") && !lower.contains("rx 50") {
+            return false; // RX 500 (Polaris) and RX 5000 (RDNA 1) lack Mesh Shaders
+        }
+        if lower.contains("vega") || lower.contains("rx 4") || lower.contains("r9 ") || lower.contains("r7 ") {
+            return false;
+        }
+        return true; // RDNA 2/3/4 (RX 6000/7000/9000, 680M/780M/880M/890M)
+    }
+    if lower.contains("intel") {
+        return lower.contains("arc");
+    }
+    true
+}
+
+/// Whether the GPU hardware architecture supports PCIe Resizable BAR / AMD SAM:
+/// - NVIDIA: RTX 3000+ (Ampere/Ada/Blackwell). GTX 10/16 and RTX 20 lack ReBAR.
+/// - AMD: RX 6000+ (RDNA 2/3/4). RX 5000 (RDNA 1) and older lack official SAM.
+/// - Intel: Intel Arc A/B-Series (critical/mandatory for Arc).
+pub fn gpu_supports_rebar(gpu: Option<&str>) -> bool {
+    let Some(name) = gpu else { return false };
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") {
+        if !lower.contains("rtx") {
+            return false; // GTX 10/16 and older have no ReBAR support
+        }
+        // RTX 2060/2070/2080 / Titan RTX (Turing) do not support ReBAR,
+        // whereas workstation RTX 2000 Ada does.
+        if (lower.contains("rtx 20") && !lower.contains("ada")) || lower.contains("titan rtx") {
+            return false;
+        }
+        return true; // RTX 30/40/50/60, RTX A-series, RTX Ada/Blackwell
+    }
+    if lower.contains("amd") || lower.contains("radeon") {
+        if lower.contains("rx 5") && !lower.contains("rx 50") {
+            return false; // RX 500 / RX 5000 lack SAM
+        }
+        if lower.contains("vega") || lower.contains("rx 4") || lower.contains("r9 ") || lower.contains("r7 ") {
+            return false;
+        }
+        return lower.contains("rx 6")
+            || lower.contains("rx 7")
+            || lower.contains("rx 8")
+            || lower.contains("rx 9")
+            || lower.contains("w6")
+            || lower.contains("w7")
+            || lower.contains("pro w");
+    }
+    if lower.contains("intel") {
+        return lower.contains("arc");
+    }
+    false
 }
 
 pub fn gpu_supports_rt(gpu: Option<&str>) -> bool {
@@ -173,9 +260,11 @@ pub fn detect_rebar_bios(_vendor_id: u32, _device_id: u32) -> (Option<bool>, Opt
 }
 
 fn recommend_preload(ram_bytes: Option<u64>, vram_bytes: Option<usize>) -> String {
-    // On 4-6 GB VRAM cards, keeping tens of thousands of unseen graphics PSOs resident
-    // inflates driver unpooled VRAM (~200-400 MB) and commit charge. Prefer Drawn-only.
-    if vram_bytes.is_some_and(|b| b < (7 << 30)) {
+    // On 4-8 GB VRAM cards (< 9.5 GiB), keeping tens of thousands of unseen graphics PSOs
+    // resident inflates driver unpooled VRAM (~200-400 MB) and commit charge even with 24-32 GB RAM.
+    // Prefer Essential ("drawn") automatically on <= 8 GB VRAM GPUs.
+    const UNDER_9_5_GIB: usize = (9 << 30) + (512 << 20);
+    if vram_bytes.is_some_and(|b| b < UNDER_9_5_GIB) {
         return "drawn".to_owned();
     }
     match ram_bytes.map(|b| b >> 30) {
@@ -183,6 +272,66 @@ fn recommend_preload(ram_bytes: Option<u64>, vram_bytes: Option<usize>) -> Strin
         Some(gb) if gb >= 17 => "auto".to_owned(),
         Some(_) => "drawn".to_owned(),
         None => "auto".to_owned(),
+    }
+}
+
+/// Probes real DirectX 12 hardware capabilities on `adapter`:
+/// returns `Some((supports_rt_dxr11, supports_mesh_shaders_sm66))`.
+#[cfg(windows)]
+fn probe_d3d12_features(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+) -> Option<(bool, bool)> {
+    use windows::{
+        Win32::Graphics::{
+            Direct3D::D3D_FEATURE_LEVEL_12_0,
+            Direct3D12::{
+                D3D_SHADER_MODEL_6_6, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
+                D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+                D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+                D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_RAYTRACING_TIER_1_1,
+                D3D12CreateDevice, ID3D12Device,
+            },
+        },
+        core::{IUnknown, Interface},
+    };
+    unsafe {
+        let unk: IUnknown = adapter.cast().ok()?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&unk, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        let device = device?;
+
+        let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let rt_ok = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut opts5).cast(),
+                std::mem::size_of_val(&opts5) as u32,
+            )
+            .is_ok()
+            && opts5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+
+        let mut opts7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let mesh_ok = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut opts7).cast(),
+                std::mem::size_of_val(&opts7) as u32,
+            )
+            .is_ok()
+            && device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut sm).cast(),
+                    std::mem::size_of_val(&sm) as u32,
+                )
+                .is_ok()
+            && opts7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+
+        Some((rt_ok, mesh_ok))
     }
 }
 
@@ -333,8 +482,8 @@ pub fn detect() -> Hardware {
                                     )
                                     .ok()
                             })
-                            .filter_map(|adapter| adapter.GetDesc1().ok())
-                            .find(|desc| {
+                            .filter_map(|adapter| adapter.GetDesc1().ok().map(|desc| (adapter, desc)))
+                            .find(|(_, desc)| {
                                 let name = String::from_utf16_lossy(&desc.Description);
                                 desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
                                     && !is_virtual_gpu(name.trim_end_matches('\0'))
@@ -367,18 +516,26 @@ pub fn detect() -> Hardware {
             } else {
                 ("Windows".into(), 0)
             };
-            let vram_bytes = adapter.as_ref().map(|desc| desc.DedicatedVideoMemory);
+            let vram_bytes = adapter.as_ref().map(|(_, desc)| desc.DedicatedVideoMemory);
             let (rebar_bios_enabled, rebar_bar_bytes) = adapter
                 .as_ref()
-                .map(|desc| detect_rebar_bios(desc.VendorId, desc.DeviceId))
+                .map(|(_, desc)| detect_rebar_bios(desc.VendorId, desc.DeviceId))
                 .unwrap_or((None, None));
-            let gpu_name = adapter.as_ref().map(|desc| {
+            let gpu_name = adapter.as_ref().map(|(_, desc)| {
                 String::from_utf16_lossy(&desc.Description)
                     .trim_end_matches('\0')
                     .to_owned()
             });
-            let supports_rt = gpu_supports_rt(gpu_name.as_deref());
+            let d3d12_caps = adapter.as_ref().and_then(|(adp, _)| probe_d3d12_features(adp));
+            let supports_rt = d3d12_caps
+                .map(|(rt, _)| rt)
+                .unwrap_or_else(|| gpu_supports_rt(gpu_name.as_deref()));
+            let supports_mesh_shaders = d3d12_caps
+                .map(|(_, mesh)| mesh)
+                .unwrap_or_else(|| gpu_supports_mesh_shaders(gpu_name.as_deref()));
             let supports_dlss = gpu_supports_dlss(gpu_name.as_deref());
+            let supports_rebar = gpu_supports_rebar(gpu_name.as_deref());
+            let is_intel_arc = gpu_is_intel_arc(gpu_name.as_deref());
             Hardware {
                 gpu: gpu_name,
                 vram_bytes,
@@ -389,11 +546,14 @@ pub fn detect() -> Hardware {
                 os,
                 os_build,
                 recommended_preload: recommend_preload(total_ram_bytes, vram_bytes),
-                rebar_recommended: recommend_rebar_direct(vram_bytes),
+                rebar_recommended: supports_rebar && recommend_rebar_direct(vram_bytes),
                 rebar_bios_enabled,
                 rebar_bar_bytes,
                 supports_rt,
                 supports_dlss,
+                supports_mesh_shaders,
+                supports_rebar,
+                is_intel_arc,
                 desktop_width: None,
                 desktop_height: None,
             }
@@ -445,6 +605,9 @@ pub fn detect() -> Hardware {
         rebar_bar_bytes: None,
         supports_rt: true,
         supports_dlss: false,
+        supports_mesh_shaders: true,
+        supports_rebar: false,
+        is_intel_arc: false,
         desktop_width: None,
         desktop_height: None,
     }
@@ -456,16 +619,47 @@ mod tests {
 
     #[test]
     fn gpu_capabilities_distinguish_gtx_rtx_and_low_vram_preload() {
+        // Pascal GTX 1060: no DLSS, no RT, no Mesh Shaders, no ReBAR
+        assert!(!gpu_supports_dlss(Some("NVIDIA GeForce GTX 1060 6GB")));
+        assert!(!gpu_supports_rt(Some("NVIDIA GeForce GTX 1060 6GB")));
+        assert!(!gpu_supports_mesh_shaders(Some("NVIDIA GeForce GTX 1060 6GB")));
+        assert!(!gpu_supports_rebar(Some("NVIDIA GeForce GTX 1060 6GB")));
+        // Turing GTX 1650/1660: Mesh Shaders yes, no RT/DLSS/ReBAR
         assert!(!gpu_supports_dlss(Some("NVIDIA GeForce GTX 1650")));
         assert!(!gpu_supports_rt(Some("NVIDIA GeForce GTX 1650")));
+        assert!(gpu_supports_mesh_shaders(Some("NVIDIA GeForce GTX 1650")));
+        assert!(gpu_supports_mesh_shaders(Some("NVIDIA GeForce GTX 1660 SUPER")));
+        assert!(!gpu_supports_rebar(Some("NVIDIA GeForce GTX 1650")));
+        // Turing RTX 2060: DLSS + RT + Mesh Shaders, no ReBAR
+        assert!(gpu_supports_dlss(Some("NVIDIA GeForce RTX 2060")));
+        assert!(gpu_supports_rt(Some("NVIDIA GeForce RTX 2060")));
+        assert!(gpu_supports_mesh_shaders(Some("NVIDIA GeForce RTX 2060")));
+        assert!(!gpu_supports_rebar(Some("NVIDIA GeForce RTX 2060")));
+        // Ampere/Blackwell RTX 30/50: full feature set including ReBAR
         assert!(gpu_supports_dlss(Some("NVIDIA GeForce RTX 5060")));
         assert!(gpu_supports_rt(Some("NVIDIA GeForce RTX 5060")));
+        assert!(gpu_supports_mesh_shaders(Some("NVIDIA GeForce RTX 5060")));
+        assert!(gpu_supports_rebar(Some("NVIDIA GeForce RTX 5060")));
+        // AMD RDNA 1 (RX 5700 XT) vs RDNA 3 (RX 7800 XT)
+        assert!(!gpu_supports_rt(Some("AMD Radeon RX 5700 XT")));
+        assert!(!gpu_supports_mesh_shaders(Some("AMD Radeon RX 5700 XT")));
+        assert!(!gpu_supports_rebar(Some("AMD Radeon RX 5700 XT")));
         assert!(!gpu_supports_dlss(Some("AMD Radeon RX 7800 XT")));
         assert!(gpu_supports_rt(Some("AMD Radeon RX 7800 XT")));
-        assert!(!gpu_supports_rt(Some("AMD Radeon RX 5700 XT")));
+        assert!(gpu_supports_mesh_shaders(Some("AMD Radeon RX 7800 XT")));
+        assert!(gpu_supports_rebar(Some("AMD Radeon RX 7800 XT")));
+        // Intel Arc
         assert!(gpu_supports_rt(Some("Intel(R) Arc(TM) B580 Graphics")));
+        assert!(gpu_supports_mesh_shaders(Some("Intel(R) Arc(TM) B580 Graphics")));
+        assert!(gpu_supports_rebar(Some("Intel(R) Arc(TM) B580 Graphics")));
+        assert!(gpu_is_intel_arc(Some("Intel(R) Arc(TM) B580 Graphics")));
+        // Preload recommendations: <= 8 GB VRAM always uses "drawn" (Essential) even with 24-32 GB RAM
         assert_eq!(
             recommend_preload(Some(32u64 << 30), Some(4usize << 30)),
+            "drawn"
+        );
+        assert_eq!(
+            recommend_preload(Some(24u64 << 30), Some(8usize << 30)),
             "drawn"
         );
         assert_eq!(

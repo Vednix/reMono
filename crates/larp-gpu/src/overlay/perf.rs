@@ -1546,9 +1546,11 @@ mod sampler {
                     }
                 });
 
-            let render_line = crate::dlss::dispatch_sizes().map(|[w, h, ow, oh]| {
-                format!("{w}x{h} > {ow}x{oh}")
-            });
+            let render_line = crate::dlss::dispatch_sizes()
+                .map(|[w, h, ow, oh]| format!("{w}x{h} > {ow}x{oh}"))
+                .or_else(|| {
+                    crate::host::swapchain_size().map(|[ow, oh]| format!("{ow}x{oh} (TAAU)"))
+                });
 
             let prow = |label: &str, value: String, value_tone: PerfTone| PerfRow {
                 label: label.to_owned(),
@@ -2066,6 +2068,8 @@ mod sampler {
             // the card once it is used.
             if let Some([w, h, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("render", format!("{w}x{h} -> {ow}x{oh}"), Tone::Value));
+            } else if let Some([ow, oh]) = crate::host::swapchain_size() {
+                rows.push(line("render", format!("{ow}x{oh} (TAAU)"), Tone::Value));
             }
             let ram = crate::host::private_resident() >> 20;
             let limit = *RAM_TARGET.get_or_init(|| std::env::var("LARP_RAM_TARGET_MB").ok()

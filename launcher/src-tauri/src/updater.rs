@@ -52,6 +52,21 @@ pub struct UpdateProgress {
     pub total: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseEntry {
+    pub tag: String,
+    pub version: String,
+    pub name: String,
+    pub prerelease: bool,
+    pub published_at: String,
+    pub asset_name: Option<String>,
+    pub asset_kind: String,
+    pub asset_size: Option<u64>,
+    pub is_current: bool,
+    pub installable: bool,
+}
+
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -61,6 +76,8 @@ struct GitHubRelease {
     body: String,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    published_at: String,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -417,6 +434,103 @@ pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateI
     Ok(build_release_info(&repo, release))
 }
 
+/// Lists recent published releases on GitHub so users can switch or roll back to
+/// any compatible version (with SHA-256 verification).
+pub fn list_releases(git_url: Option<&str>, include_prereleases: bool) -> Result<Vec<ReleaseEntry>> {
+    let repo = git_url
+        .and_then(parse_github_repo)
+        .unwrap_or_else(|| DEFAULT_REPO.to_owned());
+    let client = http_client(Duration::from_secs(20))?;
+    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
+    let resp = client
+        .get(&list_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .with_context(|| format!("Listing GitHub ({repo}) releases"))?;
+    if resp.status().as_u16() == 404 {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        resp.status().is_success(),
+        "GitHub returned HTTP {}",
+        resp.status()
+    );
+    let body = resp.text().context("Reading GitHub releases list")?;
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_str(&body).context("Parsing releases list JSON")?;
+    let cur = parse_semver(CURRENT_VERSION);
+    let mut out = Vec::new();
+    for rel in releases {
+        if rel.draft || (!include_prereleases && rel.prerelease) {
+            continue;
+        }
+        let version = rel
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned();
+        let picked = pick_update_asset(&rel.assets);
+        let has_checksums = rel
+            .assets
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+        let is_current = match (&cur, parse_semver(&version)) {
+            (Some(a), Some(b)) => a == &b,
+            _ => version.eq_ignore_ascii_case(CURRENT_VERSION),
+        };
+        out.push(ReleaseEntry {
+            tag: rel.tag_name.clone(),
+            version,
+            name: if rel.name.trim().is_empty() {
+                rel.tag_name
+            } else {
+                rel.name
+            },
+            prerelease: rel.prerelease,
+            published_at: rel.published_at,
+            asset_name: picked.map(|(a, _)| a.name.clone()),
+            asset_kind: picked.map(|(_, k)| k).unwrap_or("").to_owned(),
+            asset_size: picked.map(|(a, _)| a.size),
+            is_current,
+            installable: picked.is_some() && has_checksums,
+        });
+    }
+    Ok(out)
+}
+
+fn fetch_release_by_tag(git_url: Option<&str>, tag: &str) -> Result<UpdateInfo> {
+    let repo = git_url
+        .and_then(parse_github_repo)
+        .unwrap_or_else(|| DEFAULT_REPO.to_owned());
+    let clean_tag = tag.trim();
+    ensure!(
+        !clean_tag.is_empty()
+            && clean_tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+        "Invalid release tag: {clean_tag}"
+    );
+    let client = http_client(Duration::from_secs(20))?;
+    let url = format!("https://api.github.com/repos/{repo}/releases/tags/{clean_tag}");
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .with_context(|| format!("Fetching GitHub ({repo}) release {clean_tag}"))?;
+    ensure!(
+        resp.status().is_success(),
+        "GitHub returned HTTP {} for tag {clean_tag}",
+        resp.status()
+    );
+    let body = resp.text().context("Reading GitHub tag release JSON")?;
+    let release: GitHubRelease =
+        serde_json::from_str(&body).context("Parsing GitHub tag release JSON")?;
+    ensure!(!release.draft, "Release {clean_tag} is a draft");
+    Ok(build_release_info(&repo, release))
+}
+
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
     let _ = app.emit(
         "update-progress",
@@ -562,6 +676,41 @@ pub fn install_and_restart(
     if !info.update_available {
         return Ok(info);
     }
+    install_info_and_restart(app, base, larp_exe, info)
+}
+
+/// Installs an explicit GitHub release tag (upgrade or rollback) with full SHA-256
+/// verification. When rolling back to `<= 1.2.1` on an RT-capable GPU, removes leftover
+/// `shader-replace/no-rt/` so older launchers do not trigger a false shader rebuild.
+pub fn install_tag_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    larp_exe: &Path,
+    git_url: Option<&str>,
+    tag: &str,
+) -> Result<UpdateInfo> {
+    let info = fetch_release_by_tag(git_url, tag)?;
+    ensure!(
+        info.asset_url.is_some() && info.checksums_url.is_some(),
+        "Release {} has no verifiable ZIP + SHA256SUMS.txt",
+        tag
+    );
+    install_info_and_restart(app, base, larp_exe, info)
+}
+
+fn should_prune_no_rt_on_rollback(target_version: &str) -> bool {
+    match (parse_semver(target_version), parse_semver("1.2.2-alpha.0")) {
+        (Some(target), Some(cutoff)) => target < cutoff,
+        _ => false,
+    }
+}
+
+fn install_info_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    larp_exe: &Path,
+    info: UpdateInfo,
+) -> Result<UpdateInfo> {
     let install_dir = process::runtime_dir(larp_exe).unwrap_or_else(|_| base.to_owned());
     let client = http_client(Duration::from_secs(300))?;
     let mut zip_file = download_verified_zip(app, &client, &info, &install_dir)?;
@@ -635,6 +784,15 @@ pub fn install_and_restart(
         } else {
             let target = install_dir.join(&rel);
             write_member_safe(&target, &mut entry, member_size)?;
+        }
+    }
+
+    // When rolling back from 1.2.2+ to <= 1.2.1 on RT-capable GPUs, remove leftover
+    // `shader-replace/no-rt/` so older launchers don't see a foreign shader hash mismatch.
+    if should_prune_no_rt_on_rollback(&info.latest_version) && crate::hardware::detect().supports_rt {
+        let no_rt_dir = install_dir.join("shader-replace").join("no-rt");
+        if no_rt_dir.is_dir() {
+            let _ = fs::remove_dir_all(&no_rt_dir);
         }
     }
 

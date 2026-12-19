@@ -20,13 +20,19 @@ function threadOptions(logicalCores: number): number[] {
   if (!list.includes(max)) list.push(max)
   return list
 }
-const PRELOAD_MODES: { id: string; label: string; hintPt: string; hintEn: string }[] = [
-  { id: 'off', label: 'Off', hintPt: 'Menor RAM (~0 MB extra)', hintEn: 'Lowest RAM (~0 MB)' },
-  { id: 'drawn', label: 'Drawn', hintPt: 'Leve (16 GB RAM)', hintEn: 'Light (16 GB RAM)' },
-  { id: 'auto', label: 'Auto', hintPt: 'Equilibrado (24–32 GB)', hintEn: 'Balanced (24–32 GB)' },
-  { id: 'all', label: 'All', hintPt: 'Zero stutter (32–64 GB)', hintEn: 'Zero stutter (32–64 GB)' },
-  { id: 'force', label: 'Force', hintPt: 'Máximo (64 GB+)', hintEn: 'Maximum (64 GB+)' },
+const PRELOAD_MODES: { id: string; labelPt: string; labelEn: string; hintPt: string; hintEn: string }[] = [
+  { id: 'off', labelPt: 'Desligado', labelEn: 'Off', hintPt: 'Menor RAM (~0 MB extra)', hintEn: 'Lowest RAM (~0 MB)' },
+  { id: 'drawn', labelPt: 'Essencial', labelEn: 'Essential', hintPt: 'Leve (<=8 GB VRAM / 16 GB RAM)', hintEn: 'Light (<=8 GB VRAM / 16 GB RAM)' },
+  { id: 'auto', labelPt: 'Auto', labelEn: 'Auto', hintPt: 'Equilibrado (24–32 GB RAM)', hintEn: 'Balanced (24–32 GB RAM)' },
+  { id: 'all', labelPt: 'Completo', labelEn: 'Full', hintPt: 'Zero stutter (32–64 GB RAM)', hintEn: 'Zero stutter (32–64 GB RAM)' },
+  { id: 'force', labelPt: 'Máximo', labelEn: 'Max', hintPt: 'Máximo (64 GB+ RAM)', hintEn: 'Maximum (64 GB+ RAM)' },
 ]
+
+function formatPreloadLabel(id: string, lang: Lang): string {
+  const found = PRELOAD_MODES.find((p) => p.id === id)
+  if (!found) return id.toUpperCase()
+  return lang === 'en' ? found.labelEn : found.labelPt
+}
 const WARM_RAM_PROFILES: { id: string; label: string; hintPt: string; hintEn: string }[] = [
   { id: 'auto', label: 'Auto', hintPt: 'Ajusta os lotes automaticamente conforme a RAM do PC', hintEn: 'Auto-sizes batches for your RAM' },
   { id: 'conservative', label: '8–16 GB (Lotes 512)', hintPt: 'Menor pico de RAM (lotes de 512 PSOs · mantém 4 GB livres)', hintEn: 'Lowest RAM peak (512 batches · 4 GB headroom)' },
@@ -72,8 +78,8 @@ function outdatedReasonText(reason: string | null | undefined, lang: 'pt-BR' | '
   }
   if (reason === 'shader-replace-updated') {
     return lang === 'en'
-      ? 'Shader replacement fixes were updated. Base DXIL shaders stay valid — 1 click refreshes only the affected GPU pipelines.'
-      : 'As correções visuais (shader-replace) foram atualizadas. Os shaders base continuam válidos — 1 clique atualiza apenas os pipelines afetados na GPU.'
+      ? 'Shader replacement fixes were updated. Base DXIL shaders and unchanged pipelines are reused automatically (~1–3 min fast GPU update).'
+      : 'As correções visuais (shader-replace) foram atualizadas. Os shaders base e pipelines já prontos são reaproveitados automaticamente (~1–3 min só na GPU).'
   }
   return reason ?? null
 }
@@ -416,7 +422,7 @@ export function computeRecommendedPresetPlan(hw: Hardware | null, lang: Lang): R
           label: 'Frame Generation',
           value: en ? `Off (Generator ready: ${fgGen.toUpperCase()})` : `Desligado (Gerador pronto: ${fgGen.toUpperCase()})`,
         },
-        { label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct', value: 'Drawn · ReBAR Off' },
+        { label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct', value: `${formatPreloadLabel('drawn', lang)} · ReBAR Off` },
       ],
       toastMsg: en
         ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · ${res === 'default' ? 'Native' : '1080p'} · ${upscalerDisp} Performance · 70/50/50% · 30 FPS · Textures -2)!`
@@ -481,7 +487,7 @@ export function computeRecommendedPresetPlan(hw: Hardware | null, lang: Lang): R
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
         {
           label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
-          value: `${preload.toUpperCase()} · ReBAR Off (< 12 GB)`,
+          value: `${formatPreloadLabel(preload, lang)} · ReBAR Off (< 12 GB)`,
         },
       ],
       toastMsg: en
@@ -530,7 +536,7 @@ export function computeRecommendedPresetPlan(hw: Hardware | null, lang: Lang): R
       { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
       {
         label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
-        value: `${preload.toUpperCase()} · ReBAR Auto (On)`,
+        value: `${formatPreloadLabel(preload, lang)} · ReBAR Auto (On)`,
       },
     ],
     toastMsg: en
@@ -1418,6 +1424,10 @@ function renderRtPresetRow(s: AppState): string {
   const lang = getLang(s)
   const rtSupported = s.hardware ? s.hardware.supportsRt : true
   if (!rtSupported) {
+    // In Simple Mode, hide unsupported hardware Ray Tracing row cleanly to avoid clutter.
+    if (!isAdvanced(s)) {
+      return ''
+    }
     return `
       <div class="setting-row">
         <div class="setting-info">
@@ -1644,6 +1654,25 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
   const vramGb = hw.vramBytes ? hw.vramBytes / 1073741824 : null
   const banners: string[] = []
 
+  if (!hw.supportsMeshShaders) {
+    banners.push(`
+      <div class="banner danger">
+        <div>
+          <h3>${
+            lang === 'en'
+              ? `GPU Without Hardware Mesh Shaders (${esc(hw.gpu ?? 'Incompatible GPU')})`
+              : `GPU sem Mesh Shaders em hardware (${esc(hw.gpu ?? 'GPU incompatível')})`
+          }</h3>
+          <p>${
+            lang === 'en'
+              ? 'DirectX 12 reports <strong>MeshShaderTier = Not Supported</strong> (missing on NVIDIA GTX 1000 Pascal and AMD RX 5000 RDNA 1). Because the engine draws 3D world geometry with Mesh Shaders, millions of pipelines are skipped and only sky/lights render. <strong>Minimum supported GPUs:</strong> GTX 1650/1660 (Turing), RTX 20+, RX 6000+, or Intel Arc. <em>Software Mesh Shader emulation is planned for investigation in v1.2.3.</em>'
+              : 'O DirectX 12 reportou <strong>MeshShaderTier = Não Suportado</strong> (ausente em NVIDIA GTX 1000 Pascal e AMD RX 5000 RDNA 1). Como o motor desenha toda a geometria 3D do mundo usando Mesh Shaders, milhões de pipelines são pulados e apenas céu/luzes aparecem na tela. <strong>Mínimo atual:</strong> GTX 1650/1660 (Turing), RTX 20+, RX 6000+ ou Intel Arc. <em>Emulação de Mesh Shaders está no planejamento de pesquisa da v1.2.3.</em>'
+          }</p>
+        </div>
+      </div>
+    `)
+  }
+
   if (ramGb != null && ramGb <= 10.5) {
     banners.push(`
       <div class="banner danger">
@@ -1672,8 +1701,8 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
           }</h3>
           <p>${
             lang === 'en'
-              ? 'Close browsers and background apps before playing, and keep Shader Preload on <strong>Drawn</strong> or <strong>Off</strong> (16 GB+ recommended).'
-              : 'Feche navegadores e programas em segundo plano antes de jogar e mantenha a Pré-carga de Shaders em <strong>Drawn</strong> ou <strong>Off</strong> (recomendado: 16 GB+).'
+              ? 'Close browsers and background apps before playing, and keep Shader Preload on <strong>Essential</strong> or <strong>Off</strong> (16 GB+ recommended).'
+              : 'Feche navegadores e programas em segundo plano antes de jogar e mantenha a Pré-carga de Shaders em <strong>Essencial</strong> ou <strong>Desligado</strong> (recomendado: 16 GB+).'
           }</p>
         </div>
       </div>
@@ -1705,7 +1734,7 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
         }</button>
       </div>
     `)
-  } else if (!hw.supportsRt) {
+  } else if (!hw.supportsRt && hw.supportsMeshShaders) {
     banners.push(`
       <div class="banner info">
         <div>
@@ -1773,7 +1802,9 @@ function renderHome(s: AppState): string {
   const anyRtDownloading = Boolean(s.downloadingRuntime)
 
   const ramTotal = hw?.totalRamBytes ? `${Math.round(hw.totalRamBytes / 1073741824)} GB` : '--'
-  const ramAvail = hw?.availRamBytes ? `${(hw.availRamBytes / 1073741824).toFixed(1)} GB livre` : ''
+  const ramAvail = hw?.availRamBytes
+    ? `${(hw.availRamBytes / 1073741824).toFixed(1)} ${lang === 'en' ? 'GB free' : 'GB livre'}`
+    : ''
   const vram = hw?.vramBytes ? `${Math.round(hw.vramBytes / 1073741824)} GB VRAM` : ''
   const preloadSelected = cfg.launch.preloadNoDepth || 'auto'
   const preloadRec = hw?.recommendedPreload ?? 'auto'
@@ -1812,9 +1843,9 @@ function renderHome(s: AppState): string {
         <div class="s">${esc(vram)}</div>
       </div>
       <div class="hw-chip">
-        <div class="k">Memória RAM</div>
+        <div class="k">${lang === 'en' ? 'System RAM' : 'Memória RAM'}</div>
         <div class="v">${esc(ramTotal)}</div>
-        <div class="s">${esc(ramAvail)} · Rec: ${esc(preloadRec.toUpperCase())}</div>
+        <div class="s">${esc(ramAvail)} · Rec: ${esc(formatPreloadLabel(preloadRec, lang))}</div>
       </div>
       <div class="hw-chip">
         <div class="k">${isAdvanced(s) ? (lang === 'en' ? 'Local Cache' : 'Cache Local') : (lang === 'en' ? 'Ready Shaders' : 'Gráficos Prontos')}</div>
@@ -2041,6 +2072,32 @@ function renderHome(s: AppState): string {
       ${renderInlineDepAlerts(s, missingDeps, 'rt', lang)}
       ${renderWorldDensityRow(s, lang)}
 
+      ${
+        hw && !hw.supportsDlss
+          ? isAdvanced(s)
+            ? `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            DLSS 5 · Neural Rendering
+            <span class="pill warn">${lang === 'en' ? 'Unavailable on this GPU (requires RTX)' : 'Indisponível nesta GPU (requer RTX)'}</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'DLSS 5 Neural Rendering requires an NVIDIA GeForce RTX GPU (RTX 20/30/40/50).'
+              : 'Renderização Neural DLSS 5 exige uma placa NVIDIA GeForce RTX (RTX 20/30/40/50).'
+          }</div>
+        </div>
+        <div class="setting-ctrl">
+          <div class="seg-group">
+            <button type="button" class="seg active" disabled>Off</button>
+            <button type="button" class="seg" disabled>On</button>
+          </div>
+        </div>
+      </div>
+      `
+            : ''
+          : `
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-label">
@@ -2081,6 +2138,8 @@ function renderHome(s: AppState): string {
           }
         </div>
       </div>
+      `
+      }
 
       <div class="setting-row">
         <div class="setting-info">
@@ -2127,11 +2186,13 @@ function renderHome(s: AppState): string {
               const rb = rebarDirectActive(s)
               const counts = countEnabledRemonoOpts(s)
               const biosPill =
-                rb.biosEnabled === true
-                  ? `<span class="pill ok">BIOS ReBAR ON${rb.barGb ? ` · ${rb.barGb} GB` : ''}</span>`
-                  : rb.biosEnabled === false
-                    ? `<span class="pill warn">BIOS ReBAR OFF</span>`
-                    : ''
+                hw && !hw.supportsRebar
+                  ? `<span class="pill">${lang === 'en' ? 'GPU without ReBAR' : 'GPU sem ReBAR'}</span>`
+                  : rb.biosEnabled === true
+                    ? `<span class="pill ok">BIOS ReBAR ON${rb.barGb ? ` · ${rb.barGb} GB` : ''}</span>`
+                    : rb.biosEnabled === false
+                      ? `<span class="pill warn">BIOS ReBAR OFF</span>`
+                      : ''
               const mainCls = rb.active ? 'ok' : rb.requested && rb.biosEnabled === false ? 'warn' : ''
               const mainLbl = rb.active
                 ? lang === 'en'
@@ -2148,17 +2209,21 @@ function renderHome(s: AppState): string {
             })()}
           </div>
           <div class="setting-desc">${
-            rebarDirectActive(s).biosEnabled === false
+            hw && !hw.supportsRebar
               ? lang === 'en'
-                ? 'Resizable BAR is OFF in your motherboard BIOS (256 MB BAR). Enable "Above 4G Decoding" + "Resizable BAR" in BIOS on 12 GB+ GPUs to unlock Direct Slab acceleration.'
-                : 'Resizable BAR está DESLIGADO na BIOS (BAR 256 MB). Em GPUs de 12 GB+, ative "Above 4G Decoding" + "Resizable BAR" na BIOS para liberar a aceleração Direct Slab.'
-              : !rebarDirectActive(s).recommended
+                ? 'Resizable BAR is only supported on NVIDIA RTX 3000+, AMD RX 6000+, and Intel Arc GPUs. Direct Slab stays OFF automatically on this GPU.'
+                : 'Resizable BAR existe apenas em placas NVIDIA RTX 3000+, AMD RX 6000+ e Intel Arc. O Direct Slab fica desligado automaticamente nesta GPU.'
+              : rebarDirectActive(s).biosEnabled === false
                 ? lang === 'en'
-                  ? 'On GPUs with less than 12 GB VRAM, ReBAR Direct Slab offers no benefit and stays OFF automatically in Auto mode to protect VRAM headroom.'
-                  : 'Em GPUs com menos de 12 GB de VRAM, o ReBAR Direct Slab não traz benefício e fica desligado automaticamente no modo Auto para proteger a folga de VRAM.'
-                : lang === 'en'
-                  ? 'Writes GPU buffers directly over Resizable BAR (16 MiB slab pool) for higher FPS, lower CPU load, and lower VRAM usage on 12 GB+ GPUs. Falls back safely if ReBAR is unavailable.'
-                  : 'Escreve buffers direto na VRAM via Resizable BAR (pool slab de 16 MiB) para mais FPS, menos uso de CPU e menos VRAM em GPUs de 12 GB+. Faz fallback seguro caso o PC não tenha ReBAR.'
+                  ? 'Resizable BAR is OFF in your motherboard BIOS (256 MB BAR). Enable "Above 4G Decoding" + "Resizable BAR" in BIOS on 12 GB+ GPUs to unlock Direct Slab acceleration.'
+                  : 'Resizable BAR está DESLIGADO na BIOS (BAR 256 MB). Em GPUs de 12 GB+, ative "Above 4G Decoding" + "Resizable BAR" na BIOS para liberar a aceleração Direct Slab.'
+                : !rebarDirectActive(s).recommended
+                  ? lang === 'en'
+                    ? 'On GPUs with less than 12 GB VRAM, ReBAR Direct Slab offers no benefit and stays OFF automatically in Auto mode to protect VRAM headroom.'
+                    : 'Em GPUs com menos de 12 GB de VRAM, o ReBAR Direct Slab não traz benefício e fica desligado automaticamente no modo Auto para proteger a folga de VRAM.'
+                  : lang === 'en'
+                    ? 'Writes GPU buffers directly over Resizable BAR (16 MiB slab pool) for higher FPS, lower CPU load, and lower VRAM usage on 12 GB+ GPUs. Falls back safely if ReBAR is unavailable.'
+                    : 'Escreve buffers direto na VRAM via Resizable BAR (pool slab de 16 MiB) para mais FPS, menos uso de CPU e menos VRAM em GPUs de 12 GB+. Faz fallback seguro caso o PC não tenha ReBAR.'
           }</div>
           ${renderRebarLowVramWarning(s, lang)}
         </div>
@@ -2176,7 +2241,7 @@ function renderHome(s: AppState): string {
         <div class="setting-info">
           <div class="setting-label">
             ${esc(t(lang, 'home.ramPreload'))}
-            <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(preloadRec.toUpperCase())}</span>
+            <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(formatPreloadLabel(preloadRec, lang))}</span>
           </div>
           <div class="setting-desc">
             ${esc(t(lang, 'home.ramPreloadDesc'))}
@@ -2187,7 +2252,7 @@ function renderHome(s: AppState): string {
           ${segButtons(
             'launch-preload',
             preloadSelected,
-            PRELOAD_MODES.map((p) => ({ value: p.id, label: p.label })),
+            PRELOAD_MODES.map((p) => ({ value: p.id, label: lang === 'en' ? p.labelEn : p.labelPt })),
           )}
         </div>
       </div>
@@ -2239,14 +2304,25 @@ function renderHome(s: AppState): string {
           ? `
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">Prioridade do Processo (Windows)</div>
-          <div class="setting-desc">Normal é o mais seguro para Frame Gen, áudio e Parsec. Use Acima do Normal se deixar apps pesados no fundo.</div>
+          <div class="setting-label">
+            ${lang === 'en' ? 'Process Priority (Windows)' : 'Prioridade do Processo (Windows)'}
+            ${
+              (cfg.launch.processPriority || 'normal') !== 'normal' && fg !== 'off' && fg !== 'default'
+                ? `<span class="pill warn">${lang === 'en' ? 'May hurt Frame Generation' : 'Pode prejudicar o Frame Generation'}</span>`
+                : ''
+            }
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Keep <strong>Normal</strong> when using Frame Generation (DLSS/FSR/XeSS), audio capture, or Parsec — raising priority can starve the GPU/FG pacing thread and cause micro-stutters.'
+              : 'Mantenha em <strong>Normal</strong> ao usar Frame Generation (DLSS/FSR/XeSS), áudio ou Parsec — elevar a prioridade pode competir com a thread de Frame Gen e causar engasgos.'
+          }</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons('launch-priority', cfg.launch.processPriority || 'normal', [
-            { value: 'normal', label: 'Normal (Padrão)' },
-            { value: 'above-normal', label: 'Acima do Normal' },
-            { value: 'high', label: 'Alta' },
+            { value: 'normal', label: lang === 'en' ? 'Normal (Default)' : 'Normal (Padrão)' },
+            { value: 'above-normal', label: lang === 'en' ? 'Above Normal' : 'Acima do Normal' },
+            { value: 'high', label: lang === 'en' ? 'High' : 'Alta' },
           ])}
         </div>
       </div>
@@ -2296,13 +2372,19 @@ function renderShadersTab(s: AppState): string {
       id: 'complete',
       shortName: lang === 'en' ? 'Complete' : 'Completo',
       title: lang === 'en' ? 'Complete (Max Smoothness)' : 'Completo (Máxima Fluidez)',
-      count: adv ? (lang === 'en' ? 'Phases 1-10' : 'Fases 1-10') : lang === 'en' ? 'Full Map Coverage' : 'Cobertura Máxima do Mapa',
+      count: adv
+        ? lang === 'en'
+          ? 'Phases 1-10 · Several hours (optional)'
+          : 'Fases 1-10 · Várias horas (opcional)'
+        : lang === 'en'
+          ? 'Full Map · Takes several hours'
+          : 'Mapa Inteiro · Leva várias horas',
       desc:
         lang === 'en'
-          ? 'Pre-builds virtually every shader combination across the entire map once to eliminate in-game hitches.'
+          ? 'Optional deep pass (~6.8M predicted combos — takes several hours). Only needed if you want to pre-build every rare shader overnight; Quick or Recommended is enough to play.'
           : adv
-            ? 'Compila as 10 fases previstas em cache/pipelines/blobs, para o mínimo de compilação durante o jogo.'
-            : 'Prepara praticamente todos os efeitos gráficos do mapa inteiro (leva mais tempo uma única vez, mas deixa o jogo o mais liso possível).',
+            ? 'Opcional (~6,8 milhões de combinações previstas — pode levar várias horas). Use apenas se quiser deixar rodando de madrugada; Rápido ou Recomendado já bastam para jogar.'
+            : 'Opcional e demorado (pode levar várias horas). Só use se quiser deixar compilando de madrugada; o nível Rápido ou Recomendado já deixa o jogo pronto.',
     },
   ]
 
@@ -2494,6 +2576,63 @@ function renderShadersTab(s: AppState): string {
         </div>
         <div class="setting-ctrl">${toggleBtn('toggle-prereleases', Boolean(s.config?.launch.includePrereleases), 'includePrereleases')}</div>
       </div>
+      <div class="setting-row" style="margin-top:8px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'Switch / Rollback Version' : 'Trocar / Voltar Versão (Downgrade)'}
+            <span class="pill info">SHA-256</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Install or roll back to any compatible GitHub release in 1 click (keeps saves, settings, and shader cache; cleans incompatible shader subfolders automatically).'
+              : 'Instale ou volte para qualquer versão compatível do GitHub em 1 clique (preserva saves, configs e cache de shaders; limpa arquivos extras incompatíveis automaticamente).'
+          }</div>
+        </div>
+        <div class="setting-ctrl" style="gap:6px;flex-wrap:wrap">
+          ${
+            s.releasesList == null
+              ? `<button type="button" class="btn sm" data-action="load-releases" ${s.loadingReleases ? 'disabled' : ''}>${
+                  s.loadingReleases
+                    ? lang === 'en'
+                      ? 'Loading...'
+                      : 'Carregando...'
+                    : lang === 'en'
+                      ? 'Load Available Versions'
+                      : 'Carregar Versões'
+                }</button>`
+              : s.releasesList.filter((r) => r.installable).length === 0
+                ? `<span class="pill">${lang === 'en' ? 'No installable releases' : 'Nenhuma versão instalável'}</span>`
+                : `
+                <select data-action="select-release-tag" style="max-width:240px">
+                  ${s.releasesList
+                    .filter((r) => r.installable)
+                    .map(
+                      (r) =>
+                        `<option value="${esc(r.tag)}" ${s.selectedReleaseTag === r.tag ? 'selected' : ''}>${esc(r.tag)}${
+                          r.isCurrent ? (lang === 'en' ? ' (Installed)' : ' (Instalada)') : ''
+                        }${r.prerelease ? ' · Beta' : ''}${r.assetSize ? ` · ${fmtBytes(r.assetSize)}` : ''}</option>`,
+                    )
+                    .join('')}
+                </select>
+                <button type="button" class="btn sm warn" data-action="install-release-tag" ${
+                  !s.selectedReleaseTag ||
+                  Boolean(s.installingReleaseTag) ||
+                  Boolean(up && up.stage !== 'error' && up.stage !== 'done')
+                    ? 'disabled'
+                    : ''
+                }>${
+                  s.installingReleaseTag
+                    ? lang === 'en'
+                      ? 'Installing...'
+                      : 'Instalando...'
+                    : lang === 'en'
+                      ? 'Install Version'
+                      : 'Instalar Versão'
+                }</button>
+              `
+          }
+        </div>
+      </div>
       ${u?.notes ? `<div class="release-notes-md">${renderReleaseNotesHtml(u.notes)}</div>` : ''}
     </div>
   `
@@ -2596,7 +2735,7 @@ function renderShadersTab(s: AppState): string {
               ? `<span style="color:var(--warn)">${lang === 'en' ? 'Update suggested' : 'Atualizar'}</span>`
               : `<span style="color:var(--ok)">${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
         }</div>
-        <div class="s">${
+        <div class="s" id="live-shader-status-sub">${
           compiling
             ? `${pct}% · ${lang === 'en' ? 'see progress above' : 'veja o progresso acima'}`
             : needInitial
@@ -3791,10 +3930,17 @@ function renderSettingsTab(s: AppState): string {
             </select>
           </div>
         </div>
+        ${
+          !hw || hw.supportsDlss || isAdvanced(s)
+            ? `
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Preset DLSS ${renderImpactBadges('dlss_preset', false, lang)}</div><div class="setting-desc">Modelo interno do DLSS (K = Transformer estável, M = mais recente).</div></div>
+          <div class="setting-info"><div class="setting-label">Preset DLSS ${
+            hw && !hw.supportsDlss
+              ? `<span class="pill warn">${lang === 'en' ? 'RTX only' : 'Somente RTX'}</span>`
+              : ''
+          } ${renderImpactBadges('dlss_preset', false, lang)}</div><div class="setting-desc">Modelo interno do DLSS (K = Transformer estável, M = mais recente).</div></div>
           <div class="setting-ctrl">
-            <select data-action="launch-select" data-key="dlssPreset">
+            <select data-action="launch-select" data-key="dlssPreset" ${hw && !hw.supportsDlss ? 'disabled' : ''}>
               ${['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A']
                 .map(
                   (p) =>
@@ -3806,6 +3952,9 @@ function renderSettingsTab(s: AppState): string {
             </select>
           </div>
         </div>
+        `
+            : ''
+        }
         ${renderDefList(upExtra)}
         ${
           isAdvanced(s)
@@ -3831,7 +3980,37 @@ function renderSettingsTab(s: AppState): string {
       </div>
 
       <div class="card">
-        <div class="card-title"><span>DLSS 5 Neural Rendering, Frame Generation &amp; Ray Tracing</span></div>
+        <div class="card-title"><span>${
+          hw && !hw.supportsDlss && !isAdvanced(s)
+            ? 'Frame Generation'
+            : 'DLSS 5 Neural Rendering, Frame Generation &amp; Ray Tracing'
+        }</span></div>
+        ${
+          hw && !hw.supportsDlss
+            ? isAdvanced(s)
+              ? `
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              Neural Rendering (DLSS 5)
+              <span class="pill warn">${lang === 'en' ? 'Unavailable on this GPU (requires RTX)' : 'Indisponível nesta GPU (requer RTX)'}</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Requires an NVIDIA GeForce RTX GPU (RTX 20/30/40/50).'
+                : 'Requer uma placa NVIDIA GeForce RTX (RTX 20/30/40/50).'
+            }</div>
+          </div>
+          <div class="setting-ctrl">
+            <div class="seg-group">
+              <button type="button" class="seg active" disabled>Off</button>
+              <button type="button" class="seg" disabled>On</button>
+            </div>
+          </div>
+        </div>
+        `
+              : ''
+            : `
         <div class="setting-row">
           <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5) ${renderImpactBadges('neural_rendering', false, lang)}</div><div class="setting-desc">Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).</div>${renderInlineDepAlerts(s, upDeps, 'dlss5', lang)}</div>
           <div class="setting-ctrl">
@@ -3846,6 +4025,8 @@ function renderSettingsTab(s: AppState): string {
             )}
           </div>
         </div>
+        `
+        }
         <div class="setting-row">
           <div class="setting-info"><div class="setting-label">Frame Generation &amp; Gerador ${renderImpactBadges('frame_generation', false, lang)}</div><div class="setting-desc">DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.</div>${renderInlineDepAlerts(s, upDeps, 'fg', lang)}</div>
           <div class="setting-ctrl">
@@ -4024,14 +4205,14 @@ function renderSettingsTab(s: AppState): string {
         <div class="card-title"><span>Memória, Pipelines &amp; HUD F9</span></div>
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label">Pré-carregamento de PSOs na RAM <span class="pill info">Recomendado: ${esc(preloadRec.toUpperCase())}</span> ${renderImpactBadges('preload', false, lang)}</div>
-            <div class="setting-desc">Carrega pipelines graphics_no_depth na RAM ao abrir o jogo para eliminar travamentos de sombras.</div>
+            <div class="setting-label">${lang === 'en' ? 'Shader Pipeline Preload in RAM' : 'Pré-carregamento de PSOs na RAM'} <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(formatPreloadLabel(preloadRec, lang))}</span> ${renderImpactBadges('preload', false, lang)}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Preloads graphics_no_depth pipelines into RAM on boot to eliminate shadow stutters.' : 'Carrega pipelines graphics_no_depth na RAM ao abrir o jogo para eliminar travamentos de sombras.'}</div>
           </div>
           <div class="setting-ctrl">
             ${segButtons(
               'launch-preload',
               preloadSelected,
-              PRELOAD_MODES.map((p) => ({ value: p.id, label: p.label })),
+              PRELOAD_MODES.map((p) => ({ value: p.id, label: lang === 'en' ? p.labelEn : p.labelPt })),
             )}
           </div>
         </div>
@@ -4040,12 +4221,27 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.lazyPipelines, 'lazyPipelines')}</div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Prioridade do Processo (Windows) ${renderImpactBadges('process_priority', false, lang)}</div><div class="setting-desc">Normal é o mais seguro para Frame Generation, áudio e Parsec.</div></div>
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Process Priority (Windows)' : 'Prioridade do Processo (Windows)'}
+              ${
+                (cfg.launch.processPriority || 'normal') !== 'normal' && fg !== 'off' && fg !== 'default'
+                  ? `<span class="pill warn">${lang === 'en' ? 'May hurt Frame Generation' : 'Pode prejudicar o Frame Generation'}</span>`
+                  : ''
+              }
+              ${renderImpactBadges('process_priority', false, lang)}
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Keep <strong>Normal</strong> when using Frame Generation (DLSS/FSR/XeSS), audio, or Parsec — higher priority can starve Frame Gen pacing and add stutters.'
+                : 'Mantenha em <strong>Normal</strong> ao usar Frame Generation (DLSS/FSR/XeSS), áudio ou Parsec — prioridade mais alta pode competir com o Frame Gen e causar engasgos.'
+            }</div>
+          </div>
           <div class="setting-ctrl">
             ${segButtons('launch-priority', cfg.launch.processPriority || 'normal', [
               { value: 'normal', label: 'Normal' },
-              { value: 'above-normal', label: 'Acima do Normal' },
-              { value: 'high', label: 'Alta' },
+              { value: 'above-normal', label: lang === 'en' ? 'Above Normal' : 'Acima do Normal' },
+              { value: 'high', label: lang === 'en' ? 'High' : 'Alta' },
             ])}
           </div>
         </div>
@@ -4710,7 +4906,7 @@ function renderAdviceCard(s: AppState, advice: AdviceItem[], lang: Lang): string
   const iconFor = (sev: string) =>
     sev === 'critical' ? '⚠' : sev === 'warn' ? '!' : sev === 'ok' ? '✓' : 'ℹ'
   const gitBase = (s.config?.community.gitUrl || 'https://github.com/Vednix/reMono').replace(/\/+$/, '')
-  const appVer = s.boot?.appVersion ?? '1.2.2-beta.1'
+  const appVer = s.boot?.appVersion ?? '1.2.2-beta.2'
   const guideUrl = `${gitBase}/blob/v${appVer}/docs/LAUNCHER-GUIDE.md`
   return `
     <div class="card">
@@ -4722,13 +4918,13 @@ function renderAdviceCard(s: AppState, advice: AdviceItem[], lang: Lang): string
           </div>
           <div class="bench-sec-desc">${
             lang === 'en'
-              ? 'Automatic analysis of your GPU/VRAM/RAM, active settings, and last gameplay frametimes — plus 1-click prompt export for ChatGPT/Gemini.'
-              : 'Análise automática da sua GPU/VRAM/RAM, configurações ativas e frametimes da última partida — além de prompt pronto em 1 clique para ChatGPT/Gemini.'
+              ? 'Automatic analysis of your GPU/VRAM/RAM, active settings, and last gameplay frametimes — plus 1-click prompt export for ChatGPT.'
+              : 'Análise automática da sua GPU/VRAM/RAM, configurações ativas e frametimes da última partida — além de prompt pronto em 1 clique para o ChatGPT.'
           }</div>
         </div>
         <div class="inline-actions-row">
           <button type="button" class="btn primary sm" data-action="copy-ai-prompt">${
-            lang === 'en' ? 'Copy Prompt for ChatGPT / Gemini' : 'Copiar Prompt p/ ChatGPT / Gemini'
+            lang === 'en' ? 'Copy Prompt for ChatGPT' : 'Copiar Prompt p/ ChatGPT'
           }</button>
           <button type="button" class="btn sm" data-action="zip-logs">${
             lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'
@@ -4745,8 +4941,8 @@ function renderAdviceCard(s: AppState, advice: AdviceItem[], lang: Lang): string
         <span class="ai-step-arrow">→</span>
         <span class="ai-step-chip"><strong>3.</strong> ${
           lang === 'en'
-            ? 'Paste in ChatGPT/Gemini + attach the .zip (menu map & Launcher Guide are already included)'
-            : 'Colar no ChatGPT/Gemini + anexar o .zip (o mapa de menus e o Manual já vão junto)'
+            ? 'Paste in ChatGPT + attach the .zip (menu map & Launcher Guide are already included)'
+            : 'Colar no ChatGPT + anexar o .zip (o mapa de menus e o Manual já vão junto)'
         }</span>
       </div>
       <div class="advisor-grid">

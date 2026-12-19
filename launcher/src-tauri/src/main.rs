@@ -401,6 +401,43 @@ async fn import_runtime(
 }
 
 #[tauri::command]
+async fn list_releases(
+    git_url: Option<String>,
+    include_prereleases: Option<bool>,
+) -> Reply<Vec<updater::ReleaseEntry>> {
+    let beta = include_prereleases.unwrap_or(false);
+    async_runtime::spawn_blocking(move || reply(updater::list_releases(git_url.as_deref(), beta)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn install_release_tag(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    git_url: Option<String>,
+    tag: String,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Outra instalação ou atualização já está em andamento."))?;
+            ensure!(
+                !state.runner.busy() && !state.shader_compiler.busy(),
+                "Feche o jogo e a compilação de shaders antes de trocar a versão do reMono."
+            );
+            updater::install_tag_and_restart(&app, &state.base, &larp_exe, git_url.as_deref(), &tag)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn check_update(
     git_url: Option<String>,
     include_prereleases: Option<bool>,
@@ -1083,6 +1120,8 @@ fn main() {
             import_runtime,
             check_update,
             install_update,
+            list_releases,
+            install_release_tag,
             list_mods,
             sync_mods_registry,
             check_mods_updates,

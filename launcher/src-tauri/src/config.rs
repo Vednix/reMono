@@ -1275,6 +1275,9 @@ mod tests {
             rebar_bar_bytes: Some(16 * (1 << 30)),
             supports_rt: true,
             supports_dlss: true,
+            supports_mesh_shaders: true,
+            supports_rebar: true,
+            is_intel_arc: false,
             desktop_width: Some(2560),
             desktop_height: Some(1440),
         };

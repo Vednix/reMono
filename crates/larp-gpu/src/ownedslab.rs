@@ -587,7 +587,7 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
     let tight = crate::cardmem::tight_budget();
-    let copies_spill_pct = if crate::dlssfg::generated_each() > 0 { 70 } else { 85 };
+    let copies_spill_pct = crate::cardmem::copies_spill_pct();
     let spill_l0 = pool == PoolKind::Owned
         && crate::cardmem::ultra_tight_budget()
         && !crate::host::is_uma()

@@ -1428,7 +1428,7 @@ pub fn prune_old_logs(base: &Path) {
     const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     const KEEP_MIN_SESSIONS: usize = 3;
     const KEEP_MIN_ZIPS: usize = 2;
-    const MAX_LAUNCHER_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    const MAX_LAUNCHER_LOG_BYTES: u64 = 2 * 1024 * 1024;
     const TRIM_LAUNCHER_LOG_KEEP: usize = 1024 * 1024;
 
     let logs_dir = base.join("logs");

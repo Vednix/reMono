@@ -623,6 +623,18 @@ pub fn build_advice(
         .unwrap_or("default")
         .to_ascii_lowercase();
 
+    // 0. Hardware Mesh Shaders check (Pascal GTX 1000 / RDNA 1 RX 5000)
+    if !hw.supports_mesh_shaders {
+        items.push(AdviceItem {
+            severity: "critical".into(),
+            title_pt: "GPU sem Mesh Shaders em hardware (DX12 Tier 1 / SM 6.6)".into(),
+            title_en: "GPU lacks hardware Mesh Shaders (DX12 Tier 1 / SM 6.6)".into(),
+            body_pt: "Sua placa (ex.: GTX 1000 Pascal ou RX 5000 RDNA 1) não possui Mesh Shaders em hardware no DirectX 12. O motor do jogo usa Mesh Shaders para desenhar prédios, ruas, carros e personagens — por isso o compilador pula milhões de pipelines e apenas luzes/céu aparecem. Mínimo atual: GTX 1650/1660 (Turing), RTX 20+, RX 6000+ ou Intel Arc.".into(),
+            body_en: "This GPU (e.g. GTX 1000 Pascal or RX 5000 RDNA 1) lacks DirectX 12 hardware Mesh Shaders. The game relies on Mesh Shaders for 3D world geometry (buildings, roads, cars, characters), so millions of pipelines are skipped and only lights/sky render. Minimum GPU: GTX 1650/1660 (Turing), RTX 20+, RX 6000+, or Intel Arc.".into(),
+            action_hint: None,
+        });
+    }
+
     // 1. Non-RTX NVIDIA / GTX / non-RT GPU checks
     if !hw.supports_rt {
         if up == "dlss" || up == "default" {
@@ -657,7 +669,16 @@ pub fn build_advice(
                 body_en: "On GPUs under 12 GB VRAM, ReBAR Direct Slab consumes local VRAM and pushes active targets into PCIe shared memory, hurting FPS and 1% Low. Set it to Auto or Off.".into(),
                 action_hint: None,
             });
-        } else if vg >= 11.5 && hw.rebar_bios_enabled == Some(false) {
+        } else if hw.is_intel_arc && hw.rebar_bios_enabled == Some(false) {
+            items.push(AdviceItem {
+                severity: "critical".into(),
+                title_pt: "Intel Arc exige Resizable BAR ativo na BIOS".into(),
+                title_en: "Intel Arc requires Resizable BAR enabled in BIOS".into(),
+                body_pt: "Placas Intel Arc dependem diretamente de Above 4G Decoding + Resizable BAR na BIOS. Sem isso há perda severa de FPS e travamentos constantes.".into(),
+                body_en: "Intel Arc GPUs critically require Above 4G Decoding + Resizable BAR in BIOS. Without it, expect severe FPS loss and heavy stuttering.".into(),
+                action_hint: None,
+            });
+        } else if hw.supports_rebar && vg >= 11.5 && hw.rebar_bios_enabled == Some(false) {
             items.push(AdviceItem {
                 severity: "info".into(),
                 title_pt: "Resizable BAR desativado na BIOS".into(),
@@ -784,10 +805,14 @@ pub fn build_ai_diagnostic_prompt(
     let ram_gb = hw
         .total_ram_bytes
         .map_or("?".into(), |b| format!("{:.1} GB", b as f64 / 1073741824.0));
-    let rebar = match hw.rebar_bios_enabled {
-        Some(true) => "BIOS Enabled",
-        Some(false) => "BIOS Disabled",
-        None => "Unknown",
+    let rebar = if !hw.supports_rebar {
+        "Not supported by GPU hardware"
+    } else {
+        match hw.rebar_bios_enabled {
+            Some(true) => "BIOS Enabled",
+            Some(false) => "BIOS Disabled",
+            None => "Unknown",
+        }
     };
     let perf_block = match session {
         Some(s) => format!(
@@ -831,7 +856,7 @@ pub fn build_ai_diagnostic_prompt(
              Official reMono Launcher Manual & AI Tuning Guide: {guide_url}\n\n\
              ## Hardware\n\
              - CPU: {cpu} ({} threads)\n\
-             - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · ReBAR={rebar})\n\
+             - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · MeshShaders={} · ReBAR={rebar})\n\
              - RAM: {ram_gb} | OS: {}\n\n\
              ## Active Configuration\n\
              - Profile: {} | Resolution: {} | Upscaler: {}\n\
@@ -844,14 +869,15 @@ pub fn build_ai_diagnostic_prompt(
              - Settings -> Main: Console Profile (Series X/S), Output Resolution, FPS Cap (20/30/40/60), Ray Tracing, Draw Distance (20-125%), Traffic/Crowd Density (0-125%, mission-safe), Texture Detail (Full / 1 level down / 2 levels down)\n\
              - Settings -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=RTX only, FSR=any GPU, XeSS=Intel/any), Upscaler Mode (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (RTX), Reflex (Off when FG Off + VRAM-limited; On with DLSS FG), Frame Gen (Off/2x/3x/4x) & Generator (DLSS/FSR/XeSS)\n\
              - Settings -> reMono Optimizations: ReBAR Direct Slab (Auto/Off on <12 GB GPUs; Auto/On on >=12 GB GPUs)\n\
-             - Settings -> Performance, HUD & Logs: Shader Preload (Drawn for <=16 GB RAM or <7 GB VRAM; Auto for 24-32 GB), Lazy Pipelines (keep Off after compiling shaders)\n\
+             - Settings -> Performance, HUD & Logs: Shader Preload (Essential/drawn for <=8 GB VRAM or <=16 GB RAM; Auto for 24-32 GB), Lazy Pipelines (keep Off after compiling shaders), Process Priority (keep Normal when Frame Gen is active)\n\
              - Shaders & Updates: compile Quick/Recommended/Complete tiers; F9 toggles live HUD, F10 opens in-game menu\n\
-             - Important engine notes: On 4 GB GPUs, ~2 GB Shared VRAM (L0 RAM spill) is normal when Local VRAM stays <=3.0 GB; 8 GB system RAM is below the 16 GB Windows minimum.\n\n\
+             - Important engine notes: On 4 GB GPUs, ~2 GB Shared VRAM (L0 RAM spill) is normal when Local VRAM stays <=3.0 GB; 8 GB system RAM is below the 16 GB Windows minimum; GPUs without DX12 Mesh Shaders (GTX 1000 Pascal / RX 5000 RDNA 1) cannot render 3D world geometry.\n\n\
              Please identify the primary bottleneck (CPU, GPU, VRAM paging, RAM, or shaders) and give me a beginner-friendly, click-by-click list of what to change in reMono Launcher.",
             updater::CURRENT_VERSION,
             hw.logical_cores,
             hw.supports_rt,
             hw.supports_dlss,
+            hw.supports_mesh_shaders,
             hw.os,
             config.launch.console,
             config.launch.resolution,
@@ -868,7 +894,7 @@ pub fn build_ai_diagnostic_prompt(
              Manual Oficial do reMono Launcher & Guia para IA: {guide_url}\n\n\
              ## Hardware\n\
              - CPU: {cpu} ({} threads)\n\
-             - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · ReBAR={rebar})\n\
+             - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · MeshShaders={} · ReBAR={rebar})\n\
              - RAM: {ram_gb} | SO: {}\n\n\
              ## Configuração Ativa\n\
              - Perfil: {} | Resolução: {} | Upscaler: {}\n\
@@ -881,14 +907,15 @@ pub fn build_ai_diagnostic_prompt(
              - Configurações -> Principais: Perfil de Console (Series X/S), Resolução de Saída, Limite de FPS (20/30/40/60), Ray Tracing, Distância de Renderização (20-125%), Trânsito/Multidão (0-125%, não atrapalha missões), Detalhe das Texturas (Full / 1 nível abaixo / 2 níveis abaixo)\n\
              - Configurações -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=só RTX, FSR=qualquer GPU, XeSS=Intel/qualquer), Modo (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (só RTX), Reflex (Off quando FG Off + pouca VRAM; On com DLSS FG), Frame Gen (Off/2x/3x/4x) e Gerador (DLSS/FSR/XeSS)\n\
              - Configurações -> reMono Otimizações: ReBAR Direct Slab (Auto/Off em GPUs <12 GB; Auto/On em GPUs >=12 GB)\n\
-             - Configurações -> Desempenho, HUD & Logs: Pré-carga de Shaders (Drawn p/ <=16 GB RAM ou <7 GB VRAM; Auto p/ 24-32 GB), Lazy Pipelines (deixar Off após compilar shaders)\n\
+             - Configurações -> Desempenho, HUD & Logs: Pré-carga de Shaders (Essencial/drawn p/ <=8 GB VRAM ou <=16 GB RAM; Auto p/ 24-32 GB), Lazy Pipelines (deixar Off após compilar shaders), Prioridade do Processo (manter Normal com Frame Gen ativo)\n\
              - Shaders & Updates: compilar níveis Rápido/Recomendado/Completo; F9 alterna HUD no jogo, F10 abre menu gráfico ao vivo\n\
-             - Notas técnicas do motor: em GPUs de 4 GB, ~2 GB de Shared VRAM (spillover L0 na RAM) é normal se a VRAM local ficar <=3,0 GB; 8 GB de RAM total está abaixo do mínimo de 16 GB no Windows.\n\n\
+             - Notas técnicas do motor: em GPUs de 4 GB, ~2 GB de Shared VRAM (spillover L0 na RAM) é normal se a VRAM local ficar <=3,0 GB; 8 GB de RAM total está abaixo do mínimo de 16 GB no Windows; GPUs sem Mesh Shaders DX12 (GTX 1000 Pascal / RX 5000 RDNA 1) não renderizam a geometria 3D do mundo.\n\n\
              Por favor explique em linguagem simples para usuário leigo qual é o gargalo principal (CPU, GPU, VRAM, RAM ou shaders) e liste exatamente onde clicar no reMono Launcher para melhorar o desempenho.",
             updater::CURRENT_VERSION,
             hw.logical_cores,
             hw.supports_rt,
             hw.supports_dlss,
+            hw.supports_mesh_shaders,
             hw.os,
             config.launch.console,
             config.launch.resolution,
@@ -1053,6 +1080,9 @@ mod tests {
             rebar_bar_bytes: Some(256 << 20),
             supports_rt: false,
             supports_dlss: false,
+            supports_mesh_shaders: true,
+            supports_rebar: false,
+            is_intel_arc: false,
             desktop_width: Some(1920),
             desktop_height: Some(1080),
         };

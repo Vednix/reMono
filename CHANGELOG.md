@@ -2,6 +2,36 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.2.2-beta.2`
+
+Community-driven stability, VRAM tuning, hardware capability diagnostics, and Launcher UX polish release based on real-world `v1.2.2-beta.1` testing across 4 GB, 6 GB, 8 GB, and 16 GB GPUs. Fully shader-cache compatible with `v1.1.0`–`v1.2.2-beta.1` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation required).
+
+### Engine (`reMono.exe`)
+- **8 GB VRAM Stutter Fix (`proactive_trim_pct` 85% → 95% on 6+ GB GPUs):**
+  - Raised the proactive mip/slab cache reclamation threshold on `>= 5 GiB` GPUs from `85%` to `95%` (while keeping `85%` on 4 GB-class cards), eliminating premature texture eviction churn and `> 50 ms` micro-stutters on 8 GB GPUs when 1+ GB of VRAM is still free.
+- **4 GB VRAM + Frame Generation Headroom (`ultra_tight_budget`):**
+  - Lowered `owned_copy` L0 spill threshold under Frame Generation from `70%` to `50%` and reserved an extra `256 MiB` dynamic target margin whenever Frame Generation is active on `< 5 GiB` GPUs so FSR Frame Generation `2×` stays inside the ~3.0 GB DXGI budget.
+- **F9 HUD Resolution Fallback (`TAAU`):**
+  - When `Upscaling = Off (Game default)` is selected, the F9 HUD `Render` line now displays the active swapchain resolution (`WxH (TAAU)`) instead of hiding the resolution row.
+- **Compact Log Hygiene (Eliminates Multi-Megabyte Log Bloat):**
+  - Throttled default `WARN hitch:` log emission on low-FPS GPUs (`<= 1` line per 3 s for normal hitches, `<= 1` line per 1 s for `>= 150 ms` spikes, with `suppressed` counter; full verbose logging remains active under `LARP_HITCH_MS`, `LARP_STREAM_TIMING=1`, or job profiling; `.ftbin` recording stays 100% lossless).
+  - Rate-limited repeated driver `host pipeline: refused` warnings (logs first 10 refusals with full shader hashes, then milestone summaries at `50 / 250 / 1000 / 2500 / 5000+`), preventing 8,000-line boot log spam on non-RT / non-Mesh-Shader cards.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Real DirectX 12 Hardware Feature Probing (Mesh Shaders & DXR 1.1) + GPU ReBAR Filtering:**
+  - Probes real `ID3D12Device::CheckFeatureSupport` (`D3D12_OPTIONS7::MeshShaderTier`, `D3D_SHADER_MODEL_6_6`, and `D3D12_OPTIONS5::RaytracingTier`) on startup.
+  - Displays a clear red hardware compatibility banner on Home, PC Setup, and Local Advisor when a GPU lacks hardware Mesh Shaders (e.g., NVIDIA GTX 1000 Pascal / AMD RX 5000 RDNA 1).
+  - Filters BIOS Resizable BAR checks and warnings strictly to ReBAR-capable GPU generations (NVIDIA RTX 3000+, AMD RX 6000+, and Intel Arc — flagging missing BIOS ReBAR as critical on Intel Arc and hiding irrelevant ReBAR warnings on GTX 10/16, RTX 20, and RX 5000).
+- **Windows Taskbar Shader Progress & Faster 1-Click Shader Refresh:**
+  - Native Windows Taskbar progress bar (`Normal / Indeterminate / Error`) mirrors live shader compilation progress even when minimized.
+  - Clicking **Update & Clean Shaders** after a `shader-replace` or GPU driver update now automatically runs the fast observed-pipelines pass (~1–3 min) instead of accidentally launching multi-hour predicted phases (`Complete / Phases 1–10`), which now displays a clear duration warning.
+  - Fixed the Shaders **Status** tile live `%` counter and English localization of `+N new this session`, `System RAM`, and `GB free`.
+- **1-Click Version Switch / Rollback (Downgrade) & Cleaner Simple Mode:**
+  - Added **Switch / Rollback Version** inside **Shaders & Updates** (lists compatible GitHub releases, verifies `SHA256SUMS.txt`, and automatically cleans `shader-replace/no-rt/` when rolling back to `<= 1.2.1` on RT-capable GPUs).
+  - Simple Mode now hides unsupported **Ray Tracing** and **DLSS 5 Neural Rendering** rows cleanly on non-RT / non-RTX GPUs (still visible disabled with status pills in Advanced Mode).
+  - Renamed Shader Preload labels for clarity (`Off · Essential · Auto · Full · Max` / `Desligado · Essencial · Auto · Completo · Máximo`) and automatically recommends `Essential` (`drawn`) on `<= 8 GB` VRAM GPUs even with 24–32 GB RAM.
+  - Added a clear **Frame Generation warning** on Process Priority (`Above Normal / High` may interfere with DLSS/FSR FG pacing), updated the Benchmarks AI export button/guide to **ChatGPT**, and tightened `launcher.log` auto-trim ceiling to `2 MiB`.
+
 ## `v1.2.2-beta.1`
 
 Entry-level & 4 GB / non-RT GPU compatibility overhaul, proactive VRAM management, zero-overhead automatic session frametime dashboard (`.ftbin`), live VRAM usage estimator, 1-click Auto Hardware preview modal, `Ctrl+F` Spotlight search, Factory Reset, and official Launcher Guide (`docs/LAUNCHER-GUIDE.md`). Fully shader-cache compatible with `v1.1.0`–`v1.2.1` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — existing RTX shader caches are preserved).

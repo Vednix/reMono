@@ -2216,10 +2216,11 @@ impl Store {
         self.limit = adaptive_limit(f.target(), f.used, f.reserve(), kept_cap());
         self.trim_to_limit(frame);
         // On tight-budget cards (< 10 GiB), proactively trim unreferenced *kept*
-        // mip cache once VRAM crosses 85% of budget (leaving active visible
-        // textures untouched) so WDDM has clean headroom before paging starts.
+        // mip cache once VRAM approaches the proactive threshold (85% on 4 GB-class,
+        // 95% on 6-8 GB cards so 8 GB cards avoid unnecessary eviction churn).
         let trim_ceiling = if crate::cardmem::tight_budget() && f.budget != 0 {
-            f.target().min(f.budget / 100 * 85)
+            let pct = crate::cardmem::proactive_trim_pct(f.budget);
+            f.target().min(f.budget / 100 * pct)
         } else {
             f.target()
         };

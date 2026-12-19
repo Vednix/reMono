@@ -144,6 +144,9 @@ struct Facts {
     win_build: u32,
     rebar_bios_enabled: Option<bool>,
     rebar_bar_bytes: Option<u64>,
+    supports_mesh_shaders: bool,
+    supports_rebar: bool,
+    is_intel_arc: bool,
 }
 
 #[cfg(windows)]
@@ -207,6 +210,10 @@ fn facts() -> Facts {
                     crate::hardware::detect_rebar_bios(desc.VendorId, desc.DeviceId);
                 facts.rebar_bios_enabled = rebar_on;
                 facts.rebar_bar_bytes = rebar_bytes;
+                let hw = crate::hardware::detect();
+                facts.supports_mesh_shaders = hw.supports_mesh_shaders;
+                facts.supports_rebar = hw.supports_rebar;
+                facts.is_intel_arc = hw.is_intel_arc;
                 if desc.VendorId == 0x10de {
                     if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
                         facts.nvidia_driver = Some(nvidia_version(umd as u64));
@@ -468,7 +475,25 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     })
 }
 
+fn check_mesh_shaders(facts: &Facts) -> Option<Check> {
+    if facts.gpu.is_empty() || facts.supports_mesh_shaders {
+        return None;
+    }
+    Some(Check::new(
+        "meshshaders",
+        "Hardware Mesh Shaders (DX12)",
+        Status::Bad,
+        format!(
+            "{} does not support DirectX 12 Mesh Shaders / Shader Model 6.6 (missing on NVIDIA GTX 1000 Pascal and AMD RX 5000 RDNA 1). World 3D geometry cannot render on this GPU — minimum required is GTX 1650/1660 (Turing), RTX 20+, RX 6000+, or Intel Arc.",
+            facts.gpu
+        ),
+    ))
+}
+
 fn check_rebar(facts: &Facts) -> Option<Check> {
+    if !facts.supports_rebar {
+        return None;
+    }
     let enabled = facts.rebar_bios_enabled?;
     let title = "Resizable BAR (BIOS)";
     let bar_label = facts
@@ -502,6 +527,15 @@ fn check_rebar(facts: &Facts) -> Option<Check> {
                 ),
             )
         }
+    } else if facts.is_intel_arc {
+        Check::new(
+            "rebar",
+            title,
+            Status::Bad,
+            format!(
+                "Off in BIOS ({bar_label}). Intel Arc GPUs critically require 'Above 4G Decoding' + 'Resizable BAR' in BIOS — without it, FPS drops severely and stutters are heavy."
+            ),
+        )
     } else if high_vram {
         Check::new(
             "rebar",
@@ -746,6 +780,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let procs = processes();
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
+    checks.extend(check_mesh_shaders(&facts));
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
@@ -1091,7 +1126,15 @@ mod tests {
 
     #[test]
     fn rebar_check_distinguishes_vram_tiers_and_bios_state() {
-        let mut f = Facts { vram_gb: 16.0, rebar_bios_enabled: Some(true), rebar_bar_bytes: Some(16u64 << 30), ..Default::default() };
+        let mut f = Facts {
+            gpu: "NVIDIA GeForce RTX 5070 Ti".into(),
+            vram_gb: 16.0,
+            supports_mesh_shaders: true,
+            supports_rebar: true,
+            rebar_bios_enabled: Some(true),
+            rebar_bar_bytes: Some(16u64 << 30),
+            ..Default::default()
+        };
         let ok = check_rebar(&f).unwrap();
         assert_eq!(ok.status, Status::Ok);
         assert!(ok.detail.contains("16 GB BAR"), "{}", ok.detail);
@@ -1106,7 +1149,19 @@ mod tests {
         let info = check_rebar(&f).unwrap();
         assert_eq!(info.status, Status::Info);
 
-        f.rebar_bios_enabled = None;
+        // Intel Arc critically needs ReBAR enabled in BIOS
+        f.is_intel_arc = true;
+        let arc_bad = check_rebar(&f).unwrap();
+        assert_eq!(arc_bad.status, Status::Bad);
+
+        // GPUs without ReBAR hardware (GTX 10/16, RTX 20, RX 5000) skip the BIOS ReBAR check
+        f.supports_rebar = false;
         assert!(check_rebar(&f).is_none());
+
+        // Pascal / RDNA1 GPUs without Mesh Shaders emit a critical Bad check
+        f.gpu = "NVIDIA GeForce GTX 1060 6GB".into();
+        f.supports_mesh_shaders = false;
+        let mesh_bad = check_mesh_shaders(&f).unwrap();
+        assert_eq!(mesh_bad.status, Status::Bad);
     }
 }

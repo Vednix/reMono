@@ -120,10 +120,24 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
+    /// of it, at least [`MARGIN_LEAST`]. On 4 GB-class cards (`< 5 GiB`) with
+    /// Frame Generation active, reserves an extra [`ULTRA_TIGHT_FG_EXTRA_MARGIN`]
+    /// so FG backbuffers and optical-flow resources stay inside DXGI budget.
+    pub(crate) fn target_for(budget: u64, fg_active: bool) -> u64 {
+        let base = (budget / 32).max(MARGIN_LEAST);
+        let margin = if budget > 0 && budget < (5 << 30) && fg_active {
+            base.saturating_add(ULTRA_TIGHT_FG_EXTRA_MARGIN)
+        } else {
+            base
+        };
+        budget.saturating_sub(margin)
+    }
+
+    /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
     /// (upstream PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        Self::target_for(self.budget, crate::dlssfg::generated_each() > 0)
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -158,6 +172,8 @@ impl Figures {
 /// room.)
 /// (upstream PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
+/// Extra target margin on 4 GB-class cards (`< 5 GiB`) when Frame Generation is active.
+const ULTRA_TIGHT_FG_EXTRA_MARGIN: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -811,10 +827,25 @@ pub(crate) fn direct_upload_pressure_ok(bytes: u64) -> bool {
     ok
 }
 
-/// Whether proactive cache/slab reclamation should start (85% of effective
-/// card budget, ahead of the 96.9% `target()` ceiling where WDDM starts paging).
+/// Percentage of effective DXGI budget above which 4 GB-class cards spill
+/// owned Title Memory Copies into PC RAM (`L0`). Lowered from 70% to 50%
+/// when Frame Generation is active to preserve VRAM headroom for FG buffers.
+pub(crate) fn copies_spill_pct() -> u64 {
+    if crate::dlssfg::generated_each() > 0 { 50 } else { 85 }
+}
+
+/// Percentage of effective card budget at which proactive cache/slab reclamation
+/// begins: 85% on 4 GB-class cards (`< 5 GiB`), 95% on 6+ GB cards so 8 GB cards
+/// avoid premature eviction churn when >1 GB of VRAM is still free.
+pub(crate) fn proactive_trim_pct(budget: u64) -> u64 {
+    if budget > 0 && budget < (5 << 30) { 85 } else { 95 }
+}
+
+/// Whether proactive cache/slab reclamation should start ahead of the
+/// `target()` ceiling where WDDM starts paging.
 pub(crate) fn proactive_trim_needed(f: Figures) -> bool {
-    f.budget != 0 && u128::from(f.used) * 100 >= u128::from(f.budget) * 85
+    let pct = proactive_trim_pct(f.budget);
+    f.budget != 0 && u128::from(f.used) * 100 >= u128::from(f.budget) * u128::from(pct)
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -1203,10 +1234,22 @@ mod tests {
         let low = Figures { budget, system: budget, used: 5000 << 20 };
         let at85 = Figures { budget, system: budget, used: 5780 << 20 };
         let at88 = Figures { budget, system: budget, used: 5984 << 20 };
+        let at95 = Figures { budget, system: budget, used: 6460 << 20 };
         assert!(!proactive_trim_needed(low));
-        assert!(proactive_trim_needed(at85));
+        assert!(!proactive_trim_needed(at85), "8 GB cards must not churn cache at 85%");
+        assert!(proactive_trim_needed(at95), "8 GB cards start proactive trim at 95%");
         assert!(direct_pressure_ok_for(low, 16 << 20, 88));
         assert!(!direct_pressure_ok_for(at88, 16 << 20, 88));
         assert!(direct_pressure_ok_for(at88, 16 << 20, 0));
+
+        // 4 GB-class cards keep the earlier 85% proactive trim and tighten target by +256 MiB under FG.
+        let small_budget = 3150 << 20;
+        let small_at85 = Figures { budget: small_budget, system: small_budget, used: 2678 << 20 };
+        assert!(proactive_trim_needed(small_at85));
+        let t_no_fg = Figures::target_for(small_budget, false);
+        let t_fg = Figures::target_for(small_budget, true);
+        assert_eq!(t_no_fg - t_fg, ULTRA_TIGHT_FG_EXTRA_MARGIN);
+        // 8 GB cards are unaffected by the ultra-tight FG extra margin.
+        assert_eq!(Figures::target_for(budget, false), Figures::target_for(budget, true));
     }
 }

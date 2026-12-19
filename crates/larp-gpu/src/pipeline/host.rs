@@ -852,6 +852,18 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Throttles repeated driver pipeline-creation refusal logs (e.g. non-Mesh-Shader
+/// or non-RT GPUs refusing thousands of PSOs at boot): logs full details for the
+/// first 10 refusals, then milestone totals (`50, 250, 1000, 2500, 5000, ...`).
+fn should_log_refused(counter: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 10 || matches!(n, 50 | 250 | 1000 | 2500) || (n >= 5000 && n.is_multiple_of(5000)) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -1164,7 +1176,10 @@ impl HostPipeline {
                 return Self::build(shaders, g, quad, true);
             }
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if let Some(n) = should_log_refused(&REFUSED) {
+                    tracing::warn!(error = %e, ?shaders, total_refused = n, "host root signature: refused");
+                }
                 return None;
             }
         };
@@ -1221,8 +1236,11 @@ impl HostPipeline {
                     return Self::build(shaders, g, quad, true);
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                    host.log_messages();
+                    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if let Some(n) = should_log_refused(&REFUSED) {
+                        tracing::warn!(error = %e, ?shaders, total_refused = n, "host pipeline: refused");
+                        host.log_messages();
+                    }
                     return None;
                 }
             };
@@ -1313,8 +1331,11 @@ impl HostPipeline {
                     return Self::build(shaders, Some(g), quad, true);
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
-                    host.log_messages();
+                    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if let Some(n) = should_log_refused(&REFUSED) {
+                        tracing::warn!(error = %e, ?shaders, total_refused = n, "host mesh pipeline: refused");
+                        host.log_messages();
+                    }
                     return None;
                 }
             };
@@ -1467,8 +1488,11 @@ impl HostPipeline {
                 return Self::build(shaders, Some(g), quad, true);
             }
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                host.log_messages();
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if let Some(n) = should_log_refused(&REFUSED) {
+                    tracing::warn!(error = %e, ?shaders, total_refused = n, "host pipeline: refused");
+                    host.log_messages();
+                }
                 return None;
             }
         };

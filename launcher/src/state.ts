@@ -14,6 +14,7 @@ import type {
   ModsPayload,
   PhaseInfo,
   ProcessStatus,
+  ReleaseEntry,
   RuntimePackage,
   RuntimeProgress,
   SaveKindFilter,
@@ -94,6 +95,10 @@ export interface AppState {
   updateProgress: UpdateProgress | null
   updateCheckError: string | null
   checkingUpdate: boolean
+  releasesList: ReleaseEntry[] | null
+  loadingReleases: boolean
+  selectedReleaseTag: string
+  installingReleaseTag: string | null
   mods: ModsPayload | null
   modProgress: Record<string, ModProgress>
   expandedGuides: Record<string, boolean>
@@ -176,6 +181,10 @@ export function createInitialState(): AppState {
     updateProgress: null,
     updateCheckError: null,
     checkingUpdate: false,
+    releasesList: null,
+    loadingReleases: false,
+    selectedReleaseTag: '',
+    installingReleaseTag: null,
     mods: null,
     modProgress: {},
     expandedGuides: {},

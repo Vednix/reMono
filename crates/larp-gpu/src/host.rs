@@ -1898,6 +1898,32 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     }
 }
 
+fn hitch_verbose() -> bool {
+    static VERBOSE: OnceLock<bool> = OnceLock::new();
+    *VERBOSE.get_or_init(|| {
+        std::env::var_os("LARP_HITCH_MS").is_some()
+            || std::env::var("LARP_STREAM_TIMING").as_deref() == Ok("1")
+    }) || crate::overlay::perf::job_profile()
+}
+
+fn should_log_hitch(dt_us: u32) -> Option<u64> {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    if hitch_verbose() {
+        return Some(SUPPRESSED.swap(0, Ordering::Relaxed));
+    }
+    let now = now_ms();
+    let min_gap = if dt_us >= 150_000 { 1_000 } else { 3_000 };
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if last == 0 || now.saturating_sub(last) >= min_gap {
+        LAST_MS.store(now, Ordering::Relaxed);
+        Some(SUPPRESSED.swap(0, Ordering::Relaxed))
+    } else {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
 fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
@@ -16050,7 +16076,11 @@ impl Meter {
             if crate::overlay::perf::job_profile() {
                 upload_times::frame(dt_us, frame_draws, &h_us);
             }
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            if thresh > 0
+                && u64::from(dt_us) >= thresh
+                && !crate::pipeline::startup_active()
+                && let Some(suppressed) = should_log_hitch(dt_us)
+            {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
@@ -16071,6 +16101,7 @@ impl Meter {
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
+                    suppressed,
                     "hitch: frame interval exceeded threshold"
                 );
             }
@@ -17571,7 +17602,7 @@ impl Host {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
-                let copies_spill_pct = if crate::dlssfg::generated_each() > 0 { 70 } else { 85 };
+                let copies_spill_pct = crate::cardmem::copies_spill_pct();
                 let spill_l0 = crate::cardmem::ultra_tight_budget()
                     && !is_uma()
                     && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * copies_spill_pct / 100);
@@ -18238,6 +18269,13 @@ unsafe impl Send for Windowed {}
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
 static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Current swapchain output dimensions `[width, height]`, or `None` before creation.
+pub(crate) fn swapchain_size() -> Option<[u32; 2]> {
+    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    (w > 0 && h > 0).then_some([w, h])
+}
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

@@ -136,6 +136,9 @@ export interface Hardware {
   desktopHeight: number | null
   supportsRt: boolean
   supportsDlss: boolean
+  supportsMeshShaders: boolean
+  supportsRebar: boolean
+  isIntelArc: boolean
 }
 
 export interface FrametimeBucket {
@@ -243,6 +246,19 @@ export interface RuntimeProgress {
   message: string
   bytes: number
   total: number | null
+}
+
+export interface ReleaseEntry {
+  tag: string
+  version: string
+  name: string
+  prerelease: boolean
+  publishedAt: string
+  assetName: string | null
+  assetKind: string
+  assetSize: number | null
+  isCurrent: boolean
+  installable: boolean
 }
 
 export interface UpdateInfo {
