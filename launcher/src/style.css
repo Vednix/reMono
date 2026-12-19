@@ -387,11 +387,20 @@ html, body {
   color: var(--fg-muted);
   font-size: 13px;
 }
+.banner-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
 .header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 /* ---------- Cards & Banners ---------- */
@@ -2225,6 +2234,9 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
 
 /* ---------- Titlebar Search & Credits Compact Buttons ---------- */
 .win-btn.search-toggle {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
   width: auto;
   height: 28px;
   padding: 0 9px;
@@ -2659,6 +2671,72 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
   font-size: 11px;
   color: var(--fg-subtle);
   flex-shrink: 0;
+}
+
+/* ---------- 1-Click Preset Preview Modal & AI Steps Strip ---------- */
+.preset-hw-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.preset-preview-table {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(10, 15, 27, 0.65);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.preset-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 13px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  font-size: 12.5px;
+}
+.preset-preview-row:last-child {
+  border-bottom: none;
+}
+.preset-preview-k {
+  color: var(--fg-muted);
+  font-weight: 600;
+}
+.preset-preview-v {
+  color: var(--fg);
+  font-weight: 700;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.preset-preview-note {
+  font-style: normal;
+  font-weight: 500;
+  color: var(--fg-subtle);
+  font-family: inherit;
+}
+.ai-steps-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 9px 12px;
+  margin: 2px 0 10px;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  font-size: 12px;
+  color: #dbeafe;
+}
+.ai-step-chip strong {
+  color: var(--accent);
+}
+.ai-step-arrow {
+  color: var(--fg-subtle);
+  font-weight: 700;
 }
 
 /* ---------- Smooth Tab Content Transition ---------- */

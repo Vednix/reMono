@@ -41,10 +41,13 @@ fn build_label(console: crate::console::Console, id: &str) -> String {
         parts.next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     });
     let version = if numeric && parts.next().is_none() && version.len() <= 21 { version } else { "dev" };
-    let pre = id.strip_prefix(version).and_then(|s| s.strip_prefix("-pre."))
-        .and_then(|s| s.split('-').next()?.parse::<u16>().ok());
-    match pre {
-        Some(n) => format!("reMono-{model} {version}-pre.{n}"),
+    let suffix = id.strip_prefix(version).unwrap_or_default();
+    let tag = ["-pre.", "-beta.", "-rc."].into_iter().find_map(|prefix| {
+        let n = suffix.strip_prefix(prefix)?.split('-').next()?.parse::<u16>().ok()?;
+        Some(format!("{prefix}{n}"))
+    });
+    match tag {
+        Some(t) => format!("reMono-{model} {version}{t}"),
         None => format!("reMono-{model} {version}"),
     }
 }
@@ -56,6 +59,7 @@ fn panel_identity_uses_console_and_release_not_arch_or_nonce() {
     assert_eq!(build_label(SeriesS, "reMono-v1.2.123-znver3"), "reMono-S 1.2.123");
     assert_eq!(build_label(SeriesS, "abcdef123456-20261213000000"), "reMono-S dev");
     assert_eq!(build_label(SeriesX, "1.1.0-pre.8"), "reMono-X 1.1.0-pre.8");
+    assert_eq!(build_label(SeriesS, "reMono-1.2.2-beta.1"), "reMono-S 1.2.2-beta.1");
 }
 
 /// The panel's size: off, Mini LARP (clean FPS/ms strip), Mini reMono

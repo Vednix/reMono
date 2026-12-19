@@ -2,6 +2,37 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## `v1.2.2-beta.1`
+
+Entry-level & 4 GB / non-RT GPU compatibility overhaul, proactive VRAM management, zero-overhead automatic session frametime dashboard (`.ftbin`), live VRAM usage estimator, 1-click Auto Hardware preview modal, `Ctrl+F` Spotlight search, Factory Reset, and official Launcher Guide (`docs/LAUNCHER-GUIDE.md`). Fully shader-cache compatible with `v1.1.0`–`v1.2.1` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — existing RTX shader caches are preserved).
+
+### Engine (`reMono.exe`)
+- **Non-RT GPU Compatibility (`shader-replace/no-rt/` — 64 SM 6.6 Shaders):**
+  - Automatically loads clean SM 6.6 non-RT replacement shaders when DXR Tier 1.1 hardware is unavailable (e.g., GTX 1650/1660, RX 5000), stripping residual RTAS bindings and returning clean miss distances so interiors, night scenes, and cutscenes render without black silhouettes or white speckles.
+  - Zero impact on DXR 1.1+ GPUs (RTX 20/30/40/50, RX 6000/7000/9000, Intel Arc).
+- **Sub-3 GB VRAM Ultra-Tight Mode (`< 5 GiB` GPUs) & Proactive VRAM Management:**
+  - Introduces progressive `L0` (PC RAM) spillover for `owned_copy`, streamed textures, and overflow heaps on 4 GB-class GPUs (`ultra_tight_budget`), keeping local VRAM safely under the ~3.0 GB Windows DXGI ceiling (verified at `2.88 GB / 3.00 GB`, `0` budget hits, locked `30.0 FPS`).
+  - Automatically lowers the copy-spill threshold (`85% → 70%`) when Frame Generation is active on 4 GB GPUs to reserve extra VRAM headroom, with a live F10 tip recommending restart for maximum headroom.
+  - Adds proactive 85% VRAM budget reclaim, direct-upload backoff, and `HIGH` residency priority across all GPUs.
+- **Zero-Overhead `.ftbin` Frametime Recorder (`RMFT v1`):**
+  - Automatically records compact 4-byte-per-frame presentation timings during normal play sessions (~0% CPU overhead) for the Launcher's **Benchmarks** dashboard.
+- **Additional Engine Improvements:**
+  - Fixes the F9 `Gameplay` session timer during cutscenes/world draws (`note_world_draws`).
+  - Adds opt-in 2× shadow cascade atlas resolution (`LARP_CSM_SCALE=2`, default `1` = 1:1 console fidelity) and diagnostic `LARP_SHADOW_PROBE=1`.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Benchmarks & Diagnostics Tab + Local Advisor + AI Tuning Prompt:**
+  - Dedicated **Benchmarks** tab showing automatic `.ftbin` session metrics (`AVG`, `1% Low`, `0.1% Low`, `P5/Median/P95`, hitches `>50/100 ms`), interactive SVG frametime graph, **Local Hardware & Session Advisor** (offline, 0% CPU), **1-Click Copy Prompt for ChatGPT/Gemini** (embedding hardware telemetry, Launcher menu map, and direct link to `docs/LAUNCHER-GUIDE.md`), and **Manual do Launcher** button.
+- **1-Click Auto Hardware Confirmation Modal & Live VRAM Estimator:**
+  - Clicking **Recommended for Your PC** now opens a confirmation modal listing every exact setting that will be applied for your GPU/VRAM/RAM/Monitor plus estimated peak VRAM, with automatic safety config snapshot before applying.
+  - Live segmented **Estimated VRAM Usage** bar on Home and Settings, plus automatic hardware warning banners (`≤ 8 GB RAM`, `12 GB RAM`, `4 GB VRAM`, `≤ 4 CPU threads`, and ReBAR Direct `< 12 GB` protection).
+  - Automatically disables/locks Ray Tracing toggles on non-RT GPUs (`DXR < 1.1`) with clear SM 6.6 status badges.
+- **Cleaner Simple Mode, `Ctrl+F` Spotlight Search, Factory Reset & Mods:**
+  - **Simple Mode** hides all `[untested]` engine options (including from `Ctrl+F` search); **Advanced Mode** reveals them cleanly.
+  - Global **`Ctrl+F` / `Ctrl+K` Spotlight Search** with instant navigation and pulsing highlight.
+  - **Reset to Factory Defaults** in Settings (with automatic config backup first; preserves game folder, saves, mods, keybinds, and shaders).
+  - Added **Kerosene** to curated mods and automatic mod update checks.
+
 ## `v1.2.1`
 
 High-speed streaming optimization, zero-stall Alt-Tab, visual shader fixes, redesigned Neon Sunset Glass overlays (`F9`, `F10`, and `Compiling Pipelines`), and Launcher Reference 4K Benchmark Mode with 1-click Intel PresentMon 2.6.1. Fully shader-cache compatible with `v1.1.0` and `v1.2.0` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — only the 3 updated per-hash shaders retranslate automatically).

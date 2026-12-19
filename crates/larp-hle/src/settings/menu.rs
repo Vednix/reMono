@@ -2731,11 +2731,24 @@ fn show(s: &mut State) {
 
     let selected_opt = list.get(at).map(|&o| &s.opts[o]);
     let (desc_title, desc_untested, desc_body) = match selected_opt {
-        Some(o) => (
-            i18n::setting_label(o.def.key, o.def.label, lang),
-            o.def.page == Page::Untested,
-            o.def.about.to_owned(),
-        ),
+        Some(o) => {
+            let mut body = o.def.about.to_owned();
+            if o.def.key == "frame_generation" && larp_gpu::cardmem::ultra_tight_budget() {
+                body.push_str(match lang {
+                    Lang::PtBr => {
+                        " [GPU 4 GB: FSR 2x aplica ao vivo, mas reiniciar o jogo após ativar libera ~250 MB extras de folga na VRAM.]"
+                    }
+                    Lang::En => {
+                        " [4 GB GPU: FSR 2x applies live, but restarting after enabling frees ~250 MB extra VRAM headroom.]"
+                    }
+                });
+            }
+            (
+                i18n::setting_label(o.def.key, o.def.label, lang),
+                o.def.page == Page::Untested,
+                body,
+            )
+        }
         None => (String::new(), false, String::new()),
     };
 

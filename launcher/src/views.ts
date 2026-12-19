@@ -6,7 +6,7 @@ import { dockText, progressMeta, progressTitle } from './shaderProgress'
 import { buildSpotlightCatalog, filterSpotlightItems } from './spotlight'
 import { t } from './i18n'
 import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from './state'
-import type { AdviceItem, BenchmarkSummary, Lang, ModEntry, SetupCheck, ShaderTier, Tab } from './types'
+import type { AdviceItem, BenchmarkSummary, Hardware, Lang, ModEntry, SetupCheck, ShaderTier, Tab, Values } from './types'
 
 const UPSCALERS = ['default', 'off', 'dlss', 'fsr', 'xess']
 const FG_MODES = ['default', 'off', '2x', '3x', '4x']
@@ -324,6 +324,219 @@ interface MissingConfigDep {
   area: 'core' | 'upscaler' | 'rt' | 'dlss5' | 'fg'
   title: string
   reason: string
+}
+
+export interface RecommendedPresetPlan {
+  tier: '4gb' | 'mid' | 'high'
+  tierLabel: string
+  tierNote: string
+  launch: {
+    console: 'series-x' | 'series-s'
+    resolution: string
+    preloadNoDepth: string
+    rebarDirectMode: 'auto' | 'off'
+    rt: 'hardware' | 'off'
+    streamBudget: null
+    cardBudget: null
+    lazyPipelines: false
+  }
+  settings: Values
+  rows: { label: string; value: string; note?: string }[]
+  toastMsg: string
+}
+
+export function computeRecommendedPresetPlan(hw: Hardware | null, lang: Lang): RecommendedPresetPlan {
+  const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+  const gpuLower = (hw?.gpu ?? '').toLowerCase()
+  const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx')
+  const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
+  const supportsDlss = hw ? hw.supportsDlss : gpuLower.includes('rtx')
+  const supportsRt = hw ? hw.supportsRt : true
+  const upscaler = supportsDlss ? 'dlss' : isIntel ? 'xess' : 'fsr'
+  const upscalerDisp = upscaler === 'xess' ? 'XeSS' : upscaler.toUpperCase()
+  const defaultUpMode = isIntel ? 'ultra quality' : 'quality'
+  const defaultUpModeDisp = isIntel ? 'Ultra Quality (77%)' : 'Quality (67%)'
+  const dw = hw?.desktopWidth ?? 1920
+  const dh = hw?.desktopHeight ?? 1080
+  const en = lang === 'en'
+
+  if (vramGb < 5.5) {
+    const res = dw < 1920 || dh < 1080 ? 'default' : '1920x1080'
+    const resDisp = res === 'default' ? (en ? `Native (${dw}×${dh})` : `Nativa (${dw}×${dh})`) : '1920×1080 (Full HD)'
+    const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
+    const fgGen = supportsDlss ? 'dlss' : 'fsr'
+    return {
+      tier: '4gb',
+      tierLabel: en ? 'Entry GPU · Ultra-Compact (< 3.0 GB VRAM)' : 'GPU 4 GB · Ultra-Compacto (< 3,0 GB VRAM)',
+      tierNote: en
+        ? 'Engine L0 RAM spill stays active automatically so local VRAM stays below the ~3.0 GB Windows DXGI ceiling.'
+        : 'O spill automático em RAM (L0) mantém a VRAM local abaixo do teto de ~3,0 GB do Windows DXGI, evitando travamentos.',
+      launch: {
+        console: 'series-s',
+        resolution: res,
+        preloadNoDepth: 'drawn',
+        rebarDirectMode: 'off',
+        rt: rtVal,
+        streamBudget: null,
+        cardBudget: null,
+        lazyPipelines: false,
+      },
+      settings: {
+        upscaler,
+        upscaler_mode: 'performance',
+        texture_detail: '2 levels down',
+        draw_scale: '70%',
+        traffic_density: '50%',
+        crowd_density: '50%',
+        frame_rate: '30',
+        frame_generation: 'off',
+        frame_generator: fgGen,
+        ray_reconstruction: 'off',
+      },
+      rows: [
+        { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series S' },
+        { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
+        { label: 'Upscaler', value: `${upscalerDisp} · Performance (50%)` },
+        {
+          label: 'Ray Tracing',
+          value: supportsRt
+            ? 'Hardware DXR (Console)'
+            : en
+              ? 'Off · SM 6.6 Non-RT Fallback'
+              : 'Desligado · Shaders SM 6.6 Sem RT',
+        },
+        { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: en ? '2 levels down (-2)' : '2 níveis abaixo (-2)' },
+        {
+          label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão',
+          value: '70% / 50% / 50%',
+          note: en ? 'Mission-safe' : 'Não afeta missões',
+        },
+        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '30 FPS' },
+        {
+          label: 'Frame Generation',
+          value: en ? `Off (Generator ready: ${fgGen.toUpperCase()})` : `Desligado (Gerador pronto: ${fgGen.toUpperCase()})`,
+        },
+        { label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct', value: 'Drawn · ReBAR Off' },
+      ],
+      toastMsg: en
+        ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · ${res === 'default' ? 'Native' : '1080p'} · ${upscalerDisp} Performance · 70/50/50% · 30 FPS · Textures -2)!`
+        : `Preset Recomendado 4 GB VRAM aplicado (Series S · ${res === 'default' ? 'Nativa' : '1080p'} · ${upscalerDisp} Performance · 70/50/50% · 30 FPS · Texturas -2)!`,
+    }
+  }
+
+  if (vramGb < 11.5) {
+    const res =
+      vramGb < 8.5
+        ? dw < 1920 || dh < 1080
+          ? 'default'
+          : '1920x1080'
+        : dw > 2560 || dh > 1440
+          ? '2560x1440'
+          : 'default'
+    const resDisp =
+      res === 'default'
+        ? en
+          ? `Native (${dw}×${dh})`
+          : `Nativa (${dw}×${dh})`
+        : res === '1920x1080'
+          ? '1920×1080 (Full HD)'
+          : '2560×1440 (1440p)'
+    const preload = hw?.recommendedPreload ?? 'drawn'
+    const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
+    return {
+      tier: 'mid',
+      tierLabel: en ? 'Mid-VRAM (6–10 GB) · Balanced 60 FPS' : 'VRAM Intermediária (6–10 GB) · Equilibrado 60 FPS',
+      tierNote: en
+        ? 'Series S profile keeps textures and render targets comfortably inside 8–10 GB VRAM with ReBAR Direct Slab OFF to avoid paging.'
+        : 'O perfil Series S mantém texturas e buffers confortavelmente dentro de 8–10 GB de VRAM, com ReBAR Direct desligado para evitar paginação.',
+      launch: {
+        console: 'series-s',
+        resolution: res,
+        preloadNoDepth: preload,
+        rebarDirectMode: 'off',
+        rt: rtVal,
+        streamBudget: null,
+        cardBudget: null,
+        lazyPipelines: false,
+      },
+      settings: {
+        upscaler,
+        upscaler_mode: defaultUpMode,
+        texture_detail: 'default',
+        draw_scale: 'default',
+        traffic_density: 'default',
+        crowd_density: 'default',
+        frame_rate: '60',
+      },
+      rows: [
+        { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series S' },
+        { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
+        { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
+        {
+          label: 'Ray Tracing',
+          value: supportsRt ? 'Hardware DXR (Console)' : en ? 'Off · SM 6.6 Non-RT' : 'Desligado · SM 6.6 Sem RT',
+        },
+        { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: en ? 'Default (Full)' : 'Padrão (Máximo)' },
+        { label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão', value: '100% / 100% / 100%' },
+        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
+        {
+          label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
+          value: `${preload.toUpperCase()} · ReBAR Off (< 12 GB)`,
+        },
+      ],
+      toastMsg: en
+        ? `Recommended Preset applied (Series S · ${res === 'default' ? `${dw}×${dh}` : res} · ${upscalerDisp} ${defaultUpMode} · 60 FPS)!`
+        : `Preset Recomendado aplicado (Series S · ${res === 'default' ? `${dw}×${dh}` : res} · ${upscalerDisp} ${defaultUpMode} · 60 FPS)!`,
+    }
+  }
+
+  const preload = hw?.recommendedPreload ?? 'auto'
+  const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
+  return {
+    tier: 'high',
+    tierLabel: en ? 'High-VRAM (12 GB+) · Series X Fidelity' : 'Alta VRAM (12 GB+) · Fidelidade Series X',
+    tierNote: en
+      ? 'Full 1:1 Xbox Series X fidelity at your monitor native resolution with automatic RAM preload and ReBAR Direct Slab.'
+      : 'Fidelidade máxima 1:1 do Xbox Series X na resolução nativa do seu monitor, com pré-carga automática e ReBAR Direct Slab.',
+    launch: {
+      console: 'series-x',
+      resolution: 'default',
+      preloadNoDepth: preload,
+      rebarDirectMode: 'auto',
+      rt: rtVal,
+      streamBudget: null,
+      cardBudget: null,
+      lazyPipelines: false,
+    },
+    settings: {
+      upscaler,
+      upscaler_mode: defaultUpMode,
+      texture_detail: 'default',
+      draw_scale: 'default',
+      traffic_density: 'default',
+      crowd_density: 'default',
+      frame_rate: '60',
+    },
+    rows: [
+      { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series X' },
+      { label: en ? 'Output Resolution' : 'Resolução de Saída', value: en ? `Native (${dw}×${dh})` : `Nativa (${dw}×${dh})` },
+      { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
+      {
+        label: 'Ray Tracing',
+        value: supportsRt ? 'Hardware DXR (Console)' : en ? 'Off · SM 6.6 Non-RT' : 'Desligado · SM 6.6 Sem RT',
+      },
+      { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: en ? 'Default (Full)' : 'Padrão (Máximo)' },
+      { label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão', value: '100% / 100% / 100%' },
+      { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
+      {
+        label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
+        value: `${preload.toUpperCase()} · ReBAR Auto (On)`,
+      },
+    ],
+    toastMsg: en
+      ? `Recommended Preset applied (Series X · Native ${dw}×${dh} · ${upscalerDisp} ${defaultUpMode} · 60 FPS)!`
+      : `Preset Recomendado aplicado (Series X · Nativa ${dw}×${dh} · ${upscalerDisp} ${defaultUpMode} · 60 FPS)!`,
+  }
 }
 
 export function essentialRuntimeIdsForGpu(gpu: string): string[] {
@@ -1055,12 +1268,12 @@ function renderVramEstimator(s: AppState, lang: Lang): string {
         <span class="pill ${est.status === 'ok' ? 'ok' : est.status === 'warn' ? 'warn' : 'bad'}">${badgeText}</span>
       </div>
       <div class="vram-est-bar" title="${esc(tipText)}">
-        <div class="vram-seg base" style="width:${pct(est.baseTargetsGb)}"></div>
-        <div class="vram-seg tex" style="width:${pct(est.texturesGb)}"></div>
-        <div class="vram-seg fx" style="width:${pct(est.rtFxGb)}"></div>
+        <div class="vram-seg base" data-pct-width="${pct(est.baseTargetsGb)}"></div>
+        <div class="vram-seg tex" data-pct-width="${pct(est.texturesGb)}"></div>
+        <div class="vram-seg fx" data-pct-width="${pct(est.rtFxGb)}"></div>
         ${
           budgetPos
-            ? `<div class="vram-limit-mark" style="left:${budgetPos}" title="${lang === 'en' ? 'Usable DXGI VRAM ceiling' : 'Limite útil DXGI do Windows'}"></div>`
+            ? `<div class="vram-limit-mark" data-pct-left="${budgetPos}" title="${lang === 'en' ? 'Usable DXGI VRAM ceiling' : 'Limite útil DXGI do Windows'}"></div>`
             : ''
         }
       </div>
@@ -1487,8 +1700,8 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
               : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono move automaticamente o excesso de geometria e texturas para a RAM do PC (L0) para ficar abaixo de 3,0 GB.${noRtNote} Recomendamos <strong>Series S · 1080p · FSR Performance · Texturas -2 · 30 FPS</strong>.`
           }</p>
         </div>
-        <button type="button" class="btn sm primary" data-action="apply-preset" data-value="recommended">${
-          lang === 'en' ? 'Apply 4 GB Preset' : 'Aplicar Preset 4 GB'
+        <button type="button" class="btn sm primary" data-action="open-preset-preview">${
+          lang === 'en' ? 'Review & Apply 4 GB Preset' : 'Ver e Aplicar Preset 4 GB'
         }</button>
       </div>
     `)
@@ -1668,7 +1881,7 @@ function renderHome(s: AppState): string {
           <h3>${lang === 'en' ? 'Shader update & cleanup recommended' : 'Atualização e limpeza de shaders recomendada'}</h3>
           <p>${esc(outdatedReasonText(s.shaderCache.outdatedReason, lang) ?? (lang === 'en' ? 'The GPU driver or reMono was updated. Update the shader cache to avoid stutter.' : 'O driver de vídeo ou o reMono foi atualizado. Recomendamos atualizar o cache de shaders para evitar travamentos.'))}</p>
         </div>
-        <div style="display:flex;flex-direction:row;align-items:center;gap:8px;flex-shrink:0;flex-wrap:nowrap">
+        <div class="banner-actions">
           <button type="button" class="btn sm" data-action="tab" data-value="shaders">${lang === 'en' ? 'Details' : 'Detalhes'}</button>
           <button type="button" class="btn primary" data-action="update-shaders-now">${lang === 'en' ? 'Update & Clean Shaders' : 'Atualizar e Limpar Shaders'}</button>
         </div>
@@ -1742,7 +1955,7 @@ function renderHome(s: AppState): string {
           : `Series S · ${dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'} · ${autoUp} ${vramGb < 5.5 ? 'Performance · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
       return `
     <div class="preset-grid">
-      <button type="button" class="preset-card" data-action="apply-preset" data-value="recommended">
+      <button type="button" class="preset-card" data-action="open-preset-preview">
         <div class="preset-tag">${lang === 'en' ? '1-Click · Auto Hardware' : '1 Clique · Auto Hardware'}</div>
         <strong>${lang === 'en' ? 'Recommended for Your PC' : 'Recomendado p/ seu PC'}</strong>
         <span>${esc(recSummary)}</span>
@@ -4492,10 +4705,13 @@ function renderFrametimeSvg(summary: BenchmarkSummary, lang: Lang): string {
   `
 }
 
-function renderAdviceCard(advice: AdviceItem[], lang: Lang): string {
+function renderAdviceCard(s: AppState, advice: AdviceItem[], lang: Lang): string {
   if (!advice || advice.length === 0) return ''
   const iconFor = (sev: string) =>
     sev === 'critical' ? '⚠' : sev === 'warn' ? '!' : sev === 'ok' ? '✓' : 'ℹ'
+  const gitBase = (s.config?.community.gitUrl || 'https://github.com/Vednix/reMono').replace(/\/+$/, '')
+  const appVer = s.boot?.appVersion ?? '1.2.2-beta.1'
+  const guideUrl = `${gitBase}/blob/v${appVer}/docs/LAUNCHER-GUIDE.md`
   return `
     <div class="card">
       <div class="bench-sec-head">
@@ -4517,7 +4733,21 @@ function renderAdviceCard(advice: AdviceItem[], lang: Lang): string {
           <button type="button" class="btn sm" data-action="zip-logs">${
             lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'
           }</button>
+          <button type="button" class="btn sm" data-action="open-url" data-value="${esc(guideUrl)}">${
+            lang === 'en' ? 'Launcher Guide' : 'Manual do Launcher'
+          }</button>
         </div>
+      </div>
+      <div class="ai-steps-strip">
+        <span class="ai-step-chip"><strong>1.</strong> ${lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'}</span>
+        <span class="ai-step-arrow">→</span>
+        <span class="ai-step-chip"><strong>2.</strong> ${lang === 'en' ? 'Copy Prompt' : 'Copiar Prompt'}</span>
+        <span class="ai-step-arrow">→</span>
+        <span class="ai-step-chip"><strong>3.</strong> ${
+          lang === 'en'
+            ? 'Paste in ChatGPT/Gemini + attach the .zip (menu map & Launcher Guide are already included)'
+            : 'Colar no ChatGPT/Gemini + anexar o .zip (o mapa de menus e o Manual já vão junto)'
+        }</span>
       </div>
       <div class="advisor-grid">
         ${advice
@@ -4647,7 +4877,7 @@ function renderBenchmarksTab(s: AppState): string {
         }
       </div>
 
-      ${renderAdviceCard(advice, lang)}
+      ${renderAdviceCard(s, advice, lang)}
 
       <div class="card">
         <div class="bench-sec-head">
@@ -4966,6 +5196,95 @@ function renderModals(s: AppState): string {
           <div class="spotlight-footer">
             <span>${lang === 'en' ? '↑↓ Navigate · Enter Open · Esc Close' : '↑↓ Navegar · Enter Abrir · Esc Fechar'}</span>
             <span>Ctrl+F / Ctrl+K</span>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.showPresetPreviewModal && s.config) {
+    const hw = s.hardware
+    const plan = computeRecommendedPresetPlan(hw, lang)
+    const previewSettings: Values = { ...s.settings }
+    for (const [k, v] of Object.entries(plan.settings)) {
+      if (v === 'default') delete previewSettings[k]
+      else previewSettings[k] = v
+    }
+    const previewState: AppState = {
+      ...s,
+      config: {
+        ...s.config,
+        launch: {
+          ...s.config.launch,
+          ...plan.launch,
+        },
+      },
+      settings: previewSettings,
+    }
+    const vramEst = estimateVramUsage(previewState)
+    const gpuLine = hw?.gpu ?? (lang === 'en' ? 'Detected GPU' : 'GPU detectada')
+    const vramStr = hw?.vramBytes ? `${(hw.vramBytes / 1073741824).toFixed(1)} GB VRAM` : ''
+    const ramStr = hw?.totalRamBytes ? `${Math.round(hw.totalRamBytes / 1073741824)} GB RAM` : ''
+    const monStr = hw?.desktopWidth && hw?.desktopHeight ? `${hw.desktopWidth}×${hw.desktopHeight}` : ''
+    return `
+      <div class="modal-backdrop" data-action="close-modals">
+        <div class="modal wide" data-action="modal-surface">
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">${lang === 'en' ? 'Recommended Settings for Your PC' : 'Configuração Recomendada para o seu PC'}</h2>
+              <p class="modal-sub-tight">${esc(plan.tierLabel)}</p>
+            </div>
+            <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+          </div>
+
+          <div class="modal-body">
+            <div class="preset-hw-summary">
+              <span class="pill info">${esc(gpuLine)}${vramStr ? ` · ${esc(vramStr)}` : ''}</span>
+              ${hw ? `<span class="pill">${hw.logicalCores} threads</span>` : ''}
+              ${ramStr ? `<span class="pill">${esc(ramStr)}</span>` : ''}
+              ${monStr ? `<span class="pill">${esc(monStr)}</span>` : ''}
+              <span class="pill ${vramEst.status === 'ok' ? 'ok' : vramEst.status === 'warn' ? 'warn' : 'bad'}">${
+                lang === 'en' ? 'Est. VRAM' : 'VRAM Est.'
+              }: ${vramEst.totalGb.toFixed(1)} GB${vramEst.usableBudgetGb ? ` / ~${vramEst.usableBudgetGb.toFixed(1)} GB DXGI` : ''}</span>
+            </div>
+
+            <div class="preset-preview-table">
+              ${plan.rows
+                .map(
+                  (r) => `
+                <div class="preset-preview-row">
+                  <span class="preset-preview-k">${esc(r.label)}</span>
+                  <span class="preset-preview-v">${esc(r.value)}${r.note ? ` <em class="preset-preview-note">(${esc(r.note)})</em>` : ''}</span>
+                </div>
+              `,
+                )
+                .join('')}
+            </div>
+
+            <div class="banner ok modal-card-flush">
+              <div>
+                <h3>${lang === 'en' ? 'Automatic Safety Snapshot' : 'Backup Automático de Segurança'}</h3>
+                <p>${esc(plan.tierNote)} ${
+                  lang === 'en'
+                    ? 'Your current settings will be saved automatically before applying — you can undo anytime via <strong>Restore Saved Config</strong>.'
+                    : 'Suas configurações atuais serão salvas automaticamente antes de aplicar — você pode desfazer em 1 clique em <strong>Restaurar Config Salva</strong>.'
+                }</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-footer-split">
+            <span class="modal-check-desc">${
+              lang === 'en'
+                ? 'Nothing is changed until you confirm.'
+                : 'Nada é alterado até você confirmar.'
+            }</span>
+            <div class="modal-actions-row">
+              <button type="button" class="btn" data-action="close-modals">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>
+              <button type="button" class="btn primary play-cta" data-action="confirm-apply-recommended">${
+                lang === 'en' ? 'Apply Recommended Settings' : 'Aplicar Configurações'
+              }</button>
+            </div>
           </div>
         </div>
       </div>

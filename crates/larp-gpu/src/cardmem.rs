@@ -730,7 +730,7 @@ pub(crate) fn effective_budget() -> Option<u64> {
 /// Enables aggressive VRAM conservation (16 MiB texture blocks, 8 MiB geometry
 /// heaps, early copy placement in PC RAM, lower streaming category cap) to stay
 /// near/under the ~3.0 GB usable VRAM ceiling without touching 6+ GB GPUs.
-pub(crate) fn ultra_tight_budget() -> bool {
+pub fn ultra_tight_budget() -> bool {
     effective_budget().is_some_and(|b| b < (5 << 30))
 }
 

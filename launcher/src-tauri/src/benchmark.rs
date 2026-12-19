@@ -820,9 +820,15 @@ pub fn build_ai_diagnostic_prompt(
         None => "- No session log telemetry found".into(),
     };
 
+    let guide_url = format!(
+        "{}/blob/v{}/docs/LAUNCHER-GUIDE.md",
+        config.community.git_url.trim_end_matches('/'),
+        updater::CURRENT_VERSION,
+    );
     if lang == "en" {
         format!(
-            "Analyze my reMono v{} session (attached diagnostic .zip) and recommend the best settings for smooth FPS and 1% Low stability on my hardware.\n\n\
+            "Analyze my reMono v{} session (attached diagnostic .zip) and recommend exact step-by-step settings for smooth FPS and 1% Low stability on my hardware.\n\
+             Official reMono Launcher Manual & AI Tuning Guide: {guide_url}\n\n\
              ## Hardware\n\
              - CPU: {cpu} ({} threads)\n\
              - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · ReBAR={rebar})\n\
@@ -834,7 +840,14 @@ pub fn build_ai_diagnostic_prompt(
              {perf_block}\n\n\
              ## VRAM / Engine Telemetry\n\
              {tel_block}\n\n\
-             Please identify the primary bottleneck (CPU, GPU, VRAM paging, or shader/streaming stalls) and give me a concise, step-by-step configuration recommendation.",
+             ## reMono Launcher Map (give me exact menu paths!)\n\
+             - Settings -> Main: Console Profile (Series X/S), Output Resolution, FPS Cap (20/30/40/60), Ray Tracing, Draw Distance (20-125%), Traffic/Crowd Density (0-125%, mission-safe), Texture Detail (Full / 1 level down / 2 levels down)\n\
+             - Settings -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=RTX only, FSR=any GPU, XeSS=Intel/any), Upscaler Mode (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (RTX), Reflex (Off when FG Off + VRAM-limited; On with DLSS FG), Frame Gen (Off/2x/3x/4x) & Generator (DLSS/FSR/XeSS)\n\
+             - Settings -> reMono Optimizations: ReBAR Direct Slab (Auto/Off on <12 GB GPUs; Auto/On on >=12 GB GPUs)\n\
+             - Settings -> Performance, HUD & Logs: Shader Preload (Drawn for <=16 GB RAM or <7 GB VRAM; Auto for 24-32 GB), Lazy Pipelines (keep Off after compiling shaders)\n\
+             - Shaders & Updates: compile Quick/Recommended/Complete tiers; F9 toggles live HUD, F10 opens in-game menu\n\
+             - Important engine notes: On 4 GB GPUs, ~2 GB Shared VRAM (L0 RAM spill) is normal when Local VRAM stays <=3.0 GB; 8 GB system RAM is below the 16 GB Windows minimum.\n\n\
+             Please identify the primary bottleneck (CPU, GPU, VRAM paging, RAM, or shaders) and give me a beginner-friendly, click-by-click list of what to change in reMono Launcher.",
             updater::CURRENT_VERSION,
             hw.logical_cores,
             hw.supports_rt,
@@ -851,7 +864,8 @@ pub fn build_ai_diagnostic_prompt(
         )
     } else {
         format!(
-            "Analise minha sessão do reMono v{} (estou anexando o arquivo .zip de diagnóstico) e sugira a melhor configuração para maximizar FPS estável e 1% Low no meu PC.\n\n\
+            "Analise minha sessão do reMono v{} (estou anexando o arquivo .zip de diagnóstico) e me dê um passo-a-passo simples e direto de quais opções mudar no reMono Launcher para ter mais FPS estável e 1% Low no meu PC.\n\
+             Manual Oficial do reMono Launcher & Guia para IA: {guide_url}\n\n\
              ## Hardware\n\
              - CPU: {cpu} ({} threads)\n\
              - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · ReBAR={rebar})\n\
@@ -863,7 +877,14 @@ pub fn build_ai_diagnostic_prompt(
              {perf_block}\n\n\
              ## Telemetria de VRAM / Motor\n\
              {tel_block}\n\n\
-             Por favor identifique o gargalo principal (CPU, GPU, paginação de VRAM ou streaming/shaders) e liste exatamente o que ajustar no reMono Launcher para melhorar a fluidez.",
+             ## Mapa do reMono Launcher (me diga exatamente onde clicar!)\n\
+             - Configurações -> Principais: Perfil de Console (Series X/S), Resolução de Saída, Limite de FPS (20/30/40/60), Ray Tracing, Distância de Renderização (20-125%), Trânsito/Multidão (0-125%, não atrapalha missões), Detalhe das Texturas (Full / 1 nível abaixo / 2 níveis abaixo)\n\
+             - Configurações -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=só RTX, FSR=qualquer GPU, XeSS=Intel/qualquer), Modo (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (só RTX), Reflex (Off quando FG Off + pouca VRAM; On com DLSS FG), Frame Gen (Off/2x/3x/4x) e Gerador (DLSS/FSR/XeSS)\n\
+             - Configurações -> reMono Otimizações: ReBAR Direct Slab (Auto/Off em GPUs <12 GB; Auto/On em GPUs >=12 GB)\n\
+             - Configurações -> Desempenho, HUD & Logs: Pré-carga de Shaders (Drawn p/ <=16 GB RAM ou <7 GB VRAM; Auto p/ 24-32 GB), Lazy Pipelines (deixar Off após compilar shaders)\n\
+             - Shaders & Updates: compilar níveis Rápido/Recomendado/Completo; F9 alterna HUD no jogo, F10 abre menu gráfico ao vivo\n\
+             - Notas técnicas do motor: em GPUs de 4 GB, ~2 GB de Shared VRAM (spillover L0 na RAM) é normal se a VRAM local ficar <=3,0 GB; 8 GB de RAM total está abaixo do mínimo de 16 GB no Windows.\n\n\
+             Por favor explique em linguagem simples para usuário leigo qual é o gargalo principal (CPU, GPU, VRAM, RAM ou shaders) e liste exatamente onde clicar no reMono Launcher para melhorar o desempenho.",
             updater::CURRENT_VERSION,
             hw.logical_cores,
             hw.supports_rt,

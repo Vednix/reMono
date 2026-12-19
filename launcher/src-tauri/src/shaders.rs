@@ -141,10 +141,18 @@ fn shader_replace_stamp_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("remono-shader-replace.txt")
 }
 
-/// Deterministic SHA-256 fingerprint of all files in `shader-replace/`.
+/// Deterministic SHA-256 fingerprint of all relevant files in `shader-replace/`.
+/// Skips `no-rt/` on hardware-RT GPUs (DXR 1.1+) so shipping the non-RT sidecar
+/// never triggers a false cache-invalidation alert for RTX / RX 6000+ / Arc users,
+/// while non-RT GPUs automatically detect newly added/updated `no-rt/` shaders.
 /// Returns `"empty"` when the folder is missing or contains no files so adding
 /// or removing shader replacements is always detected cleanly.
 pub fn shader_replace_fingerprint(dir: Option<&Path>) -> String {
+    let include_no_rt = !crate::hardware::detect().supports_rt;
+    shader_replace_fingerprint_inner(dir, include_no_rt)
+}
+
+fn shader_replace_fingerprint_inner(dir: Option<&Path>, include_no_rt: bool) -> String {
     let Some(root) = dir.filter(|p| p.is_dir()) else {
         return "empty".to_owned();
     };
@@ -156,6 +164,15 @@ pub fn shader_replace_fingerprint(dir: Option<&Path>) -> String {
             let Ok(ft) = entry.file_type() else { continue };
             let p = entry.path();
             if ft.is_dir() {
+                if !include_no_rt
+                    && d == root
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("no-rt"))
+                {
+                    continue;
+                }
                 stack.push(p);
             } else if ft.is_file() {
                 let rel = p

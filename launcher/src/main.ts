@@ -43,7 +43,13 @@ import type {
   Values,
 } from './types'
 import { buildSpotlightCatalog, filterSpotlightItems, type SpotlightItem } from './spotlight'
-import { essentialRuntimeIdsForGpu, renderApp, renderSaveCardsHtml, renderSpotlightListHtml } from './views'
+import {
+  computeRecommendedPresetPlan,
+  essentialRuntimeIdsForGpu,
+  renderApp,
+  renderSaveCardsHtml,
+  renderSpotlightListHtml,
+} from './views'
 import { runtimeMessage, currentRuntime } from './runtimeProgress'
 import { dockText, progressMeta, progressTitle } from './shaderProgress'
 
@@ -348,6 +354,12 @@ function render(): void {
   const prevModalBody = root.querySelector('.bench-modal-body')
   const prevModalScroll = prevModalBody ? prevModalBody.scrollTop : 0
   root.innerHTML = renderApp(state)
+  root.querySelectorAll<HTMLElement>('[data-pct-width]').forEach((el) => {
+    if (el.dataset.pctWidth) el.style.width = el.dataset.pctWidth
+  })
+  root.querySelectorAll<HTMLElement>('[data-pct-left]').forEach((el) => {
+    if (el.dataset.pctLeft) el.style.left = el.dataset.pctLeft
+  })
   const newMain = root.querySelector('.main-scroll')
   if (newMain && prevScroll > 0) {
     newMain.scrollTop = prevScroll
@@ -1167,6 +1179,37 @@ async function handleClick(el: HTMLElement): Promise<void> {
       scheduleSaveConfig()
       render()
       return
+    case 'open-preset-preview':
+      state.showPresetPreviewModal = true
+      render()
+      return
+    case 'confirm-apply-recommended': {
+      state.showPresetPreviewModal = false
+      const lang = getLang(state)
+      const plan = computeRecommendedPresetPlan(state.hardware, lang)
+      try {
+        state.configSnapshot = await invoke<ConfigSnapshotInfo>('save_config_snapshot', {
+          config: state.config,
+          settings: state.settings,
+          reason: 'auto-pre-recommended',
+        })
+      } catch {
+        // non-fatal
+      }
+      state.config.launch.console = plan.launch.console
+      state.config.launch.resolution = plan.launch.resolution
+      state.config.launch.preloadNoDepth = plan.launch.preloadNoDepth
+      state.config.launch.rebarDirectMode = plan.launch.rebarDirectMode
+      state.config.launch.rt = plan.launch.rt
+      state.config.launch.streamBudget = plan.launch.streamBudget
+      state.config.launch.cardBudget = plan.launch.cardBudget
+      state.config.launch.lazyPipelines = plan.launch.lazyPipelines
+      await persistConfigNow()
+      await saveSettingsBatch(plan.settings)
+      showToast(plan.toastMsg)
+      render()
+      return
+    }
     case 'apply-preset': {
       const hw = state.hardware
       const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
@@ -1181,87 +1224,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
       const dh = hw?.desktopHeight ?? 1080
       const lang = getLang(state)
       if (value === 'recommended') {
-        state.config.launch.streamBudget = null
-        state.config.launch.cardBudget = null
-        state.config.launch.lazyPipelines = false
-        if (vramGb < 5.5) {
-          // 4 GB-class / entry GPU profile: stay below the ~3.0 GB usable VRAM ceiling
-          state.config.launch.console = 'series-s'
-          state.config.launch.resolution = dw < 1920 || dh < 1080 ? 'default' : '1920x1080'
-          state.config.launch.preloadNoDepth = 'drawn'
-          state.config.launch.rebarDirectMode = 'off'
-          state.config.launch.rt = supportsRt ? 'hardware' : 'off'
-          await persistConfigNow()
-          await saveSettingsBatch({
-            upscaler,
-            upscaler_mode: 'performance',
-            texture_detail: '2 levels down',
-            draw_scale: '70%',
-            traffic_density: '50%',
-            crowd_density: '50%',
-            frame_rate: '30',
-            frame_generation: 'off',
-            frame_generator: supportsDlss ? 'dlss' : 'fsr',
-            ray_reconstruction: 'off',
-          })
-          showToast(
-            lang === 'en'
-              ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · ${state.config.launch.resolution === 'default' ? 'Native' : '1080p'} · ${upscaler.toUpperCase()} Performance · 70/50/50% · 30 FPS · Textures -2)!`
-              : `Preset Recomendado 4 GB VRAM aplicado (Series S · ${state.config.launch.resolution === 'default' ? 'Nativa' : '1080p'} · ${upscaler.toUpperCase()} Performance · 70/50/50% · 30 FPS · Texturas -2)!`,
-          )
-        } else if (vramGb < 11.5) {
-          // 6-10 GB GPUs: Series S + capped resolution so VRAM stays comfortably under budget
-          state.config.launch.console = 'series-s'
-          state.config.launch.resolution =
-            vramGb < 8.5
-              ? dw < 1920 || dh < 1080
-                ? 'default'
-                : '1920x1080'
-              : dw > 2560 || dh > 1440
-                ? '2560x1440'
-                : 'default'
-          state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'drawn'
-          state.config.launch.rebarDirectMode = 'off'
-          state.config.launch.rt = supportsRt ? 'hardware' : 'off'
-          await persistConfigNow()
-          await saveSettingsBatch({
-            upscaler,
-            upscaler_mode: defaultUpMode,
-            texture_detail: 'default',
-            draw_scale: 'default',
-            traffic_density: 'default',
-            crowd_density: 'default',
-            frame_rate: '60',
-          })
-          const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : state.config.launch.resolution
-          showToast(
-            lang === 'en'
-              ? `Recommended Preset applied (Series S · ${resTxt} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`
-              : `Preset Recomendado aplicado (Series S · ${resTxt} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`,
-          )
-        } else {
-          // 12 GB+ GPUs: Series X + native monitor resolution
-          state.config.launch.console = 'series-x'
-          state.config.launch.resolution = 'default'
-          state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
-          state.config.launch.rebarDirectMode = 'auto'
-          state.config.launch.rt = supportsRt ? 'hardware' : 'off'
-          await persistConfigNow()
-          await saveSettingsBatch({
-            upscaler,
-            upscaler_mode: defaultUpMode,
-            texture_detail: 'default',
-            draw_scale: 'default',
-            traffic_density: 'default',
-            crowd_density: 'default',
-            frame_rate: '60',
-          })
-          showToast(
-            lang === 'en'
-              ? `Recommended Preset applied (Series X · Native ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`
-              : `Preset Recomendado aplicado (Series X · Nativa ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`,
-          )
-        }
+        state.showPresetPreviewModal = true
+        render()
+        return
       } else if (value === 'series-x') {
         state.config.launch.console = 'series-x'
         state.config.launch.resolution = 'default'
@@ -1805,6 +1770,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.showFaqModal = false
       state.showResetSaveModal = false
       state.showFactoryResetModal = false
+      state.showPresetPreviewModal = false
       state.showUpdateModal = false
       state.showBenchmarkModal = false
       state.showSpotlight = false
@@ -2775,6 +2741,7 @@ window.addEventListener(
           state.showPhasesModal ||
           state.showResetSaveModal ||
           state.showFactoryResetModal ||
+          state.showPresetPreviewModal ||
           state.showBenchmarkModal)
       ) {
         const installing = Boolean(
@@ -2786,6 +2753,7 @@ window.addEventListener(
           state.showPhasesModal = false
           state.showResetSaveModal = false
           state.showFactoryResetModal = false
+          state.showPresetPreviewModal = false
           state.showBenchmarkModal = false
           render()
         }
