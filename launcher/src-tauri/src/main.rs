@@ -927,6 +927,18 @@ fn benchmark_status(
 }
 
 #[tauri::command]
+fn build_ai_prompt(
+    state: State<'_, Launcher>,
+    config: Config,
+    settings: Values,
+    lang: Option<String>,
+) -> String {
+    let root = runtime_root(&state, &config);
+    let l = lang.as_deref().unwrap_or(&config.launch.language);
+    benchmark::build_ai_diagnostic_prompt(&root, &config, &settings, l)
+}
+
+#[tauri::command]
 fn start_benchmark_capture(
     state: State<'_, Launcher>,
     config: Config,
@@ -1099,6 +1111,7 @@ fn main() {
             open_link,
             open_custom_url,
             benchmark_status,
+            build_ai_prompt,
             start_benchmark_capture,
             open_benchmarks_folder,
             config_snapshot_info,

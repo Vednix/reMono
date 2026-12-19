@@ -237,10 +237,13 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
     },
   ]
 
-  // Dynamically index all game settings definitions (both [picture] and [untested])
+  // Dynamically index game settings definitions; hide [untested] (`def.advanced`)
+  // entries completely while the launcher is in Simple Mode.
+  const isAdv = s.config?.launch.uiMode === 'advanced'
   const existingKeys = new Set(items.map((i) => i.targetKey).filter(Boolean))
   for (const def of s.definitions) {
     if (def.launchOnly || existingKeys.has(def.key)) continue
+    if (def.advanced && !isAdv) continue
     const sub: SettingsSubTab = def.advanced
       ? 'avancado'
       : ['upscaler_sharpening', 'upscaler_sharpener', 'ray_reconstruction', 'reflex', 'neural_rendering', 'neural_rendering_scale', 'frame_generation', 'frame_generator'].includes(def.key)

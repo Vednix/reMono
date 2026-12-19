@@ -134,11 +134,41 @@ export interface Hardware {
   rebarBarBytes: number | null
   desktopWidth: number | null
   desktopHeight: number | null
+  supportsRt: boolean
+  supportsDlss: boolean
+}
+
+export interface FrametimeBucket {
+  tSec: number
+  meanMs: number
+  p5Ms: number
+  p95Ms: number
+  maxMs: number
+  hitches: number
+}
+
+export interface SessionTelemetry {
+  vramPeakMb: number | null
+  vramBudgetMb: number | null
+  l0SpillActive: boolean
+  noRtActive: boolean
+  pipelinesLoaded: number | null
+  logFile: string | null
+}
+
+export interface AdviceItem {
+  severity: 'ok' | 'info' | 'warn' | 'critical' | string
+  titlePt: string
+  titleEn: string
+  bodyPt: string
+  bodyEn: string
+  actionHint: string | null
 }
 
 export interface BenchmarkSummary {
   csvPath: string
   fileName: string
+  source: 'presentmon' | 'ftbin' | string
   createdAtMs: number
   frames: number
   durationSecs: number
@@ -147,14 +177,19 @@ export interface BenchmarkSummary {
   low01Fps: number
   minFps: number
   maxFps: number
+  p5Ms: number
   medianMs: number
+  p95Ms: number
+  maxMs: number
   hitches50ms: number
+  hitches100ms: number
   appVersion: string
   gpu: string | null
   resolution: string
   upscaler: string
   console: string
   peakRamGb: number | null
+  buckets: FrametimeBucket[]
 }
 
 export interface BenchmarkStatus {
@@ -162,6 +197,9 @@ export interface BenchmarkStatus {
   presentmonPath: string | null
   benchmarksDir: string
   latest: BenchmarkSummary | null
+  lastSession: BenchmarkSummary | null
+  telemetry: SessionTelemetry | null
+  advice: AdviceItem[]
 }
 
 export interface ConfigSnapshotInfo {

@@ -659,14 +659,15 @@ async function applyReference4kProfile(): Promise<{ backedUp: boolean }> {
   const gpuLower = (hw?.gpu ?? '').toLowerCase()
   const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx')
   const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
-  const upscaler = isNvidia ? 'dlss' : isIntel ? 'xess' : 'fsr'
+  const supportsDlss = hw ? hw.supportsDlss : gpuLower.includes('rtx')
+  const upscaler = supportsDlss ? 'dlss' : isIntel ? 'xess' : 'fsr'
   const upscalerMode = isIntel ? 'ultra quality' : 'quality'
 
   state.config.launch.console = 'series-x'
   state.config.launch.resolution = '3840x2160'
   state.config.launch.streamBudget = null
   state.config.launch.cardBudget = null
-  state.config.launch.rt = 'hardware'
+  state.config.launch.rt = hw && !hw.supportsRt ? 'off' : 'hardware'
   state.config.launch.lazyPipelines = false
   state.config.launch.perfOverlay = true
   state.config.launch.perfOverlayMode = 'full'
@@ -674,6 +675,7 @@ async function applyReference4kProfile(): Promise<{ backedUp: boolean }> {
   await saveSettingsBatch({
     upscaler,
     upscaler_mode: upscalerMode,
+    texture_detail: 'default',
     frame_generation: 'off',
     frame_rate: '60',
     ray_reconstruction: 'default',
@@ -1156,39 +1158,113 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'apply-preset': {
       const hw = state.hardware
       const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
-      const isNvidia = (hw?.gpu ?? '').toLowerCase().includes('nvidia')
-      const upscaler = isNvidia ? 'dlss' : 'fsr'
+      const gpuLower = (hw?.gpu ?? '').toLowerCase()
+      const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx')
+      const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
+      const supportsDlss = hw ? hw.supportsDlss : gpuLower.includes('rtx')
+      const supportsRt = hw ? hw.supportsRt : true
+      const upscaler = supportsDlss ? 'dlss' : isIntel ? 'xess' : 'fsr'
+      const defaultUpMode = isIntel ? 'ultra quality' : 'quality'
+      const dw = hw?.desktopWidth ?? 1920
+      const dh = hw?.desktopHeight ?? 1080
+      const lang = getLang(state)
       if (value === 'recommended') {
-        if (vramGb >= 11.5) {
-          state.config.launch.console = 'series-x'
-        } else {
-          state.config.launch.console = 'series-s'
-        }
         state.config.launch.streamBudget = null
+        state.config.launch.cardBudget = null
+        state.config.launch.lazyPipelines = false
+        if (vramGb < 5.5) {
+          // 4 GB-class / entry GPU profile: stay below the ~3.0 GB usable VRAM ceiling
+          state.config.launch.console = 'series-s'
+          state.config.launch.resolution = dw < 1920 || dh < 1080 ? 'default' : '1920x1080'
+          state.config.launch.preloadNoDepth = 'drawn'
+          state.config.launch.rebarDirectMode = 'off'
+          state.config.launch.rt = supportsRt ? 'hardware' : 'off'
+          await persistConfigNow()
+          await saveSettingsBatch({
+            upscaler,
+            upscaler_mode: 'performance',
+            texture_detail: '2 levels down',
+            frame_rate: '30',
+            frame_generation: 'off',
+            ray_reconstruction: 'off',
+          })
+          showToast(
+            lang === 'en'
+              ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · ${state.config.launch.resolution === 'default' ? 'Native' : '1080p'} · ${upscaler.toUpperCase()} Performance · 30 FPS · Textures -2)!`
+              : `Preset Recomendado 4 GB VRAM aplicado (Series S · ${state.config.launch.resolution === 'default' ? 'Nativa' : '1080p'} · ${upscaler.toUpperCase()} Performance · 30 FPS · Texturas -2)!`,
+          )
+        } else if (vramGb < 11.5) {
+          // 6-10 GB GPUs: Series S + capped resolution so VRAM stays comfortably under budget
+          state.config.launch.console = 'series-s'
+          state.config.launch.resolution =
+            vramGb < 8.5
+              ? dw < 1920 || dh < 1080
+                ? 'default'
+                : '1920x1080'
+              : dw > 2560 || dh > 1440
+                ? '2560x1440'
+                : 'default'
+          state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'drawn'
+          state.config.launch.rebarDirectMode = 'off'
+          state.config.launch.rt = supportsRt ? 'hardware' : 'off'
+          await persistConfigNow()
+          await saveSettingsBatch({
+            upscaler,
+            upscaler_mode: defaultUpMode,
+            texture_detail: 'default',
+            frame_rate: '60',
+          })
+          const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : state.config.launch.resolution
+          showToast(
+            lang === 'en'
+              ? `Recommended Preset applied (Series S · ${resTxt} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`
+              : `Preset Recomendado aplicado (Series S · ${resTxt} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`,
+          )
+        } else {
+          // 12 GB+ GPUs: Series X + native monitor resolution
+          state.config.launch.console = 'series-x'
+          state.config.launch.resolution = 'default'
+          state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
+          state.config.launch.rebarDirectMode = 'auto'
+          state.config.launch.rt = supportsRt ? 'hardware' : 'off'
+          await persistConfigNow()
+          await saveSettingsBatch({
+            upscaler,
+            upscaler_mode: defaultUpMode,
+            texture_detail: 'default',
+            frame_rate: '60',
+          })
+          showToast(
+            lang === 'en'
+              ? `Recommended Preset applied (Series X · Native ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`
+              : `Preset Recomendado aplicado (Series X · Nativa ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`,
+          )
+        }
+      } else if (value === 'series-x') {
+        state.config.launch.console = 'series-x'
+        state.config.launch.resolution = 'default'
+        state.config.launch.streamBudget = null
+        state.config.launch.cardBudget = null
+        state.config.launch.rt = supportsRt ? 'hardware' : 'off'
+        state.config.launch.rebarDirectMode = vramGb >= 11.5 ? 'auto' : 'off'
         state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
         state.config.launch.lazyPipelines = false
         await persistConfigNow()
         await saveSettingsBatch({
           upscaler,
-          upscaler_mode: 'quality',
+          upscaler_mode: defaultUpMode,
+          texture_detail: 'default',
           frame_rate: '60',
         })
-        showToast('Preset Recomendado aplicado para o seu hardware (60 FPS)!')
-      } else if (value === 'series-x') {
-        state.config.launch.console = 'series-x'
-        state.config.launch.streamBudget = null
-        state.config.launch.lazyPipelines = false
-        await persistConfigNow()
-        await saveSettingsBatch({
-          upscaler,
-          upscaler_mode: 'quality',
-          frame_rate: '60',
-        })
-        showToast('Preset Qualidade Series X (60 FPS) aplicado!')
+        showToast(
+          lang === 'en'
+            ? `Max Fidelity — Series X applied (Native ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`
+            : `Fidelidade Máxima — Series X aplicado (Nativa ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`,
+        )
       } else if (value === 'ref-4k') {
         const { backedUp } = await applyReference4kProfile()
         const msg =
-          getLang(state) === 'en'
+          lang === 'en'
             ? backedUp
               ? 'Reference 4K Benchmark Mode applied! Your previous settings were saved — click "Restore My Config" anytime to go back.'
               : 'Reference 4K Benchmark Mode applied (Series X · 3840×2160 · RT ON · FG OFF · F9 Detailed)!'
@@ -1199,20 +1275,49 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast(msg)
       } else if (value === 'series-s-fps') {
         state.config.launch.console = 'series-s'
-        const dw = hw?.desktopWidth ?? 1920
-        const dh = hw?.desktopHeight ?? 1080
         state.config.launch.resolution = dw < 1920 || dh < 1080 ? 'default' : '1920x1080'
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
+        state.config.launch.cardBudget = null
+        state.config.launch.rebarDirectMode = vramGb >= 11.5 ? 'auto' : 'off'
+        state.config.launch.preloadNoDepth = vramGb < 7 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
+        state.config.launch.rt = supportsRt ? state.config.launch.rt : 'off'
         state.config.launch.lazyPipelines = false
+        const upMode = vramGb < 5.5 ? 'performance' : defaultUpMode
+        const fps = vramGb < 5.5 ? '30' : '60'
         await persistConfigNow()
         await saveSettingsBatch({
           upscaler,
-          upscaler_mode: 'quality',
-          frame_rate: '60',
+          upscaler_mode: upMode,
+          texture_detail: vramGb < 5.5 ? '2 levels down' : 'default',
+          frame_rate: fps,
         })
+        const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : '1920×1080'
         showToast(
-          `Preset Mais FPS — Series S (${state.config.launch.resolution === 'default' ? 'Nativa' : '1080p'} · Stream ${state.config.launch.streamBudget ? '8000 MB' : 'auto'} · 60 FPS) aplicado!`,
+          lang === 'en'
+            ? `Higher Smoothness — Series S applied (${resTxt} · ${upscaler.toUpperCase()} ${upMode} · ${fps} FPS)!`
+            : `Mais Fluidez — Series S aplicado (${resTxt} · ${upscaler.toUpperCase()} ${upMode} · ${fps} FPS)!`,
         )
+      }
+      render()
+      return
+    }
+    case 'copy-ai-prompt': {
+      const lang = getLang(state)
+      try {
+        const prompt = await invoke<string>('build_ai_prompt', {
+          config: state.config,
+          settings: state.settings,
+          lang,
+        })
+        await navigator.clipboard.writeText(prompt)
+        const msg =
+          lang === 'en'
+            ? 'AI diagnostic prompt copied! Paste it into ChatGPT or Gemini and attach the .zip from "Export Logs (.zip)".'
+            : 'Prompt técnico copiado! Cole no ChatGPT ou Gemini e anexe o .zip gerado em "Exportar Logs (.zip)".'
+        state.benchmarkNotice = { text: msg, tone: 'ok' }
+        showToast(msg)
+      } catch (err) {
+        showToast(String(err), true)
       }
       render()
       return

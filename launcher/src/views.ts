@@ -6,7 +6,7 @@ import { dockText, progressMeta, progressTitle } from './shaderProgress'
 import { buildSpotlightCatalog, filterSpotlightItems } from './spotlight'
 import { t } from './i18n'
 import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from './state'
-import type { ModEntry, SetupCheck, ShaderTier, Tab } from './types'
+import type { AdviceItem, BenchmarkSummary, Lang, ModEntry, SetupCheck, ShaderTier, Tab } from './types'
 
 const UPSCALERS = ['default', 'off', 'dlss', 'fsr', 'xess']
 const FG_MODES = ['default', 'off', '2x', '3x', '4x']
@@ -864,7 +864,7 @@ function renderImpactBadges(key: string, advanced: boolean, lang: 'pt-BR' | 'en'
     .join('')
 }
 
-function renderImpactLegend(lang: 'pt-BR' | 'en'): string {
+function renderImpactLegend(lang: 'pt-BR' | 'en', showUntested = false): string {
   return `
     <div class="impact-legend">
       <span class="impact-legend-title">${lang === 'en' ? 'Hardware impact tags:' : 'Impacto no hardware:'}</span>
@@ -873,7 +873,205 @@ function renderImpactLegend(lang: 'pt-BR' | 'en'): string {
       <span class="impact-pill vram high">VRAM</span>
       <span class="impact-pill ram high">RAM</span>
       <span class="impact-pill lat">${lang === 'en' ? 'Latency' : 'Latência'}</span>
-      <span class="impact-pill exp">${lang === 'en' ? 'Experimental · Untested' : 'Experimental · Não testado'}</span>
+      ${showUntested ? `<span class="impact-pill exp">${lang === 'en' ? 'Experimental · Untested' : 'Experimental · Não testado'}</span>` : ''}
+    </div>
+  `
+}
+
+interface VramEstimate {
+  baseTargetsGb: number
+  texturesGb: number
+  rtFxGb: number
+  totalGb: number
+  gpuTotalGb: number | null
+  usableBudgetGb: number | null
+  status: 'ok' | 'warn' | 'bad'
+  l0SpillExpected: boolean
+  outResLabel: string
+}
+
+function estimateVramUsage(s: AppState): VramEstimate {
+  const cfg = s.config!
+  const hw = s.hardware
+  const seriesS = cfg.launch.console === 'series-s'
+  const gpuTotalGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : null
+  const usableBudgetGb =
+    gpuTotalGb != null
+      ? gpuTotalGb * (gpuTotalGb <= 4.5 ? 0.8 : gpuTotalGb <= 8.5 ? 0.87 : 0.91)
+      : null
+  const effectiveBudgetGb =
+    cfg.launch.cardBudget != null
+      ? Math.min(cfg.launch.cardBudget / 1024, usableBudgetGb ?? cfg.launch.cardBudget / 1024)
+      : usableBudgetGb
+  const ultraTight = effectiveBudgetGb != null && effectiveBudgetGb < 5.0
+
+  // Resolve output resolution (pixels in millions)
+  let outW = hw?.desktopWidth ?? 1920
+  let outH = hw?.desktopHeight ?? 1080
+  if (cfg.launch.resolution && cfg.launch.resolution !== 'default') {
+    const m = /^(\d+)x(\d+)$/i.exec(cfg.launch.resolution.trim())
+    if (m) {
+      outW = Number(m[1])
+      outH = Number(m[2])
+    }
+  }
+  const outPixelsM = (outW * outH) / 1_000_000
+  const upscaler = (s.settings['upscaler'] ?? 'default').toLowerCase()
+  const upMode = (s.settings['upscaler_mode'] ?? 'default').toLowerCase()
+  let scale = 2 / 3
+  if (upscaler === 'off') {
+    scale = 1.0
+  } else if (upscaler !== 'default') {
+    if (upMode === 'native') scale = 1.0
+    else if (upMode === 'ultra quality' || upMode === 'ultra-quality') scale = 0.77
+    else if (upMode === 'quality') scale = 2 / 3
+    else if (upMode === 'balanced') scale = 0.58
+    else if (upMode === 'performance') scale = 0.5
+    else if (upMode === 'ultra performance' || upMode === 'ultra-performance') scale = 1 / 3
+  }
+  const renderPixelsM = outPixelsM * scale * scale
+
+  // 1. Base engine, geometry, buffers, targets & driver/PSO footprint
+  let baseGb = seriesS ? 1.55 : 2.25
+  if (ultraTight) {
+    // 4 GB ultra-tight mode spills Title Memory Copies & overflow geometry to PC RAM (L0)
+    baseGb -= 0.78
+  }
+  const targetsGb = 0.42 + outPixelsM * 0.14 + renderPixelsM * 0.24
+  const preload = (cfg.launch.preloadNoDepth || hw?.recommendedPreload || 'auto').toLowerCase()
+  const psoGb =
+    preload === 'off' || preload === 'drawn' || ultraTight
+      ? 0.2
+      : preload === 'all' || preload === 'force'
+        ? 0.42
+        : 0.32
+  const rb = rebarDirectActive(s)
+  const rebarDelta = rb.active ? (gpuTotalGb != null && gpuTotalGb < 11.5 ? 0.45 : -0.3) : 0
+  const baseTargetsGb = Math.max(0.9, baseGb + targetsGb + psoGb + rebarDelta)
+
+  // 2. Streamed textures & world density
+  const defaultStreamMb = seriesS ? 3977 : 6236
+  const streamFactor =
+    cfg.launch.streamBudget != null
+      ? Math.min(1.35, Math.max(0.45, cfg.launch.streamBudget / defaultStreamMb))
+      : 1.0
+  const texDet = (s.settings['texture_detail'] ?? 'default').toLowerCase()
+  const texFactor =
+    texDet.includes('2') || (ultraTight && texDet === 'default')
+      ? 0.38
+      : texDet.includes('1')
+        ? 0.62
+        : 1.0
+  const parsePct = (k: string) => {
+    const raw = s.settings[k]
+    if (!raw || raw === 'default') return 100
+    const n = parseFloat(raw)
+    return Number.isFinite(n) ? n : 100
+  }
+  const worldScale = (parsePct('draw_scale') + parsePct('traffic_density') + parsePct('crowd_density')) / 300
+  const worldDelta = (worldScale - 1.0) * 0.45
+  let texturesGb = (seriesS ? 1.85 : 2.75) * streamFactor * texFactor + worldDelta
+  if (ultraTight) {
+    // Overflow streamed textures spill to PC RAM (L0) once VRAM reaches ceiling
+    texturesGb = Math.min(texturesGb, 0.72)
+  }
+  texturesGb = Math.max(0.42, texturesGb)
+
+  // 3. Ray Tracing, Upscaler, Ray Reconstruction, DLSS 5, Frame Generation
+  const rtPreset = detectRtPreset(s)
+  const rtOn = cfg.launch.rt !== 'off' && (hw ? hw.supportsRt : true)
+  const rtGb = !rtOn || rtPreset === 'off' ? 0 : rtPreset === 'light' ? 0.45 : seriesS ? 0.58 : 0.85
+  const upGb = upscaler === 'off' || upscaler === 'default' ? 0.08 : 0.22
+  const rrOn = (s.settings['ray_reconstruction'] ?? 'default').toLowerCase() === 'on' && upscaler === 'dlss' && rtOn
+  const rrGb = rrOn ? 0.35 + outPixelsM * 0.025 : 0
+  const nrOn = (s.settings['neural_rendering'] ?? 'off').toLowerCase() === 'on'
+  const nrScaleNum = parseFloat(s.settings['neural_rendering_scale'] ?? '100') / 100 || 1
+  const nrGb = nrOn ? 0.35 + 0.4 * nrScaleNum : 0
+  const fg = (s.settings['frame_generation'] ?? 'default').toLowerCase()
+  const fgMult = fg === '4x' ? 4 : fg === '3x' ? 3 : fg === '2x' ? 2 : 0
+  const fgGb = fgMult > 0 ? 0.28 + outPixelsM * 0.07 + (fgMult - 2) * 0.1 : 0
+  const rtFxGb = rtGb + upGb + rrGb + nrGb + fgGb
+
+  const totalGb = baseTargetsGb + texturesGb + rtFxGb
+  let status: 'ok' | 'warn' | 'bad' = 'ok'
+  if (usableBudgetGb != null) {
+    if (totalGb > usableBudgetGb * 1.04) status = 'bad'
+    else if (totalGb > usableBudgetGb * 0.88) status = 'warn'
+  }
+  return {
+    baseTargetsGb,
+    texturesGb,
+    rtFxGb,
+    totalGb,
+    gpuTotalGb,
+    usableBudgetGb,
+    status,
+    l0SpillExpected: ultraTight || status !== 'ok',
+    outResLabel: `${outW}×${outH}`,
+  }
+}
+
+function renderVramEstimator(s: AppState, lang: Lang): string {
+  const est = estimateVramUsage(s)
+  const scaleMax = est.gpuTotalGb ? Math.max(est.gpuTotalGb, est.totalGb * 1.05) : Math.max(12, est.totalGb * 1.15)
+  const pct = (v: number) => `${Math.min(100, Math.max(0, (v / scaleMax) * 100)).toFixed(1)}%`
+  const budgetPos = est.usableBudgetGb ? pct(est.usableBudgetGb) : null
+  const badgeText =
+    est.status === 'ok'
+      ? lang === 'en'
+        ? 'Safe VRAM'
+        : 'VRAM Segura'
+      : est.status === 'warn'
+        ? lang === 'en'
+          ? 'Near Limit (L0 RAM Spill)'
+          : 'Próximo do Limite (Spill RAM L0)'
+        : lang === 'en'
+          ? 'Exceeds VRAM Budget'
+          : 'Acima da VRAM (Risco de queda de FPS)'
+  const tipText =
+    est.status === 'bad'
+      ? lang === 'en'
+        ? 'Lower Output Resolution, switch to Series S, reduce Texture Detail, or turn off Frame Gen / Ray Tracing to stay under your GPU DXGI budget.'
+        : 'Reduza a Resolução de Saída, mude para Series S, baixe o Detalhe das Texturas ou desligue Frame Gen / RT para caber no orçamento DXGI da placa.'
+      : est.status === 'warn'
+        ? lang === 'en'
+          ? 'Close to usable Windows DXGI budget; reMono automatically spills overflow textures/copies to PC RAM (L0) to prevent crashes.'
+          : 'Perto do limite útil do Windows (DXGI); o reMono move automaticamente o excesso para a RAM do PC (L0) para evitar travamentos.'
+        : lang === 'en'
+          ? 'Estimated peak VRAM fits comfortably inside your GPU budget for smooth frame pacing.'
+          : 'O pico estimado cabe com folga na memória da sua placa de vídeo para manter o 1% Low estável.'
+
+  return `
+    <div class="vram-est-card ${est.status}">
+      <div class="vram-est-head">
+        <div class="vram-est-title">
+          <strong>${lang === 'en' ? 'Estimated VRAM Usage' : 'Uso Estimado de VRAM'}</strong>
+          <span class="vram-est-nums">${est.totalGb.toFixed(1)} GB${
+            est.gpuTotalGb != null
+              ? ` / ${est.gpuTotalGb.toFixed(1)} GB <span class="vram-est-dxgi">(DXGI ~${est.usableBudgetGb!.toFixed(1)} GB)</span>`
+              : ''
+          }</span>
+        </div>
+        <span class="pill ${est.status === 'ok' ? 'ok' : est.status === 'warn' ? 'warn' : 'bad'}">${badgeText}</span>
+      </div>
+      <div class="vram-est-bar" title="${esc(tipText)}">
+        <div class="vram-seg base" style="width:${pct(est.baseTargetsGb)}"></div>
+        <div class="vram-seg tex" style="width:${pct(est.texturesGb)}"></div>
+        <div class="vram-seg fx" style="width:${pct(est.rtFxGb)}"></div>
+        ${
+          budgetPos
+            ? `<div class="vram-limit-mark" style="left:${budgetPos}" title="${lang === 'en' ? 'Usable DXGI VRAM ceiling' : 'Limite útil DXGI do Windows'}"></div>`
+            : ''
+        }
+      </div>
+      <div class="vram-est-foot">
+        <div class="vram-est-legend">
+          <span><i class="vram-dot base"></i>${lang === 'en' ? 'Engine & Targets' : 'Motor & Alvos'} ${est.baseTargetsGb.toFixed(1)} GB</span>
+          <span><i class="vram-dot tex"></i>${lang === 'en' ? 'Textures' : 'Texturas'} ${est.texturesGb.toFixed(1)} GB</span>
+          <span><i class="vram-dot fx"></i>RT / Upscaling / FG ${est.rtFxGb.toFixed(1)} GB</span>
+        </div>
+        <span class="vram-est-hint">${esc(tipText)}</span>
+      </div>
     </div>
   `
 }
@@ -1196,6 +1394,115 @@ function renderTopNav(s: AppState): string {
   `
 }
 
+function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
+  const hw = s.hardware
+  if (!hw) return ''
+  const ramGb = hw.totalRamBytes ? hw.totalRamBytes / 1073741824 : null
+  const vramGb = hw.vramBytes ? hw.vramBytes / 1073741824 : null
+  const banners: string[] = []
+
+  if (ramGb != null && ramGb <= 10.5) {
+    banners.push(`
+      <div class="banner danger">
+        <div>
+          <h3>${
+            lang === 'en'
+              ? `Insufficient System RAM (${ramGb.toFixed(0)} GB) — Unplayable Performance`
+              : `RAM insuficiente (${ramGb.toFixed(0)} GB) — desempenho não jogável`
+          }</h3>
+          <p>${
+            lang === 'en'
+              ? 'This game requires at least <strong>16 GB of system RAM</strong> on Windows (the engine + Windows 11 need ~11–12 GB). With 8 GB RAM, Windows constantly pages to disk causing severe stutters and crashes.'
+              : 'Este jogo requer no mínimo <strong>16 GB de RAM</strong> no Windows (o motor + Windows 11 consomem ~11–12 GB). Com 8 GB o sistema pagina constantemente no SSD/HD, causando travamentos severos e fechamentos.'
+          }</p>
+        </div>
+      </div>
+    `)
+  } else if (ramGb != null && ramGb < 15.0) {
+    banners.push(`
+      <div class="banner warn">
+        <div>
+          <h3>${
+            lang === 'en'
+              ? `Tight System RAM (${ramGb.toFixed(0)} GB detected)`
+              : `Memória RAM limitada (${ramGb.toFixed(0)} GB detectados)`
+          }</h3>
+          <p>${
+            lang === 'en'
+              ? 'Close browsers and background apps before playing, and keep Shader Preload on <strong>Drawn</strong> or <strong>Off</strong> (16 GB+ recommended).'
+              : 'Feche navegadores e programas em segundo plano antes de jogar e mantenha a Pré-carga de Shaders em <strong>Drawn</strong> ou <strong>Off</strong> (recomendado: 16 GB+).'
+          }</p>
+        </div>
+      </div>
+    `)
+  }
+
+  if (vramGb != null && vramGb < 5.5) {
+    const noRtNote = !hw.supportsRt
+      ? lang === 'en'
+        ? ' Non-RT SM 6.6 shader fallback is enabled automatically (no black silhouettes).'
+        : ' O modo compatível sem RT (SM 6.6) é ativado automaticamente (sem partes pretas).'
+      : ''
+    banners.push(`
+      <div class="banner warn">
+        <div>
+          <h3>${
+            lang === 'en'
+              ? `Entry-Level VRAM (${vramGb.toFixed(1)} GB) — Ultra-Compact <3 GB Mode Active`
+              : `VRAM limitada (${vramGb.toFixed(1)} GB) — Modo Ultra-Compacto (< 3 GB) ativo`
+          }</h3>
+          <p>${
+            lang === 'en'
+              ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono automatically spills excess geometry and textures to PC RAM (L0) to stay under 3.0 GB.${noRtNote} For best playability, use <strong>Series S · 1080p · FSR Performance · Textures -2 · 30 FPS</strong>.`
+              : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono move automaticamente o excesso de geometria e texturas para a RAM do PC (L0) para ficar abaixo de 3,0 GB.${noRtNote} Recomendamos <strong>Series S · 1080p · FSR Performance · Texturas -2 · 30 FPS</strong>.`
+          }</p>
+        </div>
+        <button type="button" class="btn sm primary" data-action="apply-preset" data-value="recommended">${
+          lang === 'en' ? 'Apply 4 GB Preset' : 'Aplicar Preset 4 GB'
+        }</button>
+      </div>
+    `)
+  } else if (!hw.supportsRt) {
+    banners.push(`
+      <div class="banner info">
+        <div>
+          <h3>${
+            lang === 'en'
+              ? 'Non-RT GPU Detected — SM 6.6 Compatibility Active'
+              : 'GPU sem Ray Tracing em hardware — Modo SM 6.6 ativo'
+          }</h3>
+          <p>${
+            lang === 'en'
+              ? 'Your GPU does not support DXR Tier 1.1. reMono automatically loads clean SM 6.6 non-RT lighting shaders so the game renders without dark/white artifacts.'
+              : 'Sua placa não possui DXR Tier 1.1 em hardware. O reMono carrega automaticamente os shaders SM 6.6 sem RT para manter a iluminação limpa sem partes pretas ou tela branca.'
+          }</p>
+        </div>
+      </div>
+    `)
+  }
+
+  if (hw.logicalCores > 0 && hw.logicalCores <= 4) {
+    banners.push(`
+      <div class="banner warn">
+        <div>
+          <h3>${
+            lang === 'en'
+              ? `Limited CPU (${hw.logicalCores} threads detected)`
+              : `Processador limitado (${hw.logicalCores} threads detectadas)`
+          }</h3>
+          <p>${
+            lang === 'en'
+              ? 'Heavy CPU bottlenecks and stutters are expected in dense city areas (6 cores / 12 threads recommended). Use <strong>Series S</strong> and lower Traffic/Crowd Density to 50–75%.'
+              : 'Podem ocorrer gargalos fortes de CPU em áreas densas (recomendado: 6 núcleos / 12 threads). Use o perfil <strong>Series S</strong> e reduza Trânsito/Multidão para 50–75%.'
+          }</p>
+        </div>
+      </div>
+    `)
+  }
+
+  return banners.join('')
+}
+
 function renderHome(s: AppState): string {
   const lang = getLang(s)
   const cfg = s.config!
@@ -1274,6 +1581,8 @@ function renderHome(s: AppState): string {
         }</div>
       </div>
     </div>
+
+    ${renderHardwareLimitBanners(s, lang)}
 
     ${
       !cfg.paths.gameDir
@@ -1364,23 +1673,57 @@ function renderHome(s: AppState): string {
         : ''
     }
 
+    ${(() => {
+      const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+      const gpuLow = (hw?.gpu ?? '').toLowerCase()
+      const isNv = gpuLow.includes('nvidia') || gpuLow.includes('geforce') || gpuLow.includes('rtx')
+      const isInt = gpuLow.includes('intel') && !isNv && !gpuLow.includes('radeon') && !gpuLow.includes('amd')
+      const autoUp = (hw ? hw.supportsDlss : gpuLow.includes('rtx')) ? 'DLSS' : isInt ? 'XeSS' : 'FSR'
+      const autoUpMode = isInt ? 'Ultra Quality' : 'Quality'
+      const dw = hw?.desktopWidth ?? 1920
+      const dh = hw?.desktopHeight ?? 1080
+      const recSummary =
+        vramGb < 5.5
+          ? lang === 'en'
+            ? `Series S · 1080p · ${autoUp} Performance · 30 FPS · Textures -2 (fits <3 GB VRAM).`
+            : `Series S · 1080p · ${autoUp} Performance · 30 FPS · Texturas -2 (foco <3 GB VRAM).`
+          : vramGb < 11.5
+            ? lang === 'en'
+              ? `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Direct OFF).`
+              : `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Direct OFF).`
+            : lang === 'en'
+              ? `Series X · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Auto RAM Preload.`
+              : `Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Preload automático.`
+      const maxSummary =
+        lang === 'en'
+          ? `Full Series X visuals · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS cap.`
+          : `Visual completo Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · limite 60 FPS.`
+      const fpsSummary =
+        lang === 'en'
+          ? `Series S · ${dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'} · ${autoUp} ${vramGb < 5.5 ? 'Performance · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
+          : `Series S · ${dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'} · ${autoUp} ${vramGb < 5.5 ? 'Performance · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
+      return `
     <div class="preset-grid">
       <button type="button" class="preset-card" data-action="apply-preset" data-value="recommended">
         <div class="preset-tag">${lang === 'en' ? '1-Click · Auto Hardware' : '1 Clique · Auto Hardware'}</div>
         <strong>${lang === 'en' ? 'Recommended for Your PC' : 'Recomendado p/ seu PC'}</strong>
-        <span>${lang === 'en' ? 'Tunes console profile, RAM preload, and 60 FPS automatically for your GPU and memory.' : 'Ajusta perfil, RAM preload e 60 FPS automaticamente conforme sua GPU e memória.'}</span>
+        <span>${esc(recSummary)}</span>
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-x">
         <div class="preset-tag">${lang === 'en' ? 'Max Fidelity' : 'Fidelidade Máxima'}</div>
         <strong>${lang === 'en' ? 'Series X Quality (60 FPS)' : 'Qualidade Series X (60 FPS)'}</strong>
-        <span>${lang === 'en' ? 'Full console visuals with Quality upscaling and a 60 FPS cap.' : 'Visual completo de console com upscaling Quality e limite destravado para 60 FPS.'}</span>
+        <span>${esc(maxSummary)}</span>
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-s-fps">
         <div class="preset-tag">${lang === 'en' ? 'Higher Smoothness' : 'Mais Fluidez'}</div>
         <strong>${lang === 'en' ? 'More FPS · Series S (1080p)' : 'Mais FPS · Series S (1080p)'}</strong>
-        <span>${lang === 'en' ? '1080p Full HD output, 60 FPS cap, and lower VRAM pressure (8000 MB streaming on 10 GB+ GPUs).' : 'Saída em 1080p Full HD, limite de 60 FPS e menor uso de VRAM (8000 MB de streaming em GPUs de 10 GB+).'}</span>
+        <span>${esc(fpsSummary)}</span>
       </button>
     </div>
+      `
+    })()}
+
+    ${renderVramEstimator(s, lang)}
 
     <div class="card">
       <div class="card-title">
@@ -3029,6 +3372,7 @@ function renderSettingsTab(s: AppState): string {
   const defByKey = (k: string) => s.definitions.find((d) => d.key === k)
   const hitCls = (key: string) => (s.highlightKey === key ? ' spotlight-hit' : '')
   const renderDefRow = (d: (typeof s.definitions)[number], customLabel?: string, customDesc?: string) => {
+    if (d.advanced && !isAdvanced(s)) return ''
     const cur = s.settings[d.key] ?? 'default'
     const defLabel = defaultOptionLabel(d, seriesS, lang)
     const reflexHint =
@@ -3661,7 +4005,7 @@ function renderSettingsTab(s: AppState): string {
       ${
         isAdvanced(s) && extraDefs.length
           ? `<div class="card"><div class="card-title"><span>Opções Experimentais do Motor ([untested])</span><span class="pill warn">Modo Avançado</span></div>${renderDefList(extraDefs)}</div>`
-          : `<div class="card"><div class="setting-row"><div class="setting-info"><div class="setting-label">Opções Experimentais do Motor (${extraDefs.length} ajustes internos)</div><div class="setting-desc">Ocultas no Modo Simples para manter a interface limpa. Ative o Modo Avançado para editá-las.</div></div><div class="setting-ctrl"><button type="button" class="btn sm" data-action="launch-ui-mode" data-value="advanced">Ativar Modo Avançado</button></div></div></div>`
+          : ''
       }
     `
   }
@@ -3693,7 +4037,8 @@ function renderSettingsTab(s: AppState): string {
       <button type="button" class="subtab ${s.settingsSub === 'desempenho' ? 'active' : ''}" data-action="settings-sub" data-value="desempenho">${lang === 'en' ? 'Performance, HUD & Logs' : 'Desempenho, HUD & Logs'}</button>
       <button type="button" class="subtab ${s.settingsSub === 'avancado' ? 'active' : ''}" data-action="settings-sub" data-value="avancado">${lang === 'en' ? 'Advanced & Paths' : 'Avançado & Caminhos'}</button>
     </div>
-    ${s.settingsSub !== 'otimizacoes' ? renderImpactLegend(lang) : ''}
+    ${renderVramEstimator(s, lang)}
+    ${s.settingsSub !== 'otimizacoes' ? renderImpactLegend(lang, isAdvanced(s)) : ''}
     ${body}
   `
 }
@@ -4036,6 +4381,125 @@ function renderCreditsTab(s: AppState): string {
   `
 }
 
+function renderFrametimeSvg(summary: BenchmarkSummary, lang: Lang): string {
+  const buckets = summary.buckets ?? []
+  if (buckets.length < 2) return ''
+  const W = 680
+  const H = 156
+  const padL = 38
+  const padR = 12
+  const padT = 14
+  const padB = 22
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+  const maxObserved = Math.max(...buckets.map((b) => Math.max(b.p95Ms, b.meanMs)), 40)
+  const yMax = Math.min(Math.max(Math.ceil(maxObserved / 10) * 10, 50), 140)
+  const xAt = (i: number) => padL + (i / (buckets.length - 1)) * plotW
+  const yAt = (ms: number) => padT + plotH - (Math.min(Math.max(ms, 0), yMax) / yMax) * plotH
+
+  const upperPts = buckets.map((b, i) => `${xAt(i).toFixed(1)},${yAt(b.p95Ms).toFixed(1)}`)
+  const lowerPts = [...buckets]
+    .reverse()
+    .map((b, r) => `${xAt(buckets.length - 1 - r).toFixed(1)},${yAt(b.p5Ms).toFixed(1)}`)
+  const bandPoly = `${upperPts.join(' ')} ${lowerPts.join(' ')}`
+  const meanLine = buckets.map((b, i) => `${xAt(i).toFixed(1)},${yAt(b.meanMs).toFixed(1)}`).join(' ')
+
+  const refLines = [
+    { ms: 16.67, label: '60 FPS', color: 'rgba(52, 211, 153, 0.45)' },
+    { ms: 33.33, label: '30 FPS', color: 'rgba(251, 191, 36, 0.45)' },
+    ...(yMax >= 55 ? [{ ms: 50, label: '50 ms', color: 'rgba(251, 113, 133, 0.38)' }] : []),
+  ]
+    .filter((r) => r.ms <= yMax)
+    .map((r) => {
+      const y = yAt(r.ms).toFixed(1)
+      return `
+        <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${r.color}" stroke-dasharray="4 4" stroke-width="1" />
+        <text x="${padL - 5}" y="${(Number(y) + 3).toFixed(1)}" text-anchor="end" font-size="9.5" fill="rgba(203, 213, 225, 0.72)">${r.label}</text>
+      `
+    })
+    .join('')
+
+  const spikes = buckets
+    .map((b, i) => {
+      if (b.hitches <= 0) return ''
+      const x = xAt(i).toFixed(1)
+      const yTop = yAt(Math.min(b.maxMs, yMax)).toFixed(1)
+      const stroke = b.maxMs >= 100 ? '#fb7185' : '#fbbf24'
+      return `<line x1="${x}" y1="${(padT + plotH).toFixed(1)}" x2="${x}" y2="${yTop}" stroke="${stroke}" stroke-width="2" stroke-opacity="0.72" />`
+    })
+    .join('')
+
+  const midT = (summary.durationSecs / 2).toFixed(0)
+  const endT = summary.durationSecs.toFixed(0)
+
+  return `
+    <div class="ft-chart-wrap">
+      <svg class="ft-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Frametime graph">
+        <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="4" fill="rgba(2, 6, 23, 0.55)" stroke="rgba(148, 163, 184, 0.14)" />
+        ${refLines}
+        ${spikes}
+        <polygon points="${bandPoly}" fill="rgba(56, 189, 248, 0.18)" />
+        <polyline points="${meanLine}" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+        <text x="${padL}" y="${H - 5}" font-size="9.5" fill="rgba(148, 163, 184, 0.8)">0s</text>
+        <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 5}" text-anchor="middle" font-size="9.5" fill="rgba(148, 163, 184, 0.8)">${midT}s</text>
+        <text x="${W - padR}" y="${H - 5}" text-anchor="end" font-size="9.5" fill="rgba(148, 163, 184, 0.8)">${endT}s</text>
+      </svg>
+      <div class="ft-legend">
+        <span><i class="ft-dot mean"></i>${lang === 'en' ? 'Mean frametime' : 'Frametime médio'}</span>
+        <span><i class="ft-dot band"></i>${lang === 'en' ? 'P5–P95 spread' : 'Faixa P5–P95'}</span>
+        <span><i class="ft-dot spike"></i>${lang === 'en' ? 'Hitches ≥50 ms' : 'Travadas ≥50 ms'}</span>
+        <span class="ft-legend-right">P5 ${summary.p5Ms.toFixed(1)} ms · Med ${summary.medianMs.toFixed(1)} ms · P95 ${summary.p95Ms.toFixed(1)} ms · Max ${summary.maxMs.toFixed(1)} ms</span>
+      </div>
+    </div>
+  `
+}
+
+function renderAdviceCard(advice: AdviceItem[], lang: Lang): string {
+  if (!advice || advice.length === 0) return ''
+  const iconFor = (sev: string) =>
+    sev === 'critical' ? '⚠' : sev === 'warn' ? '!' : sev === 'ok' ? '✓' : 'ℹ'
+  return `
+    <div class="card">
+      <div class="bench-sec-head">
+        <div class="modal-head-text">
+          <div class="bench-sec-title">
+            <span>${lang === 'en' ? 'Local Hardware & Session Advisor' : 'Consultor Técnico Local (Hardware & Sessão)'}</span>
+            <span class="pill ok">${lang === 'en' ? 'Offline · Zero CPU' : 'Offline · 0% CPU'}</span>
+          </div>
+          <div class="bench-sec-desc">${
+            lang === 'en'
+              ? 'Automatic analysis of your GPU/VRAM/RAM, active settings, and last gameplay frametimes — plus 1-click prompt export for ChatGPT/Gemini.'
+              : 'Análise automática da sua GPU/VRAM/RAM, configurações ativas e frametimes da última partida — além de prompt pronto em 1 clique para ChatGPT/Gemini.'
+          }</div>
+        </div>
+        <div class="inline-actions-row">
+          <button type="button" class="btn primary sm" data-action="copy-ai-prompt">${
+            lang === 'en' ? 'Copy Prompt for ChatGPT / Gemini' : 'Copiar Prompt p/ ChatGPT / Gemini'
+          }</button>
+          <button type="button" class="btn sm" data-action="zip-logs">${
+            lang === 'en' ? 'Export Logs (.zip)' : 'Exportar Logs (.zip)'
+          }</button>
+        </div>
+      </div>
+      <div class="advisor-grid">
+        ${advice
+          .map(
+            (a) => `
+          <div class="advisor-item ${esc(a.severity)}">
+            <div class="advisor-badge">${iconFor(a.severity)}</div>
+            <div class="advisor-body">
+              <div class="advisor-title">${esc(lang === 'en' ? a.titleEn : a.titlePt)}</div>
+              <div class="advisor-text">${esc(lang === 'en' ? a.bodyEn : a.bodyPt)}</div>
+            </div>
+          </div>
+        `,
+          )
+          .join('')}
+      </div>
+    </div>
+  `
+}
+
 function renderBenchmarksTab(s: AppState): string {
   const lang = getLang(s)
   const cfg = s.config!
@@ -4057,6 +4521,9 @@ function renderBenchmarksTab(s: AppState): string {
     s.runtimes.some((r) => r.id === 'presentmon' && r.status === 'Verified')
   const pmDownloading = s.downloadingRuntime === 'presentmon'
   const latest = s.benchmarkStatus?.latest ?? null
+  const lastSession = s.benchmarkStatus?.lastSession ?? null
+  const telemetry = s.benchmarkStatus?.telemetry ?? null
+  const advice = s.benchmarkStatus?.advice ?? []
   const gameRunning = Boolean(s.processStatus?.active && s.processStatus.kind === 'play')
   const busyAny = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const snap = s.configSnapshot
@@ -4067,8 +4534,8 @@ function renderBenchmarksTab(s: AppState): string {
         <h1>${lang === 'en' ? 'Benchmarks & Diagnostics' : 'Benchmarks & Diagnósticos'}</h1>
         <p>${
           lang === 'en'
-            ? 'Standardized PresentMon frametime captures (any profile or 4K reference) and 1-click diagnostic log bundles.'
-            : 'Capturas padronizadas de frametime via PresentMon (em qualquer perfil ou 4K referência) e coleta de logs de diagnóstico em 1 clique.'
+            ? 'Automatic zero-overhead session frametime dashboard (.ftbin), local hardware advisor, PresentMon captures, and 1-click AI diagnostic export.'
+            : 'Painel automático de frametime da última partida (.ftbin, zero overhead), consultor técnico local, capturas PresentMon e exportação para IA em 1 clique.'
         }</p>
       </div>
       <div class="header-actions">
@@ -4084,6 +4551,66 @@ function renderBenchmarksTab(s: AppState): string {
     }
 
     <div class="bench-page-grid">
+      <div class="card">
+        <div class="bench-sec-head">
+          <div class="modal-head-text">
+            <div class="bench-sec-title">
+              <span>${lang === 'en' ? 'Last Gameplay Session (Automatic · Zero Overhead)' : 'Última Partida (Automático · Zero Impacto de CPU)'}</span>
+              <span class="pill ${lastSession ? 'ok' : 'info'}">${lastSession ? `${fmtNum(lastSession.frames)} frames · ${lastSession.durationSecs.toFixed(0)}s` : '.ftbin'}</span>
+            </div>
+            <div class="bench-sec-desc">${
+              lang === 'en'
+                ? 'Every normal Play session automatically logs per-frame presentation timings in a tiny binary buffer (~4 bytes/frame) with zero CPU overhead.'
+                : 'Toda sessão normal de jogo grava automaticamente os frametimes em um arquivo binário ultraleve (~4 bytes/quadro) sem nenhum impacto de CPU.'
+            }</div>
+          </div>
+          ${
+            telemetry
+              ? `<div class="telemetry-pills">
+                  ${
+                    telemetry.vramPeakMb != null
+                      ? `<span class="pill ${
+                          telemetry.vramBudgetMb != null && telemetry.vramPeakMb > telemetry.vramBudgetMb
+                            ? 'warn'
+                            : 'info'
+                        }">VRAM ${telemetry.vramPeakMb} / ${telemetry.vramBudgetMb ?? '?'} MB</span>`
+                      : ''
+                  }
+                  ${telemetry.l0SpillActive ? `<span class="pill info">RAM L0 Spill</span>` : ''}
+                  ${telemetry.noRtActive ? `<span class="pill info">Non-RT SM 6.6</span>` : ''}
+                  ${telemetry.pipelinesLoaded != null ? `<span class="pill info">${fmtNum(telemetry.pipelinesLoaded)} PSOs</span>` : ''}
+                </div>`
+              : ''
+          }
+        </div>
+        ${
+          lastSession
+            ? `
+          <div class="ref-bench-summary">
+            <div class="ref-bench-summary-head">
+              <span><code>${esc(lastSession.fileName)}</code> · reMono v${esc(lastSession.appVersion)} · ${esc(lastSession.console)} · ${esc(lastSession.resolution)} · ${esc(lastSession.upscaler)}</span>
+            </div>
+            <div class="ref-bench-metrics">
+              <div class="ref-bench-metric"><div class="k">AVG FPS</div><div class="v accent">${lastSession.avgFps.toFixed(1)}</div></div>
+              <div class="ref-bench-metric"><div class="k">1% Low</div><div class="v ok">${lastSession.low1Fps.toFixed(1)}</div></div>
+              <div class="ref-bench-metric"><div class="k">0.1% Low</div><div class="v">${lastSession.low01Fps.toFixed(1)}</div></div>
+              <div class="ref-bench-metric"><div class="k">Min / Max</div><div class="v">${lastSession.minFps.toFixed(0)} / ${lastSession.maxFps.toFixed(0)}</div></div>
+              <div class="ref-bench-metric"><div class="k">${lang === 'en' ? 'Median / P95' : 'Mediana / P95'}</div><div class="v">${lastSession.medianMs.toFixed(1)} / ${lastSession.p95Ms.toFixed(1)} ms</div></div>
+              <div class="ref-bench-metric"><div class="k">&gt;50 / &gt;100 ms</div><div class="v">${lastSession.hitches50ms} / ${lastSession.hitches100ms}</div></div>
+            </div>
+            ${renderFrametimeSvg(lastSession, lang)}
+          </div>
+        `
+            : `<div class="bench-empty-hint">${
+                lang === 'en'
+                  ? 'No recorded session yet. Play normally once and reopen this tab to inspect your frametime graph, 1% Low stability, and hardware recommendations.'
+                  : 'Nenhuma partida gravada ainda. Jogue normalmente uma vez e volte aqui para ver o gráfico de frametime, 1% Low e diagnóstico automático.'
+              }</div>`
+        }
+      </div>
+
+      ${renderAdviceCard(advice, lang)}
+
       <div class="card">
         <div class="bench-sec-head">
           <div class="modal-head-text">
@@ -4135,6 +4662,7 @@ function renderBenchmarksTab(s: AppState): string {
                   : `<div class="ref-bench-metric"><div class="k">&gt;50 ms</div><div class="v">${latest.hitches50ms}</div></div>`
               }
             </div>
+            ${renderFrametimeSvg(latest, lang)}
           </div>
         `
             : ''

@@ -16,8 +16,37 @@ pub struct Hardware {
     pub rebar_recommended: bool,
     pub rebar_bios_enabled: Option<bool>,
     pub rebar_bar_bytes: Option<u64>,
+    pub supports_rt: bool,
+    pub supports_dlss: bool,
     pub desktop_width: Option<u32>,
     pub desktop_height: Option<u32>,
+}
+
+pub fn gpu_supports_dlss(gpu: Option<&str>) -> bool {
+    let Some(name) = gpu else { return false };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("nvidia") && lower.contains("rtx")
+}
+
+pub fn gpu_supports_rt(gpu: Option<&str>) -> bool {
+    let Some(name) = gpu else { return true };
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") {
+        return lower.contains("rtx");
+    }
+    if lower.contains("amd") || lower.contains("radeon") {
+        if lower.contains("rx 5") && !lower.contains("rx 50") {
+            return false; // RX 500 / RX 5000 series (Polaris / RDNA 1) lack DXR 1.1
+        }
+        if lower.contains("vega") || lower.contains("rx 4") {
+            return false;
+        }
+        return true; // RDNA 2/3/4 (RX 6000/7000/9000, 680M/780M/880M/890M)
+    }
+    if lower.contains("intel") {
+        return lower.contains("arc");
+    }
+    true
 }
 
 pub fn recommend_rebar_direct(vram_bytes: Option<usize>) -> bool {
@@ -143,7 +172,12 @@ pub fn detect_rebar_bios(_vendor_id: u32, _device_id: u32) -> (Option<bool>, Opt
     (None, None)
 }
 
-fn recommend_preload(ram_bytes: Option<u64>) -> String {
+fn recommend_preload(ram_bytes: Option<u64>, vram_bytes: Option<usize>) -> String {
+    // On 4-6 GB VRAM cards, keeping tens of thousands of unseen graphics PSOs resident
+    // inflates driver unpooled VRAM (~200-400 MB) and commit charge. Prefer Drawn-only.
+    if vram_bytes.is_some_and(|b| b < (7 << 30)) {
+        return "drawn".to_owned();
+    }
     match ram_bytes.map(|b| b >> 30) {
         Some(gb) if gb >= 31 => "all".to_owned(),
         Some(gb) if gb >= 17 => "auto".to_owned(),
@@ -338,12 +372,15 @@ pub fn detect() -> Hardware {
                 .as_ref()
                 .map(|desc| detect_rebar_bios(desc.VendorId, desc.DeviceId))
                 .unwrap_or((None, None));
+            let gpu_name = adapter.as_ref().map(|desc| {
+                String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            });
+            let supports_rt = gpu_supports_rt(gpu_name.as_deref());
+            let supports_dlss = gpu_supports_dlss(gpu_name.as_deref());
             Hardware {
-                gpu: adapter.as_ref().map(|desc| {
-                    String::from_utf16_lossy(&desc.Description)
-                        .trim_end_matches('\0')
-                        .to_owned()
-                }),
+                gpu: gpu_name,
                 vram_bytes,
                 cpu_name: detect_cpu_name(),
                 logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -351,10 +388,12 @@ pub fn detect() -> Hardware {
                 avail_ram_bytes,
                 os,
                 os_build,
-                recommended_preload: recommend_preload(total_ram_bytes),
+                recommended_preload: recommend_preload(total_ram_bytes, vram_bytes),
                 rebar_recommended: recommend_rebar_direct(vram_bytes),
                 rebar_bios_enabled,
                 rebar_bar_bytes,
+                supports_rt,
+                supports_dlss,
                 desktop_width: None,
                 desktop_height: None,
             }
@@ -404,6 +443,8 @@ pub fn detect() -> Hardware {
         rebar_recommended: false,
         rebar_bios_enabled: None,
         rebar_bar_bytes: None,
+        supports_rt: true,
+        supports_dlss: false,
         desktop_width: None,
         desktop_height: None,
     }
@@ -412,6 +453,26 @@ pub fn detect() -> Hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_capabilities_distinguish_gtx_rtx_and_low_vram_preload() {
+        assert!(!gpu_supports_dlss(Some("NVIDIA GeForce GTX 1650")));
+        assert!(!gpu_supports_rt(Some("NVIDIA GeForce GTX 1650")));
+        assert!(gpu_supports_dlss(Some("NVIDIA GeForce RTX 5060")));
+        assert!(gpu_supports_rt(Some("NVIDIA GeForce RTX 5060")));
+        assert!(!gpu_supports_dlss(Some("AMD Radeon RX 7800 XT")));
+        assert!(gpu_supports_rt(Some("AMD Radeon RX 7800 XT")));
+        assert!(!gpu_supports_rt(Some("AMD Radeon RX 5700 XT")));
+        assert!(gpu_supports_rt(Some("Intel(R) Arc(TM) B580 Graphics")));
+        assert_eq!(
+            recommend_preload(Some(32u64 << 30), Some(4usize << 30)),
+            "drawn"
+        );
+        assert_eq!(
+            recommend_preload(Some(64u64 << 30), Some(16usize << 30)),
+            "all"
+        );
+    }
 
     #[test]
     fn detect_hardware_populates_rebar_without_panic() {

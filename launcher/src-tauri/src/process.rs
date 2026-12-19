@@ -788,7 +788,7 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
+        let mut first = prepare_command(&config, &root, kind)?;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
         }
@@ -799,6 +799,10 @@ impl Runner {
             prune_old_logs(base);
         }
         let mut diag_session_dir: Option<PathBuf> = None;
+        let mut ftbin_path: Option<PathBuf> = None;
+        let play_stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         let (log, session_log) = if write_disk_logs {
             let logs = base.join("logs");
             fs::create_dir_all(&logs)?;
@@ -809,13 +813,11 @@ impl Runner {
             let sess = if kind == Kind::Play {
                 let sessions_dir = logs.join("sessions");
                 fs::create_dir_all(&sessions_dir)?;
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
                 if config.launch.diagnostic_capture {
-                    let sdir = sessions_dir.join(format!("session-{stamp}-{}", config.launch.console));
+                    let sdir = sessions_dir.join(format!("session-{play_stamp}-{}", config.launch.console));
                     fs::create_dir_all(&sdir)?;
                     write_diagnostic_profile(&sdir, &config, &changes);
+                    ftbin_path = Some(sdir.join("frametimes.ftbin"));
                     diag_session_dir = Some(sdir.clone());
                     OpenOptions::new()
                         .create(true)
@@ -823,10 +825,14 @@ impl Runner {
                         .open(sdir.join("game.log"))
                         .ok()
                 } else {
+                    ftbin_path = Some(sessions_dir.join(format!(
+                        "ftbin-{play_stamp}-{}.ftbin",
+                        config.launch.console
+                    )));
                     OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open(sessions_dir.join(format!("reMono-{stamp}-{}.log", config.launch.console)))
+                        .open(sessions_dir.join(format!("reMono-{play_stamp}-{}.log", config.launch.console)))
                         .ok()
                 }
             } else {
@@ -834,8 +840,20 @@ impl Runner {
             };
             (Some(main_log), sess)
         } else {
+            if kind == Kind::Play {
+                let sessions_dir = base.join("logs").join("sessions");
+                if fs::create_dir_all(&sessions_dir).is_ok() {
+                    ftbin_path = Some(sessions_dir.join(format!(
+                        "ftbin-{play_stamp}-{}.ftbin",
+                        config.launch.console
+                    )));
+                }
+            }
             (None, None)
         };
+        if let Some(ref ft) = ftbin_path {
+            first.env("LARP_FTBIN_PATH", ft);
+        }
         let mut output = Output {
             app,
             log,
@@ -1356,6 +1374,36 @@ pub fn zip_logs(base: &Path, config: &Config) -> Result<PathBuf> {
     }
 
     drop(add_file);
+    // Include compact drawn-pipeline telemetry (capped at 192 KiB) so users on
+    // diverse GPUs (AMD/Intel/GTX) can share newly discovered pipeline patterns
+    // without exporting multi-GB shader caches.
+    for sub in ["series-x", "series-s"] {
+        let drawn_path = config
+            .paths
+            .cache_dir
+            .join(sub)
+            .join("pipelines")
+            .join("drawn-pipelines.txt");
+        if let Ok(text) = fs::read_to_string(&drawn_path)
+            && !text.is_empty()
+        {
+            let cap = 192 * 1024;
+            let slice = if text.len() > cap {
+                let start = text.len() - cap;
+                let cut = text[start..].find('\n').map_or(start, |i| start + i + 1);
+                &text[cut..]
+            } else {
+                text.as_str()
+            };
+            if zip
+                .start_file(format!("pipelines-{sub}-drawn-tail.txt"), opts)
+                .is_ok()
+            {
+                let _ = zip.write_all(slice.as_bytes());
+            }
+        }
+    }
+
     // Always include a live hardware/launcher snapshot so support bundles remain
     // actionable even if Advanced Diagnostics was not enabled prior to launch.
     let hw_payload = serde_json::json!({

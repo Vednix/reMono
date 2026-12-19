@@ -1145,6 +1145,17 @@ pub fn snapshot_info(base: &Path) -> Option<ConfigSnapshotInfo> {
 pub fn factory_reset_launch(prev: &LaunchOptions, hw: &crate::hardware::Hardware) -> LaunchOptions {
     let mut launch = LaunchOptions::default();
     launch.preload_no_depth = hw.recommended_preload.clone();
+    if let Some(vram) = hw.vram_bytes {
+        if vram < 10 * 1024 * 1024 * 1024 {
+            launch.console = "series-s".to_owned();
+        }
+        if vram < 12 * 1024 * 1024 * 1024 {
+            launch.rebar_direct_mode = "off".to_owned();
+        }
+    }
+    if !hw.supports_rt {
+        launch.rt = "off".to_owned();
+    }
     let gpu_lower = hw.gpu.as_deref().unwrap_or("").to_ascii_lowercase();
     launch.use_mfg_unlocker = gpu_lower.contains("rtx 20")
         || gpu_lower.contains("rtx 30")
@@ -1262,6 +1273,8 @@ mod tests {
             rebar_recommended: true,
             rebar_bios_enabled: Some(true),
             rebar_bar_bytes: Some(16 * (1 << 30)),
+            supports_rt: true,
+            supports_dlss: true,
             desktop_width: Some(2560),
             desktop_height: Some(1440),
         };
