@@ -378,6 +378,157 @@ fn pick_best_release(releases: Vec<GitHubRelease>, include_prereleases: bool) ->
     best.map(|(_, r)| r)
 }
 
+fn is_rate_limited(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 403 | 429)
+}
+
+fn is_valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/tag/")?;
+    let raw = after
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    is_valid_tag(raw).then(|| raw.to_owned())
+}
+
+fn extract_tags_from_atom(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some((_, after)) = rest.split_once("/releases/tag/") {
+        let raw = after
+            .split(['"', '\'', '<', '?', '#', '/', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if is_valid_tag(raw) && !out.iter().any(|t: &String| t == raw) {
+            out.push(raw.to_owned());
+        }
+        rest = after;
+    }
+    out
+}
+
+fn head_probe(client: &Client, url: &str) -> Option<Option<u64>> {
+    let resp = client.head(url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    Some(resp.content_length())
+}
+
+fn build_web_release_info(client: &Client, repo: &str, tag: &str) -> UpdateInfo {
+    let latest_version = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+    let is_prerelease = latest_version.contains('-');
+    let base = format!("https://github.com/{repo}/releases/download/{tag}");
+    let mut candidates: Vec<(String, &'static str)> = vec![
+        (format!("reMono-{tag}-win64-update.zip"), "update"),
+        (format!("reMono-v{latest_version}-win64-update.zip"), "update"),
+        (ASSET_NAME.to_owned(), "legacy"),
+        (format!("reMono-{tag}-win64-full.zip"), "full"),
+        (format!("reMono-v{latest_version}-win64-full.zip"), "full"),
+    ];
+    let mut seen = Vec::new();
+    candidates.retain(|(name, _)| {
+        if seen.contains(name) {
+            false
+        } else {
+            seen.push(name.clone());
+            true
+        }
+    });
+
+    let mut picked: Option<(String, &'static str, String, Option<u64>)> = None;
+    for (name, kind) in candidates {
+        let url = format!("{base}/{name}");
+        if let Some(size) = head_probe(client, &url) {
+            picked = Some((name, kind, url, size));
+            break;
+        }
+    }
+    let checksums_url = {
+        let url = format!("{base}/{CHECKSUMS_NAME}");
+        head_probe(client, &url).map(|_| url)
+    };
+    let update_available = is_newer(CURRENT_VERSION, &latest_version) && picked.is_some();
+    UpdateInfo {
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version,
+        has_published_release: true,
+        is_prerelease,
+        update_available,
+        release_name: format!("reMono {tag}"),
+        release_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        notes: format!(
+            "Informações obtidas via fallback web do GitHub (limite temporário da API REST). Veja as notas completas em https://github.com/{repo}/releases/tag/{tag}"
+        ),
+        asset_name: picked.as_ref().map(|(n, _, _, _)| n.clone()),
+        asset_kind: picked.as_ref().map(|(_, k, _, _)| (*k).to_owned()).unwrap_or_default(),
+        asset_url: picked.as_ref().map(|(_, _, u, _)| u.clone()),
+        asset_size: picked.and_then(|(_, _, _, s)| s),
+        checksums_url,
+        source: format!("GitHub Web ({repo})"),
+    }
+}
+
+/// Rate-limit-proof fallback using GitHub web endpoints (`releases/latest` redirect
+/// and `releases.atom`), which are not subject to the 60 req/hr unauthenticated API limit.
+fn check_via_web_fallback(client: &Client, repo: &str, include_prereleases: bool) -> Result<UpdateInfo> {
+    if include_prereleases {
+        let atom_url = format!("https://github.com/{repo}/releases.atom");
+        if let Ok(resp) = client.get(&atom_url).send()
+            && resp.status().is_success()
+            && let Ok(xml) = resp.text()
+        {
+            let tags = extract_tags_from_atom(&xml);
+            let mut best: Option<(Option<SemVer>, String)> = None;
+            for tag in tags {
+                let ver = parse_semver(&tag);
+                let replace = match &best {
+                    None => true,
+                    Some((best_ver, _)) => match (&ver, best_ver) {
+                        (Some(a), Some(b)) => a > b,
+                        (Some(_), None) => true,
+                        _ => false,
+                    },
+                };
+                if replace {
+                    best = Some((ver, tag));
+                }
+            }
+            if let Some((_, tag)) = best {
+                return Ok(build_web_release_info(client, repo, &tag));
+            }
+        }
+    }
+
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let resp = client
+        .get(&latest_url)
+        .send()
+        .with_context(|| format!("Fallback web check failed for GitHub ({repo})"))?;
+    if resp.status().as_u16() == 404 {
+        return Ok(no_release_info(repo));
+    }
+    ensure!(
+        resp.status().is_success(),
+        "GitHub Web fallback returned HTTP {}",
+        resp.status()
+    );
+    let final_url = resp.url().as_str().to_owned();
+    let Some(tag) = extract_tag_from_release_url(&final_url) else {
+        return Ok(no_release_info(repo));
+    };
+    Ok(build_web_release_info(client, repo, &tag))
+}
+
 pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateInfo> {
     let repo = git_url
         .and_then(parse_github_repo)
@@ -394,6 +545,9 @@ pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateI
             .with_context(|| format!("Checking GitHub ({repo}) releases (beta channel)"))?;
         if list_resp.status().as_u16() == 404 {
             return Ok(no_release_info(&repo));
+        }
+        if is_rate_limited(list_resp.status()) {
+            return check_via_web_fallback(&client, &repo, true);
         }
         ensure!(
             list_resp.status().is_success(),
@@ -420,6 +574,9 @@ pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateI
 
     if response.status().as_u16() == 404 {
         return Ok(no_release_info(&repo));
+    }
+    if is_rate_limited(response.status()) {
+        return check_via_web_fallback(&client, &repo, false);
     }
     ensure!(
         response.status().is_success(),
@@ -450,6 +607,45 @@ pub fn list_releases(git_url: Option<&str>, include_prereleases: bool) -> Result
         .with_context(|| format!("Listing GitHub ({repo}) releases"))?;
     if resp.status().as_u16() == 404 {
         return Ok(Vec::new());
+    }
+    if is_rate_limited(resp.status()) {
+        let atom_url = format!("https://github.com/{repo}/releases.atom");
+        let atom_resp = client
+            .get(&atom_url)
+            .send()
+            .with_context(|| format!("Fallback web listing failed for GitHub ({repo})"))?;
+        ensure!(
+            atom_resp.status().is_success(),
+            "GitHub returned HTTP {} (API rate-limited)",
+            atom_resp.status()
+        );
+        let xml = atom_resp.text().context("Reading GitHub releases Atom feed")?;
+        let cur = parse_semver(CURRENT_VERSION);
+        let mut out = Vec::new();
+        for tag in extract_tags_from_atom(&xml).into_iter().take(12) {
+            let version = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+            let prerelease = version.contains('-');
+            if !include_prereleases && prerelease {
+                continue;
+            }
+            let is_current = match (&cur, parse_semver(&version)) {
+                (Some(a), Some(b)) => a == &b,
+                _ => version.eq_ignore_ascii_case(CURRENT_VERSION),
+            };
+            out.push(ReleaseEntry {
+                tag: tag.clone(),
+                version,
+                name: format!("reMono {tag}"),
+                prerelease,
+                published_at: String::new(),
+                asset_name: Some(format!("reMono-{tag}-win64-update.zip")),
+                asset_kind: "update".to_owned(),
+                asset_size: None,
+                is_current,
+                installable: true,
+            });
+        }
+        return Ok(out);
     }
     ensure!(
         resp.status().is_success(),
@@ -519,6 +715,9 @@ fn fetch_release_by_tag(git_url: Option<&str>, tag: &str) -> Result<UpdateInfo> 
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .with_context(|| format!("Fetching GitHub ({repo}) release {clean_tag}"))?;
+    if is_rate_limited(resp.status()) {
+        return Ok(build_web_release_info(&client, &repo, clean_tag));
+    }
     ensure!(
         resp.status().is_success(),
         "GitHub returned HTTP {} for tag {clean_tag}",
@@ -926,5 +1125,30 @@ mod tests {
         write_member_safe(&target, &mut new_reader, 20).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"updated-content-5678");
         assert!(!append_suffix(&target, ".new").exists());
+    }
+
+    #[test]
+    fn web_fallback_parsers_extract_tags_from_redirect_and_atom() {
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/Vednix/reMono/releases/tag/v1.2.4"),
+            Some("v1.2.4".to_owned())
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/Vednix/reMono/releases/tag/v1.2.4-beta.1?ref=1"),
+            Some("v1.2.4-beta.1".to_owned())
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/Vednix/reMono/releases"),
+            None
+        );
+        let atom = r#"<feed>
+            <entry><link rel="alternate" href="https://github.com/Vednix/reMono/releases/tag/v1.2.4"/></entry>
+            <entry><link rel="alternate" href="https://github.com/Vednix/reMono/releases/tag/v1.2.3"/></entry>
+            <entry><link rel="alternate" href="https://github.com/Vednix/reMono/releases/tag/v1.2.4"/></entry>
+        </feed>"#;
+        assert_eq!(
+            extract_tags_from_atom(atom),
+            vec!["v1.2.4".to_owned(), "v1.2.3".to_owned()]
+        );
     }
 }

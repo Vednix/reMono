@@ -1224,6 +1224,21 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.lazyPipelines = plan.launch.lazyPipelines
       state.config.launch.subrenderWorkers = 0
       state.config.launch.frameLatency = 1
+      // Reset manual/experimental overrides so old settings never leak into Auto-Hardware
+      state.config.launch.dlssPreset = 'default'
+      state.config.launch.dlssInt8 = 'off'
+      state.config.launch.mipBias = null
+      state.config.launch.ramTargetMb = null
+      state.config.launch.forceMeshEmulation = false
+      state.config.launch.meshRingMb = null
+      state.config.launch.oneQueue = true
+      state.config.launch.heapScatter = true
+      state.config.launch.sendAsPrepared = true
+      state.config.launch.asyncCompute = true
+      state.config.launch.audioAsync = true
+      state.config.launch.vsync = false
+      state.config.launch.allowTearing = true
+      state.config.launch.remonoOptOverrides = {}
       await persistConfigNow()
       await saveSettingsBatch(plan.settings)
       showToast(plan.toastMsg)
@@ -1254,10 +1269,14 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.streamBudget = null
         state.config.launch.cardBudget = null
         state.config.launch.rt = supportsRt ? 'hardware' : 'off'
-        state.config.launch.rebarDirectMode = vramGb >= 11.5 ? 'auto' : 'off'
+        state.config.launch.rebarDirectMode = 'auto'
         state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
         state.config.launch.lazyPipelines = false
         state.config.launch.subrenderWorkers = 0
+        state.config.launch.dlssPreset = 'default'
+        state.config.launch.dlssInt8 = 'off'
+        state.config.launch.forceMeshEmulation = false
+        state.config.launch.remonoOptOverrides = {}
         await persistConfigNow()
         await saveSettingsBatch({
           upscaler,
@@ -1267,6 +1286,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
           traffic_density: 'default',
           crowd_density: 'default',
           frame_rate: '60',
+          ray_reconstruction: 'off',
+          neural_rendering: 'off',
+          neural_rendering_scale: '100%',
+          frame_warp: 'default',
         })
         showToast(
           lang === 'en'
@@ -1290,10 +1313,15 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.resolution = dw < 1920 || dh < 1080 ? 'default' : '1920x1080'
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
         state.config.launch.cardBudget = null
-        state.config.launch.rebarDirectMode = vramGb >= 11.5 ? 'auto' : 'off'
+        state.config.launch.rebarDirectMode = 'auto'
         state.config.launch.preloadNoDepth = vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
         state.config.launch.rt = supportsRt ? state.config.launch.rt : 'off'
         state.config.launch.lazyPipelines = false
+        state.config.launch.subrenderWorkers = 0
+        state.config.launch.dlssPreset = 'default'
+        state.config.launch.dlssInt8 = 'off'
+        state.config.launch.forceMeshEmulation = false
+        state.config.launch.remonoOptOverrides = {}
         const upMode = vramGb < 5.5 ? 'performance' : defaultUpMode
         const fps = vramGb < 5.5 ? '30' : '60'
         await persistConfigNow()
@@ -1306,6 +1334,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
           crowd_density: vramGb < 5.5 ? '50%' : 'default',
           frame_generator: supportsDlss ? 'dlss' : 'fsr',
           frame_rate: fps,
+          ray_reconstruction: 'off',
+          neural_rendering: 'off',
+          neural_rendering_scale: '100%',
+          frame_warp: 'default',
         })
         const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : '1920×1080'
         showToast(

@@ -498,9 +498,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
-    if launch.resolution != DEFAULT {
+    if let Some(resolved_res) = resolve_output_resolution(
+        &launch.resolution,
+        launch.ultrawide,
+        &launch.console,
+        crate::hardware::desktop_resolution(),
+    ) {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
-        child.env(resolution.env.unwrap(), &launch.resolution);
+        child.env(resolution.env.unwrap(), resolved_res);
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
@@ -1664,6 +1669,77 @@ fn sample_process_metrics(pid: u32, csv_path: &Path, stop: &std::sync::atomic::A
 #[cfg(not(windows))]
 fn sample_process_metrics(_pid: u32, _csv_path: &Path, _stop: &std::sync::atomic::AtomicBool) {}
 
+/// Resolves the `LARP_RESOLUTION` value to pass to `reMono.exe`.
+///
+/// - Explicit choices (anything other than `"default"`) are always forwarded verbatim.
+/// - `"default"` (`Auto / Monitor`) with `ultrawide == true` leaves `LARP_RESOLUTION`
+///   unset so `ultrawide\uw-options.ini` controls the custom resolution.
+/// - `"default"` (`Auto / Monitor`) otherwise resolves to the closest supported output
+///   choice matching the primary monitor's native dimensions (capped at 2560x1440 for
+///   Series S), avoiding the Series X console default of 3840x2160 on 1080p/1440p screens.
+pub(crate) fn resolve_output_resolution(
+    configured: &str,
+    ultrawide: bool,
+    console: &str,
+    desktop: Option<(u32, u32)>,
+) -> Option<String> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(DEFAULT) {
+        return Some(trimmed.to_owned());
+    }
+    if ultrawide {
+        return None;
+    }
+    let (dw, dh) = desktop?;
+    if dw == 0 || dh == 0 {
+        return None;
+    }
+    let (tw, th) = if console.eq_ignore_ascii_case("series-s") {
+        (dw.min(2560), dh.min(1440))
+    } else {
+        (dw, dh)
+    };
+    let choices: Vec<(&str, u32, u32)> = SETTINGS
+        .iter()
+        .find(|def| def.key == "resolution")
+        .map(|def| {
+            def.choices
+                .iter()
+                .filter_map(|c| {
+                    let (w, h) = c.text.split_once('x')?;
+                    Some((c.text, w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some((text, _, _)) = choices.iter().find(|&&(_, w, h)| w == tw && h == th) {
+        return Some((*text).to_owned());
+    }
+    let target_aspect = tw as f64 / th as f64;
+    let fitting: Vec<(&str, u32, u32)> = choices
+        .iter()
+        .copied()
+        .filter(|&(_, w, h)| w <= tw && h <= th)
+        .collect();
+    if let Some((text, _, _)) = fitting
+        .iter()
+        .filter(|&&(_, w, h)| {
+            let aspect = w as f64 / h as f64;
+            ((aspect - target_aspect).abs() / target_aspect) <= 0.06
+        })
+        .max_by_key(|&&(_, w, h)| u64::from(w) * u64::from(h))
+    {
+        return Some((*text).to_owned());
+    }
+    if let Some((text, _, _)) = fitting
+        .iter()
+        .max_by_key(|&&(_, w, h)| u64::from(w) * u64::from(h))
+    {
+        return Some((*text).to_owned());
+    }
+    Some("1280x720".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1998,5 +2074,50 @@ mod tests {
         let text = fs::read_to_string(sdir.join("profile.json")).unwrap();
         assert!(text.contains("launcherVersion"));
         assert!(text.contains("diagnosticCapture"));
+    }
+
+    #[test]
+    fn auto_monitor_resolution_matches_desktop_without_forcing_4k() {
+        // Series X on 1440p / 1080p / 4K / ultrawide monitors
+        assert_eq!(
+            resolve_output_resolution("default", false, "series-x", Some((2560, 1440))).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            resolve_output_resolution("default", false, "series-x", Some((1920, 1080))).as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            resolve_output_resolution("default", false, "series-x", Some((3840, 2160))).as_deref(),
+            Some("3840x2160")
+        );
+        assert_eq!(
+            resolve_output_resolution("default", false, "series-x", Some((3440, 1440))).as_deref(),
+            Some("3440x1440")
+        );
+        assert_eq!(
+            resolve_output_resolution("default", false, "series-x", Some((1366, 768))).as_deref(),
+            Some("1280x720")
+        );
+        // 16:10 monitor (1440x900) picks native 16:10 preset (1280x800) without black bars or 4K
+        assert_eq!(
+            resolve_output_resolution("default", false, "series-s", Some((1440, 900))).as_deref(),
+            Some("1280x800")
+        );
+        // Series S caps Auto/Monitor at 1440p on 4K displays
+        assert_eq!(
+            resolve_output_resolution("default", false, "series-s", Some((3840, 2160))).as_deref(),
+            Some("2560x1440")
+        );
+        // Ultrawide toggle with default leaves LARP_RESOLUTION unset for uw-options.ini
+        assert_eq!(
+            resolve_output_resolution("default", true, "series-x", Some((3440, 1440))),
+            None
+        );
+        // Explicit user selection always wins
+        assert_eq!(
+            resolve_output_resolution("3840x2160", false, "series-x", Some((2560, 1440))).as_deref(),
+            Some("3840x2160")
+        );
     }
 }

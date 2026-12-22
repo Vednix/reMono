@@ -2,6 +2,22 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.4
+
+Urgent Launcher hotfix release — fixes `Auto / Monitor` output resolution forcing 4K on Series X monitors, ensures `1-Click Auto-Hardware` resets all legacy overrides cleanly (including DLSS 5 Neural Rendering), and adds a rate-limit-proof GitHub web fallback plus visible warning badges when update checks fail. **Engine (`reMono.exe`) and shader cache are 100% unchanged from `v1.2.3`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader recompilation).
+
+### Launcher (`reMono-Launcher.exe`)
+- **Fixed `Auto / Monitor` Output Resolution (`LARP_RESOLUTION`):**
+  - Previously, leaving Output Resolution on `Auto / Monitor` (`default`) omitted `LARP_RESOLUTION`, causing Xbox Series X to default to `3840x2160` (4K) even on 1080p and 1440p displays.
+  - `Auto / Monitor` now queries the primary monitor's native desktop dimensions (`hardware::desktop_resolution()`) and automatically passes the matching supported `LARP_RESOLUTION` (e.g., `2560x1440` on 1440p, `1920x1080` on 1080p, `3440x1440` on ultrawide; capped at `2560x1440` on Series S, and deferred to `uw-options.ini` when Ultrawide mode is enabled).
+  - Updated the dropdown label (`Auto / Monitor (WxH)`) and internal render resolution pill to reflect the resolved native monitor resolution.
+- **Full Clean Reset in `1-Click Auto-Hardware` and Preset Cards:**
+  - `Recommended for Your PC` and quick preset cards now explicitly reset previously enabled experimental or manual overrides (`neural_rendering=off` / DLSS 5, `neural_rendering_scale=100%`, `frame_warp=default`, `dlss_int8=off`, `dlss_preset=default`, `mip_bias=null`, `force_mesh_emulation=false`, `remono_opt_overrides={}`, etc.) while preserving the automatic pre-apply backup (`Restore My Config`).
+  - Kept `ReBAR Direct Slab` in `Auto` mode across all tiers (automatically off below 12 GB VRAM) and split the status pills into `Engine Opts: 25/25 ON` + `ReBAR: Auto (Off)` so users can clearly see that all 25 engine optimizations remain enabled.
+- **Rate-Limit-Proof GitHub Updater + Warning Badges:**
+  - Added an automatic GitHub web fallback (`releases/latest` redirect + `releases.atom` + `HEAD` asset probes) whenever `api.github.com` returns HTTP `403` / `429` (unauthenticated 60 req/hr IP limit).
+  - Added visible warning indicators when update checks cannot complete: an amber titlebar badge (`Update Offline`), a `!` badge on the `Shaders & Updates` tab, a Home retry/GitHub banner, and the failure reason inside the Updates card.
+
 ## 1.2.3
 
 Major performance, stability, non-RT lighting, and broad GPU compatibility stable release — introducing native MSVC Fat-LTO + steady-state PGO builds, hardware-free DirectX 12 Mesh Shader emulation (AMD RDNA 1 & NVIDIA Pascal), clean non-RT specular/window lighting, fast-driving stutter elimination on 4-core/6-core CPUs, and explicit 4 / 6 / 8 / 10 / 12 GB+ VRAM presets. **100% shader-cache compatible with `v1.1.0`–`v1.2.2-beta.2` on native Mesh Shader GPUs** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation required).

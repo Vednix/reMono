@@ -42,8 +42,49 @@ const WARM_RAM_PROFILES: { id: string; label: string; hintPt: string; hintEn: st
 ]
 const NR_SCALES = ['100%', '75%', '50%', '25%']
 
-function formatResolutionOption(r: string, lang: 'pt-BR' | 'en'): string {
-  if (r === 'default') return 'Auto / Monitor'
+const SUPPORTED_RESOLUTIONS: [string, number, number][] = [
+  ['3840x2400', 3840, 2400],
+  ['3840x2160', 3840, 2160],
+  ['3440x1440', 3440, 1440],
+  ['2560x1600', 2560, 1600],
+  ['2560x1440', 2560, 1440],
+  ['1920x1200', 1920, 1200],
+  ['1920x1080', 1920, 1080],
+  ['1680x1050', 1680, 1050],
+  ['1664x936', 1664, 936],
+  ['1280x800', 1280, 800],
+  ['1280x720', 1280, 720],
+]
+
+function resolveAutoResolution(
+  configured: string,
+  consoleProfile: string,
+  ultrawide: boolean,
+  hw: Hardware | null,
+): string {
+  const trimmed = configured.trim()
+  if (trimmed && trimmed !== 'default') return trimmed
+  if (ultrawide || !hw?.desktopWidth || !hw?.desktopHeight) return 'default'
+  const tw = consoleProfile === 'series-s' ? Math.min(hw.desktopWidth, 2560) : hw.desktopWidth
+  const th = consoleProfile === 'series-s' ? Math.min(hw.desktopHeight, 1440) : hw.desktopHeight
+  const exact = SUPPORTED_RESOLUTIONS.find(([, w, h]) => w === tw && h === th)
+  if (exact) return exact[0]
+  const targetAspect = tw / th
+  const fitting = SUPPORTED_RESOLUTIONS.filter(([, w, h]) => w <= tw && h <= th)
+  const sameAspect = fitting
+    .filter(([, w, h]) => Math.abs(w / h - targetAspect) / targetAspect <= 0.06)
+    .sort((a, b) => b[1] * b[2] - a[1] * a[2])
+  if (sameAspect.length > 0) return sameAspect[0][0]
+  const anyFit = fitting.sort((a, b) => b[1] * b[2] - a[1] * a[2])
+  return anyFit.length > 0 ? anyFit[0][0] : '1280x720'
+}
+
+function formatResolutionOption(r: string, lang: 'pt-BR' | 'en', resolvedAuto?: string): string {
+  if (r === 'default') {
+    return resolvedAuto && resolvedAuto !== 'default'
+      ? `Auto / Monitor (${resolvedAuto.replace('x', '×')})`
+      : 'Auto / Monitor'
+  }
   if (r === '2560x1440') {
     return lang === 'en'
       ? '2560×1440 · 1440p (Xbox Series S Output)'
@@ -208,7 +249,13 @@ function nativeBlockedReason(s: AppState, seriesS: boolean, upscaler: string, re
   const up = upscaler.trim().toLowerCase()
   const nvidia = /nvidia|geforce|rtx/i.test(s.hardware?.gpu ?? '')
   const dlss = up === 'dlss' || (up === 'default' && nvidia)
-  if (dlss && SERIES_S_NATIVE_OUTPUTS.has(resolution.trim())) return null
+  const resolved = resolveAutoResolution(
+    resolution,
+    seriesS ? 'series-s' : 'series-x',
+    Boolean(s.config?.launch.ultrawide),
+    s.hardware,
+  )
+  if (dlss && SERIES_S_NATIVE_OUTPUTS.has(resolved.trim())) return null
   return lang === 'en' ? 'Series S: DLSS ≤1440p only' : 'Series S: DLSS até 1440p'
 }
 
@@ -392,7 +439,7 @@ export function computeRecommendedPresetPlan(
         console: 'series-s',
         resolution: res,
         preloadNoDepth: 'drawn',
-        rebarDirectMode: 'off',
+        rebarDirectMode: 'auto',
         rt: rtVal,
         streamBudget: null,
         cardBudget: null,
@@ -401,6 +448,11 @@ export function computeRecommendedPresetPlan(
       settings: {
         upscaler,
         upscaler_mode: 'quality',
+        upscaler_sharpening: 'default',
+        upscaler_sharpener: 'default',
+        scaling_mode: 'default',
+        taa: 'default',
+        hdr: 'default',
         texture_detail: '2 levels down',
         draw_scale: '70%',
         traffic_density: '50%',
@@ -410,6 +462,9 @@ export function computeRecommendedPresetPlan(
         frame_generator: fgGen,
         reflex: includeFg ? 'on' : 'off',
         ray_reconstruction: 'off',
+        neural_rendering: 'off',
+        neural_rendering_scale: '100%',
+        frame_warp: 'default',
       },
       rows: [
         { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series S' },
@@ -431,7 +486,8 @@ export function computeRecommendedPresetPlan(
         },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '30 FPS' },
         { label: 'Frame Generation', value: fgRowValue },
-        { label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct', value: `${formatPreloadLabel('drawn', lang)} · ReBAR Off` },
+        { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
+        { label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct', value: `${formatPreloadLabel('drawn', lang)} · ReBAR Auto (Off)` },
       ],
       toastMsg: en
         ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · 720p · ${upscalerDisp} Quality · FG ${fgMode.toUpperCase()} · 70/50/50% · Textures -2)!`
@@ -452,11 +508,14 @@ export function computeRecommendedPresetPlan(
         : dw > 2560 || dh > 1440
           ? '2560x1440'
           : 'default'
+    const resolvedDefault = resolveAutoResolution('default', 'series-s', false, hw)
     const resDisp =
       res === 'default'
-        ? en
-          ? `Native (${dw}×${dh})`
-          : `Nativa (${dw}×${dh})`
+        ? resolvedDefault !== 'default' && resolvedDefault !== `${dw}x${dh}`
+          ? `Auto / Monitor (${resolvedDefault.replace('x', '×')})`
+          : en
+            ? `Native (${dw}×${dh})`
+            : `Nativa (${dw}×${dh})`
         : res === '1920x1080'
           ? '1920×1080 (Full HD)'
           : '2560×1440 (1440p)'
@@ -492,7 +551,7 @@ export function computeRecommendedPresetPlan(
         console: 'series-s',
         resolution: res,
         preloadNoDepth: preload,
-        rebarDirectMode: 'off',
+        rebarDirectMode: 'auto',
         rt: rtVal,
         streamBudget: null,
         cardBudget: null,
@@ -501,6 +560,11 @@ export function computeRecommendedPresetPlan(
       settings: {
         upscaler,
         upscaler_mode: defaultUpMode,
+        upscaler_sharpening: 'default',
+        upscaler_sharpener: 'default',
+        scaling_mode: 'default',
+        taa: 'default',
+        hdr: 'default',
         texture_detail: compactTextures ? '1 level down' : 'default',
         draw_scale: 'default',
         traffic_density: 'default',
@@ -510,6 +574,9 @@ export function computeRecommendedPresetPlan(
         frame_generator: fgGen,
         reflex: includeFg ? 'on' : 'off',
         ray_reconstruction: 'off',
+        neural_rendering: 'off',
+        neural_rendering_scale: '100%',
+        frame_warp: 'default',
       },
       rows: [
         { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series S' },
@@ -523,9 +590,10 @@ export function computeRecommendedPresetPlan(
         { label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão', value: '100% / 100% / 100%' },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
         { label: 'Frame Generation', value: fgRowValue },
+        { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
         {
           label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
-          value: `${formatPreloadLabel(preload, lang)} · ReBAR Off (< 12 GB)`,
+          value: `${formatPreloadLabel(preload, lang)} · ReBAR Auto (Off < 12 GB)`,
         },
       ],
       toastMsg: en
@@ -536,6 +604,13 @@ export function computeRecommendedPresetPlan(
 
   const preload = hw?.recommendedPreload ?? 'auto'
   const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
+  const resolvedHighRes = resolveAutoResolution('default', 'series-x', false, hw)
+  const highResDisp =
+    resolvedHighRes !== 'default' && resolvedHighRes !== `${dw}x${dh}`
+      ? `Auto / Monitor (${resolvedHighRes.replace('x', '×')})`
+      : en
+        ? `Native (${dw}×${dh})`
+        : `Nativa (${dw}×${dh})`
   return {
     tier: 'high',
     tierLabel: en ? 'High-VRAM (12 GB+) · Series X Fidelity' : 'Alta VRAM (12 GB+) · Fidelidade Series X',
@@ -555,6 +630,11 @@ export function computeRecommendedPresetPlan(
     settings: {
       upscaler,
       upscaler_mode: defaultUpMode,
+      upscaler_sharpening: 'default',
+      upscaler_sharpener: 'default',
+      scaling_mode: 'default',
+      taa: 'default',
+      hdr: 'default',
       texture_detail: 'default',
       draw_scale: 'default',
       traffic_density: 'default',
@@ -564,10 +644,13 @@ export function computeRecommendedPresetPlan(
       frame_generator: fgGen,
       reflex: includeFg ? 'on' : 'default',
       ray_reconstruction: 'off',
+      neural_rendering: 'off',
+      neural_rendering_scale: '100%',
+      frame_warp: 'default',
     },
     rows: [
       { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series X' },
-      { label: en ? 'Output Resolution' : 'Resolução de Saída', value: en ? `Native (${dw}×${dh})` : `Nativa (${dw}×${dh})` },
+      { label: en ? 'Output Resolution' : 'Resolução de Saída', value: highResDisp },
       { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
       {
         label: 'Ray Tracing',
@@ -577,6 +660,7 @@ export function computeRecommendedPresetPlan(
       { label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão', value: '100% / 100% / 100%' },
       { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
       { label: 'Frame Generation', value: fgRowValue },
+      { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
       {
         label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
         value: `${formatPreloadLabel(preload, lang)} · ReBAR Auto (On)`,
@@ -1610,6 +1694,7 @@ function renderTitlebar(s: AppState): string {
   const busy = Boolean(s.processStatus?.active || s.shaderProgress?.active)
   const adv = isAdvanced(s)
   const upd = s.updateInfo?.updateAvailable ? s.updateInfo : null
+  const updErr = !upd && Boolean(s.updateCheckError)
   return `
     <header class="titlebar" data-tauri-drag-region>
       <div class="titlebar-brand">
@@ -1619,7 +1704,13 @@ function renderTitlebar(s: AppState): string {
         ${
           upd
             ? `<button type="button" class="update-pill-btn" data-action="open-update-modal" title="${lang === 'en' ? 'Update available — click to view details and install now' : 'Atualização disponível — clique para ver detalhes e atualizar agora'}">&#8593; v${esc(upd.latestVersion)}</button>`
-            : ''
+            : updErr
+              ? `<button type="button" class="update-pill-btn warn" data-action="tab" data-value="shaders" title="${esc(
+                  lang === 'en'
+                    ? `Could not check for updates (${s.updateCheckError}) — click to retry`
+                    : `Não foi possível verificar atualizações (${s.updateCheckError}) — clique para tentar novamente`,
+                )}">&#9888; ${lang === 'en' ? 'Update Offline' : 'Sem Update'}</button>`
+              : ''
         }
       </div>
       <div class="titlebar-controls">
@@ -1657,6 +1748,7 @@ function renderTopNav(s: AppState): string {
   const setupBadge = warnCount + missingRt
   const needShaders = s.shaderCache != null && (!s.shaderCache.hasMinimumShaders || s.shaderCache.cacheOutdated)
   const updateAvail = Boolean(s.updateInfo?.updateAvailable)
+  const updateFailed = !updateAvail && Boolean(s.updateCheckError)
   const modUpdates = s.mods?.curated.filter((m) => m.updateAvailable).length ?? 0
 
   const nav: { id: Tab; icon: string; label: string; badge?: string; info?: boolean }[] = [
@@ -1676,7 +1768,7 @@ function renderTopNav(s: AppState): string {
       id: 'shaders',
       icon: ICONS.shaders,
       label: t(lang, 'nav.shaders'),
-      badge: needShaders ? '!' : updateAvail ? 'NEW' : undefined,
+      badge: needShaders ? '!' : updateAvail ? 'NEW' : updateFailed ? '!' : undefined,
       info: !needShaders && updateAvail,
     },
     {
@@ -1863,8 +1955,10 @@ function renderHome(s: AppState): string {
   const nrRuntimeOk = s.runtimes.some((r) => (r.id === 'dlss-nr' || r.id === 'dlss-nr-compat') && r.status === 'Verified')
   const recNrId = recommendedNrRuntimeId(hw?.gpu ?? '')
   const nrProg = s.runtimeProgress[recNrId] ?? s.runtimeProgress['dlss-nr'] ?? s.runtimeProgress['dlss-nr-compat']
+  const resolvedAutoRes = resolveAutoResolution('default', cfg.launch.console, cfg.launch.ultrawide, hw)
+  const effectiveRes = resolveAutoResolution(cfg.launch.resolution, cfg.launch.console, cfg.launch.ultrawide, hw)
   const nativeBlock = nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang)
-  const renderEst = estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, Boolean(nativeBlock), lang)
+  const renderEst = estimateRenderResolution(effectiveRes, upscaler, upscalerMode, Boolean(nativeBlock), lang)
   const updateBanner = s.updateInfo?.updateAvailable ? s.updateInfo : null
 
   const missingDeps = collectMissingConfigDeps(s, lang)
@@ -1960,7 +2054,26 @@ function renderHome(s: AppState): string {
         <button type="button" class="btn primary" data-action="open-update-modal">${lang === 'en' ? 'View & Update' : 'Ver e Atualizar'}</button>
       </div>
     `
-        : ''
+        : s.updateCheckError
+          ? `
+      <div class="banner warn">
+        <div style="min-width:0;flex:1">
+          <h3>${lang === 'en' ? 'Could not check for reMono updates' : 'Não foi possível verificar atualizações do reMono'}</h3>
+          <p>${esc(
+            lang === 'en'
+              ? `GitHub update check failed (${s.updateCheckError}). You can retry or download the latest release manually on GitHub.`
+              : `A consulta ao GitHub falhou (${s.updateCheckError}). Você pode tentar novamente ou baixar o update manualmente no GitHub.`,
+          )}</p>
+        </div>
+        <div class="banner-actions">
+          <button type="button" class="btn sm" data-action="open-git">GitHub</button>
+          <button type="button" class="btn primary sm" data-action="check-update" ${s.checkingUpdate ? 'disabled' : ''}>${
+            s.checkingUpdate ? (lang === 'en' ? 'Checking...' : 'Verificando...') : lang === 'en' ? 'Retry' : 'Tentar Novamente'
+          }</button>
+        </div>
+      </div>
+    `
+          : ''
     }
 
     ${
@@ -2110,7 +2223,7 @@ function renderHome(s: AppState): string {
         </div>
         <div class="setting-ctrl">
           <select data-action="launch-resolution">
-            ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang))}</option>`).join('')}
+            ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang, resolvedAutoRes))}</option>`).join('')}
           </select>
         </div>
       </div>
@@ -2260,6 +2373,10 @@ function renderHome(s: AppState): string {
             ${(() => {
               const rb = rebarDirectActive(s)
               const counts = countEnabledRemonoOpts(s)
+              const optCls = counts.on === counts.total ? 'ok' : counts.on > 0 ? 'info' : 'warn'
+              const optPill = `<span class="pill ${optCls}">${
+                lang === 'en' ? `Engine Opts: ${counts.on}/${counts.total} ON` : `Otimizações: ${counts.on}/${counts.total} ON`
+              }</span>`
               const biosPill =
                 hw && !hw.supportsRebar
                   ? `<span class="pill">${lang === 'en' ? 'GPU without ReBAR' : 'GPU sem ReBAR'}</span>`
@@ -2268,19 +2385,23 @@ function renderHome(s: AppState): string {
                     : rb.biosEnabled === false
                       ? `<span class="pill warn">BIOS ReBAR OFF</span>`
                       : ''
-              const mainCls = rb.active ? 'ok' : rb.requested && rb.biosEnabled === false ? 'warn' : ''
-              const mainLbl = rb.active
+              const rebarCls = rb.active ? 'ok' : rb.requested && rb.biosEnabled === false ? 'warn' : ''
+              const rebarLbl = rb.active
                 ? lang === 'en'
-                  ? `Active (${rb.mode === 'auto' ? 'Auto' : 'Forced'}) · ${counts.on}/${counts.total}`
-                  : `Ativo (${rb.mode === 'auto' ? 'Auto' : 'Forçado'}) · ${counts.on}/${counts.total}`
+                  ? `ReBAR: ON (${rb.mode === 'auto' ? 'Auto' : 'Forced'})`
+                  : `ReBAR: ON (${rb.mode === 'auto' ? 'Auto' : 'Forçado'})`
                 : rb.requested && rb.biosEnabled === false
                   ? lang === 'en'
-                    ? `Waiting BIOS ReBAR · ${counts.on}/${counts.total}`
-                    : `Aguardando ReBAR na BIOS · ${counts.on}/${counts.total}`
-                  : lang === 'en'
-                    ? `Off (${rb.mode === 'auto' ? 'GPU < 12 GB' : 'Manual'}) · ${counts.on}/${counts.total}`
-                    : `Off (${rb.mode === 'auto' ? 'GPU < 12 GB' : 'Manual'}) · ${counts.on}/${counts.total}`
-              return `<span class="pill ${mainCls}">${mainLbl}</span>${biosPill}`
+                    ? 'ReBAR: Waiting BIOS'
+                    : 'ReBAR: Aguardando BIOS'
+                  : rb.mode === 'auto'
+                    ? lang === 'en'
+                      ? 'ReBAR: Auto (Off)'
+                      : 'ReBAR: Auto (Off)'
+                    : lang === 'en'
+                      ? 'ReBAR: Off (Manual)'
+                      : 'ReBAR: Off (Manual)'
+              return `${optPill}<span class="pill ${rebarCls}">${rebarLbl}</span>${biosPill}`
             })()}
           </div>
           <div class="setting-desc">${
@@ -2572,8 +2693,8 @@ function renderShadersTab(s: AppState): string {
         : 'Sua build local já está igual ou mais recente que a última release publicada.'
       : s.updateCheckError
         ? lang === 'en'
-          ? 'Automatic startup check failed — click Check Updates to retry.'
-          : 'A verificação automática falhou — clique em Verificar Atualizações para tentar novamente.'
+          ? `Automatic check failed (${esc(s.updateCheckError)}) — click Check Updates to retry or download manually on GitHub.`
+          : `Falha ao verificar atualizações (${esc(s.updateCheckError)}) — clique em Verificar Atualizações para tentar novamente ou baixe no GitHub.`
         : lang === 'en'
           ? 'Checked automatically on startup. You can also check manually or point to a custom fork below.'
           : 'Verificado automaticamente ao abrir o launcher. Você também pode checar manualmente ou trocar o repositório abaixo.'
@@ -3920,7 +4041,7 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-info"><div class="setting-label">Resolução de Saída ${renderImpactBadges('resolution', false, lang)}</div><div class="setting-desc">Define a resolução real da janela/tela (LARP_RESOLUTION).</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-resolution">
-              ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang))}</option>`).join('')}
+              ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang, resolveAutoResolution('default', cfg.launch.console, cfg.launch.ultrawide, hw)))}</option>`).join('')}
             </select>
           </div>
         </div>
@@ -3990,7 +4111,7 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Upscaler & Quality' : 'Upscaler & Qualidade'}
-              <span class="pill info render-est-pill">${esc(estimateRenderResolution(cfg.launch.resolution, upscaler, upscalerMode, Boolean(nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang)), lang))}</span>
+              <span class="pill info render-est-pill">${esc(estimateRenderResolution(resolveAutoResolution(cfg.launch.resolution, cfg.launch.console, cfg.launch.ultrawide, hw), upscaler, upscalerMode, Boolean(nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang)), lang))}</span>
               ${renderImpactBadges('upscaler', false, lang)}
             </div>
             <div class="setting-desc">${lang === 'en' ? 'DLSS is recommended on GeForce RTX; Quality balances sharpness and FPS.' : 'DLSS é recomendado em GeForce RTX; Quality oferece a melhor relação entre nitidez e FPS.'}</div>

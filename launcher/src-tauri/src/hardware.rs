@@ -597,6 +597,19 @@ fn detect_desktop_resolution() -> (Option<u32>, Option<u32>) {
     }
 }
 
+/// Fast live query of the primary monitor's current desktop pixel dimensions.
+pub fn desktop_resolution() -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        let (w, h) = detect_desktop_resolution();
+        w.zip(h)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(not(windows))]
 pub fn detect() -> Hardware {
     Hardware {

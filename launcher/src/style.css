@@ -1298,6 +1298,11 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
   filter: brightness(1.16);
   transform: translateY(-0.5px);
 }
+.update-pill-btn.warn {
+  border-color: rgba(251, 191, 36, 0.72);
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+}
 .render-est-pill {
   font-family: var(--font-mono);
   letter-spacing: 0.01em;
