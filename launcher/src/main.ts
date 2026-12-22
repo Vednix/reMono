@@ -1238,6 +1238,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.audioAsync = true
       state.config.launch.vsync = false
       state.config.launch.allowTearing = true
+      state.config.launch.diagnosticCapture = false
       state.config.launch.remonoOptOverrides = {}
       await persistConfigNow()
       await saveSettingsBatch(plan.settings)

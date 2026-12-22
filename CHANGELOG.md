@@ -2,6 +2,32 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.5
+
+Focused Engine + Launcher fix release — restores bright daytime outdoor lighting and glossy car-paint reflections on non-RT GPUs (while preserving clean indoor lighting), eliminates the 6 GB Mesh-Shader emulation barrier bottleneck (doubling GPU utilization on GTX 1060 6GB), fixes clicking the boot intro curtain to focus the game window, and upgrades `1-Click Auto-Hardware` to classify GPUs by real compute tier + VRAM (never overshooting 4K on mid-tier cards or 1080p on entry/legacy cards). **100% base shader-translation compatible with `v1.1.0`–`v1.2.4`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero base DXIL retranslation).
+
+### Engine (`reMono.exe`)
+- **Non-RT Depth SRV Binding Fix & Adaptive Indoor/Outdoor Lighting (`draw.rs`, `ambient.rs`, `LARP_RT=off`):**
+  - Fixed an off-by-one DXGI stencil format filter in `draw.rs` (`stencil_at` matched `21` `DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS` instead of `22` `DXGI_FORMAT_X32_TYPELESS_G8X24_UINT`), which caused non-RT `CS_ScreenProbes_TemporalResolve` to bind the stencil plane (reading `0.0` everywhere) instead of the true hardware depth SRV (`slot 0, offset 688`), disabling depth-bilateral GI probe weighting and screen-space crease AO on all non-RT GPUs.
+  - Added zero-cost true-meter depth/sky scene classification (`camera_z`) with temporal hysteresis inside `compact_cells` so non-RT indoor specular/window clamps (`LARP_AMBIENT_RESOLVE_SPEC`, `bound_light`, `reflect_light`, `limit_probe_light`, `clear_air`) stay locked at `0.0` inside enclosed interiors while smoothly releasing outdoors (`1.0`).
+  - Fixes daytime outdoor streets turning dark/night-like, eliminates bright square probe artifacts, and restores natural glossy car-paint sky reflections on non-RT GPUs (AMD RX 5000, NVIDIA GTX 10/16) while keeping indoor window frames, blinds, and floors spotless.
+- **6 GB Mesh-Shader Emulation Ring Buffer Fix (`mesh_emu.rs`):**
+  - Increased the default 6 GB VRAM Mesh-Shader emulation ring budget (`SIX_GB_RING_MB`) from `64 MiB` (`8 × 8 MiB` slabs) to `128 MiB` (`16 × 8 MiB` slabs, with automatic halving fallback if a tight driver refuses allocation).
+  - Matches the `packed_splits <= 16` batch limit in `draw.rs`, preventing high-variance indirect mesh draws from falling back to unbatched serial splits and cutting excessive ring/wrap pipeline barriers on 6 GB Pascal/non-Mesh-Shader GPUs (fixing half-TDP GPU underutilization).
+- **Boot Intro Window Click-to-Focus Fix (`overlay/boot.cpp`):**
+  - Clicking anywhere on the reMono boot splash curtain while the game is unfocused now immediately restores and focuses the underlying game window (`SetForegroundWindow(owner)`) instead of requiring Alt-Tab or clicking the taskbar.
+
+### Launcher (`reMono-Launcher.exe`)
+- **GPU Compute-Tier + VRAM Aware `1-Click Auto-Hardware`:**
+  - Replaced pure-VRAM tiering with combined **GPU Compute Tier + Mesh Shader + VRAM + CPU core** classification (`entry`, `mid`, `mid-high`, `flagship`):
+    - **Entry / Legacy Compute GPUs** (GTX 1060, GTX 1650, RX 470–590, RX 5500 XT, RX 6400/6500 XT, RTX 3050 4–6 GB, Arc A380, or `< 5.5 GB` VRAM): capped at `1280×720` (`Quality` upscaling, `30 FPS`, Textures `-1`/`-2`, mission-safe `80/65/65%` or `70/50/50%` density) regardless of monitor resolution (even on 1080p–4K displays).
+    - **Mid Compute GPUs** (RX 5600/5700, GTX 1070–1080 Ti, GTX 1660, RTX 2060–2080, RTX 3050 8 GB, RTX 3060 12 GB, RTX 4060/5060, RX 6600/7600, Arc A750/A770): capped at `1920×1080` (native if `< 1080p`, never 1440p/4K). Automatically selects Textures `-1` on 8 GB Hardware-RT GPUs (preventing VRAM eviction / CPU detile thrash) and `85/70/70%` density on 6-core CPUs with Hardware RT.
+    - **Mid-High Compute GPUs (10–16 GB)** (RTX 3080, RTX 4070 / 5070, RX 6700–7800 XT, Arc B580): capped at `2560×1440` (never 4K on 4K displays).
+    - **Flagship Compute GPUs (12 GB+)** (RTX 3080 Ti/3090, RTX 4070 Ti+/4080/4090, RTX 5070 Ti/5080/5090, RX 6800 XT/6900 XT/7900/9070): allows up to native `3840×2160` (4K).
+  - Displays the estimated internal render resolution alongside output resolution (e.g., `1280×720 · ~854×480 internal via FSR Quality`) and automatically resets `diagnosticCapture = false` on Auto-Hardware apply.
+- **Mesh Emulation Buffer UI & Search Polish:**
+  - Added descriptive guidance, `160 MiB` / `192 MiB` presets, and `Ctrl+F` Spotlight search discovery for `Mesh emulation buffer (LARP_MESH_EMU_MB)` under `Settings -> Performance`.
+
 ## 1.2.4
 
 Urgent Launcher hotfix release — fixes `Auto / Monitor` output resolution forcing 4K on Series X monitors, ensures `1-Click Auto-Hardware` resets all legacy overrides cleanly (including DLSS 5 Neural Rendering), and adds a rate-limit-proof GitHub web fallback plus visible warning badges when update checks fail. **Engine (`reMono.exe`) and shader cache are 100% unchanged from `v1.2.3`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader recompilation).

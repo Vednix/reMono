@@ -64,14 +64,30 @@ float4 ps(float4 pos:SV_Position):SV_Target {
 )HLSL";
 
 using Status = int (*)(unsigned char*, unsigned*);
+static HWND g_splash_game = nullptr;
+static void focus_game_window(HWND splash) {
+    HWND owner = g_splash_game ? g_splash_game : GetWindow(splash, GW_OWNER);
+    if(owner && IsWindow(owner)) {
+        if(IsIconic(owner)) ShowWindow(owner, SW_RESTORE);
+        SetForegroundWindow(owner);
+    }
+}
 static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
-    if(msg==WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if(msg==WM_NCHITTEST) return HTTRANSPARENT;
+    if(msg==WM_MOUSEACTIVATE) {
+        focus_game_window(w);
+        return MA_NOACTIVATE;
+    }
+    if(msg==WM_LBUTTONDOWN || msg==WM_RBUTTONDOWN) {
+        focus_game_window(w);
+        return 0;
+    }
     return DefWindowProcW(w,msg,a,b);
 }
 
 // Return number of visible presents, or a negative initialization error.
 extern "C" int remono_splash(HWND game, const unsigned char* art, Status status) {
+    g_splash_game = game;
+    struct GameGuard { ~GameGuard(){ g_splash_game = nullptr; } } gameGuard;
     auto instance=GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
     wc.lpfnWndProc=proc; wc.hInstance=instance; wc.lpszClassName=L"reMono.Boot";

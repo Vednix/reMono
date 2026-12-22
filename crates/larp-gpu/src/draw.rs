@@ -6095,7 +6095,7 @@ impl State {
             match view {
                 View::Shader(_, Some(words)) => matches!(
                     crate::resource::pc_format(words[0]),
-                    21 | 44 | 47 | 48
+                    22 | 47
                 ),
                 _ => false,
             }
@@ -6167,28 +6167,47 @@ impl State {
         }
         let depth = match role {
             Role::Resolve => {
-                let appropriate = |d: &D3D12_RESOURCE_DESC| {
-                    (depth_like(d) || d.Format == DXGI_FORMAT_R32_FLOAT)
-                        && (d.Width, d.Height) == (of.Width, of.Height)
+                let same_2d = |d: &D3D12_RESOURCE_DESC| {
+                    (d.Width, d.Height) == (of.Width, of.Height)
                         && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                         && d.SampleDesc.Count == 1
                         && d.DepthOrArraySize == 1
                 };
-                let usual = (!stencil_at(DEPTH))
-                    .then(|| entry(ResourceType::Srv, DEPTH))
-                    .flatten()
-                    .filter(|(d, _)| appropriate(d));
-                usual.or_else(|| {
-                    let mut candidates = t
-                        .used
-                        .iter()
-                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
-                        .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
-                        .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                        .filter(|(d, _)| appropriate(d));
-                    let first = candidates.next()?;
-                    candidates.next().is_none().then_some(first)
-                })
+                let is_hw_depth = |d: &D3D12_RESOURCE_DESC| depth_like(d) && same_2d(d);
+                let appropriate = |d: &D3D12_RESOURCE_DESC| {
+                    (depth_like(d) || d.Format == DXGI_FORMAT_R32_FLOAT) && same_2d(d)
+                };
+                let usual = [(0u8, 688u32), DEPTH]
+                    .into_iter()
+                    .find_map(|loc| {
+                        (!stencil_at(loc))
+                            .then(|| entry(ResourceType::Srv, loc))
+                            .flatten()
+                            .filter(|(d, _)| appropriate(d))
+                    });
+                usual
+                    .or_else(|| {
+                        let mut hw = t
+                            .used
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                            .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                            .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                            .filter(|(d, _)| is_hw_depth(d));
+                        let first = hw.next()?;
+                        hw.next().is_none().then_some(first)
+                    })
+                    .or_else(|| {
+                        let mut candidates = t
+                            .used
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                            .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                            .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                            .filter(|(d, _)| appropriate(d));
+                        let first = candidates.next()?;
+                        candidates.next().is_none().then_some(first)
+                    })
             }
             Role::Miss => {
                 let appropriate = |d: &D3D12_RESOURCE_DESC| {

@@ -216,6 +216,16 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
       targetKey: 'perfOverlayMode',
     },
     {
+      id: 'set-mesh-ring',
+      title: en ? 'Mesh Shader Emulation Buffer (LARP_MESH_EMU_MB)' : 'Buffer de Emulação de Mesh Shaders (LARP_MESH_EMU_MB)',
+      subtitle: en ? 'VRAM ring buffer for GTX 10 / RX 5000 GPUs (Auto = 128 MiB on 6 GB, 192 MiB on 8 GB)' : 'Buffer de VRAM para GPUs GTX 10 / RX 5000 (Auto = 128 MiB em 6 GB, 192 MiB em 8 GB)',
+      category: en ? 'Settings · Performance' : 'Configurações · Desempenho',
+      keywords: 'mesh emu buffer ring mb slabs gtx 1060 rx 5700 larp_mesh_emu_mb',
+      tab: 'settings',
+      settingsSub: 'desempenho',
+      targetKey: 'meshRingMb',
+    },
+    {
       id: 'set-preload',
       title: en ? 'RAM PSO Preload Budget & Windows Priority' : 'Pré-carregamento de PSOs na RAM & Prioridade',
       subtitle: en ? 'Off / Drawn / Auto / All / Force depending on 16–64 GB RAM' : 'Off / Drawn / Auto / All / Force conforme RAM de 16–64 GB',

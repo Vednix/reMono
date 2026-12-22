@@ -398,12 +398,76 @@ export interface RecommendedPresetPlan {
   toastMsg: string
 }
 
+type GpuComputeTier = 'entry' | 'mid' | 'mid-high' | 'flagship'
+
+export function classifyGpuComputeTier(hw: Hardware | null): GpuComputeTier {
+  const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+  const name = (hw?.gpu ?? '').toLowerCase()
+
+  // Entry / legacy compute GPUs: cap at 720p + 30 FPS even on 1080p/1440p/4K displays.
+  if (vramGb < 5.5) return 'entry'
+  const isEntryGpu =
+    /\bgtx\s*(?:7\d{2}|9\d{2}|10[356]0|16[35]0)\b/.test(name) ||
+    /\bgt\s*10\d{2}\b|\bmx\s*\d{3}\b|\brtx\s*2050\b/.test(name) ||
+    (/\brtx\s*3050\b/.test(name) && vramGb < 7.0) ||
+    /\brx\s*(?:4[678]0|5[456789]0|5500|6400|6500)\b|\br[79]\s|\bvega\s*(?:8|11|56)\b/.test(name) ||
+    /\barc(?:\(tm\))?\s*a3\d{2}\b|\buhd\b|\biris\b/.test(name)
+  if (isEntryGpu) return 'entry'
+
+  // Flagship 12 GB+ compute GPUs: capable of up to 4K output with upscaling.
+  if (vramGb >= 11.5) {
+    const isFlagship =
+      /\brtx\s*(?:3080\s*ti|3090|4070\s*ti|4080|4090|5070\s*ti|5080|5090|6000)\b/.test(name) ||
+      /\brx\s*(?:6800\s*xt|6900|6950|7900|9070)\b/.test(name)
+    if (isFlagship) return 'flagship'
+  }
+
+  // 12–16 GB cards with 1080p-class compute stay capped at 1080p even on 1440p/4K monitors.
+  const isMidComputeDespiteVram =
+    /\brtx\s*3060\b(?!\s*ti)|\brx\s*7600\b|\barc(?:\(tm\))?\s*a7[57]0\b/.test(name)
+  if (isMidComputeDespiteVram || vramGb < 9.5) return 'mid'
+
+  return 'mid-high'
+}
+
+function estimateInternalResText(
+  resStr: string,
+  upscalerDisp: string,
+  upMode: string,
+  lang: Lang,
+): string {
+  const m = /^(\d+)x(\d+)$/.exec(resStr)
+  if (!m) return ''
+  const w = Number(m[1])
+  const h = Number(m[2])
+  const scale =
+    upMode === 'ultra quality'
+      ? 0.77
+      : upMode === 'quality'
+        ? 2 / 3
+        : upMode === 'balanced'
+          ? 0.58
+          : upMode === 'performance'
+            ? 0.5
+            : upMode === 'ultra performance'
+              ? 1 / 3
+              : 1.0
+  const iw = Math.round((w * scale) / 2) * 2
+  const ih = Math.round((h * scale) / 2) * 2
+  const modeLabel = upMode === 'ultra quality' ? 'Ultra Quality' : 'Quality'
+  return lang === 'en'
+    ? `~${iw}×${ih} internal via ${upscalerDisp} ${modeLabel}`
+    : `~${iw}×${ih} interno c/ ${upscalerDisp} ${modeLabel}`
+}
+
 export function computeRecommendedPresetPlan(
   hw: Hardware | null,
   lang: Lang,
   includeFg = false,
 ): RecommendedPresetPlan {
   const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+  const logicalCores = hw?.logicalCores ?? 16
+  const computeTier = classifyGpuComputeTier(hw)
   const gpuLower = (hw?.gpu ?? '').toLowerCase()
   const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx')
   const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
@@ -425,16 +489,32 @@ export function computeRecommendedPresetPlan(
   const dh = hw?.desktopHeight ?? 1080
   const en = lang === 'en'
 
-  if (vramGb < 5.5) {
+  if (computeTier === 'entry') {
+    const is4Gb = vramGb < 5.5
     const res = '1280x720'
-    const resDisp = '1280×720 (720p HD · Max VRAM headroom)'
+    const intHint = estimateInternalResText(res, upscalerDisp, 'quality', lang)
+    const resDisp = `1280×720 (720p HD · ${intHint})`
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
+    const texVal = is4Gb ? '2 levels down' : '1 level down'
+    const texDisp = is4Gb
+      ? en ? '2 levels down (-2)' : '2 níveis abaixo (-2)'
+      : en ? '1 level down (-1)' : '1 nível abaixo (-1)'
+    const drawVal = is4Gb ? '70%' : '80%'
+    const trafficVal = is4Gb ? '50%' : '65%'
+    const crowdVal = is4Gb ? '50%' : '65%'
+    const densityDisp = is4Gb ? '70% / 50% / 50%' : '80% / 65% / 65%'
     return {
       tier: '4gb',
-      tierLabel: en ? 'Entry GPU (4 GB) · Ultra-Compact (< 3.0 GB VRAM)' : 'GPU 4 GB · Ultra-Compacto (< 3,0 GB VRAM)',
-      tierNote: en
-        ? '720p + Quality upscaling keeps ~300 MB more VRAM free than 1080p Performance while keeping a clean image; L0 RAM spill stays active below the ~3.0 GB DXGI target.'
-        : '720p + upscaling Quality economiza ~300 MB extras de VRAM frente a 1080p Performance mantendo imagem limpa; o spill L0 mantém a VRAM abaixo do alvo de ~3,0 GB.',
+      tierLabel: is4Gb
+        ? en ? 'Entry GPU (4 GB) · Ultra-Compact 720p' : 'GPU de Entrada (4 GB) · Ultra-Compacto 720p'
+        : en ? 'Entry / Legacy GPU · Balanced 720p (-1 Textures)' : 'GPU de Entrada / Legada · 720p Equilibrado (Texturas -1)',
+      tierNote: is4Gb
+        ? en
+          ? '720p + Quality upscaling keeps ~300 MB more VRAM free than 1080p Performance while keeping a clean image; L0 RAM spill stays active below the ~3.0 GB DXGI target.'
+          : '720p + upscaling Quality economiza ~300 MB extras de VRAM frente a 1080p Performance mantendo imagem limpa; o spill L0 mantém a VRAM abaixo do alvo de ~3,0 GB.'
+        : en
+          ? '720p output + Quality upscaling (~480p internal) with Textures -1 and lighter traffic/draw gives far higher FPS and stable pacing on legacy/entry GPUs (even on 1080p–4K monitors).'
+          : 'Saída 720p + upscaling Quality (~480p interno) com Texturas -1 e densidade reduzida entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas (mesmo em monitores 1080p–4K).',
       launch: {
         console: 'series-s',
         resolution: res,
@@ -453,10 +533,10 @@ export function computeRecommendedPresetPlan(
         scaling_mode: 'default',
         taa: 'default',
         hdr: 'default',
-        texture_detail: '2 levels down',
-        draw_scale: '70%',
-        traffic_density: '50%',
-        crowd_density: '50%',
+        texture_detail: texVal,
+        draw_scale: drawVal,
+        traffic_density: trafficVal,
+        crowd_density: crowdVal,
         frame_rate: '30',
         frame_generation: fgMode,
         frame_generator: fgGen,
@@ -478,10 +558,10 @@ export function computeRecommendedPresetPlan(
               ? 'Off · SM 6.6 Non-RT Fallback'
               : 'Desligado · Shaders SM 6.6 Sem RT',
         },
-        { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: en ? '2 levels down (-2)' : '2 níveis abaixo (-2)' },
+        { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: texDisp },
         {
           label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão',
-          value: '70% / 50% / 50%',
+          value: densityDisp,
           note: en ? 'Mission-safe' : 'Não afeta missões',
         },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '30 FPS' },
@@ -490,26 +570,36 @@ export function computeRecommendedPresetPlan(
         { label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct', value: `${formatPreloadLabel('drawn', lang)} · ReBAR Auto (Off)` },
       ],
       toastMsg: en
-        ? `Low-VRAM (4 GB) Recommended Preset applied (Series S · 720p · ${upscalerDisp} Quality · FG ${fgMode.toUpperCase()} · 70/50/50% · Textures -2)!`
-        : `Preset Recomendado 4 GB VRAM aplicado (Series S · 720p · ${upscalerDisp} Quality · FG ${fgMode.toUpperCase()} · 70/50/50% · Texturas -2)!`,
+        ? `Entry GPU Recommended Preset applied (Series S · 720p · ${upscalerDisp} Quality · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`
+        : `Preset Recomendado GPU de Entrada aplicado (Series S · 720p · ${upscalerDisp} Quality · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`,
     }
   }
 
-  if (vramGb < 11.5) {
+  if (computeTier === 'mid' || (computeTier === 'mid-high' && vramGb < 11.5)) {
     const is6Gb = vramGb < 6.5
     const is8Gb = vramGb >= 6.5 && vramGb < 9.5
-    const is10Gb = vramGb >= 9.5
-    const compactTextures = is6Gb
+    const is12GbMid = vramGb >= 11.5 // e.g. RTX 3060 12 GB / RX 7600 XT / Arc A770
+    const consoleProf: 'series-s' | 'series-x' = is12GbMid ? 'series-x' : 'series-s'
+    // 8 GB GPUs with Hardware RT allocate ~900 MB for BVH/V-buffers; Textures -1 prevents VRAM eviction/CPU detile thrash.
+    const compactTextures = is6Gb || (is8Gb && supportsRt)
+    // 6-core CPUs with Hardware RT BVH builds benefit significantly from slightly lighter draw/traffic/crowd.
+    const trimCpuDensity = logicalCores <= 12 && supportsRt
+    const drawVal = trimCpuDensity ? '85%' : 'default'
+    const trafficVal = trimCpuDensity ? '70%' : 'default'
+    const crowdVal = trimCpuDensity ? '70%' : 'default'
+    const densityDisp = trimCpuDensity ? '85% / 70% / 70%' : '100% / 100% / 100%'
     const res =
-      vramGb < 8.5
+      computeTier === 'mid'
         ? dw < 1920 || dh < 1080
           ? 'default'
           : '1920x1080'
         : dw > 2560 || dh > 1440
           ? '2560x1440'
           : 'default'
-    const resolvedDefault = resolveAutoResolution('default', 'series-s', false, hw)
-    const resDisp =
+    const resolvedDefault = resolveAutoResolution('default', consoleProf, false, hw)
+    const effectiveRes = res === 'default' ? (resolvedDefault !== 'default' ? resolvedDefault : `${dw}x${dh}`) : res
+    const intHint = estimateInternalResText(effectiveRes, upscalerDisp, defaultUpMode, lang)
+    const baseResDisp =
       res === 'default'
         ? resolvedDefault !== 'default' && resolvedDefault !== `${dw}x${dh}`
           ? `Auto / Monitor (${resolvedDefault.replace('x', '×')})`
@@ -519,36 +609,50 @@ export function computeRecommendedPresetPlan(
         : res === '1920x1080'
           ? '1920×1080 (Full HD)'
           : '2560×1440 (1440p)'
+    const resDisp = intHint ? `${baseResDisp} · ${intHint}` : baseResDisp
     const preload = vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
-    const tierLabel = is6Gb
+    const rebarPill = is12GbMid ? 'ReBAR Auto (On)' : 'ReBAR Auto (Off < 12 GB)'
+    const tierLabel = is12GbMid
       ? en
-        ? 'Compact VRAM (6 GB) · Series S 1080p (-1 Textures)'
-        : 'VRAM Compacta (6 GB) · Series S 1080p (Texturas -1)'
-      : is8Gb
+        ? 'Mid-Compute (12 GB+) · Series X 1080p Capped'
+        : 'GPU Intermediária (12 GB+) · Series X Teto 1080p'
+      : is6Gb
         ? en
-          ? 'Mid-VRAM (8 GB) · Series S 1080p Balanced 60 FPS'
-          : 'VRAM Intermediária (8 GB) · Series S 1080p Equilibrado'
-        : en
-          ? 'Mid-High VRAM (10 GB) · Series S 1440p Balanced 60 FPS'
-          : 'VRAM Média-Alta (10 GB) · Series S 1440p Equilibrado'
-    const tierNote = is6Gb
+          ? 'Compact VRAM (6 GB) · Series S 1080p (-1 Textures)'
+          : 'VRAM Compacta (6 GB) · Series S 1080p (Texturas -1)'
+        : is8Gb
+          ? en
+            ? `Mid-VRAM (8 GB) · Series S 1080p${compactTextures ? ' (-1 Textures)' : ' Balanced'}`
+            : `VRAM Intermediária (8 GB) · Series S 1080p${compactTextures ? ' (Texturas -1)' : ' Equilibrado'}`
+          : en
+            ? 'Mid-High VRAM (10 GB) · Series S 1440p Balanced'
+            : 'VRAM Média-Alta (10 GB) · Series S 1440p Equilibrado'
+    const tierNote = is12GbMid
       ? en
-        ? 'Series S with Textures -1, Essential shader preload and ReBAR Direct off to stay comfortably below the ~5.0 GB DXGI budget without paging.'
-        : 'Series S com Texturas -1, pré-carga Essencial e ReBAR Direct desligado para ficar com folga abaixo do teto DXGI (~5,0 GB) sem paginação.'
-      : is10Gb
+        ? 'Caps output at 1080p even on 1440p/4K displays to match GPU compute tier while keeping Series X fidelity and full textures.'
+        : 'Trava a saída em 1080p mesmo em monitores 1440p/4K para acompanhar o poder da GPU, mantendo fidelidade Series X e texturas no máximo.'
+      : compactTextures && is8Gb
         ? en
-          ? 'Series S up to 1440p with Full textures and native streaming pool — avoids the ~10–11 GB Series X paging cliff on 10 GB (~9.1 GB DXGI) cards.'
-          : 'Series S até 1440p com texturas no máximo e streaming nativo — evita o teto de paginação do Series X (~10–11 GB) em placas de 10 GB (~9,1 GB DXGI).'
-        : en
-          ? 'Series S with ReBAR Direct off and Auto CPU workers. Start with Native (FG Off) to verify VRAM headroom before enabling Frame Gen.'
-          : 'Series S com ReBAR Direct desligado e workers automáticos de CPU. Teste em Nativo (FG Off) primeiro para confirmar a folga de VRAM antes de ativar Frame Gen.'
+          ? 'Series S at 1080p with Textures -1 so Hardware RT + 8 GB VRAM never hits the texture eviction / CPU detile thrash loop.'
+          : 'Series S em 1080p com Texturas -1 para que RT por Hardware + 8 GB de VRAM não entrem em loop de evicção e sobrecarga de CPU.'
+        : is6Gb
+          ? en
+            ? 'Series S with Textures -1, Essential shader preload and ReBAR Direct off to stay comfortably below the ~5.0 GB DXGI budget without paging.'
+            : 'Series S com Texturas -1, pré-carga Essencial e ReBAR Direct desligado para ficar com folga abaixo do teto DXGI (~5,0 GB) sem paginação.'
+          : computeTier === 'mid-high'
+            ? en
+              ? 'Series S up to 1440p (capped below 4K) with Full textures — avoids the ~10–11 GB Series X paging cliff on 10 GB (~9.1 GB DXGI) cards.'
+              : 'Series S até 1440p (teto abaixo de 4K) com texturas no máximo — evita o teto de paginação do Series X (~10–11 GB) em placas de 10 GB (~9,1 GB DXGI).'
+            : en
+              ? 'Series S capped at 1080p with ReBAR Direct off and Auto CPU workers. Start with Native (FG Off) before enabling Frame Gen.'
+              : 'Series S com teto 1080p, ReBAR Direct desligado e workers automáticos. Teste em Nativo (FG Off) primeiro antes de ativar Frame Gen.'
     return {
-      tier: 'mid',
+      tier: is12GbMid ? 'high' : 'mid',
       tierLabel,
       tierNote,
       launch: {
-        console: 'series-s',
+        console: consoleProf,
         resolution: res,
         preloadNoDepth: preload,
         rebarDirectMode: 'auto',
@@ -566,9 +670,9 @@ export function computeRecommendedPresetPlan(
         taa: 'default',
         hdr: 'default',
         texture_detail: compactTextures ? '1 level down' : 'default',
-        draw_scale: 'default',
-        traffic_density: 'default',
-        crowd_density: 'default',
+        draw_scale: drawVal,
+        traffic_density: trafficVal,
+        crowd_density: crowdVal,
         frame_rate: '60',
         frame_generation: fgMode,
         frame_generator: fgGen,
@@ -579,47 +683,66 @@ export function computeRecommendedPresetPlan(
         frame_warp: 'default',
       },
       rows: [
-        { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series S' },
+        { label: en ? 'Console Profile' : 'Perfil de Console', value: consoleProf === 'series-x' ? 'Xbox Series X' : 'Xbox Series S' },
         { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
         { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
         {
           label: 'Ray Tracing',
           value: supportsRt ? 'Hardware DXR (Console)' : en ? 'Off · SM 6.6 Non-RT' : 'Desligado · SM 6.6 Sem RT',
         },
-        { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: compactTextures ? (en ? '1 level down' : '1 nível abaixo') : (en ? 'Default (Full)' : 'Padrão (Máximo)') },
-        { label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão', value: '100% / 100% / 100%' },
+        { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: compactTextures ? (en ? '1 level down (-1)' : '1 nível abaixo (-1)') : (en ? 'Default (Full)' : 'Padrão (Máximo)') },
+        {
+          label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão',
+          value: densityDisp,
+          ...(trimCpuDensity ? { note: en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT' } : {}),
+        },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
         { label: 'Frame Generation', value: fgRowValue },
         { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
         {
           label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
-          value: `${formatPreloadLabel(preload, lang)} · ReBAR Auto (Off < 12 GB)`,
+          value: `${formatPreloadLabel(preload, lang)} · ${rebarPill}`,
         },
       ],
       toastMsg: en
-        ? `Recommended Preset applied (Series S · ${res === 'default' ? `${dw}×${dh}` : res} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
-        : `Preset Recomendado aplicado (Series S · ${res === 'default' ? `${dw}×${dh}` : res} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
+        ? `Recommended Preset applied (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
+        : `Preset Recomendado aplicado (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
     }
   }
 
   const preload = hw?.recommendedPreload ?? 'auto'
   const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
-  const resolvedHighRes = resolveAutoResolution('default', 'series-x', false, hw)
-  const highResDisp =
-    resolvedHighRes !== 'default' && resolvedHighRes !== `${dw}x${dh}`
+  const capAt1440p = computeTier === 'mid-high' && (dw > 2560 || dh > 1440)
+  const highRes = capAt1440p ? '2560x1440' : 'default'
+  const resolvedHighRes = resolveAutoResolution(highRes, 'series-x', false, hw)
+  const effectiveHighRes = resolvedHighRes !== 'default' ? resolvedHighRes : `${dw}x${dh}`
+  const highIntHint = estimateInternalResText(effectiveHighRes, upscalerDisp, defaultUpMode, lang)
+  const baseHighDisp = capAt1440p
+    ? '2560×1440 (1440p Cap)'
+    : resolvedHighRes !== 'default' && resolvedHighRes !== `${dw}x${dh}`
       ? `Auto / Monitor (${resolvedHighRes.replace('x', '×')})`
       : en
         ? `Native (${dw}×${dh})`
         : `Nativa (${dw}×${dh})`
+  const highResDisp = highIntHint ? `${baseHighDisp} · ${highIntHint}` : baseHighDisp
+  const highTierLabel =
+    computeTier === 'flagship'
+      ? en ? 'Flagship GPU (12 GB+) · Series X Fidelity' : 'GPU Topo de Linha (12 GB+) · Fidelidade Series X'
+      : en ? 'Mid-High GPU (12 GB+) · Series X up to 1440p' : 'GPU Média-Alta (12 GB+) · Series X até 1440p'
+  const highTierNote = capAt1440p
+    ? en
+      ? 'Full Xbox Series X fidelity capped at 1440p on your 4K display to keep high native FPS, with automatic RAM preload and ReBAR Direct Slab.'
+      : 'Fidelidade completa do Xbox Series X limitada em 1440p no seu monitor 4K para manter FPS nativo alto, com pré-carga automática e ReBAR Direct Slab.'
+    : en
+      ? 'Full 1:1 Xbox Series X fidelity at your monitor native resolution with automatic RAM preload and ReBAR Direct Slab.'
+      : 'Fidelidade máxima 1:1 do Xbox Series X na resolução nativa do seu monitor, com pré-carga automática e ReBAR Direct Slab.'
   return {
     tier: 'high',
-    tierLabel: en ? 'High-VRAM (12 GB+) · Series X Fidelity' : 'Alta VRAM (12 GB+) · Fidelidade Series X',
-    tierNote: en
-      ? 'Full 1:1 Xbox Series X fidelity at your monitor native resolution with automatic RAM preload and ReBAR Direct Slab.'
-      : 'Fidelidade máxima 1:1 do Xbox Series X na resolução nativa do seu monitor, com pré-carga automática e ReBAR Direct Slab.',
+    tierLabel: highTierLabel,
+    tierNote: highTierNote,
     launch: {
       console: 'series-x',
-      resolution: 'default',
+      resolution: highRes,
       preloadNoDepth: preload,
       rebarDirectMode: 'auto',
       rt: rtVal,
@@ -667,8 +790,8 @@ export function computeRecommendedPresetPlan(
       },
     ],
     toastMsg: en
-      ? `Recommended Preset applied (Series X · Native ${dw}×${dh} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
-      : `Preset Recomendado aplicado (Series X · Nativa ${dw}×${dh} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
+      ? `Recommended Preset applied (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
+      : `Preset Recomendado aplicado (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
   }
 }
 
@@ -4436,8 +4559,11 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.forceMeshEmulation, 'forceMeshEmulation')}</div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Mesh emulation buffer' : 'Buffer de emulação de Mesh Shaders'}</div></div>
-          <div class="setting-ctrl"><select data-action="launch-mesh-ring">${[0, 32, 64, 96, 128, 256, 512].map(n => `<option value="${n}" ${(cfg.launch.meshRingMb ?? 0) === n ? 'selected' : ''}>${n ? `${n} MiB` : 'Auto'}</option>`).join('')}</select></div>
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'Mesh emulation buffer (LARP_MESH_EMU_MB)' : 'Buffer de emulação de Mesh Shaders (LARP_MESH_EMU_MB)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Auto uses 128 MiB on 6 GB GPUs (16 slabs), 192 MiB on 8 GB, and 256 MiB on 12 GB+.' : 'Auto usa 128 MiB em GPUs de 6 GB (16 slabs), 192 MiB em 8 GB e 256 MiB em 12 GB+.'}</div>
+          </div>
+          <div class="setting-ctrl"><select data-action="launch-mesh-ring">${[0, 32, 64, 96, 128, 160, 192, 256, 512].map(n => `<option value="${n}" ${(cfg.launch.meshRingMb ?? 0) === n ? 'selected' : ''}>${n ? `${n} MiB` : 'Auto'}</option>`).join('')}</select></div>
         </div>
         <div class="setting-row">
           <div class="setting-info"><div class="setting-label">Modo Rápido (Lazy Pipelines) ${renderImpactBadges('lazy_pipelines', false, lang)}</div><div class="setting-desc">Deixe <strong>Desligado</strong> após pré-compilar shaders para evitar travamentos e áreas sem carregar ao dirigir rápido.</div></div>

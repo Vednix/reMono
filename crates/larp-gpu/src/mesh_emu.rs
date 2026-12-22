@@ -43,8 +43,12 @@ pub(crate) const ZONE_UNBATCHED: &str = "mesh emulation: unbatched (split) draw"
 const HIGH_VRAM_RING_MB: u64 = 256;
 /// Default ring buffer budget in MiB for 8 GiB GPUs (24 x 8 MiB slabs).
 const DEFAULT_RING_MB: u64 = 192;
-/// Default ring buffer budget in MiB for 6 GiB GPUs (8 x 8 MiB slabs).
-const SIX_GB_RING_MB: u64 = 64;
+/// Default ring buffer budget in MiB for 6 GiB GPUs (16 x 8 MiB slabs).
+/// 16 slabs matches `draw.rs`'s `packed_splits <= 16` batch cap so jumpy
+/// indirect mesh shaders stay batched instead of falling back to unbatched
+/// serial splits and stalling the GPU pipeline. Falls back automatically by
+/// halving (128 -> 64 -> 32) if a tight VRAM driver refuses 128 MiB.
+const SIX_GB_RING_MB: u64 = 128;
 /// Default ring buffer budget in MiB for 4 GiB GPUs (4 x 8 MiB slabs).
 const LOW_VRAM_RING_MB: u64 = 32;
 const MIN_RING_MB: u64 = 8;
@@ -1472,9 +1476,9 @@ mod tests {
     fn ring_budget_defaults_and_clamps_safely() {
         assert_eq!(parse_ring_budget_mb(None, None), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(16 << 30)), 256);
-        // An 8 GiB card reports about 7 GiB, a 6 GiB one about 5.2.
+        // An 8 GiB card reports about 7 GiB, a 6 GiB one about 5.2 (16 x 8 MiB slabs).
         assert_eq!(parse_ring_budget_mb(None, Some(7152 << 20)), 192);
-        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 64);
+        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 128);
         assert_eq!(parse_ring_budget_mb(None, Some(3400 << 20)), 32);
         assert_eq!(parse_ring_budget_mb(Some(""), Some(16 << 30)), 256);
         assert_eq!(parse_ring_budget_mb(Some("0"), Some(16 << 30)), 256);

@@ -672,6 +672,16 @@ float3 blend_trace(float3 found, float4 traced, float scale) {
 #define PACKED_POS (CLUSTER_LIGHT + CLUSTERS)
 #define PACKED_LIGHT (PACKED_POS + CELLS)
 #define PACKED_COUNT (PACKED_LIGHT + CELLS)
+
+// Smoothed outdoor scene factor (0.0 = enclosed interior, 1.0 = open street/outdoors)
+// computed by `compact_cells` from the 64x36 true-meter depth grid (`camera_z`): requires
+// an open upper third (no nearby indoor ceiling/wall overhead, `z >= 9 m`) plus open sky
+// (`d <= 1e-6`) or distant outdoor geometry (`z >= 16 m`). Keeps strict indoor window and
+// floor clamps locked at 0.0 inside rooms even when facing multiple bright windows.
+float outdoor_factor() {
+    float4 pc = cells[PACKED_COUNT];
+    return (pc.w > 0.5 && finite1(pc.z)) ? saturate(pc.z) : 0.0;
+}
 #define WORLD_RGB_META (PACKED_COUNT + 1)
 #define WORLD_POS_META (WORLD_RGB_META + 6)
 #define WORLD_RGB (WORLD_POS_META + 6)
@@ -1124,6 +1134,9 @@ void place(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 
 #ifdef COMPACT_CELLS
 groupshared uint offsets[64];
+groupshared uint sky_cnt[64];
+groupshared uint far_cnt[64];
+groupshared uint top_open_cnt[64];
 [RootSignature(RS)]
 [numthreads(64,1,1)]
 void compact_cells(uint tid:SV_GroupIndex) {
@@ -1131,6 +1144,29 @@ void compact_cells(uint tid:SV_GroupIndex) {
     [unroll]
     for(uint j=0;j<9;j++) count+=cells[CLUSTER_LIGHT+tid*9+j].w>0?1:4;
     offsets[tid]=count;
+    uint local_sky = 0u;
+    uint local_far = 0u;
+    uint local_top_open = 0u;
+    for (uint c = tid; c < CELLS; c += 64u) {
+        uint cx = c % CX;
+        uint cy = c / CX;
+        float2 size = float2(width, height);
+        int2 sp = clamp(int2((float2(cx, cy) + 0.5) * size / float2(CX, CY)), int2(0, 0), int2(size) - 1);
+        float d = depth.Load(int3(sp, 0));
+        bool is_sky = (!finite1(d) || d <= 1e-6 || d > 1.0);
+        if (is_sky) {
+            local_sky++;
+            local_far++;
+            if (cy < 12u) local_top_open++;
+        } else if (camera_valid != 0 && camera_near > 1e-5 && camera_far > camera_near) {
+            float z_m = camera_z(d, camera_near, camera_far);
+            if (z_m >= 16.0) local_far++;
+            if (cy < 12u && z_m >= 9.0) local_top_open++;
+        }
+    }
+    sky_cnt[tid] = local_sky;
+    far_cnt[tid] = local_far;
+    top_open_cnt[tid] = local_top_open;
     GroupMemoryBarrierWithGroupSync();
     [unroll]
     for(uint stride=1;stride<64;stride*=2) {
@@ -1140,8 +1176,30 @@ void compact_cells(uint tid:SV_GroupIndex) {
         offsets[tid]+=extra;
         GroupMemoryBarrierWithGroupSync();
     }
+    [unroll]
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sky_cnt[tid] += sky_cnt[tid + s];
+            far_cnt[tid] += far_cnt[tid + s];
+            top_open_cnt[tid] += top_open_cnt[tid + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     uint out_index=offsets[tid]-count;
-    if(tid==63)cells[PACKED_COUNT]=float4(float(offsets[tid]),0,0,0);
+    if(tid==63) {
+        float sky_frac = float(sky_cnt[0]) / float(CELLS);
+        float far_frac = float(far_cnt[0]) / float(CELLS);
+        float top_open = float(top_open_cnt[0]) / float(CX * 12u);
+        float raw_out = smoothstep(0.42, 0.68, top_open) * max(
+            smoothstep(0.12, 0.25, sky_frac),
+            smoothstep(0.28, 0.48, far_frac)
+        );
+        float4 prev_pc = cells[PACKED_COUNT];
+        float prev_out = (prev_pc.w > 0.5 && finite1(prev_pc.z)) ? saturate(prev_pc.z) : raw_out;
+        float rate = raw_out > prev_out ? 0.20 : 0.03;
+        float outdoor = saturate(lerp(prev_out, raw_out, rate));
+        cells[PACKED_COUNT]=float4(float(offsets[tid]), sky_frac, outdoor, 1.0);
+    }
     [unroll]
     for(uint j=0;j<9;j++) {
         uint idx=tid*9+j;
@@ -1261,7 +1319,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 #endif
     float3 c = scattered[at];
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (has > cap && outdoor < 0.999) {
+        float3 clamped = c * (cap / has);
+        scattered[at] = lerp(clamped, c, outdoor);
+    }
 }
 #endif
 
@@ -1317,7 +1379,14 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
+    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (outdoor >= 0.999) {
+        return;
+    }
+    float3 orig = reflected[at.xy];
+    orig = finite3(orig) ? max(orig, 0.0) : 0.0;
+    float3 indoor_res = mix_specular(found, orig, constant);
+    reflected[at.xy] = lerp(indoor_res, orig, outdoor);
 }
 #endif
 
@@ -1354,7 +1423,14 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     }
 #endif
 #ifdef BOUND_SKY
-    reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
+    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (outdoor >= 0.999) {
+        return;
+    }
+    float3 orig = reflected[at.xy];
+    orig = finite3(orig) ? max(orig, 0.0) : 0.0;
+    float3 indoor_res = mix_specular(found, orig, constant);
+    reflected[at.xy] = lerp(indoor_res, orig, outdoor);
 #else
     reflected[at.xy] = found;
 #endif
@@ -1529,7 +1605,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * total_light, 2.5 * total_light);
     float3 room = cells[CELLS].rgb;
     room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
-    float3 room_light = no_ray != 0 ? min(room, max(found, 0.0)) : room;
+    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    float3 room_light = no_ray != 0 ? lerp(min(room, max(found, 0.0)), room, outdoor) : room;
     found = lerp(found, room_light, MEAN_SHARE) * level * open;
     if (trace_valid) {
         traced /= max(sum, 1e-6);
@@ -1588,9 +1665,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
-    was = limit_probe_light(was, found, most, no_ray);
+    float3 indoor_was = limit_probe_light(was, found, most, no_ray);
     // Never under `least` times the estimate (1 without rays; the band's with them).
-    float3 now = max(was, found * least);
+    float3 indoor_now = max(indoor_was, found * least);
+    // Outdoors (`outdoor -> 1.0`), blend straight back to the title's sanitized GI
+    // (`was`) without injecting `found` so daylight never enters positive feedback.
+    float3 now = lerp(indoor_now, was, outdoor);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -1626,10 +1706,12 @@ uint pack_spec(float3 c) {
 [numthreads(8, 8, 1)]
 void clamp_spec_packed(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+    float outdoor = outdoor_factor();
+    if (outdoor >= 0.999) return;
     float3 was = unpack_spec(spec_u[at.xy]);
     was = finite3(was) ? max(was, 0.0) : 0.0;
-    spec_u[at.xy] = pack_spec(min(was, cap));
+    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+    spec_u[at.xy] = pack_spec(lerp(min(was, cap), was, outdoor));
 }
 #endif
 
@@ -1639,10 +1721,12 @@ RWTexture2D<float3> spec_f : register(u0);
 [numthreads(8, 8, 1)]
 void clamp_spec_float(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+    float outdoor = outdoor_factor();
+    if (outdoor >= 0.999) return;
     float3 was = spec_f[at.xy];
     was = finite3(was) ? max(was, 0.0) : 0.0;
-    spec_f[at.xy] = min(was, cap);
+    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+    spec_f[at.xy] = lerp(min(was, cap), was, outdoor);
 }
 #endif
 "#;
@@ -1834,7 +1918,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
                 place: pipeline(if compact.is_some() { "PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER" } else { "PLACE\n#define WORLD_CACHE" }, s!("place"))?,
                 update: pipeline("WORLD_UPDATE", s!("world_update"))?,
                 reflect: pipeline("WORLD_REFLECT", s!("world_reflect"))?,
-                bound: pipeline(if specular().is_some_and(|s| s.sky > 0.0) { "BOUND\n#define WORLD_BOUND\n#define BOUND_SKY" } else { "BOUND\n#define WORLD_BOUND" }, s!("bound_light"))?,
+                bound: pipeline(if !crate::rt::on() || specular().is_some_and(|s| s.sky > 0.0) { "BOUND\n#define WORLD_BOUND\n#define BOUND_SKY" } else { "BOUND\n#define WORLD_BOUND" }, s!("bound_light"))?,
             })
         })().inspect_err(|e| tracing::warn!(error = %e, "world lighting cache unavailable; keeping neutral reflection fill")).ok()
     } else { None };
@@ -1853,7 +1937,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     } else { None };
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
     let reflect = if fill_asked() { None } else { pipeline("REFLECT", s!("reflect_light")).ok() };
-    let bound = if specular().is_some_and(|s| s.sky > 0.0) {
+    let bound = if !crate::rt::on() || specular().is_some_and(|s| s.sky > 0.0) {
         pipeline("BOUND\n#define BOUND_SKY", s!("bound_light")).or_else(|_| pipeline("BOUND", s!("bound_light")))
     } else {
         pipeline("BOUND", s!("bound_light"))
@@ -2451,8 +2535,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         camera_words(&mut words, views.depth_size, crate::frame::current(), camera);
         if role == Role::Resolve {
             static CAMERA_SAID: std::sync::Once = std::sync::Once::new();
-            if words[14] != 0 && words[17] != 0 {
-                CAMERA_SAID.call_once(|| tracing::info!("non-RT diffuse: history-aware screen tracer has a usable viewport record"));
+            if words[17] != 0 {
+                CAMERA_SAID.call_once(|| tracing::info!(
+                    camera_near = f32::from_bits(words[18]),
+                    camera_far = f32::from_bits(words[36]),
+                    hybrid = words[14] != 0,
+                    "non-RT diffuse: viewport camera active for true-meter indoor/outdoor classification"
+                ));
             }
         }
     }
@@ -2641,6 +2730,8 @@ mod tests {
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
+            ("BOUND\n#define BOUND_SKY", s!("bound_light")),
+            ("BOUND\n#define WORLD_BOUND\n#define BOUND_SKY", s!("bound_light")),
             ("CLAMP_SPEC_PACKED", s!("clamp_spec_packed")),
             ("CLAMP_SPEC_FLOAT", s!("clamp_spec_float")),
         ];
