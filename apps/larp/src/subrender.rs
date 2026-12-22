@@ -324,7 +324,8 @@ mod tests {
 
     #[test]
     fn lpt_mode_and_hoist_dep_parsing_defaults_and_opt_out() {
-        assert_eq!(parse_lpt_mode(None), LptMode::Off);
+        assert_eq!(parse_lpt_mode(None), LptMode::Dynamic);
+        assert_eq!(parse_lpt_mode(Some("")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("dynamic")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("dyn")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("auto")), LptMode::Dynamic);
@@ -337,6 +338,14 @@ mod tests {
         assert_eq!(parse_lpt_mode(Some("10")), LptMode::TopN(10));
         assert_eq!(parse_lpt_mode(Some("99")), LptMode::TopN(32));
         assert_eq!(parse_lpt_mode(Some("garbage")), LptMode::Off);
+
+        assert!(parse_default_on(None));
+        assert!(parse_default_on(Some("1")));
+        assert!(!parse_default_on(Some("0")));
+        assert!(!parse_default_on(Some("off")));
+        assert!(!parse_default_on(Some("false")));
+        assert!(!parse_split_opt_in(None));
+        assert!(parse_split_opt_in(Some("1")));
 
         assert_eq!(parse_hoist_dep_mode(None), (true, 6, "cap6"));
         assert_eq!(parse_hoist_dep_mode(Some("cap6")), (true, 6, "cap6"));
@@ -484,6 +493,7 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_48), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49B), 0x0329_8510);
+        assert_eq!(target_of(SITE_LIGHT_62EB), REFLECTION_LIGHTING_RVA);
         assert_eq!(target_of(SITE_LIGHT_63B4), 0x052D_22E0);
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
@@ -1560,6 +1570,7 @@ const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0
 const SITE_LIGHT_48: CallSitePatch = CallSitePatch { name: "light_at_48", rva: 0x015B_5C14, expected: [0xE8, 0x37, 0x3E, 0xDB, 0xFE] };
 const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x015B_5C66, expected: [0xE8, 0xE5, 0x3D, 0xDB, 0xFE] };
 const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva: 0x015B_6207, expected: [0xE8, 0x04, 0x23, 0xCE, 0x01] };
+const SITE_LIGHT_62EB: CallSitePatch = CallSitePatch { name: "light_at_62eb", rva: 0x015B_62EB, expected: [0xE8, 0x30, 0x40, 0xFE, 0x01] };
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
@@ -1777,10 +1788,11 @@ enum LptMode {
 
 fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     let Some(val) = val else {
-        return LptMode::Off;
+        return LptMode::Dynamic;
     };
     let s = val.trim().to_ascii_lowercase();
     match s.as_str() {
+        "" => LptMode::Dynamic,
         "0" | "off" | "false" | "no" => LptMode::Off,
         "all" | "full" => LptMode::All,
         "dyn" | "dynamic" | "auto" => LptMode::Dynamic,
@@ -1864,7 +1876,7 @@ const EMA_WRITE_DONE: u64 = 1 << 16;
 fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
-        && *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_FAST_POP").as_deref() == Ok("1"))
+        && *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SUBRENDER_FAST_POP").ok().as_deref()))
 }
 
 fn a2_first_enabled() -> bool {
@@ -2645,9 +2657,13 @@ fn parse_split_opt_in(value: Option<&str>) -> bool {
     value.is_some_and(|v| ["1", "true", "on", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
 
+fn parse_default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "false", "off", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -2675,7 +2691,7 @@ fn lighting_split_4way_enabled() -> bool {
 fn rt_phase_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_split_opt_in(std::env::var("LARP_RT_PHASE_BOOST").ok().as_deref());
+        let on = parse_default_on(std::env::var("LARP_RT_PHASE_BOOST").ok().as_deref());
         tracing::info!("perf: critical-path priority boost for RT phase=78 (LARP_RT_PHASE_BOOST) on={on}");
         on
     })
@@ -2683,7 +2699,7 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3638,6 +3654,22 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     f(a, b, c, d)
 }
 
+const REFLECTION_LIGHTING_RVA: usize = 0x0359_A320;
+
+/// Replaces `0x15b62eb: call 0x359a320`, which lights reflection rays.
+/// Part B's wait at `0x15b6207` only executes when a mirror is on screen;
+/// otherwise `0x15b61f4` skips past it and Part B can race Part A / A2 on
+/// the reflection global block (`0x2F`), causing night glass flicker.
+extern "system" fn light_at_62eb() -> u64 {
+    if TLS_LIGHT_ROLE.with(Cell::get) == 2 {
+        light_wait_past_46();
+    }
+    // SAFETY: `base + REFLECTION_LIGHTING_RVA` is the byte-verified target of this call.
+    let f: extern "system" fn() -> u64 =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + REFLECTION_LIGHTING_RVA) };
+    f()
+}
+
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
 /// waits for `PART_A_DONE`; in 3/4-way mode, Part C syncs at `0x15b63b4` via
 /// `LARP_LIGHTING_3WAY_SYNC` (default `past46`).
@@ -4287,6 +4319,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
                             (SITE_LIGHT_49, jump(larp_light_at_49 as *const () as usize)),
                             (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
+                            (SITE_LIGHT_62EB, call(light_at_62eb as *const () as usize)),
                             (SITE_LIGHT_4E, call(light_at_4e as *const () as usize)),
                         ],
                     )

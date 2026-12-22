@@ -346,6 +346,12 @@ static POOL_BUDGET: AtomicU64 = AtomicU64::new(0);
 static POOL_USED: AtomicU64 = AtomicU64::new(0);
 static CATEGORY_TARGET: AtomicU64 = AtomicU64::new(0);
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
+static REFUSALS_BY_REASON: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Budget failures, map rollbacks and arena space failures since the pool opened.
+pub(crate) fn refusal_counts() -> [u64; 3] {
+    REFUSALS_BY_REASON.each_ref().map(|counter| counter.load(Relaxed))
+}
 
 static MOTION: OnceLock<[usize; 4]> = OnceLock::new();
 
@@ -511,7 +517,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
 /// Automatic streaming category ceiling on 4 GB-class GPUs (effective budget
 /// under 5 GiB) when the launch did not pass an explicit `--stream-budget`.
-const ULTRA_TIGHT_STREAM_MOST: u64 = 384 << 20;
+/// 384 MiB forced heavy eviction/re-stream thrashing (~400+ MB/s on 4 GB cards);
+/// 960 MiB keeps the active neighborhood resident alongside `ask_texture_drop(2)`.
+const ULTRA_TIGHT_STREAM_MOST: u64 = 960 << 20;
 
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
     if asked != 0 {
@@ -715,6 +723,9 @@ pub fn open(base: usize, len: usize) {
     drop(lifecycle);
     CATEGORY_TARGET.store(0, Relaxed);
     REFUSALS.store(0, Relaxed);
+    for counter in &REFUSALS_BY_REASON {
+        counter.store(0, Relaxed);
+    }
     configure_streaming();
     let t = title();
     // SAFETY: the init thread still owns the live pool counters, before the first hand-out.
@@ -2028,6 +2039,7 @@ static COMMITTED: AtomicU64 = AtomicU64::new(0);
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     if matches!(i, REFUSED_BUDGET | REFUSED_MAPS | REFUSED_ROOM) {
+        REFUSALS_BY_REASON[i - REFUSED_BUDGET].fetch_add(n, Relaxed);
         REFUSALS.fetch_add(n, Relaxed);
     }
 }
@@ -2530,6 +2542,8 @@ mod tests {
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        assert_eq!(auto_category_target(0, 3500 * MIB, 4 << 30, false), 960 * MIB);
+        assert_eq!(auto_category_target(0, 2400 * MIB, 4 << 30, false), 800 * MIB);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);

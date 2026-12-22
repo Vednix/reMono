@@ -208,6 +208,22 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+pub(crate) fn host_gpu_handle(
+    handle: u64,
+    bound: &host::HostHeap,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE> {
+    let (heap, index) = shader_slot(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    if !std::ptr::eq(host.as_ref(), bound)
+        || index >= bound.count()
+        || index == bound.title_null()
+        || heap.handle(index) != Some(handle)
+    {
+        return None;
+    }
+    Some(bound.gpu_handle(index))
+}
+
 /// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
 /// in `pending` for replay on first bind when `heap.host` is not yet created.
 fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {

@@ -66,7 +66,12 @@ fn exercise(
     if eligible(pending) {
         let start = Instant::now();
         // SAFETY: an open direct list and a live PSO of its device.
-        unsafe { scratch.list.SetPipelineState(&p.pso) };
+        unsafe {
+            scratch.list.SetPipelineState(&p.pso);
+            if let Some(emu) = &p.mesh_emu {
+                scratch.list.SetPipelineState(&emu.compute.cs_pso);
+            }
+        }
         *elapsed = Some(start.elapsed());
     }
     // SAFETY: exactly one close per open. SetPipelineState returns void,

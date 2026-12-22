@@ -19,6 +19,7 @@ pub struct Hardware {
     pub supports_rt: bool,
     pub supports_dlss: bool,
     pub supports_mesh_shaders: bool,
+    pub supports_barycentrics: Option<bool>,
     pub supports_rebar: bool,
     pub is_intel_arc: bool,
     pub desktop_width: Option<u32>,
@@ -276,11 +277,11 @@ fn recommend_preload(ram_bytes: Option<u64>, vram_bytes: Option<usize>) -> Strin
 }
 
 /// Probes real DirectX 12 hardware capabilities on `adapter`:
-/// returns `Some((supports_rt_dxr11, supports_mesh_shaders_sm66))`.
+/// returns `Some((supports_rt_dxr11, supports_mesh_shaders_sm66, barycentrics))`.
 #[cfg(windows)]
 fn probe_d3d12_features(
     adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
-) -> Option<(bool, bool)> {
+) -> Option<(bool, bool, Option<bool>)> {
     use windows::{
         Win32::Graphics::{
             Direct3D::D3D_FEATURE_LEVEL_12_0,
@@ -331,7 +332,14 @@ fn probe_d3d12_features(
             && opts7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
             && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
 
-        Some((rt_ok, mesh_ok))
+        use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3};
+        let mut opts3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let barycentrics = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS3,
+            (&raw mut opts3).cast(),
+            std::mem::size_of_val(&opts3) as u32,
+        ).ok().map(|_| opts3.BarycentricsSupported.as_bool());
+        Some((rt_ok, mesh_ok, barycentrics))
     }
 }
 
@@ -528,10 +536,10 @@ pub fn detect() -> Hardware {
             });
             let d3d12_caps = adapter.as_ref().and_then(|(adp, _)| probe_d3d12_features(adp));
             let supports_rt = d3d12_caps
-                .map(|(rt, _)| rt)
+                .map(|(rt, _, _)| rt)
                 .unwrap_or_else(|| gpu_supports_rt(gpu_name.as_deref()));
             let supports_mesh_shaders = d3d12_caps
-                .map(|(_, mesh)| mesh)
+                .map(|(_, mesh, _)| mesh)
                 .unwrap_or_else(|| gpu_supports_mesh_shaders(gpu_name.as_deref()));
             let supports_dlss = gpu_supports_dlss(gpu_name.as_deref());
             let supports_rebar = gpu_supports_rebar(gpu_name.as_deref());
@@ -552,6 +560,7 @@ pub fn detect() -> Hardware {
                 supports_rt,
                 supports_dlss,
                 supports_mesh_shaders,
+                supports_barycentrics: d3d12_caps.and_then(|caps| caps.2),
                 supports_rebar,
                 is_intel_arc,
                 desktop_width: None,
@@ -606,6 +615,7 @@ pub fn detect() -> Hardware {
         supports_rt: true,
         supports_dlss: false,
         supports_mesh_shaders: true,
+        supports_barycentrics: None,
         supports_rebar: false,
         is_intel_arc: false,
         desktop_width: None,

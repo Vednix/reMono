@@ -94,6 +94,7 @@ mod formatviews;
 mod halves;
 mod host;
 mod indirect;
+mod mesh_emu;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -122,6 +123,7 @@ mod memory;
 mod shadow;
 mod safecopy;
 mod staging;
+mod ambient;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]

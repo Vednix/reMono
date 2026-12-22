@@ -2,6 +2,34 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.3
+
+Major performance, stability, non-RT lighting, and broad GPU compatibility stable release — introducing native MSVC Fat-LTO + steady-state PGO builds, hardware-free DirectX 12 Mesh Shader emulation (AMD RDNA 1 & NVIDIA Pascal), clean non-RT specular/window lighting, fast-driving stutter elimination on 4-core/6-core CPUs, and explicit 4 / 6 / 8 / 10 / 12 GB+ VRAM presets. **100% shader-cache compatible with `v1.1.0`–`v1.2.2-beta.2` on native Mesh Shader GPUs** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation required).
+
+### Engine (`reMono.exe`)
+- **Native MSVC Fat-LTO + Steady-State PGO Build (`x86-64-v3`, Zero MinGW DLLs):**
+  - Switched release compilation from MinGW GNU to native MSVC (`clang-cl` + `lld-link`, `lto = "fat"`, `codegen-units = 1`, steady-state gameplay PGO), eliminating ~10% GNU TLS overhead (`FlsSetValue`), cutting binary size to ~31 MB, and delivering higher average FPS, higher GPU utilization, and lower CPU usage across both indoor and open-world city scenes.
+- **CPU, Command-List & Fast-Driving Optimizations (4C/6C/8C+ CPUs):**
+  - Added `LARP_D3D_BG_PIN` (default ON): confines D3D12 background compiler threads to a single `IDLE`-priority logical thread so 4-core and 6-core CPUs keep maximum headroom for game and render workers.
+  - Made disk caching of `plain-zlib` DirectStorage assets opt-in (`LARP_DSTORAGE_STORE_ZLIB=1`, default OFF; BCPack remains ON), eliminating multi-second streaming freezes while driving at high speed (validated across 180 km/h · 8.6 km runs with zero hitches >= 100 ms on 6C/12T + 8 GB VRAM).
+  - Added AVX2 shadow-page scanning (`changed_runs_avx2`), `PRIVATE_COUNT` lock-skipping in object teardown, `watchable_pages` write-watch filtering, AVX2 hot-job acceleration, dynamic LPT subrender worker scheduling, opt-in queue coalescing (`LARP_QUEUE_COALESCE=1`), and reduced command-allocator churn (`DEFAULT_PENDING_CLOSES = 8`, `-60%` allocator usage).
+- **DirectX 12 Mesh Shader Emulation (AMD RDNA 1 / RX 5000 & NVIDIA Pascal / GTX 1000):**
+  - Automatically activates on GPUs without hardware Mesh Shaders (or via `LARP_MESH_EMU=1`), lowering console mesh shaders into `cs_6_6` compute + indexed branchless `vs_6_6` passthrough shaders while reusing the title's original Pixel Shaders.
+  - Uses coalesced Structure-of-Arrays (SoA) vertex storage, contiguous `R32_UINT` triangle index buffers with `DrawIndexedInstanced` hardware post-transform vertex cache reuse, deferred fixed-state batching, adaptive multi-slab ring budgets (`32 MiB` on 4 GB, `64 MiB` on 6 GB, `192 MiB / 24 slabs` on 8 GB, `256 MiB` on 12 GB+), and an isolated warm manifest (`warm-manifest-v2-mesh-emu.bin`).
+  - Note: Mesh Shader emulation is functional and validated on real AMD RX 5700 (RDNA 1) hardware and continues to receive performance improvements in upcoming releases.
+- **Non-RT Interior & Window Lighting Fix (`LARP_RT=off`):**
+  - Added `ambient.rs` specular and translucent GI resolve clamping (`LARP_AMBIENT_RESOLVE_SPEC`, default `0.15` when `!rt::on()`) alongside indirect `CS_RayMiss` hooking, eliminating frosted white window borders, speckled blinds, and tiled-floor blotches on non-RT GPUs (RX 5700, GTX 1060, GTX 1650) with zero impact on hardware RT or `translator-id`.
+  - Added `SITE_LIGHT_62EB` to eliminate nighttime glass reflection flicker.
+- **Overlay & Boot Splash Fixes:**
+  - Fixed the boot shader-compilation progress bar prematurely displaying `100%` before the pipeline queue drained (now strictly monotonic and capped at `99%` until drained).
+  - Fixed `REMONO-X` / `REMONO-S` HUD version badges across release, preview, beta, and dev builds.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Explicit 4 / 6 / 8 / 10 / 12 GB+ `1-Click Auto-Hardware` Presets:**
+  - Refined automatic hardware recommendations across all VRAM tiers: 4 GB (720p Quality, Textures -2, 70/50/50%, Essential preload), 6 GB (1080p, Textures -1, Essential preload), 8 GB (Series S 1080p, Essential preload, ReBAR Direct off), 10 GB (Series S 1440p Full textures, avoiding the Series X paging cliff), and 12–16 GB+ (Series X native resolution with ReBAR Direct Auto).
+  - Updated hardware compatibility banners to clearly reflect active **Mesh Shader emulation** on RDNA 1 / Pascal GPUs, added controls for forced emulation and ring buffer sizing, and kept guided Frame Generation selection (Native first recommended).
+  - Added automatic log rotation and physical-core-aware subrender worker limits.
+
 ## `v1.2.2-beta.2`
 
 Community-driven stability, VRAM tuning, hardware capability diagnostics, and Launcher UX polish release based on real-world `v1.2.2-beta.1` testing across 4 GB, 6 GB, 8 GB, and 16 GB GPUs. Fully shader-cache compatible with `v1.1.0`–`v1.2.2-beta.1` (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation required).

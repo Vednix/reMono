@@ -65,6 +65,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
+    ambient_role: OnceLock<Option<crate::ambient::Role>>,
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
@@ -77,6 +78,33 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Emulated Compute + Passthrough Vertex shaders for console mesh shaders.
+    mesh_emu: OnceLock<Option<MeshEmuShader>>,
+    /// Depth-only (`PS == None`) emulated Compute + Passthrough Vertex variant.
+    mesh_emu_depth: OnceLock<Option<MeshEmuShader>>,
+    /// Shared live Compute PSO across active emulated mesh pipelines using this mesh shader.
+    pub(crate) mesh_emu_compute: Mutex<std::sync::Weak<host::MeshEmuCompute>>,
+    /// Shared live depth-only Compute PSO across active depth-only emulated mesh pipelines.
+    pub(crate) mesh_emu_depth_compute: Mutex<std::sync::Weak<host::MeshEmuCompute>>,
+}
+
+/// Emulated Compute Shader + Passthrough Vertex Shader generated from a console
+/// mesh shader container (`larp_shader::emit::mesh_emu::translate`).
+pub(crate) struct MeshEmuShader {
+    pub(crate) translated: Translated,
+    pub(crate) cs_dxil: Arc<[u8]>,
+    pub(crate) vertex: Arc<[u8]>,
+    pub(crate) group_bytes: u32,
+}
+
+/// Global deduplication cache for Passthrough Vertex Shader DXIL bytecodes,
+/// keyed by `OSG1` layout signature hash (`Programs::layout_key`).
+static PASSTHROUGH_VS: Mutex<Option<HashMap<u64, Arc<[u8]>>>> = Mutex::new(None);
+
+fn intern_passthrough_vs(layout_key: u64, bytes: Vec<u8>) -> Arc<[u8]> {
+    let mut guard = PASSTHROUGH_VS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    Arc::clone(map.entry(layout_key).or_insert_with(|| Arc::from(bytes)))
 }
 
 impl std::fmt::Debug for Shader {
@@ -179,12 +207,17 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                ambient_role: OnceLock::new(),
                 container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                mesh_emu: OnceLock::new(),
+                mesh_emu_depth: OnceLock::new(),
+                mesh_emu_compute: Mutex::new(std::sync::Weak::new()),
+                mesh_emu_depth_compute: Mutex::new(std::sync::Weak::new()),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -231,6 +264,13 @@ impl Translated {
 }
 
 impl Shader {
+    pub(crate) fn ambient_role(&self) -> Option<crate::ambient::Role> {
+        if self.stage != "compute" {
+            return None;
+        }
+        *self.ambient_role.get_or_init(|| crate::ambient::role(&self.container))
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -282,6 +322,82 @@ impl Shader {
         }
         shed_slot(&self.unreplaced, &self.container, false, reload)
     }
+    /// Emulated Compute + Passthrough Vertex translation for a console mesh
+    /// shader (`larp_shader::emit::mesh_emu::translate`), cached once per
+    /// unique mesh shader container.
+    pub(crate) fn mesh_emu(&self) -> Option<&MeshEmuShader> {
+        if self.stage != "mesh" || self.container.is_empty() {
+            return None;
+        }
+        self.mesh_emu.get_or_init(|| self.build_mesh_emu_variant(false)).as_ref()
+    }
+
+    /// Depth-only (`PS == None`) emulated Compute + Passthrough Vertex variant
+    /// (`larp_shader::emit::mesh_emu::translate_depth_only`). Prunes non-system
+    /// vertex outputs to cut ring footprint and bandwidth by 6-14x on shadow
+    /// and Z-prepass draws. Disable with `LARP_MESH_EMU_DEPTH_ONLY=0`.
+    pub(crate) fn mesh_emu_depth_only(&self) -> Option<&MeshEmuShader> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            !std::env::var("LARP_MESH_EMU_DEPTH_ONLY")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+        });
+        if !enabled || self.stage != "mesh" || self.container.is_empty() {
+            return None;
+        }
+        self.mesh_emu_depth
+            .get_or_init(|| self.build_mesh_emu_variant(true))
+            .as_ref()
+    }
+
+    fn build_mesh_emu_variant(&self, depth_only: bool) -> Option<MeshEmuShader> {
+        let replaced = self.translated().is_some_and(|t| t.replaced);
+        let native_t = if replaced {
+            self.unreplaced_translated()?
+        } else {
+            self.translated()?
+        };
+        let native_dxil = self.dxil_bytes(false, replaced)?;
+        let res = if depth_only {
+            larp_shader::emit::mesh_emu::translate_depth_only(&self.container, &native_dxil)
+        } else {
+            larp_shader::emit::mesh_emu::translate(&self.container, &native_dxil)
+        };
+        let mut programs = match res {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    hash = %self.hash,
+                    depth_only,
+                    error = %e,
+                    "mesh emulation: mesh shader could not be lowered to Compute + Vertex"
+                );
+                return None;
+            }
+        };
+        let cs_dxil: Arc<[u8]> = Arc::from(std::mem::take(&mut programs.compute.dxil));
+        let vertex = intern_passthrough_vs(programs.layout_key, programs.vertex);
+        let translated = Translated {
+            host: programs.compute,
+            used: native_t.used.clone(),
+            stores: native_t.stores,
+            stores_by_address: native_t.stores_by_address,
+            stores_images: native_t.stores_images,
+            threads: Some([128, 1, 1]),
+            replaced: false,
+            dxil: Mutex::new(Some(Arc::clone(&cs_dxil))),
+            plan: OnceLock::new(),
+        };
+        Some(MeshEmuShader {
+            translated,
+            cs_dxil,
+            vertex,
+            group_bytes: programs.group_bytes,
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     #[inline(always)]
@@ -619,12 +735,17 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
+        ambient_role: OnceLock::new(),
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
         translated,
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        mesh_emu: OnceLock::new(),
+        mesh_emu_depth: OnceLock::new(),
+        mesh_emu_compute: Mutex::new(std::sync::Weak::new()),
+        mesh_emu_depth_compute: Mutex::new(std::sync::Weak::new()),
     }))
 }
 
@@ -1168,6 +1289,11 @@ mod make;
 pub(crate) use make::made_since_last;
 mod manifest;
 
+/// The folder the pipelines' blobs are kept in, if they are kept.
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
@@ -1430,7 +1556,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, ambient_role: OnceLock::new(), container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, mesh_emu: OnceLock::new(), mesh_emu_depth: OnceLock::new(), mesh_emu_compute: Mutex::new(std::sync::Weak::new()), mesh_emu_depth_compute: Mutex::new(std::sync::Weak::new()) }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

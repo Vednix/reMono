@@ -469,6 +469,23 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+/// Whether [`unless_on_disk`] warming pass is currently active on this thread.
+pub(super) fn is_warming() -> bool {
+    WARMING.get().0
+}
+
+/// Marks the current warming pipeline as passed over on this thread and records
+/// `name` for the warm manifest (`take_last_name`).
+pub(super) fn mark_passed_over(name: &str) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    WARMING.set((true, true));
+}
+
+/// Records `name` as the manifest blob name for the current thread's pipeline.
+pub(super) fn record_last_name(name: &str) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
@@ -677,6 +694,17 @@ pub(super) fn pipeline(
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    pipeline_eager(name, kind, create)
+}
+
+/// Like [`pipeline`], without checking [`WARMING`] pass-over or overwriting
+/// `LAST_NAME` (used by two-PSO emulated mesh pipelines that check both blobs
+/// together before deciding to pass over).
+pub(super) fn pipeline_eager(
+    name: &str,
+    kind: &str,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {

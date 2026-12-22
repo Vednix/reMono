@@ -59,6 +59,9 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_INLINE_HELPERS",
     "LARP_REMONO_SCARLETT_W3",
     "LARP_REMONO_SCARLETT_W4",
+    "LARP_REMONO_RECYCLE_BUCKETS",
+    "LARP_REMONO_SPHERE_SELECT",
+    "LARP_REMONO_AT_POOL_GROW",
     "LARP_REMONO_SIMD_VIEWFINISH",
     "LARP_REMONO_FAST_MATBIND",
     // D3D12 Draw, Streaming & Anti-Stutter Engine
@@ -152,6 +155,8 @@ pub struct LaunchOptions {
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    pub force_mesh_emulation: bool,
+    pub mesh_ring_mb: Option<u32>,
     /// Controls how many graphics_no_depth PSOs are preloaded into RAM at startup:
     /// "off" | "drawn" | "auto" | "all" | "force".
     pub preload_no_depth: String,
@@ -176,6 +181,9 @@ pub struct LaunchOptions {
     pub one_queue: bool,
     pub heap_scatter: bool,
     pub send_as_prepared: bool,
+    /// Swap-chain frame latency mode: `1` (default, 2 backbuffers / lowest latency) or
+    /// `2` (3 backbuffers -> `LARP_FRAME_LATENCY=2` for extra GPU overlap when DLSS FG is off).
+    pub frame_latency: u8,
     /// ReBAR Direct Slab acceleration (`LARP_HEAP_DIRECT` + `LARP_OBJECT_DIRECT` + slab):
     /// `"auto"` (active automatically on GPUs with >= 12 GB VRAM) | `"on"` | `"off"`.
     pub rebar_direct_mode: String,
@@ -238,8 +246,10 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 0,
             lazy_pipelines: false,
+            force_mesh_emulation: false,
+            mesh_ring_mb: None,
             preload_no_depth: "auto".into(),
             shader_warm_profile: "auto".into(),
             high_priority: false,
@@ -253,6 +263,7 @@ impl Default for LaunchOptions {
             one_queue: true,
             heap_scatter: true,
             send_as_prepared: true,
+            frame_latency: 1,
             rebar_direct_mode: "auto".into(),
             remono_opt_overrides: BTreeMap::new(),
             no_mods: false,
@@ -376,14 +387,7 @@ impl Config {
             if local.is_dir() { local } else { PathBuf::new() }
         });
         let hw = crate::hardware::detect();
-        let mut launch = LaunchOptions::default();
-        launch.preload_no_depth = hw.recommended_preload;
-        let gpu_lower = hw.gpu.as_deref().unwrap_or("").to_ascii_lowercase();
-        let is_rtx_legacy = gpu_lower.contains("rtx 20")
-            || gpu_lower.contains("rtx 30")
-            || gpu_lower.contains("rtx 40");
-        // RTX 50 has native hardware MFG 2x/3x/4x via Streamline; non-NVIDIA GPUs do not use MFG-Unlocker.
-        launch.use_mfg_unlocker = is_rtx_legacy;
+        let launch = factory_reset_launch(&LaunchOptions::default(), &hw);
         let cfg = Self {
             paths: Paths {
                 game_dir,
@@ -442,9 +446,20 @@ impl Config {
                     config.paths.cache_dir = base.join("cache");
                     dirty = true;
                 }
-                let clamped = config.launch.subrender_workers.clamp(5, 8);
-                if clamped != config.launch.subrender_workers {
-                    config.launch.subrender_workers = clamped;
+                let logical_cores = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(16);
+                let normalized_workers = if config.launch.subrender_workers == 0 {
+                    0
+                } else if config.launch.subrender_workers == 8 && logical_cores < 14 {
+                    // Migrate the legacy hardcoded default (8) to Auto (0) on <= 6-core CPUs
+                    // so reMono scales recording workers without oversubscribing CPU cores.
+                    0
+                } else {
+                    config.launch.subrender_workers.clamp(5, 8)
+                };
+                if normalized_workers != config.launch.subrender_workers {
+                    config.launch.subrender_workers = normalized_workers;
                     dirty = true;
                 }
                 remember_title_id_from_game_dir(&config.paths.game_dir);
@@ -597,8 +612,12 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
-            (5..=8).contains(&options.subrender_workers),
-            "Subrender workers must be between 5 and 8"
+            options.subrender_workers == 0 || (5..=8).contains(&options.subrender_workers),
+            "Subrender workers must be 0 (auto) or between 5 and 8"
+        );
+        ensure!(
+            matches!(options.frame_latency, 1 | 2),
+            "Frame latency must be 1 (default / 2 buffers) or 2 (3 buffers)"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -1153,6 +1172,9 @@ pub fn factory_reset_launch(prev: &LaunchOptions, hw: &crate::hardware::Hardware
             launch.rebar_direct_mode = "off".to_owned();
         }
     }
+    if !hw.supports_rebar {
+        launch.rebar_direct_mode = "off".to_owned();
+    }
     if !hw.supports_rt {
         launch.rt = "off".to_owned();
     }
@@ -1224,6 +1246,15 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.launch.resolution = "3840x2160".into();
         assert!(cfg.validate().is_ok());
+
+        cfg.launch.subrender_workers = 0;
+        assert!(cfg.validate().is_ok());
+        cfg.launch.subrender_workers = 4;
+        assert!(cfg.validate().is_err());
+        cfg.launch.subrender_workers = 9;
+        assert!(cfg.validate().is_err());
+        cfg.launch.subrender_workers = 6;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -1276,6 +1307,7 @@ mod tests {
             supports_rt: true,
             supports_dlss: true,
             supports_mesh_shaders: true,
+            supports_barycentrics: None,
             supports_rebar: true,
             is_intel_arc: false,
             desktop_width: Some(2560),

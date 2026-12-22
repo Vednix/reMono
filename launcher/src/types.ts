@@ -37,6 +37,8 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
+  forceMeshEmulation: boolean
+  meshRingMb: number | null
   preloadNoDepth: string
   shaderWarmProfile: string
   highPriority: boolean
@@ -50,6 +52,7 @@ export interface LaunchOptions {
   oneQueue: boolean
   heapScatter: boolean
   sendAsPrepared: boolean
+  frameLatency: number
   rebarDirectMode: 'auto' | 'on' | 'off' | string
   remonoOptOverrides: Record<string, boolean>
   noMods: boolean
@@ -137,6 +140,7 @@ export interface Hardware {
   supportsRt: boolean
   supportsDlss: boolean
   supportsMeshShaders: boolean
+  supportsBarycentrics: boolean | null
   supportsRebar: boolean
   isIntelArc: boolean
 }

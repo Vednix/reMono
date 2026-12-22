@@ -113,6 +113,10 @@ mod interphigh;
 mod lower;
 mod made;
 mod meshexact;
+// BEGIN MESH EMULATION
+pub mod mesh_emu;
+pub use lower::{host_barycentrics, set_host_barycentrics};
+// END MESH EMULATION
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};

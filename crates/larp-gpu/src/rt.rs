@@ -251,6 +251,12 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether hardware ray tracing is currently active (DXR Tier 1.1+ ready and
+/// not disabled via `LARP_RT=off` or `LARP_SIMULATE_NO_RT=1`).
+pub(crate) fn on() -> bool {
+    !off() && !simulate_no_rt() && ready().is_some()
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)

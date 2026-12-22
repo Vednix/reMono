@@ -107,6 +107,7 @@ pub(crate) const SYNC_CLEAR_UAV: u32 = 0x8000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
@@ -1306,6 +1307,211 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
     // `barrier` outlives the call, and `dst` is borrowed from the caller.
     unsafe { list.list7().Barrier(&[group]) };
+}
+
+/// Scoped enhanced buffer barrier on the mesh-emulation ring buffer before a
+/// compute pass rewrites offset 0 (on list start or ring wrap-around): waits
+/// for prior vertex shader reads (and any prior compute writes) on `ring`.
+#[allow(dead_code)]
+pub(crate) fn mesh_emu_before_cs(list: &HostList, ring: &ID3D12Resource) {
+    let barrier = Buffer {
+        sync: [SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        resource: ring.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    record_buffers(list, &[barrier]);
+}
+
+/// Batched enhanced buffer barrier transitioning up to 32 distinct ring slabs
+/// from prior Index/Vertex/Compute use back to Compute UAV write in a single call.
+pub(crate) fn mesh_emu_before_cs_batch(list: &HostList, slabs: &[crate::mesh_emu::RingSlab]) {
+    crate::mesh_emu::note_ring_barrier();
+    let mut batch = [Buffer {
+        sync: [SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 32];
+    let mut count = 0usize;
+    for slab in slabs {
+        if count == batch.len() {
+            record_buffers(list, &batch[..count]);
+            count = 0;
+        }
+        batch[count].resource = slab.resource.as_raw();
+        count += 1;
+    }
+    if count > 0 {
+        record_buffers(list, &batch[..count]);
+    }
+}
+
+/// Scoped enhanced buffer barrier on the mesh-emulation ring buffer between
+/// the emulated mesh Compute pass (UAV write) and the Passthrough Vertex pass
+/// (SRV read).
+pub(crate) fn mesh_emu_cs_to_vs(list: &HostList, ring: &ID3D12Resource) {
+    crate::mesh_emu::note_ring_barrier();
+    let barrier = Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: ring.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    record_buffers(list, &[barrier]);
+}
+
+/// Batched enhanced buffer barrier transitioning up to 32 ring slabs selected
+/// by `used_mask` from Compute UAV write to Index+Vertex read in a single call.
+pub(crate) fn mesh_emu_cs_to_vs_mask(
+    list: &HostList,
+    slabs: &[crate::mesh_emu::RingSlab],
+    used_mask: u32,
+) {
+    if used_mask == 0 {
+        return;
+    }
+    crate::mesh_emu::note_ring_barrier();
+    let mut batch = [Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 32];
+    let mut count = 0usize;
+    let mut mask = used_mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(slab) = slabs.get(idx) {
+            batch[count].resource = slab.resource.as_raw();
+            count += 1;
+            if count == batch.len() {
+                record_buffers(list, &batch[..count]);
+                count = 0;
+            }
+        }
+    }
+    if count > 0 {
+        record_buffers(list, &batch[..count]);
+    }
+}
+
+/// Batched enhanced buffer barrier transitioning up to 16 distinct ring slabs
+/// from Compute UAV write to Passthrough Vertex SRV read in a single call.
+#[allow(dead_code)]
+pub(crate) fn mesh_emu_cs_to_vs_batch(list: &HostList, slabs: &[crate::mesh_emu::RingSlab]) {
+    crate::mesh_emu::note_ring_barrier();
+    let mut batch = [Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 32];
+    let mut count = 0usize;
+    for slab in slabs {
+        if count == batch.len() {
+            record_buffers(list, &batch[..count]);
+            count = 0;
+        }
+        batch[count].resource = slab.resource.as_raw();
+        count += 1;
+    }
+    if count > 0 {
+        record_buffers(list, &batch[..count]);
+    }
+}
+
+/// The barrier that opens a wave of emulated mesh draws, as one call (one
+/// wait on the card): the helper's argument buffers from its writes to the
+/// indirect fetches (`clamp_after_batch`), and the wave's slabs from the last
+/// wave's reads (and writes) to this wave's compute writes
+/// (`mesh_emu_before_cs_batch`).
+pub(crate) fn mesh_emu_wave_begin(
+    list: &HostList,
+    helper: &[*mut std::ffi::c_void],
+    slabs: &[crate::mesh_emu::RingSlab],
+) {
+    crate::mesh_emu::note_ring_barrier();
+    const MOST: usize = 16 + crate::mesh_emu::MAX_SLABS;
+    let none = Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX };
+    let mut batch = [none; MOST];
+    let mut count = 0usize;
+    for &res in helper.iter().take(16) {
+        batch[count] = Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource: res,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if helper.len() > 16 {
+        clamp_after_batch(list, &helper[16..]);
+    }
+    for slab in slabs.iter().take(crate::mesh_emu::MAX_SLABS) {
+        batch[count] = Buffer {
+            sync: [SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource: slab.resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    record_buffers(list, &batch[..count]);
+}
+
+/// Batched `clamp_after` (`SYNC_COMPUTE_SHADING/UAV -> SYNC_EXECUTE_INDIRECT/INDIRECT_ARGUMENT`)
+/// for wave-batched indirect mesh helper buffers.
+pub(crate) fn clamp_after_batch(list: &HostList, resources: &[*mut std::ffi::c_void]) {
+    let mut batch = [Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 32];
+    let mut count = 0usize;
+    for &res in resources {
+        if count == batch.len() {
+            record_buffers(list, &batch[..count]);
+            count = 0;
+        }
+        batch[count].resource = res;
+        count += 1;
+    }
+    if count > 0 {
+        record_buffers(list, &batch[..count]);
+    }
+}
+
+pub(crate) fn mesh_emu_stats_copy_before(list: &HostList, stats: &ID3D12Resource) {
+    let barrier = Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        resource: stats.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    record_buffers(list, &[barrier]);
+}
+
+pub(crate) fn mesh_emu_stats_copy_after(list: &HostList, stats: &ID3D12Resource) {
+    let barrier = Buffer {
+        sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS],
+        resource: stats.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    record_buffers(list, &[barrier]);
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {

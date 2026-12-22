@@ -607,6 +607,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // BEGIN MESH EMULATION
+    if !super::lower::host_barycentrics()
+        && super::translated_program(&c).is_ok_and(|p| p.stage == crate::native::HwStage::Ps)
+    {
+        f.u64(0xB4A1);
+        any = true;
+    }
+    // END MESH EMULATION
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

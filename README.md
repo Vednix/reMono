@@ -35,7 +35,7 @@
 ## Quick Installation (New Users)
 
 1. **Download** the **Full package** (`reMono-vX.Y.Z-win64-full.zip`) from the latest **[Releases](https://github.com/Vednix/reMono/releases)** page.
-   - The **`-full.zip`** archive includes everything needed to launch cleanly on any Windows 10/11 PC (`reMono.exe`, `reMono-Launcher.exe`, `WebView2Loader.dll`, MinGW GCC runtime DLLs, `sunset.rgb`, `shader-replace/`, and documentation).
+   - The **`-full.zip`** archive includes everything needed to launch cleanly on any Windows 10/11 PC (`reMono.exe` built natively with MSVC Fat-LTO + PGO, `reMono-Launcher.exe`, `WebView2Loader.dll`, Visual C++ & launcher runtime DLLs, `sunset.rgb`, `shader-replace/`, and documentation).
 2. **Extract** it into a new writable folder **outside** your game folder (example: `C:\Games\reMono`).
 3. **Run `reMono-Launcher.exe`**.
 4. In the welcome wizard, select your **Game Folder** (the folder containing `MicrosoftGame.config`).

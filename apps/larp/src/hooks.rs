@@ -3021,6 +3021,11 @@ pub fn remono_re_patches(blake3_hex: &str, base: usize) {
     if env_remono_on("LARP_REMONO_SCARLETT_W4", None) {
         remono_scarlett_w4(base);
     }
+    // 13. Wave 1 native job replacements & fixed-pool headroom:
+    //     - `LARP_REMONO_RECYCLE_BUCKETS` (`+0x55ae100`, `+0x55ae190`): 16-wide AVX2 sparse bucket recyclers
+    //     - `LARP_REMONO_SPHERE_SELECT` (`+0x54c03e0`): AVX2+FMA zero-hit skip sphere selector
+    //     - `LARP_REMONO_AT_POOL_GROW` (`+0xcc83ec`): 48B fixed pool 20k -> 80k entries
+    crate::native_jobs::install(blake3_hex, base);
 }
 
 /// Applies the 583 statically verified non-overlapping helper inlines and

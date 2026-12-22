@@ -302,8 +302,16 @@ fn monotonic_percent(prev: u64, made: u64, total: u64, drained: bool) -> u64 {
     if total == 0 {
         return prev;
     }
-    let cap = if drained { 100 } else { 99 };
-    prev.max((100 * made / total).min(cap))
+    let raw = (100 * made / total).min(100);
+    if drained && made >= total {
+        100
+    } else if prev >= 100 {
+        // A new compilation batch arrived after an earlier batch drained:
+        // show the real progress of the expanded queue instead of sticking at 100%.
+        raw.min(99)
+    } else {
+        prev.max(raw).min(99)
+    }
 }
 
 pub(crate) fn visible() -> bool {
@@ -350,7 +358,7 @@ pub(crate) fn progress(made: u64, total: u64, drained: bool) {
     MADE.store(made.min(total), Relaxed);
     TOTAL.store(total, Relaxed);
     let next = monotonic_percent(PERCENT.load(Relaxed), made, total, drained);
-    PERCENT.fetch_max(next, Relaxed);
+    PERCENT.store(next, Relaxed);
 }
 pub(super) fn tick() {
     if VISIBLE.load(Acquire) {
@@ -534,6 +542,9 @@ fn boot_progress_stays_monotonic_and_caps_until_drained() {
     // Only once drained does it reach 100%.
     p = monotonic_percent(p, 100_000, 100_000, true);
     assert_eq!(p, 100);
+    // If a new shader batch arrives after an earlier batch drained, drop back from 100% to actual progress.
+    p = monotonic_percent(p, 1_809, 2_696, false);
+    assert_eq!(p, 67);
 }
 
 #[test]

@@ -517,6 +517,13 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // BEGIN MESH EMULATION
+        if self.mesh.is_some() && matches!(opcode, 94 | 168 | 169 | 171 | 172)
+            && let Some(v) = super::mesh_emu::export(self, block, opcode, args)
+        {
+            return v;
+        }
+        // END MESH EMULATION
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -616,6 +623,13 @@ impl Shader {
             217,
             &[bind, r, f],
         );
+        // BEGIN MESH EMULATION
+        if slot == super::mesh_emu::SLOT {
+            let h = self.annotate(block, h, 13, 16);
+            self.root_cbvs.push((slot, h));
+            return h;
+        }
+        // END MESH EMULATION
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
         h
@@ -867,6 +881,9 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // BEGIN MESH EMULATION
+        let emulated = self.mesh.is_some() && super::mesh_emu::finish(&mut self);
+        // END MESH EMULATION
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -883,6 +900,13 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
+        // BEGIN MESH EMULATION
+        if emulated {
+            // Raw exports do not carry position semantics into the FP optimizer.
+            self.m.set_fast_fp(false);
+            self.m.set_allow_fmad_contract(false);
+        }
+        // END MESH EMULATION
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -904,6 +928,11 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        // BEGIN MESH EMULATION
+        if emulated && self.flags & flags::WAVE_OPS == 0 && self.wave_size.is_none() {
+            self.wave_size = super::mesh_emu::compute_wave_size();
+        }
+        // END MESH EMULATION
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -947,6 +976,32 @@ impl Shader {
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
             for (slot, _) in self.root_cbvs.clone() {
+                // BEGIN MESH EMULATION
+                if slot == super::mesh_emu::SLOT {
+                    let small = self.m.array(4, self.t.i32);
+                    let sty = self.m.named_struct("MeshEmuCbv", vec![small]);
+                    let sp = self.m.ptr(sty);
+                    let su = self.m.undef(sp);
+                    let ops = vec![
+                        Some(i32c(&mut self, cbv_list.len() as u32)),
+                        Some(self.m.md_value(su)),
+                        Some(empty),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 16)),
+                        None,
+                    ];
+                    cbv_list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 2,
+                        space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: 13,
+                    });
+                    continue;
+                }
+                // END MESH EMULATION
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),

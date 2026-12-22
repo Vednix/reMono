@@ -2325,15 +2325,13 @@ fn host_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     });
-    // On 4 GB-class discrete GPUs (`ultra_tight_budget`), place overflow read-only
-    // texture objects (`!TARGET && !DEPTH && !UNORDERED`) in PC RAM (`L0`) once
-    // VRAM passes 50% of budget so active render targets and shaders stay resident
-    // below the ~3.0 GB WDDM ceiling. Falls back to `DEFAULT` if refused.
+    // On 4 GB-class discrete GPUs (`ultra_tight_budget`), spill overflow read-only
+    // texture objects (`!TARGET && !DEPTH && !UNORDERED`) to PC RAM (`L0`) only
+    // once local VRAM approaches its ceiling (85% FG off / 70% FG on), keeping
+    // hot textures in fast local VRAM while headroom exists. Falls back to `DEFAULT`.
     let try_l0_tex = title.is_some()
         && d.flags & (TARGET | DEPTH | UNORDERED) == 0
-        && crate::cardmem::ultra_tight_budget()
-        && !crate::host::is_uma()
-        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * 35 / 100);
+        && crate::cardmem::should_spill_texture_object_l0();
     if try_l0_tex {
         heap.set(D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,

@@ -765,6 +765,53 @@ pub(crate) fn note_l0_placed(bytes: u64) {
     }
 }
 
+/// Pure threshold check for spilling streamed textures into PC RAM (`L0`).
+/// Keeps active textures in fast local VRAM until `target()` (or 85% / 75% with FG
+/// on 4 GB-class GPUs) instead of prematurely forcing PCIe reads at low VRAM use.
+pub(crate) fn streamed_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
+    if f.budget == 0 {
+        return false;
+    }
+    if f.used >= f.target() {
+        return true;
+    }
+    if ultra_tight {
+        let pct = if fg_active { 75u128 } else { 85u128 };
+        return u128::from(f.used) * 100 >= u128::from(f.budget) * pct;
+    }
+    false
+}
+
+/// Pure threshold check for spilling read-only texture objects into PC RAM (`L0`)
+/// on 4 GB-class GPUs once local VRAM approaches its ceiling.
+pub(crate) fn texture_object_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
+    if f.budget == 0 || !ultra_tight {
+        return false;
+    }
+    if f.used >= f.target() {
+        return true;
+    }
+    let pct = if fg_active { 70u128 } else { 85u128 };
+    u128::from(f.used) * 100 >= u128::from(f.budget) * pct
+}
+
+/// Pure threshold check for spilling hot Title Memory Copies into PC RAM (`L0`).
+/// Keeps active vertex/constant/skinning copies in local VRAM while headroom exists
+/// (up to `copies_spill_pct` = 85% FG off / 50% FG on for 4 GB cards; `target()` on 6+ GB).
+pub(crate) fn copies_l0_spill_needed(f: Figures, size: u64, ultra_tight: bool, fg_active: bool) -> bool {
+    if f.budget == 0 {
+        return false;
+    }
+    if f.used >= f.target() {
+        return true;
+    }
+    if ultra_tight {
+        let pct = if fg_active { 50u128 } else { 85u128 };
+        return u128::from(f.used.saturating_add(size)) * 100 >= u128::from(f.budget) * pct;
+    }
+    false
+}
+
 /// Whether overflow streamed textures may spill to PC RAM (`L0`) instead of
 /// growing VRAM heaps past budget (`LARP_STREAM_L0_SPILL=0` disables; default on).
 pub(crate) fn should_spill_streamed_l0() -> bool {
@@ -776,10 +823,25 @@ pub(crate) fn should_spill_streamed_l0() -> bool {
     if !on || crate::host::is_uma() {
         return false;
     }
-    figures().is_some_and(|f| {
-        f.budget != 0
-            && (f.used >= f.target() || (ultra_tight_budget() && f.used >= f.budget * 45 / 100))
-    })
+    let fg = crate::dlssfg::generated_each() > 0;
+    figures().is_some_and(|f| streamed_l0_spill_needed(f, ultra_tight_budget(), fg))
+}
+
+/// Whether read-only texture objects on a 4 GB-class discrete GPU should spill
+/// to PC RAM (`L0`) to protect local VRAM headroom for render targets.
+pub(crate) fn should_spill_texture_object_l0() -> bool {
+    if !ultra_tight_budget() || crate::host::is_uma() {
+        return false;
+    }
+    let fg = crate::dlssfg::generated_each() > 0;
+    figures().is_some_and(|f| texture_object_l0_spill_needed(f, true, fg))
+}
+
+/// Whether a Title Memory Copy of `size` bytes should spill to PC shared memory (`L0`)
+/// instead of staying in fast local VRAM.
+pub(crate) fn should_spill_copies_l0(size: u64) -> bool {
+    let fg = crate::dlssfg::generated_each() > 0;
+    figures().is_some_and(|f| copies_l0_spill_needed(f, size, ultra_tight_budget(), fg))
 }
 
 /// Percentage of DXGI card budget above which `LARP_OBJECT_DIRECT` backs off
@@ -1251,5 +1313,21 @@ mod tests {
         assert_eq!(t_no_fg - t_fg, ULTRA_TIGHT_FG_EXTRA_MARGIN);
         // 8 GB cards are unaffected by the ultra-tight FG extra margin.
         assert_eq!(Figures::target_for(budget, false), Figures::target_for(budget, true));
+
+        // 4 GB-class cards keep active textures and buffer copies in local VRAM up to 85%
+        // (no premature PCIe L0 spill at 35-45% or frame 0), then spill cleanly near ceiling.
+        let b4 = 3400 << 20;
+        let at50 = Figures { budget: b4, system: b4, used: 1700 << 20 };
+        let at78 = Figures { budget: b4, system: b4, used: 2652 << 20 };
+        let at86 = Figures { budget: b4, system: b4, used: 2924 << 20 };
+        assert!(!streamed_l0_spill_needed(at50, true, false));
+        assert!(!streamed_l0_spill_needed(at78, true, false));
+        assert!(streamed_l0_spill_needed(at86, true, false));
+        assert!(streamed_l0_spill_needed(at78, true, true));
+        assert!(!texture_object_l0_spill_needed(at50, true, false));
+        assert!(texture_object_l0_spill_needed(at86, true, false));
+        assert!(!copies_l0_spill_needed(at50, 16 << 20, true, false));
+        assert!(copies_l0_spill_needed(at50, 16 << 20, true, true));
+        assert!(copies_l0_spill_needed(at86, 16 << 20, true, false));
     }
 }

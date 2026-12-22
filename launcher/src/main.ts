@@ -1029,6 +1029,11 @@ async function handleClick(el: HTMLElement): Promise<void> {
       scheduleSaveConfig()
       render()
       return
+    case 'launch-frame-latency':
+      state.config.launch.frameLatency = value === '2' ? 2 : 1
+      scheduleSaveConfig()
+      render()
+      return
     case 'launch-ps-driver':
       state.config.launch.psDriverMode = value
       scheduleSaveConfig()
@@ -1188,13 +1193,18 @@ async function handleClick(el: HTMLElement): Promise<void> {
       render()
       return
     case 'open-preset-preview':
+      state.presetPreviewFg = false
       state.showPresetPreviewModal = true
+      render()
+      return
+    case 'toggle-preset-preview-fg':
+      state.presetPreviewFg = !state.presetPreviewFg
       render()
       return
     case 'confirm-apply-recommended': {
       state.showPresetPreviewModal = false
       const lang = getLang(state)
-      const plan = computeRecommendedPresetPlan(state.hardware, lang)
+      const plan = computeRecommendedPresetPlan(state.hardware, lang, state.presetPreviewFg)
       try {
         state.configSnapshot = await invoke<ConfigSnapshotInfo>('save_config_snapshot', {
           config: state.config,
@@ -1212,6 +1222,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.streamBudget = plan.launch.streamBudget
       state.config.launch.cardBudget = plan.launch.cardBudget
       state.config.launch.lazyPipelines = plan.launch.lazyPipelines
+      state.config.launch.subrenderWorkers = 0
+      state.config.launch.frameLatency = 1
       await persistConfigNow()
       await saveSettingsBatch(plan.settings)
       showToast(plan.toastMsg)
@@ -1232,6 +1244,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       const dh = hw?.desktopHeight ?? 1080
       const lang = getLang(state)
       if (value === 'recommended') {
+        state.presetPreviewFg = false
         state.showPresetPreviewModal = true
         render()
         return
@@ -1244,6 +1257,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.rebarDirectMode = vramGb >= 11.5 ? 'auto' : 'off'
         state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
         state.config.launch.lazyPipelines = false
+        state.config.launch.subrenderWorkers = 0
         await persistConfigNow()
         await saveSettingsBatch({
           upscaler,
@@ -1314,8 +1328,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
         await navigator.clipboard.writeText(prompt)
         const msg =
           lang === 'en'
-            ? 'AI diagnostic prompt copied! Paste it into ChatGPT or Gemini and attach the .zip from "Export Logs (.zip)".'
-            : 'Prompt técnico copiado! Cole no ChatGPT ou Gemini e anexe o .zip gerado em "Exportar Logs (.zip)".'
+            ? 'AI diagnostic prompt copied! Paste it into ChatGPT and attach the .zip from "Export Logs (.zip)".'
+            : 'Prompt técnico copiado! Cole no ChatGPT e anexe o .zip gerado em "Exportar Logs (.zip)".'
         state.benchmarkNotice = { text: msg, tone: 'ok' }
         showToast(msg)
       } catch (err) {
@@ -2634,10 +2648,19 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
       scheduleSaveConfig()
       return
     }
-    case 'launch-subrender':
-      state.config.launch.subrenderWorkers = Number(el.value) || 8
+    case 'launch-mesh-ring':
+      state.config.launch.meshRingMb = Number(el.value) || null
       scheduleSaveConfig()
       return
+    case 'launch-subrender': {
+      const parsed = Number(el.value)
+      state.config.launch.subrenderWorkers =
+        Number.isFinite(parsed) && parsed === 0
+          ? 0
+          : Math.min(8, Math.max(5, Math.trunc(parsed) || 0))
+      scheduleSaveConfig()
+      return
+    }
     case 'launch-auto-backup-count': {
       const n = Math.max(0, Math.min(100, Number(el.value) || 0))
       state.config.launch.autoSaveBackupCount = n

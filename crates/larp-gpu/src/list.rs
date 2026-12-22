@@ -198,13 +198,24 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 }
 
 /// The host list behind a title list, if there is a host GPU.
+/// Flushes any queued wave-batched emulated mesh draws first so barriers,
+/// copies, clears, queries, and list closes always observe exact draw order.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let this = thin::for_external(this);
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let list_ref = unsafe { &*this.cast::<List>() };
+    let host = list_ref.host.as_ref()?;
+    if host.mesh_emu_pending() {
+        list_ref
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_mesh_wave(host);
+    }
+    Some(host)
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -280,6 +291,9 @@ pub(crate) fn with_recording<R>(
     host.note_gpu_work();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    if host.mesh_emu_pending() {
+        state.flush_mesh_wave(host);
+    }
     Some(f(host, &mut state))
 }
 
@@ -2280,7 +2294,12 @@ mod state {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state(this, |list, s| {
+            if list.mesh_emu_pending() {
+                s.flush_mesh_wave(list);
+            }
+            s.set_heaps(items(heaps, count));
+        });
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
@@ -2700,6 +2719,11 @@ impl ValueWait {
     #[cfg(test)]
     pub(crate) fn for_test(address: u64, comparison: u32, reference: u64) -> Self {
         Self { address, comparison, reference, mask: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn always_met() -> Self {
+        Self { address: 0, comparison: 8, reference: 0, mask: None }
     }
 
     /// Whether the memory holds what is waited for now.

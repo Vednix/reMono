@@ -2832,6 +2832,23 @@ pub fn set_host_rdna2(on: bool) {
 pub fn host_is_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
+// BEGIN MESH EMULATION
+
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator whether the host GPU reports
+/// `D3D12_OPTIONS3::BarycentricsSupported`. GPUs without it (AMD RDNA 1,
+/// NVIDIA Pascal) reject graphics PSOs declaring `SV_Barycentrics` or
+/// `attributeAtVertex` with `E_INVALIDARG`.
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_BARYCENTRICS.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU supports D3D12 barycentrics (`true` by default).
+pub fn host_barycentrics() -> bool {
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+// END MESH EMULATION
 
 /// A switch that is on for AMD hosts and off for others unless `name` says `0` or `1`.
 fn amd_switch(name: &str) -> bool {
@@ -4514,6 +4531,11 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        // BEGIN MESH EMULATION
+        if self.s.mesh.is_some() {
+            super::mesh_emu::begin(&mut self.s).map_err(|w| unsupported(0, w))?;
+        }
+        // END MESH EMULATION
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -4941,6 +4963,17 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        // BEGIN MESH EMULATION
+        if !host_barycentrics() {
+            // GPUs without D3D12_OPTIONS3::BarycentricsSupported (AMD RDNA 1,
+            // NVIDIA Pascal) refuse graphics PSOs whose DXIL declares
+            // SV_Barycentrics with E_INVALIDARG (0x80070057). Console shaders
+            // do not use HLSL SV_Barycentrics; these reads are dead or
+            // overwritten entry VGPRs from SSA merging.
+            let _ = (kind, index);
+            return Val::I32(self.s.m.i32(0));
+        }
+        // END MESH EMULATION
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -13796,6 +13829,18 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        // BEGIN MESH EMULATION
+        if !host_barycentrics() {
+            let _ = k;
+            let entry = self.s.entry;
+            let v = match self.load_any_input(id, col) {
+                Val::I32(x) => x,
+                Val::Bit(b) => self.s.m.cast(entry, Cast::ZExt, b, self.s.t.i32),
+                Val::Missing(_) => self.s.m.i32(0),
+            };
+            return self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32);
+        }
+        // END MESH EMULATION
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;

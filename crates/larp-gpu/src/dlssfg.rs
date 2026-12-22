@@ -401,6 +401,10 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+pub(crate) fn current_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Latest valid camera world position `[x, y, z]` (f32 bits) for lightweight
 /// 5-second gameplay telemetry (position + movement/driving speed in km/h).
 static LAST_CAM_POS: [std::sync::atomic::AtomicU32; 3] = [

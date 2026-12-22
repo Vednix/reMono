@@ -1356,7 +1356,9 @@ impl ShaderCompiler {
                     .env("NO_COLOR", "1")
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .arg("warm-pipelines");
+                    .arg("warm-pipelines")
+                    .arg("--no-quad-masks");
+                crate::process::apply_mesh_options(&mut wcmd, &config.launch);
                 if let Some(cat) = catalog_dir {
                     wcmd.arg("--catalog").arg(cat);
                 }

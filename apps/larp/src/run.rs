@@ -7,11 +7,24 @@ use crate::{Console, Unimplemented};
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
     unsafe extern "C" {
+        fn __llvm_profile_reset_counters();
         fn __llvm_profile_write_file() -> i32;
     }
     let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+        let warmup_secs: u64 = std::env::var("LARP_PGO_WARMUP_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if warmup_secs > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(warmup_secs));
+            // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
+            // Resetting counters after startup/loader/pipeline warmup keeps the PGO
+            // profile focused on steady-state gameplay draw and submission hot paths.
+            unsafe { __llvm_profile_reset_counters() };
+            tracing::info!(warmup_secs, "pgo: reset llvm profile counters for steady-state capture");
+        }
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::thread::sleep(std::time::Duration::from_secs(15));
             // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
             let rc = unsafe { __llvm_profile_write_file() };
             tracing::info!(rc, "pgo: flushed llvm profile data");

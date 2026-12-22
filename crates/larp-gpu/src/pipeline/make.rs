@@ -103,18 +103,21 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let explicit = env.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let trimmed = env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let is_auto_or_unset = matches!(trimmed.as_deref(), None | Some("") | Some("auto"));
         let mut mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
-        // On 4-6 GB VRAM cards, keeping ~18k-108k graphics PSOs resident bloats
-        // driver unpooled VRAM (~200-400 MB) and RAM commit charge. Downgrade
-        // automatic mode to previously drawn pipelines only unless overridden.
-        if !explicit
+        // On 4-8 GB VRAM cards (`tight_budget()` / budget < 9 GiB), keeping
+        // ~18k-108k graphics PSOs resident bloats driver unpooled VRAM
+        // (~200-500 MB) and RAM commit charge. Downgrade unset/`auto` mode
+        // to previously drawn pipelines only unless explicitly overridden.
+        if is_auto_or_unset
             && mode == PreloadNoDepthMode::Auto
-            && crate::cardmem::effective_budget().is_some_and(|b| b < (7 << 30))
+            && (crate::cardmem::tight_budget()
+                || crate::cardmem::effective_budget().is_some_and(|b| b < (9 << 30)))
         {
             mode = PreloadNoDepthMode::Drawn;
             tracing::info!(
-                "pipelines: VRAM budget < 7 GiB; defaulting graphics_no_depth startup preload to Drawn"
+                "pipelines: <= 8 GB VRAM tier; defaulting graphics_no_depth startup preload to Drawn"
             );
         }
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
@@ -2869,12 +2872,17 @@ mod tests {
                 stage,
                 hash: stage.to_owned(),
                 cull: false,
+                ambient_role: OnceLock::new(),
                 container: Vec::new(),
                 builder_spilled: OnceLock::new(),
                 compile_started: Default::default(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                mesh_emu: OnceLock::new(),
+                mesh_emu_depth: OnceLock::new(),
+                mesh_emu_compute: Mutex::new(std::sync::Weak::new()),
+                mesh_emu_depth_compute: Mutex::new(std::sync::Weak::new()),
             })
         };
         let vertex = shader("vertex");
@@ -3140,6 +3148,7 @@ pub(crate) fn warm_listed(
     if crate::host::host().is_none() {
         return Err("host D3D12 device could not be created".to_owned());
     }
+    super::manifest::load();
     let list = match catalog_dir {
         Some(dir) => super::created::list_from(dir),
         None => super::created::list(),
@@ -3214,9 +3223,14 @@ pub(crate) fn warm_listed(
     }
 
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
     let threads = jobs
-        .unwrap_or_else(|| hold_workers_for(logical, total_ram_gib()))
+        .unwrap_or_else(|| {
+            let auto = hold_workers_for(logical, total_ram_gib());
+            if is_amd { auto.min(6) } else { auto }
+        })
         .clamp(1, 24);
+    tracing::info!(threads, is_amd, automatic = jobs.is_none(), "pipeline warm workers");
     let done = AtomicU64::new(0);
     let made_cnt = AtomicU64::new(0);
     let cached_cnt = AtomicU64::new(0);
@@ -3265,18 +3279,36 @@ pub(crate) fn warm_listed(
                         {
                             std::thread::sleep(Duration::from_millis(80));
                         }
-                        let host_make = || match &p.base {
-                            None => HostPipeline::new(&p.shaders, p.graphics.as_deref(), false),
-                            Some(base) => HostPipeline::new(&p.shaders, base.graphics.as_deref(), true),
-                        };
-                        let (made, passed) = super::blobs::unless_on_disk(true, host_make);
-                        if passed {
+                        let is_compute = p.computes();
+                        let expected = if !is_compute { super::manifest::expected(&p.key) } else { None };
+                        let decision = super::manifest::warm_decision(
+                            super::manifest::mode(),
+                            !is_compute,
+                            expected.is_some(),
+                            expected.as_deref().is_some_and(super::blobs::on_disk),
+                        );
+                        if decision == super::manifest::Warm::Skip {
                             cached_cnt.fetch_add(1, Ordering::Relaxed);
-                        } else if made.is_some() {
-                            made_cnt.fetch_add(1, Ordering::Relaxed);
-                            drop(made);
                         } else {
-                            fail_cnt.fetch_add(1, Ordering::Relaxed);
+                            forget_described();
+                            let host_make = || match &p.base {
+                                None => HostPipeline::new(&p.shaders, p.graphics.as_deref(), false),
+                                Some(base) => HostPipeline::new(&p.shaders, base.graphics.as_deref(), true),
+                            };
+                            let (made, passed) = super::blobs::unless_on_disk(true, host_make);
+                            let name = super::blobs::take_last_name();
+                            let run_own = super::samplers::take_run_own();
+                            if !is_compute && (made.is_some() || passed) {
+                                super::manifest::note(&p.key, name, run_own);
+                            }
+                            if passed {
+                                cached_cnt.fetch_add(1, Ordering::Relaxed);
+                            } else if made.is_some() {
+                                made_cnt.fetch_add(1, Ordering::Relaxed);
+                                drop(made);
+                            } else {
+                                fail_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                         if d.is_multiple_of(64) || d == total {
@@ -3300,6 +3332,9 @@ pub(crate) fn warm_listed(
     }
 
     super::blobs::end();
+    if let Some(Err(e)) = super::manifest::flush() {
+        tracing::warn!(error = %e, "pipeline warm manifest: not saved after warm_listed");
+    }
     let m = made_cnt.load(Ordering::Relaxed);
     let c = cached_cnt.load(Ordering::Relaxed);
     let f = fail_cnt.load(Ordering::Relaxed);

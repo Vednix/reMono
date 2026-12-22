@@ -259,6 +259,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_ONE_QUEUE",
     "LARP_HEAP_SCATTER",
     "LARP_SEND_AS_PREPARED",
+    "LARP_FRAME_LATENCY",
+    "LARP_MESH_EMU",
+    "LARP_MESH_EMU_MB",
     "LARP_NO_MODS",
     "LARP_ULTRAWIDE",
     "LARP_NO_TEARING",
@@ -300,6 +303,15 @@ fn rebar_direct_enabled(mode: &str, rebar_recommended: bool) -> bool {
         "on" => true,
         "off" => false,
         _ => rebar_recommended,
+    }
+}
+
+pub(crate) fn apply_mesh_options(child: &mut Command, launch: &config::LaunchOptions) {
+    if launch.force_mesh_emulation {
+        child.env("LARP_MESH_EMU", "1");
+    }
+    if let Some(size) = launch.mesh_ring_mb.filter(|size| (8..=512).contains(size)) {
+        child.env("LARP_MESH_EMU_MB", size.to_string());
     }
 }
 
@@ -513,10 +525,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_RT", &launch.rt)
         .env(
-            "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
-        .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
         )
@@ -532,6 +540,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             if launch.send_as_prepared { "1" } else { "0" },
         )
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    if launch.subrender_workers > 0 {
+        child.env(
+            "LARP_SUBRENDER_WORKERS",
+            launch.subrender_workers.to_string(),
+        );
+    }
+    if launch.frame_latency == 2 {
+        child.env("LARP_FRAME_LATENCY", "2");
+    }
+    apply_mesh_options(&mut child, launch);
     child.env("LARP_LOADING_ART", if launch.loading_art { "1" } else { "0" });
     if !launch.language.trim().is_empty() {
         child.env("LARP_LANGUAGE", launch.language.trim());
@@ -1427,16 +1445,35 @@ pub fn zip_logs(base: &Path, config: &Config) -> Result<PathBuf> {
 pub fn prune_old_logs(base: &Path) {
     const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     const KEEP_MIN_SESSIONS: usize = 3;
+    const KEEP_MAX_SESSIONS: usize = 15;
     const KEEP_MIN_ZIPS: usize = 2;
     const MAX_LAUNCHER_LOG_BYTES: u64 = 2 * 1024 * 1024;
     const TRIM_LAUNCHER_LOG_KEEP: usize = 1024 * 1024;
+    const MAX_SESSION_LOG_BYTES: u64 = 25 * 1024 * 1024;
+    const TRIM_SESSION_LOG_KEEP: usize = 5 * 1024 * 1024;
+
+    let trim_tail = |path: &Path, max_bytes: u64, keep_bytes: usize| {
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len() > max_bytes
+            && let Ok(bytes) = fs::read(path)
+            && bytes.len() > keep_bytes
+        {
+            let start = bytes.len() - keep_bytes;
+            let slice = match bytes[start..].iter().position(|&b| b == b'\n') {
+                Some(off) => &bytes[start + off + 1..],
+                None => &bytes[start..],
+            };
+            let _ = fs::write(path, slice);
+        }
+    };
 
     let logs_dir = base.join("logs");
     if !logs_dir.is_dir() {
         return;
     }
 
-    // 1. Prune sessions older than 7 days (always preserve the 3 newest sessions).
+    // 1. Prune sessions older than 7 days or beyond the 15 newest entries
+    //    (always preserve the 3 newest sessions, and cap oversized .log files).
     let sessions_dir = logs_dir.join("sessions");
     if let Ok(rd) = fs::read_dir(&sessions_dir) {
         let mut entries: Vec<(PathBuf, Option<std::time::SystemTime>)> = rd
@@ -1449,15 +1486,21 @@ pub fn prune_old_logs(base: &Path) {
             .collect();
         entries.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
         for (idx, (path, modified)) in entries.into_iter().enumerate() {
-            if idx < KEEP_MIN_SESSIONS {
-                continue;
-            }
-            if modified.is_some_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE)) {
+            let expired = idx >= KEEP_MIN_SESSIONS
+                && (idx >= KEEP_MAX_SESSIONS
+                    || modified.is_some_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE)));
+            if expired {
                 if path.is_dir() {
                     let _ = fs::remove_dir_all(&path);
                 } else {
                     let _ = fs::remove_file(&path);
                 }
+            } else if path.is_file()
+                && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("log"))
+            {
+                trim_tail(&path, MAX_SESSION_LOG_BYTES, TRIM_SESSION_LOG_KEEP);
+            } else if path.is_dir() {
+                trim_tail(&path.join("game.log"), MAX_SESSION_LOG_BYTES, TRIM_SESSION_LOG_KEEP);
             }
         }
     }
@@ -1489,20 +1532,8 @@ pub fn prune_old_logs(base: &Path) {
         }
     }
 
-    // 3. Cap launcher.log at 5 MiB (retain newest 1 MiB tail).
-    let main_log = logs_dir.join("launcher.log");
-    if let Ok(meta) = fs::metadata(&main_log)
-        && meta.len() > MAX_LAUNCHER_LOG_BYTES
-        && let Ok(bytes) = fs::read(&main_log)
-        && bytes.len() > TRIM_LAUNCHER_LOG_KEEP
-    {
-        let start = bytes.len() - TRIM_LAUNCHER_LOG_KEEP;
-        let slice = match bytes[start..].iter().position(|&b| b == b'\n') {
-            Some(off) => &bytes[start + off + 1..],
-            None => &bytes[start..],
-        };
-        let _ = fs::write(&main_log, slice);
-    }
+    // 3. Cap launcher.log at 2 MiB (retain newest 1 MiB tail).
+    trim_tail(&logs_dir.join("launcher.log"), MAX_LAUNCHER_LOG_BYTES, TRIM_LAUNCHER_LOG_KEEP);
 }
 
 fn write_diagnostic_profile(dir: &Path, config: &Config, changes: &Values) {

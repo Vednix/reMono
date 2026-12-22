@@ -83,6 +83,7 @@ export interface AppState {
   showFactoryResetModal: boolean
   factoryResetIncludeGame: boolean
   showPresetPreviewModal: boolean
+  presetPreviewFg: boolean
   showUpdateModal: boolean
   showBenchmarkModal: boolean
   showSpotlight: boolean
@@ -169,6 +170,7 @@ export function createInitialState(): AppState {
     showFactoryResetModal: false,
     factoryResetIncludeGame: true,
     showPresetPreviewModal: false,
+    presetPreviewFg: false,
     showUpdateModal: false,
     showBenchmarkModal: false,
     showSpotlight: false,

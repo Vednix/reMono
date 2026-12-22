@@ -499,7 +499,11 @@ fn reuse_enabled() -> bool {
 fn budget_gate_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_BUDGET").is_ok_and(|v| v.trim() == "1");
+        let on = match std::env::var("LARP_COPY_SLAB_BUDGET").ok().as_deref().map(str::trim) {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes") => true,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no") => false,
+            _ => crate::cardmem::tight_budget() || crate::cardmem::effective_budget().is_some_and(|b| b < (10 << 30)),
+        };
         tracing::info!(on, "perf: gate copy-slab heap growth on card budget (LARP_COPY_SLAB_BUDGET)");
         on
     })

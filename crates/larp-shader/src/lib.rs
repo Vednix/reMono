@@ -46,6 +46,30 @@ pub enum ShaderError {
 /// translation is kept by what of them applies to its program instead
 /// ([`emit::rules_for`]).
 pub fn sources() -> &'static [&'static str] {
+    // BEGIN MESH EMULATION
+    static NATIVE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NATIVE.get_or_init(|| all_sources().iter().copied().map(native_source).collect())
+}
+
+/// Only additive, explicitly delimited hooks belong outside the native key.
+/// Keep all other bytes, including the checkout's original line endings.
+pub fn native_source(source: &'static str) -> &'static str {
+    let mut result = String::new();
+    let mut skip = false;
+    for line in source.split_inclusive('\n') {
+        match line.trim() {
+            "// BEGIN MESH EMULATION" => { assert!(!skip); skip = true; }
+            "// END MESH EMULATION" => { assert!(skip); skip = false; }
+            _ if !skip => result.push_str(line),
+            _ => {}
+        }
+    }
+    assert!(!skip);
+    if result.len() == source.len() { source } else { result.leak() }
+}
+
+fn all_sources() -> &'static [&'static str] {
+    // END MESH EMULATION
     &[
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),

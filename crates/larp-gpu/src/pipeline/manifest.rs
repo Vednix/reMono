@@ -44,6 +44,7 @@ use std::sync::{Mutex, OnceLock};
 use larp_shader::emit::Strips;
 
 const FILE: &str = "warm-manifest-v1.bin";
+const FILE_MESH_EMU: &str = "warm-manifest-v2-mesh-emu.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -56,6 +57,7 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_QUEUE_COALESCE",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
@@ -140,6 +142,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
     "LARP_BARRIER_MERGE",
+    "LARP_PENDING_CLOSES",
+    "LARP_FRAME_LATENCY",
+    "LARP_D3D_BG_WORK",
+    "LARP_D3D_BG_PIN",
     "LARP_SHED_DXIL",
     "LARP_COMPACT_TEXTURES",
     "LARP_GPU_DETILE",
@@ -159,9 +165,51 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BIND_SPARE_TRIM",
     "LARP_PERF_GRAPH_STYLE",
     "LARP_TITLE_FOCUS_EVENTS",
+    "LARP_MESH_EMU_MB",
+    "LARP_MESH_EMU_INDIRECT_SPLITS",
+    "LARP_MESH_EMU_BATCH",
+    "LARP_MESH_EMU_SLABS",
+    "LARP_MESH_EMU_SORT",
+    "LARP_MESH_EMU_HEADROOM",
+    // Launcher/runtime paths, display, upscaler runtime and HUD knobs that
+    // never alter shader translation or host PSO descriptions.
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_NO_MODS",
+    "LARP_RESOLUTION",
+    "LARP_FRAME_RATE",
+    "LARP_ULTRAWIDE",
+    "LARP_FSR",
+    "LARP_FSR_MODE",
+    "LARP_FSR_PATH",
+    "LARP_DLSS_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_FTBIN_PATH",
+    "LARP_PERF_CORNER",
+    "LARP_PERF_MEM_UNIT",
+    "LARP_ONE_QUEUE",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_AUDIO_ASYNC",
+    "LARP_HEAP_SCATTER",
+    "LARP_RAM_TARGET_MB",
+    "LARP_PIPELINE_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_LOADING_ART",
+    "LARP_LANGUAGE",
+    "LARP_DUALSENSE",
+    "LARP_HAPTICS_GAIN_DB",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_REMONO_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 6] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_FRAME_WARP",
+    "LARP_REMONO_",
+    "LARP_CAPTURE",
+    "LARP_AMBIENT",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +315,12 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let file = if crate::host::host().is_some_and(|h| h.mesh_emulated()) {
+        FILE_MESH_EMU
+    } else {
+        FILE
+    };
+    let path = dir.join(file);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
@@ -433,7 +486,11 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("warm-manifest-v1");
+    let tmp = path.with_file_name(format!("{stem}.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -488,6 +545,8 @@ struct Parts {
     /// translation of the programs they strip and drop their replacements.
     postfx: Strips,
     diagnostics: bool,
+    /// Whether mesh shaders are emulated (Compute + Passthrough Vertex).
+    mesh_emulated: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
     /// What the static samplers' places in a name are this run
@@ -513,6 +572,7 @@ impl Parts {
         let postfx = self.postfx;
         part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
+        part(&[u8::from(self.mesh_emulated)]);
         part(&self.replacements);
         part(self.samplers);
         for module in &self.modules {
@@ -538,7 +598,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     };
     // Key the same active shadow variant as the pipeline workers. Without a
     // selected adapter there is no reliable replacement identity to reuse.
-    crate::host::host()?;
+    let host = crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
@@ -547,6 +607,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         // so before its first pipeline loads the manifest (`make::listed`).
         postfx: crate::shader_cache::postfx_asked(),
         diagnostics: cfg!(feature = "diagnostics"),
+        mesh_emulated: host.mesh_emulated(),
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
@@ -572,6 +633,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(larp_shader::emit::host_barycentrics())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -674,6 +736,7 @@ mod tests {
             translation: [2; 32],
             postfx: Strips::default(),
             diagnostics: false,
+            mesh_emulated: false,
             replacements: [3; 32],
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
@@ -691,7 +754,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -700,6 +763,7 @@ mod tests {
             ("dark edges left out", |p| p.postfx.gradient = true),
             ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
+            ("mesh emulated", |p| p.mesh_emulated = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),

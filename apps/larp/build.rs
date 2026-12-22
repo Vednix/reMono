@@ -99,14 +99,38 @@ fn win_icon() {
     }
 }
 
-/// Embeds `REMONO_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
-/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
-/// release script looks for that exact text in the executable it packages,
+/// Embeds `REMONO_BUILD_ID` (set by `scripts/build-release.ps1` to the release
+/// version and a per-build nonce; otherwise falls back to the launcher crate
+/// version with `-dev`, or `dev` if unavailable) as `BUILD_ID` in `main.rs`.
+/// The release script looks for that exact text in the executable it packages,
 /// so it cannot ship an executable left over from an earlier build.
 fn build_id() {
     println!("cargo:rerun-if-env-changed=REMONO_BUILD_ID");
-    let id = std::env::var("REMONO_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=REMONO_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    let launcher_toml = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("launcher")
+        .join("src-tauri")
+        .join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", launcher_toml.display());
+    let id = std::env::var("REMONO_BUILD_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            let ver = std::fs::read_to_string(&launcher_toml)
+                .ok()
+                .and_then(|txt| {
+                    txt.lines().find_map(|line| {
+                        let rest = line.trim().strip_prefix("version")?.trim().strip_prefix('=')?.trim();
+                        rest.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+                    })
+                });
+            match ver {
+                Some(v) if !v.is_empty() => format!("reMono-{v}-dev"),
+                _ => "dev".to_owned(),
+            }
+        });
+    println!("cargo:rustc-env=REMONO_BUILD_ID={id}");
 }
 
 /// A replacement's stage names and dxc's target profiles.

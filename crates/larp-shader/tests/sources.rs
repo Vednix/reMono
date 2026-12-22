@@ -74,6 +74,13 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(&path).unwrap();
+        // BEGIN MESH EMULATION
+        let text = larp_shader::native_source(text.leak()).to_owned();
+        if name == "emit/mesh_emu.rs" {
+            assert!(!listed.contains(text.as_str()), "emulated shaders are built with their PSO");
+            continue;
+        }
+        // END MESH EMULATION
         let in_sources = listed.contains(text.as_str());
         if text.starts_with(DATA_ENTRIES) {
             assert!(

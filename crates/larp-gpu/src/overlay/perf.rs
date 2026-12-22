@@ -42,9 +42,21 @@ fn build_label(console: crate::console::Console, id: &str) -> String {
     });
     let version = if numeric && parts.next().is_none() && version.len() <= 21 { version } else { "dev" };
     let suffix = id.strip_prefix(version).unwrap_or_default();
-    let tag = ["-pre.", "-beta.", "-rc."].into_iter().find_map(|prefix| {
-        let n = suffix.strip_prefix(prefix)?.split('-').next()?.parse::<u16>().ok()?;
-        Some(format!("{prefix}{n}"))
+    let tag = ["-pre.", "-beta.", "-rc.", "-preview.", "-alpha.", "-dev."].into_iter().find_map(|prefix| {
+        let rest = suffix.strip_prefix(prefix)?;
+        let n = rest.split('-').next()?.parse::<u16>().ok()?;
+        let base = format!("{prefix}{n}");
+        let tail = rest.strip_prefix(&n.to_string()).unwrap_or_default();
+        if tail == "-dev" || tail.starts_with("-dev-") {
+            Some(format!("{base}-dev"))
+        } else {
+            Some(base)
+        }
+    }).or_else(|| {
+        ["-preview", "-dev", "-alpha", "-beta", "-rc"].into_iter().find_map(|prefix| {
+            let rest = suffix.strip_prefix(prefix)?;
+            (rest.is_empty() || rest.starts_with('-')).then(|| prefix.to_owned())
+        })
     });
     match tag {
         Some(t) => format!("reMono-{model} {version}{t}"),
@@ -60,6 +72,9 @@ fn panel_identity_uses_console_and_release_not_arch_or_nonce() {
     assert_eq!(build_label(SeriesS, "abcdef123456-20261213000000"), "reMono-S dev");
     assert_eq!(build_label(SeriesX, "1.1.0-pre.8"), "reMono-X 1.1.0-pre.8");
     assert_eq!(build_label(SeriesS, "reMono-1.2.2-beta.1"), "reMono-S 1.2.2-beta.1");
+    assert_eq!(build_label(SeriesX, "reMono-1.2.3-dev"), "reMono-X 1.2.3-dev");
+    assert_eq!(build_label(SeriesS, "reMono-1.2.3-preview.2"), "reMono-S 1.2.3-preview.2");
+    assert_eq!(build_label(SeriesX, "reMono-1.2.2-beta.2-dev"), "reMono-X 1.2.2-beta.2-dev");
 }
 
 /// The panel's size: off, Mini LARP (clean FPS/ms strip), Mini reMono

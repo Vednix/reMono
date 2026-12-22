@@ -240,6 +240,7 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// sends ([`Host::sends_signal`]).
     sends_at: std::sync::atomic::AtomicU64,
+    ambient_fence: [std::sync::atomic::AtomicU64; 2],
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -2056,7 +2057,6 @@ pub(crate) fn host() -> Option<&'static Host> {
 fn host_for(usage: HostUse) -> Option<&'static Host> {
     let host = HOST
         .get_or_init(|| {
-            crate::ownedslab::log_mode();
             match create(usage) {
                 Ok(host) => {
                     if usage == HostUse::Gameplay {
@@ -2076,6 +2076,7 @@ fn host_for(usage: HostUse) -> Option<&'static Host> {
         // `detile_gpu::prewarm` call `host()` re-entrantly on this thread.
         static PREWARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !PREWARMED.swap(true, Ordering::AcqRel) {
+            crate::ownedslab::log_mode();
             crate::query::prewarm(8);
             crate::detile_gpu::prewarm();
         }
@@ -2411,6 +2412,48 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
         }
+        // Optional D3D12 background shader re-optimization control (`LARP_D3D_BG_WORK`).
+        // By default, D3D12 Background Threads can burn 2+ CPU cores in `nvgpucomp64.dll`
+        // for minutes after startup on CPU-bound systems.
+        if let Ok(raw) = std::env::var("LARP_D3D_BG_WORK") {
+            let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "disable" | "false" => Some((
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    "disable",
+                )),
+                "profile" | "profiling" => Some((
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
+                    "disable_profiling",
+                )),
+                "1" | "on" | "allow" | "true" => Some((
+                    D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
+                    "allowed",
+                )),
+                _ => None,
+            };
+            if let Some((d3d_mode, label)) = mode {
+                match device.cast::<ID3D12Device6>() {
+                    Ok(dev6) => {
+                        let res = dev6.SetBackgroundProcessingMode(
+                            d3d_mode,
+                            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                            None,
+                            None,
+                        );
+                        tracing::info!(
+                            mode = label,
+                            ok = res.is_ok(),
+                            error = ?res.err(),
+                            "host device: D3D12 background processing mode (LARP_D3D_BG_WORK)"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "host device: ID3D12Device6 unavailable for LARP_D3D_BG_WORK");
+                    }
+                }
+            }
+        }
+        start_d3d_bg_pin();
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -2426,6 +2469,17 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+        }
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let barycentrics = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        larp_shader::emit::set_host_barycentrics(barycentrics);
+        if !barycentrics {
+            tracing::info!(
+                "host device: SV_Barycentrics unsupported (D3D12_OPTIONS3); omitting dead barycentric signatures"
+            );
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -2492,6 +2546,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
+            ambient_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -2753,6 +2808,17 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Per-list write cursor into the mesh-emulation ring buffer (`u64::MAX`
+    /// indicates first use or wrap-around, requiring a before-CS barrier).
+    mesh_emu_cursor: std::sync::atomic::AtomicU64,
+    /// Packed wave-batch slab rotation state: low 32 bits = next start slab,
+    /// high 32 bits = bitmask of slabs already synced for Compute UAV writes
+    /// since their last VS read on this list.
+    mesh_emu_wave_state: std::sync::atomic::AtomicU64,
+    /// True while `draw::State` holds queued wave-batched mesh draws that must
+    /// be flushed before any barrier, copy, clear, foreign pass, or list close.
+    mesh_emu_pending: std::sync::atomic::AtomicBool,
+    ambient_used: std::sync::atomic::AtomicBool,
     /// Whether at least one GPU-observable command (draw, dispatch, indirect,
     /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
     /// recorded since the list opened. Empty / state-only lists are skipped
@@ -2869,8 +2935,143 @@ const GPU_TWIN_SYNCED: u8 = 3;
 
 /// An open native list holds its allocator exclusively. Limit the number
 /// parked by title workers while waiting for a submission to take them.
+/// Controlled A/B on RTX 5070 Ti showed 8 cuts allocator churn by ~66% and
+/// submit-thread list/buffer overhead by ~1.6 ms/frame versus 64.
+const DEFAULT_PENDING_CLOSES: usize = 8;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Confines D3D12 / driver background shader-recompilation threads
+/// (`D3D Background Thread*`) to IDLE priority and the last physical core's
+/// logical threads of the active process affinity mask (`LARP_D3D_BG_PIN`,
+/// default ON; set `0`/`off` to disable). Prevents background shader
+/// re-optimization from stealing 2+ CPU cores during gameplay on 4C/6C/8C CPUs.
+fn start_d3d_bg_pin() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let pin_threads: u32 = match std::env::var("LARP_D3D_BG_PIN").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "OFF" | "FALSE") => return,
+        Some(v) => v.parse::<u32>().ok().filter(|&n| n > 0).unwrap_or(1).min(4),
+        None => 1,
+    };
+    STARTED.call_once(move || {
+        let _ = std::thread::Builder::new()
+            .name("larp-d3d-bg-pin".into())
+            .spawn(move || {
+                use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+                use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+                };
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentProcess, GetCurrentProcessId, GetProcessAffinityMask, GetThreadDescription,
+                    OpenThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_IDLE,
+                    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+                };
+                let pid = unsafe { GetCurrentProcessId() };
+                let mut pinned = std::collections::HashSet::<u32>::new();
+                // Poll intermittently during startup and early world entry when
+                // the D3D12 runtime spawns its background compiler pool.
+                for &delay_ms in &[1500u64, 3000, 5000, 5000, 5000, 10000, 10000, 15000, 15000, 20000] {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    let mut proc_mask: usize = 0;
+                    let mut sys_mask: usize = 0;
+                    let have_mask = unsafe {
+                        GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) != 0
+                            && proc_mask != 0
+                    };
+                    let active_cpus = if have_mask { proc_mask.count_ones() } else { 0 };
+                    // Pick the highest `pin_threads` active logical CPUs in `proc_mask`
+                    // (default 1 logical thread at IDLE priority, leaving 15/16 on 8C,
+                    // 11/12 on 6C, and 7/8 on 4C completely free for title/render work).
+                    let pin_mask = if active_cpus >= 4 {
+                        let want = pin_threads.min(active_cpus.saturating_sub(2).max(1));
+                        let mut m = 0usize;
+                        let mut found = 0u32;
+                        for bit in (0..usize::BITS).rev() {
+                            let b = 1usize << bit;
+                            if proc_mask & b != 0 {
+                                m |= b;
+                                found += 1;
+                                if found >= want {
+                                    break;
+                                }
+                            }
+                        }
+                        m
+                    } else {
+                        0
+                    };
+                    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+                    if snap == INVALID_HANDLE_VALUE {
+                        continue;
+                    }
+                    let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
+                    te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                    let mut newly_pinned = 0u32;
+                    unsafe {
+                        if Thread32First(snap, &mut te) != 0 {
+                            loop {
+                                if te.th32OwnerProcessID == pid && !pinned.contains(&te.th32ThreadID) {
+                                    let h = OpenThread(
+                                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION,
+                                        0,
+                                        te.th32ThreadID,
+                                    );
+                                    if !h.is_null() {
+                                        let mut text = std::ptr::null_mut::<u16>();
+                                        let is_bg = if GetThreadDescription(h, &mut text) >= 0 && !text.is_null() {
+                                            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+                                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                                            LocalFree(text.cast());
+                                            name.starts_with("D3D Background Thread")
+                                        } else {
+                                            false
+                                        };
+                                        if is_bg {
+                                            let _ = SetThreadPriority(h, THREAD_PRIORITY_IDLE);
+                                            if pin_mask != 0 {
+                                                let _ = SetThreadAffinityMask(h, pin_mask);
+                                            }
+                                            pinned.insert(te.th32ThreadID);
+                                            newly_pinned += 1;
+                                        }
+                                        CloseHandle(h);
+                                    }
+                                }
+                                if Thread32Next(snap, &mut te) == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        CloseHandle(snap);
+                    }
+                    if newly_pinned > 0 {
+                        tracing::info!(
+                            newly_pinned,
+                            total_pinned = pinned.len(),
+                            pin_mask = format_args!("{pin_mask:#x}"),
+                            active_cpus,
+                            "perf: throttled D3D12 background compiler threads to IDLE + pinned mask (LARP_D3D_BG_PIN)"
+                        );
+                    }
+                }
+            });
+    });
+}
+
+fn max_pending_closes() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let n = std::env::var("LARP_PENDING_CLOSES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.min(MOST_PENDING_CLOSES))
+            .unwrap_or(DEFAULT_PENDING_CLOSES);
+        if n != DEFAULT_PENDING_CLOSES {
+            tracing::info!(max = n, "perf: pending native list closes cap (LARP_PENDING_CLOSES)");
+        }
+        n
+    })
+}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -4851,6 +5052,7 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    mesh_sample: Option<Box<crate::mesh_emu::Sample>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4966,6 +5168,7 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
+            mesh_sample,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -4994,6 +5197,7 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        *mesh_sample = None;
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -7811,7 +8015,13 @@ fn read_backs(list: &HostList) {
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
     list.deferred().heap_constants.compare();
-    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+    let (texture_backs, mesh_sample) = {
+        let mut d = list.deferred();
+        (std::mem::take(&mut d.texture_backs), d.mesh_sample.take())
+    };
+    if let Some(sample) = mesh_sample {
+        sample.land();
+    }
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
     }
@@ -8002,6 +8212,36 @@ impl Host {
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
+        })
+    }
+
+    /// Whether mesh shaders are emulated via Compute + Passthrough Vertex
+    /// shaders: automatically enabled on GPUs without hardware mesh shaders
+    /// (`D3D12_MESH_SHADER_TIER_NOT_SUPPORTED`), or when forced via
+    /// `LARP_MESH_EMU=1`. Setting `LARP_MESH_EMU=0` never disables mandatory
+    /// fallback on GPUs lacking hardware mesh shaders.
+    pub(crate) fn mesh_emulated(&self) -> bool {
+        static EMU: OnceLock<bool> = OnceLock::new();
+        *EMU.get_or_init(|| {
+            let hw = self.mesh_shaders();
+            let forced = std::env::var("LARP_MESH_EMU")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "on" | "true" | "yes"
+                    )
+                });
+            let emu = !hw || forced;
+            if emu {
+                tracing::info!(
+                    hardware_mesh_shaders = hw,
+                    forced,
+                    ring_mb = crate::mesh_emu::ring_budget_mb(),
+                    "host device: mesh shader emulation active (Compute + Passthrough Vertex)"
+                );
+            }
+            emu
         })
     }
 
@@ -8202,6 +8442,10 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                mesh_emu_cursor: std::sync::atomic::AtomicU64::new(u64::MAX),
+                mesh_emu_wave_state: std::sync::atomic::AtomicU64::new(0),
+                mesh_emu_pending: std::sync::atomic::AtomicBool::new(false),
+                ambient_used: std::sync::atomic::AtomicBool::new(false),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
@@ -11426,6 +11670,12 @@ impl Host {
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
     }
 
+    /// The device removal sentinel (u64::MAX) is not a completed flight.
+    pub(crate) fn completed_fence(&self, queue: usize) -> u64 {
+        // SAFETY: the host owns both queue fences for its lifetime.
+        unsafe { self.fences[queue].GetCompletedValue() }
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` on host queue `queue`
     /// (`crate::queues`), behind the flights whose fence values `after`
@@ -12262,6 +12512,11 @@ impl Host {
             None
         };
         if late {
+            let ambient_used = runs.iter().any(|r| r.ambient_used.load(Ordering::Relaxed));
+            if ambient_used {
+                let other = 1 - queue;
+                self.order(queue, self.ambient_fence[other].load(Ordering::Relaxed), crate::queues::WHY_SHARED);
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -12303,6 +12558,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if ambient_used {
+                self.ambient_fence[queue].store(fence, Ordering::Relaxed);
+            }
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
@@ -12988,9 +13246,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
         if can_park
-            && PENDING_CLOSES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
-                .is_ok()
+            && { let cap = max_pending_closes(); cap > 0 && PENDING_CLOSES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then_some(n + 1))
+                .is_ok() }
         {
             self.pending_close.store(true, Ordering::Release);
         } else {
@@ -13199,6 +13457,10 @@ impl HostList {
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.mesh_emu_cursor.store(u64::MAX, Ordering::Relaxed);
+        self.mesh_emu_wave_state.store(0, Ordering::Relaxed);
+        self.mesh_emu_pending.store(false, Ordering::Relaxed);
+        self.ambient_used.store(false, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             let had_held = !deferred.copies_held.is_empty();
@@ -13274,6 +13536,11 @@ impl HostList {
     /// first ([`Named::last`]).
     /// Records that at least one GPU-observable command was recorded into
     /// this host list since it opened.
+    #[inline(always)]
+    pub(crate) fn ambient_used(&self) {
+        self.ambient_used.store(true, Ordering::Relaxed);
+    }
+
     #[inline(always)]
     pub(crate) fn note_gpu_work(&self) {
         self.note_gpu_commands(|| false);
@@ -14165,6 +14432,10 @@ impl HostList {
 
     /// For `crate::copyback`: copies of readback objects recorded behind
     /// this submission of the list, landed once it has run (`read_backs`).
+    pub(crate) fn save_mesh_sample(&self, sample: Box<crate::mesh_emu::Sample>) {
+        self.deferred().mesh_sample = Some(sample);
+    }
+
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         self.deferred().readback_backs.extend(backs);
     }
@@ -14468,7 +14739,7 @@ impl HostList {
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
-        let at = self.deferred().indirect_used;
+        let at = self.deferred().indirect_used.next_multiple_of(16);
         let buffer = self.indirect_scratch(at.checked_add(size)?)?;
         self.deferred().indirect_used = at + size;
         Some((buffer, at))
@@ -14614,6 +14885,51 @@ impl HostList {
     /// The list's number since its last reset ([`HostList::id`]).
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
+    }
+
+    /// Current write cursor into the mesh-emulation ring buffer (`u64::MAX`
+    /// indicates first use or wrap-around).
+    pub(crate) fn mesh_emu_cursor(&self) -> u64 {
+        self.mesh_emu_cursor.load(Ordering::Relaxed)
+    }
+
+    /// Updates the write cursor into the mesh-emulation ring buffer.
+    pub(crate) fn set_mesh_emu_cursor(&self, cursor: u64) {
+        self.mesh_emu_cursor.store(cursor, Ordering::Relaxed);
+    }
+
+    /// Wave-batch slab rotation state: `(next_slab, clean_mask)`.
+    #[inline]
+    pub(crate) fn mesh_emu_wave_state(&self) -> (usize, u32) {
+        let v = self.mesh_emu_wave_state.load(Ordering::Relaxed);
+        ((v & 0xFFFF_FFFF) as usize, (v >> 32) as u32)
+    }
+
+    /// Updates the wave-batch slab rotation state on this list.
+    #[inline]
+    pub(crate) fn set_mesh_emu_wave_state(&self, next_slab: usize, clean_mask: u32) {
+        let v = (next_slab as u32 as u64) | (u64::from(clean_mask) << 32);
+        self.mesh_emu_wave_state.store(v, Ordering::Relaxed);
+    }
+
+    /// Marks all ring slabs dirty for subsequent wave-batched draws after an
+    /// unbatched fallback has touched slabs directly on this list.
+    #[inline]
+    pub(crate) fn clear_mesh_emu_clean(&self) {
+        let cur = self.mesh_emu_wave_state.load(Ordering::Relaxed);
+        self.mesh_emu_wave_state.store(cur & 0xFFFF_FFFF, Ordering::Relaxed);
+    }
+
+    /// Whether `draw::State` currently holds queued wave-batched mesh draws.
+    #[inline]
+    pub(crate) fn mesh_emu_pending(&self) -> bool {
+        self.mesh_emu_pending.load(Ordering::Relaxed)
+    }
+
+    /// Marks whether `draw::State` holds queued wave-batched mesh draws.
+    #[inline]
+    pub(crate) fn set_mesh_emu_pending(&self, pending: bool) {
+        self.mesh_emu_pending.store(pending, Ordering::Relaxed);
     }
 
     /// What `crate::barriers` keeps of the list's draws and barrier calls.
@@ -15749,11 +16065,29 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+fn frame_latency_buffers() -> u32 {
+    static BUFS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUFS.get_or_init(|| {
+        let bufs = match std::env::var("LARP_FRAME_LATENCY").ok().as_deref().map(str::trim) {
+            Some("2") => 3,
+            Some("3") => 4,
+            _ => BUFFERS,
+        };
+        if bufs != BUFFERS {
+            tracing::info!(buffers = bufs, "swap chain: extra backbuffer for GPU overlap (LARP_FRAME_LATENCY)");
+        }
+        bufs
+    })
+}
+
 fn buffers() -> u32 {
-    if !crate::xefg::on() && crate::streamline::active() {
+    if !crate::xefg::on()
+        && crate::streamline::active()
+        && (crate::dlssfg::dlss_wanted() || std::env::var_os("LARP_SL_BUFFERS").is_some())
+    {
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        frame_latency_buffers()
     }
 }
 
@@ -16460,6 +16794,7 @@ impl Meter {
             );
             if let Some((used, budget, categories, refused)) = crate::pager::stream_stats() {
                 let card = crate::cardmem::figures();
+                let [refused_budget, maps_undone, refused_room] = crate::pager::refusal_counts();
                 tracing::info!(
                     ram_private_mib = private_resident() >> 20,
                     vram_mib = card.map(|g| g.used >> 20),
@@ -16467,6 +16802,7 @@ impl Meter {
                     dxgi_mib = card.map(|g| g.system >> 20),
                     pool_mib = used >> 20, pool_budget_mib = budget >> 20,
                     category_target_mib = categories >> 20, refused_total = refused,
+                    refused_budget, maps_undone, refused_room,
                     "memory sample"
                 );
             }

@@ -481,10 +481,10 @@ fn check_mesh_shaders(facts: &Facts) -> Option<Check> {
     }
     Some(Check::new(
         "meshshaders",
-        "Hardware Mesh Shaders (DX12)",
-        Status::Bad,
+        "Mesh Shader emulation active",
+        Status::Info,
         format!(
-            "{} does not support DirectX 12 Mesh Shaders / Shader Model 6.6 (missing on NVIDIA GTX 1000 Pascal and AMD RX 5000 RDNA 1). World 3D geometry cannot render on this GPU — minimum required is GTX 1650/1660 (Turing), RTX 20+, RX 6000+, or Intel Arc.",
+            "{} uses compute shaders to render mesh geometry. This can increase GPU time and video memory use.",
             facts.gpu
         ),
     ))
@@ -1158,10 +1158,11 @@ mod tests {
         f.supports_rebar = false;
         assert!(check_rebar(&f).is_none());
 
-        // Pascal / RDNA1 GPUs without Mesh Shaders emit a critical Bad check
+        // Native devices need no notice; emulation is informational.
+        assert!(check_mesh_shaders(&f).is_none());
         f.gpu = "NVIDIA GeForce GTX 1060 6GB".into();
         f.supports_mesh_shaders = false;
-        let mesh_bad = check_mesh_shaders(&f).unwrap();
-        assert_eq!(mesh_bad.status, Status::Bad);
+        let notice = check_mesh_shaders(&f).unwrap();
+        assert_eq!(notice.status, Status::Info);
     }
 }
