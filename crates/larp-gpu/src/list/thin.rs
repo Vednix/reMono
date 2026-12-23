@@ -718,7 +718,7 @@ impl PriorityMode {
                 "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
                 | "ALWAYS",
             ) => Self::AboveNormal,
-            Some("") | None if cpus >= 16 => Self::AboveNormal,
+            Some("") | None if cpus >= 24 => Self::AboveNormal,
             _ => Self::Demand,
         }
     }
@@ -3241,9 +3241,10 @@ mod scheduler_tests {
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
         assert_eq!(PriorityMode::parse_for_cpus(None, 12), PriorityMode::Demand);
-        assert_eq!(PriorityMode::parse_for_cpus(None, 16), PriorityMode::AboveNormal);
-        assert_eq!(PriorityMode::parse_for_cpus(Some("demand"), 16), PriorityMode::Demand);
-        assert_eq!(PriorityMode::parse_for_cpus(Some("normal"), 16), PriorityMode::Normal);
+        assert_eq!(PriorityMode::parse_for_cpus(None, 16), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for_cpus(None, 24), PriorityMode::AboveNormal);
+        assert_eq!(PriorityMode::parse_for_cpus(Some("demand"), 24), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for_cpus(Some("normal"), 24), PriorityMode::Normal);
     }
 
     #[test]

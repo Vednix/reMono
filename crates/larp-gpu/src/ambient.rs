@@ -1311,8 +1311,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+    bool is_alpha = hybrid != 0;
     float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
-    if (outdoor >= 0.999) return;
+    if (!is_alpha && outdoor >= 0.999) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
     float3 seen_there = local_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb);
@@ -1324,11 +1325,17 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 #else
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
 #endif
+    if (is_alpha) {
+        // Keep CS_SpatialFilterAlpha clamped outdoors with a modest daylight margin:
+        // non-RT miss-stubs otherwise flood transparent particle volumes (tire dust,
+        // road spray) with unoccluded sky radiance, producing glowing white plumes.
+        cap *= lerp(1.0, 1.5, outdoor);
+    }
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) {
         float3 clamped = c * (cap / has);
-        scattered[at] = lerp(clamped, c, outdoor);
+        scattered[at] = is_alpha ? clamped : lerp(clamped, c, outdoor);
     }
 }
 #endif
@@ -1346,7 +1353,6 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
-    if (outdoor >= 0.999) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
@@ -1390,7 +1396,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 orig = reflected[at.xy];
     orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     float3 indoor_res = mix_specular(found, orig, constant);
-    reflected[at.xy] = lerp(indoor_res, orig, outdoor);
+    float3 outdoor_top = max(found * 4.0, max(cells[CELLS].rgb, 0.0) * 4.0);
+    float3 outdoor_res = clamp(orig, found * 0.35, max(outdoor_top, found * 0.35));
+    reflected[at.xy] = lerp(indoor_res, outdoor_res, outdoor);
 }
 #endif
 
@@ -1412,7 +1420,6 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     if (at.x >= w || at.y >= h) return;
 #ifdef BOUND_SKY
     float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
-    if (outdoor >= 0.999) return;
 #endif
     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
     if (no_ray != 0) {
@@ -1434,7 +1441,9 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     float3 orig = reflected[at.xy];
     orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     float3 indoor_res = mix_specular(found, orig, constant);
-    reflected[at.xy] = lerp(indoor_res, orig, outdoor);
+    float3 outdoor_top = max(found * 4.0, max(cells[CELLS].rgb, 0.0) * 4.0);
+    float3 outdoor_res = clamp(orig, found * 0.35, max(outdoor_top, found * 0.35));
+    reflected[at.xy] = lerp(indoor_res, outdoor_res, outdoor);
 #else
     reflected[at.xy] = found;
 #endif
@@ -1672,9 +1681,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 indoor_was = limit_probe_light(was, found, most, no_ray);
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 indoor_now = max(indoor_was, found * least);
-    // Outdoors (`outdoor -> 1.0`), blend straight back to the title's sanitized GI
-    // (`was`) without injecting `found` so daylight never enters positive feedback.
-    float3 now = lerp(indoor_now, was, outdoor);
+    // Outdoors (`outdoor -> 1.0`) in non-RT mode, raw `was` contains stale/unbuilt
+    // screen-probe checkerboards (sharp white/grey square tiles on canopies, foliage,
+    // and concrete) alongside dead 0.0 shadow tiles on vehicles and streets. Keep a
+    // wider non-feedback outdoor band `[0.65 * least, 2.25] * found` (0.65 * 0.72 < 1)
+    // so daylight contrast stays vivid while probe blocks and dark blotches vanish.
+    float3 outdoor_was = no_ray != 0
+        ? min(was, max(found, 0.0) * 2.25)
+        : indoor_was;
+    float3 outdoor_now = no_ray != 0
+        ? max(outdoor_was, found * (least * 0.65))
+        : indoor_now;
+    float3 now = lerp(indoor_now, outdoor_now, outdoor);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -1711,11 +1729,10 @@ uint pack_spec(float3 c) {
 void clamp_spec_packed(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float outdoor = outdoor_factor();
-    if (outdoor >= 0.999) return;
     float3 was = unpack_spec(spec_u[at.xy]);
     was = finite3(was) ? max(was, 0.0) : 0.0;
-    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
-    spec_u[at.xy] = pack_spec(lerp(min(was, cap), was, outdoor));
+    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level) * lerp(1.0, 3.5, outdoor);
+    spec_u[at.xy] = pack_spec(min(was, cap));
 }
 #endif
 
@@ -1726,11 +1743,10 @@ RWTexture2D<float3> spec_f : register(u0);
 void clamp_spec_float(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float outdoor = outdoor_factor();
-    if (outdoor >= 0.999) return;
     float3 was = spec_f[at.xy];
     was = finite3(was) ? max(was, 0.0) : 0.0;
-    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
-    spec_f[at.xy] = lerp(min(was, cap), was, outdoor);
+    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level) * lerp(1.0, 3.5, outdoor);
+    spec_f[at.xy] = min(was, cap);
 }
 #endif
 "#;
@@ -2531,6 +2547,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
     words[38] = u32::from(!crate::rt::on());
+    if role == Role::Alpha {
+        words[14] = 1;
+    }
     let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
     if !crate::rt::on() && matches!(role, Role::Resolve | Role::Radiance) {
         words[14] = u32::from(hybrid.is_some() && role == Role::Resolve && constant == 0.0);

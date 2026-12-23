@@ -46,10 +46,12 @@ import { buildSpotlightCatalog, filterSpotlightItems, type SpotlightItem } from 
 import {
   classifyGpuComputeTier,
   computeRecommendedPresetPlan,
+  ENTRY_GPU_OPT_SETTINGS,
   essentialRuntimeIdsForGpu,
   renderApp,
   renderSaveCardsHtml,
   renderSpotlightListHtml,
+  RESET_ENTRY_GPU_OPT_SETTINGS,
 } from './views'
 import { runtimeMessage, currentRuntime } from './runtimeProgress'
 import { dockText, progressMeta, progressTitle } from './shaderProgress'
@@ -1289,6 +1291,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
           draw_scale: 'default',
           traffic_density: 'default',
           crowd_density: 'default',
+          motion_blur: 'default',
+          ...RESET_ENTRY_GPU_OPT_SETTINGS,
           frame_rate: '60',
           ray_reconstruction: 'off',
           neural_rendering: 'off',
@@ -1344,6 +1348,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           traffic_density: is4Gb ? '50%' : isEntry ? '65%' : 'default',
           crowd_density: is4Gb ? '50%' : isEntry ? '65%' : 'default',
           motion_blur: 'off',
+          ...(isEntry ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
           water_reflection_ssr: 'off',
           frame_generator: supportsDlss ? 'dlss' : 'fsr',
           frame_rate: fps,
