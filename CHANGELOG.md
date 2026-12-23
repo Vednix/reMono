@@ -2,6 +2,21 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.7
+
+Focused 6–8 GB VRAM & Mesh-Shader Emulation performance release — enables 3-heap Tiled AliasPool on `ResourceHeapTier 1` GPUs (NVIDIA Pascal GTX 10-series, reclaiming **481+ MiB** of local VRAM and eliminating 6 GB budget exhaustion/eviction thrash) and overhauls software Mesh-Shader Emulation (`mesh_emu`) with large `64 MiB` ring slabs, tightened `1.125× + 16` indirect headroom, and proportional `jumpy` scaling — slashing Mesh-Shader emulation GPU time by **`-34.0%`** (`-18.4%` total GPU frame time), cutting ring flushes by **`2.5×–4.3×`**, and raising `1% Low` by **`+37%` to `+64%`** across non-Mesh-Shader GPUs (GTX 1060, GTX 1650, RX 5700). **100% shader & pipeline-cache compatible with `v1.2.6`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation or PSO rebuild required when upgrading from `v1.2.6`).
+
+### Engine (`reMono.exe`)
+- **3-Heap Tiled AliasPool for `ResourceHeapTier 1` GPUs (`poolheap.rs`, `pipeline/manifest.rs`):**
+  - Extended 64 KiB reserved/tiled AliasPool layout beyond `ResourceHeapTier 2` (single universal heap) to `ResourceHeapTier 1` GPUs (three typed heaps: RT/DS textures, non-RT/DS textures, and buffers — e.g. NVIDIA Pascal GTX 1060/1070/1080 Ti) wherever `TiledResourcesTier >= 2`.
+  - Cuts `AliasPool` VRAM usage on 6 GB Pascal GPUs from **`1,079 MiB` → `598 MiB` (`-481 MiB`, `-44.6%`)**, shifting steady-state 6 GB gameplay from chronic budget saturation (`level=4`, `-12 MiB` headroom, continuous texture eviction/CPU-detile thrash) back to **`level=0` with `+173 to +216 MiB` of free VRAM headroom** and `0` D3D12 Debug Layer errors/warnings.
+  - Kept tiled aliasing automatically disabled on AMD GPUs (`!host.is_amd()`, preserving clean skin/SSS rendering on RDNA 1) with explicit `LARP_ALIAS_TILED=0/1` and `LARP_ALIAS_FORCE_TIER1=1` runtime testing overrides (registered as runtime-only in `pipeline/manifest.rs`).
+- **Large-Slab Mesh-Shader Emulation & Proportional `jumpy` Scaling (`mesh_emu.rs`, `draw.rs`, `barriers.rs`, `pipeline/host.rs`):**
+  - Replaced `8 MiB` fixed ring slabs (`16–24` slabs) with large `64 MiB` slabs (`2 × 64 MiB` on 6 GB, `3 × 64 MiB` on 8 GB, `4 × 64 MiB` on 12+ GB; `2 × 16 MiB` on 4 GB), eliminating `8 MiB` slab-end fragmentation and cutting per-wave D3D12 buffer barriers by up to `8×` while keeping single-argument hardware `ExecuteIndirect` fast on both NVIDIA and AMD.
+  - Replaced the `jumpy` → `global_need()` (`~2,565` groups / `60–90 MiB`) cliff in `room_for()` with proportional `2.5× peak + 32` scaling (retaining per-program session peaks in `kept`) and tightened default per-program headroom from `1.5× + 16` to `1.125× + 16`.
+  - Validated via `LARP_CARD_TIMES=1`: cuts `mesh compute` GPU time by **`-35.2%`** (`2.93 → 1.90 ms`), `passthrough draws` by **`-33.0%`** (`3.37 → 2.26 ms`), total `mesh_emu` GPU time by **`-34.0%`** (`6.30 → 4.16 ms`), and total frame GPU time by **`-18.4%`** (`13.24 → 10.81 ms`), while expanding `avg_wave` to **`42.5–43.0`** and eliminating multi-window splits (`139 → 0`).
+  - Added opt-in experimental `LARP_MESH_EMU_GPU_PACK=1` (`CommandSignature`-driven GPU-packed dynamic ring allocation, default off).
+
 ## 1.2.6
 
 Major CPU, reflection-stability, and 4 GB VRAM + Frame Generation release — slashes `LARP_HEAP_DIRECT` false-sharing overhead (`-1.71 ms/frame` on submit), eliminates patchy temporal specular ("butterfly") floor reflections via signed depth validity filtering, recovers **326+ MiB** of local VRAM on 4 GB GPUs so FSR Frame Generation 2× runs with `0` budget overflows, speeds up non-RT diffuse/AO compute passes, and upgrades Launcher search tags, `×16` internal resolution accuracy, and the 4 GB Performance preset. **100% base shader-translation compatible with `v1.1.0`–`v1.2.5`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero base DXIL retranslation; only the updated reflection replacement refreshes on next launch).

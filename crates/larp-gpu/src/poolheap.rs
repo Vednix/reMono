@@ -524,23 +524,32 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         bytes: u64,
         spans: Vec<([usize; 2], usize, usize)>,
     }
+    let force_tier1 = std::env::var_os("LARP_ALIAS_FORCE_TIER1")
+        .is_some_and(|v| v.to_str().map(str::trim) == Some("1"));
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
+    let has_options = unsafe {
         host.device.CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS,
             (&raw mut options).cast(),
             size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
         )
     }
-    .is_ok()
-        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
-    // Tiles (module comment, "Tiled"): one heap of any resource, every tile
-    // of a reserved texture mapped (3D textures need the third tier).
+    .is_ok();
+    let one_heap = !force_tier1 && has_options && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    // Tiles (module comment, "Tiled"): works on both ResourceHeapTier 2 (one
+    // universal heap) and ResourceHeapTier 1 (three typed heaps: RT/DS,
+    // non-RT/DS textures, buffers — e.g. NVIDIA Pascal) whenever
+    // TiledResourcesTier >= 2. Explicit `LARP_ALIAS_TILED=1` also allows
+    // testing tiled aliasing on AMD.
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    let tiled = match alias_tiled() {
+        TiledMode::Off => false,
+        TiledMode::ForceOn => has_options && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !crate::host::on_wine(),
+        TiledMode::Auto => {
+            has_options && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine()
+        }
+    };
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -627,7 +636,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut isolated = 0usize;
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
-            if !shares[i][j] {
+            if !shares[i][j] || ones[i].heap != ones[j].heap {
                 continue;
             }
             let (a, b) = (&ones[i], &ones[j]);
@@ -682,8 +691,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let (offsets, placed) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
-        // the third tier) is placed whole in the same heap
-        // (upstream#5693).
+        // the third tier) is placed whole in its own heap. On
+        // ResourceHeapTier 1 (`heaps_n == 3`), each typed heap (RT/DS,
+        // non-RT/DS textures, buffers) gets an independent tiled layout.
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
@@ -691,15 +701,36 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                     || (o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
             })
             .collect();
-        let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
-        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
-        let mut placed: Vec<(u64, u64, usize)> =
-            (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
-        for (i, map) in maps.into_iter().enumerate() {
-            tile_maps[i] = map.map(Into::into);
+        let mut offsets = vec![0u64; ones.len()];
+        let mut placed_all: Vec<Vec<(u64, u64, usize)>> = Vec::with_capacity(heaps_n);
+        for h in 0..heaps_n {
+            let idx: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == h).collect();
+            if idx.is_empty() {
+                placed_all.push(vec![(0, PAGE as u64, usize::MAX)]);
+                continue;
+            }
+            let sub_sizes: Vec<(u64, u64)> = idx.iter().map(|&i| (ones[i].size, ones[i].alignment)).collect();
+            let sub_whole: Vec<bool> = idx.iter().map(|&i| whole[i]).collect();
+            let sub_pages: Vec<Vec<[usize; 2]>> = idx.iter().map(|&i| pages_of[i].clone()).collect();
+            let sub_shares: Vec<Vec<bool>> = idx
+                .iter()
+                .map(|&i| idx.iter().map(|&j| shares[i][j]).collect())
+                .collect();
+            let (sub_offsets, sub_maps, sub_top) = tile_layout(&sub_sizes, &sub_whole, &sub_pages, &sub_shares);
+            let mut placed_h: Vec<(u64, u64, usize)> = Vec::new();
+            for (local, &global) in idx.iter().enumerate() {
+                offsets[global] = sub_offsets[local];
+                if sub_whole[local] {
+                    placed_h.push((sub_offsets[local], sub_offsets[local] + ones[global].size, global));
+                }
+            }
+            for (local, map) in sub_maps.into_iter().enumerate() {
+                tile_maps[idx[local]] = map.map(Into::into);
+            }
+            placed_h.push((0, sub_top.max(1) * PAGE as u64, usize::MAX));
+            placed_all.push(placed_h);
         }
-        placed.push((0, top * PAGE as u64, usize::MAX));
-        (offsets, vec![placed])
+        (offsets, placed_all)
     } else if limit_overlap {
         // Largest first, each at the lowest offset (0, or the end of one
         // placed) where everything placed that it would overlap shares a page
@@ -1036,17 +1067,30 @@ pub(crate) fn report() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TiledMode {
+    Off,
+    Auto,
+    ForceOn,
+}
+
 /// Whether the alias pool uses 64 KiB reserved/tiled resources (`#5693`) on
-/// supported GPUs (`LARP_ALIAS_TILED`: default on; `0` falls back to placed).
-fn alias_tiled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ALIAS_TILED")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        if !on {
+/// supported GPUs (`LARP_ALIAS_TILED`: unset = auto on NVIDIA/Intel Tier 1 & 2;
+/// `1` = force on wherever TiledResourcesTier >= 2 including AMD; `0` = placed).
+fn alias_tiled() -> TiledMode {
+    static MODE: std::sync::OnceLock<TiledMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_ALIAS_TILED").ok().as_deref().map(str::trim) {
+            Some("0") => TiledMode::Off,
+            Some("1") => TiledMode::ForceOn,
+            _ => TiledMode::Auto,
+        };
+        if mode == TiledMode::Off {
             tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+        } else if mode == TiledMode::ForceOn {
+            tracing::info!("alias pool: tiled layout forced on (LARP_ALIAS_TILED=1)");
         }
-        on
+        mode
     })
 }
 
@@ -1428,5 +1472,42 @@ mod tiled_layout_tests {
         assert_eq!(reserved_desc(&texture).Alignment, 0);
         let buffer = buffer_desc(1 << 16);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+
+    #[test]
+    fn tier1_three_heap_tiled_layout_aliases_per_heap_category() {
+        const T: u64 = PAGE as u64;
+        // 4 members across 3 ResourceHeapTier-1 categories:
+        // heap 0 (RT/DS): m0 (whole DS, 2 tiles, pages 0,1) + m1 (tiled RT, 2 tiles, pages 0,1) sharing pages
+        // heap 1 (Non-RT tex): m2 (tiled, 2 tiles, pages 0,2)
+        // heap 2 (Buffers): m3 (tiled, 1 tile, page 0)
+        let heaps = [0usize, 0, 1, 2];
+        let sizes = [(2 * T, T), (2 * T, T), (2 * T, T), (T, T)];
+        let whole = [true, false, false, false];
+        let pages = [
+            vec![[0, 0], [0, 1]],
+            vec![[0, 0], [0, 1]],
+            vec![[0, 0], [0, 2]],
+            vec![[0, 0]],
+        ];
+        let mut shares = vec![vec![false; 4]; 4];
+        shares[0][1] = true;
+        shares[1][0] = true;
+        let mut totals = [0u64; 3];
+        for h in 0..3 {
+            let idx: Vec<usize> = (0..4).filter(|&i| heaps[i] == h).collect();
+            let ss: Vec<_> = idx.iter().map(|&i| sizes[i]).collect();
+            let sw: Vec<_> = idx.iter().map(|&i| whole[i]).collect();
+            let sp: Vec<_> = idx.iter().map(|&i| pages[i].clone()).collect();
+            let sh: Vec<Vec<bool>> = idx.iter().map(|&i| idx.iter().map(|&j| shares[i][j]).collect()).collect();
+            let (_offs, maps, top) = tile_layout(&ss, &sw, &sp, &sh);
+            totals[h] = top;
+            if h == 0 {
+                // m1 shares both tiles with whole m0 -> only 2 tiles total in heap 0 (50% savings).
+                assert_eq!(top, 2);
+                assert_eq!(maps[1].as_deref(), Some(&[0u32, 1][..]));
+            }
+        }
+        assert_eq!(totals, [2, 2, 1]);
     }
 }

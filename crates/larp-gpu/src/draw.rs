@@ -557,6 +557,14 @@ pub(crate) struct State {
     pending_mesh: Vec<PendingMeshDraw>,
     /// Cyclic starting slab index in the ring for the current `pending_mesh` wave.
     pending_mesh_start_slab: usize,
+    /// Whether the current `pending_mesh` wave uses GPU-packed single-arena mode.
+    pending_mesh_packed: bool,
+    /// Exact byte offset consumed by Direct draws in the current GPU-packed arena.
+    pending_mesh_direct_off: u64,
+    /// Conservative CPU byte budget estimate for wave splitting in GPU-packed mode.
+    pending_mesh_est_bytes: u64,
+    /// Count of `IndirectPacked` draws queued in the current GPU-packed wave (capped at 64).
+    pending_mesh_indirect_count: usize,
     /// Deferred fixed-function graphics state changes (`blend`, `stencil`,
     /// `depth_bounds`) recorded while `pending_mesh` is non-empty, replayed at
     /// their exact draw index during Phase C so they never split a mesh wave.
@@ -581,6 +589,9 @@ enum PendingMeshKind {
         job: crate::mesh_emu::IndirectSingleJob,
         window_groups: u32,
     },
+    IndirectPacked {
+        job: crate::mesh_emu::IndirectPackedJob,
+    },
 }
 
 struct PendingMeshDraw {
@@ -601,6 +612,7 @@ impl PendingMeshKind {
         let (count, groups) = match self {
             PendingMeshKind::Direct { groups } => (1, *groups),
             PendingMeshKind::IndirectSingle { job, window_groups } => (job.splits as usize, *window_groups),
+            PendingMeshKind::IndirectPacked { .. } => return (0, 0),
         };
         (count, (u64::from(groups) + 1) * u64::from(group_bytes))
     }
@@ -3348,11 +3360,19 @@ impl State {
             last_indirect_counter,
             pending_mesh,
             pending_mesh_start_slab,
+            pending_mesh_packed,
+            pending_mesh_direct_off,
+            pending_mesh_est_bytes,
+            pending_mesh_indirect_count,
             pending_mesh_fixed,
             pending_mesh_init_fixed,
         } = self;
         pending_mesh.clear();
         *pending_mesh_start_slab = 0;
+        *pending_mesh_packed = false;
+        *pending_mesh_direct_off = 0;
+        *pending_mesh_est_bytes = 0;
+        *pending_mesh_indirect_count = 0;
         pending_mesh_fixed.clear();
         *pending_mesh_init_fixed = (None, None, None);
         sent.clear_recording();
@@ -7241,6 +7261,121 @@ impl State {
         }
     }
 
+    /// Enqueues a Direct or `IndirectPacked` draw into a single GPU-packed arena wave.
+    /// Direct draws take exact sequential bytes `[0..direct_off)`; IndirectPacked draws
+    /// pack dynamically on the GPU into `[direct_off..slab_capacity)` during Phase A.
+    fn enqueue_mesh_draw_packed(
+        &mut self,
+        list: &HostList,
+        p: &'static HostPipeline,
+        kind: PendingMeshKind,
+    ) -> bool {
+        let Some(ring) = crate::mesh_emu::ring() else {
+            return false;
+        };
+        let Some(emu) = p.mesh_emu.as_deref() else {
+            return false;
+        };
+        let cap = ring.slab_capacity;
+        let (direct_bytes, est_bytes, is_indirect) = match &kind {
+            PendingMeshKind::Direct { groups } => {
+                let b = ((u64::from(*groups) + 1) * u64::from(emu.compute.group_bytes)).next_multiple_of(256);
+                if b == 0 || b > cap {
+                    return false;
+                }
+                (b, b, false)
+            }
+            PendingMeshKind::IndirectPacked { job } => {
+                let est = crate::mesh_emu::est_packed_indirect_bytes(job.stat_slot, job.group_bytes, cap);
+                (0u64, est, true)
+            }
+            PendingMeshKind::IndirectSingle { .. } => return false,
+        };
+        if !self.pending_mesh.is_empty() {
+            let reason = if !self.pending_mesh_packed
+                || list.pass_state_left()
+                || self.host_heaps != self.heaps
+            {
+                Some(crate::mesh_emu::FlushReason::CloseOrOther)
+            } else if self.pending_mesh.len() >= crate::mesh_emu::MAX_WAVE_DRAWS
+                || (is_indirect && self.pending_mesh_indirect_count >= crate::mesh_emu::MAX_PACKED_INDIRECT_WAVE)
+            {
+                Some(crate::mesh_emu::FlushReason::MaxDraws)
+            } else if self.pending_mesh_direct_off.saturating_add(direct_bytes) > cap
+                || self.pending_mesh_est_bytes.saturating_add(est_bytes) > cap
+            {
+                Some(crate::mesh_emu::FlushReason::RingFull)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                crate::mesh_emu::note_flush_reason(reason);
+                self.flush_mesh_wave(list);
+            }
+        }
+        if self.pending_mesh.is_empty() {
+            self.pending_mesh_start_slab = list.mesh_emu_wave_state().0 % ring.slabs.len();
+            self.pending_mesh_packed = true;
+            self.pending_mesh_direct_off = 0;
+            self.pending_mesh_est_bytes = 0;
+            self.pending_mesh_indirect_count = 0;
+            self.pending_mesh_init_fixed = (self.blend, self.stencil, self.depth_bounds);
+            self.pending_mesh_fixed.clear();
+        }
+        let arena_va = ring.slabs[self.pending_mesh_start_slab].gpu_va;
+        let mut windows = [0u64; 16];
+        if !is_indirect {
+            windows[0] = arena_va + self.pending_mesh_direct_off;
+        }
+        if CAST_USE_DIRTY.get() {
+            CAST_USE.with_borrow_mut(CastUse::clear);
+            CAST_USE_DIRTY.set(false);
+        }
+        let ops_start = self.sent.rec_ops.len();
+        let words_start = self.sent.rec_words.len();
+        self.sent.recording = true;
+        let draw_fast2 = opt_draw_fast2();
+        let cs_ctx = self.prepare_list_ctx(list, emu.compute.cs_has_lists, draw_fast2);
+        let mut ok = self.bind_stage(list, &emu.compute.cs_stage, false, true, draw_fast2, cs_ctx);
+        let cs_end = self.sent.rec_ops.len();
+        if ok {
+            let gfx_ctx = self.prepare_list_ctx(list, p.has_lists, draw_fast2);
+            for stage in &p.stages {
+                if !self.bind_stage(list, stage, false, false, draw_fast2, gfx_ctx) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let gfx_end = self.sent.rec_ops.len();
+        self.sent.recording = false;
+        if !ok {
+            self.sent.rec_ops.truncate(ops_start);
+            self.sent.rec_words.truncate(words_start);
+            return false;
+        }
+        if is_indirect {
+            self.pending_mesh_indirect_count += 1;
+        } else {
+            self.pending_mesh_direct_off += direct_bytes;
+        }
+        self.pending_mesh_est_bytes = self.pending_mesh_est_bytes.saturating_add(est_bytes);
+        self.pending_mesh.push(PendingMeshDraw {
+            p,
+            cs_ops: (ops_start as u32, (cs_end - ops_start) as u32),
+            gfx_ops: (cs_end as u32, (gfx_end - cs_end) as u32),
+            kind,
+            windows,
+            cursor: (0, self.pending_mesh_direct_off),
+        });
+        list.set_mesh_emu_pending(true);
+        if self.pending_mesh.len() >= crate::mesh_emu::MAX_WAVE_DRAWS {
+            crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::MaxDraws);
+            self.flush_mesh_wave(list);
+        }
+        true
+    }
+
     /// Enqueues a single-window direct or single-record indirect emulated mesh
     /// draw for wave-batched execution, resolving all descriptor tables and
     /// host copies immediately while deferring GPU command recording until the
@@ -7267,7 +7402,7 @@ impl State {
             return false;
         }
         if !self.pending_mesh.is_empty() {
-            let reason = if list.pass_state_left() || self.host_heaps != self.heaps {
+            let reason = if self.pending_mesh_packed || list.pass_state_left() || self.host_heaps != self.heaps {
                 Some(crate::mesh_emu::FlushReason::CloseOrOther)
             } else if self.pending_mesh.len() >= crate::mesh_emu::MAX_WAVE_DRAWS {
                 Some(crate::mesh_emu::FlushReason::MaxDraws)
@@ -7283,6 +7418,10 @@ impl State {
         }
         if self.pending_mesh.is_empty() {
             self.pending_mesh_start_slab = list.mesh_emu_wave_state().0 % ring.slabs.len();
+            self.pending_mesh_packed = false;
+            self.pending_mesh_direct_off = 0;
+            self.pending_mesh_est_bytes = 0;
+            self.pending_mesh_indirect_count = 0;
             self.pending_mesh_init_fixed = (self.blend, self.stencil, self.depth_bounds);
             self.pending_mesh_fixed.clear();
         }
@@ -7353,6 +7492,12 @@ impl State {
         let mut wave = std::mem::take(&mut self.pending_mesh);
         let mut pending_fixed = std::mem::take(&mut self.pending_mesh_fixed);
         let init_fixed = self.pending_mesh_init_fixed;
+        let is_packed_wave = self.pending_mesh_packed;
+        let packed_direct_off = self.pending_mesh_direct_off;
+        self.pending_mesh_packed = false;
+        self.pending_mesh_direct_off = 0;
+        self.pending_mesh_est_bytes = 0;
+        self.pending_mesh_indirect_count = 0;
         let mut rec_ops = std::mem::take(&mut self.sent.rec_ops);
         let mut rec_words = std::mem::take(&mut self.sent.rec_words);
         self.sent.recording = false;
@@ -7370,7 +7515,11 @@ impl State {
         // `enqueue_mesh_draw` placed every window of the wave cyclically starting
         // at `self.pending_mesh_start_slab`.
         let k = wave.len().min(crate::mesh_emu::MAX_WAVE_DRAWS);
-        let used_count = wave[..k].last().map_or(0, |d| d.cursor.0 + 1).min(ring.slabs.len());
+        let used_count = if is_packed_wave {
+            1
+        } else {
+            wave[..k].last().map_or(0, |d| d.cursor.0 + 1).min(ring.slabs.len())
+        };
         let start_slab = self.pending_mesh_start_slab;
         let (_, clean_mask) = list.mesh_emu_wave_state();
         let (used_mask, needs_vs_sync, next_slab, next_clean_mask) =
@@ -7422,19 +7571,41 @@ impl State {
         self.rect_indirect_cache = None;
 
         // Phase A: Helper Compute pass for all queued indirect draws in the wave.
-        let has_indirect = wave[..k]
-            .iter()
-            .any(|d| matches!(d.kind, PendingMeshKind::IndirectSingle { .. }));
+        let has_indirect_single = !is_packed_wave
+            && wave[..k]
+                .iter()
+                .any(|d| matches!(d.kind, PendingMeshKind::IndirectSingle { .. }));
+        let has_indirect_packed = is_packed_wave
+            && wave[..k]
+                .iter()
+                .any(|d| matches!(d.kind, PendingMeshKind::IndirectPacked { .. }));
         let mut disp_draw_sigs = None;
         let mut helper_bufs = [std::ptr::null_mut::<std::ffi::c_void>(); 16];
         let mut helper_len = 0usize;
-        if has_indirect {
+        if has_indirect_packed {
+            crate::cardzones::own(list, crate::mesh_emu::ZONE_HELPER);
+            let arena_va = ring.slabs[start_slab % ring.slabs.len()].gpu_va;
+            helper_len = crate::mesh_emu::run_indirect_packed_batch(
+                list,
+                arena_va,
+                ring.slab_capacity,
+                packed_direct_off,
+                wave[..k].iter().filter_map(|d| match &d.kind {
+                    PendingMeshKind::IndirectPacked { job } => Some(job),
+                    _ => None,
+                }),
+                &mut helper_bufs,
+            )
+            .unwrap_or(0);
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        } else if has_indirect_single {
             crate::cardzones::own(list, crate::mesh_emu::ZONE_HELPER);
             helper_len = crate::mesh_emu::run_indirect_single_batch(
                 list,
                 wave[..k].iter().filter_map(|d| match &d.kind {
                     PendingMeshKind::IndirectSingle { job, .. } => Some(job),
-                    PendingMeshKind::Direct { .. } => None,
+                    _ => None,
                 }),
                 &mut helper_bufs,
             )
@@ -7528,6 +7699,16 @@ impl State {
                         }
                     }
                 }
+                PendingMeshKind::IndirectPacked { job } => {
+                    if let Some(cs_sig) = crate::mesh_emu::packed_cs_sig(&emu.compute) {
+                        // SAFETY: open list; CS root signature, CS PSO, arena slab, and helper indirect buffer are live.
+                        unsafe {
+                            l.ExecuteIndirect(cs_sig, 1, &job.dst_buf, job.cs_off, None, 0);
+                        }
+                        self.sent.forget(true, emu.compute.cs_uav_param);
+                        self.sent.forget(true, emu.compute.cs_cbv_param);
+                    }
+                }
             }
         }
         crate::barriers::mesh_emu_cs_to_vs_mask(list, &ring.slabs, used_mask);
@@ -7615,6 +7796,15 @@ impl State {
                         }
                     }
                 }
+                PendingMeshKind::IndirectPacked { job } => {
+                    if let Some(gfx_sig) = crate::mesh_emu::packed_gfx_sig(&p.root, emu) {
+                        // SAFETY: open list; GFX root signature, GFX PSO, arena slab, and helper indirect buffer are live.
+                        unsafe {
+                            l.ExecuteIndirect(gfx_sig, 1, &job.dst_buf, job.gfx_off, None, 0);
+                        }
+                        self.sent.forget(false, emu.vs_srv_param);
+                    }
+                }
             }
         }
         for &(_, op) in &pending_fixed[fx_idx..] {
@@ -7660,7 +7850,12 @@ impl State {
             return false;
         }
         if crate::mesh_emu::batch_enabled() && x <= window_groups && !ring.slabs.is_empty() {
-            if !self.enqueue_mesh_draw(list, p, PendingMeshKind::Direct { groups: x }) {
+            let queued = if crate::mesh_emu::gpu_pack_enabled() {
+                self.enqueue_mesh_draw_packed(list, p, PendingMeshKind::Direct { groups: x })
+            } else {
+                self.enqueue_mesh_draw(list, p, PendingMeshKind::Direct { groups: x })
+            };
+            if !queued {
                 return false;
             }
             crate::mesh_emu::note_direct(x, 1);
@@ -10354,7 +10549,32 @@ impl State {
         let count_arg = counter.map(|(s, at)| (&s.buffer, s.offset(at)));
 
         if max == 1 && !crate::mesh_emu::strict_windows() {
-            // Batched, a window takes the groups the draw may ask for, not a whole slab.
+            if crate::mesh_emu::batch_enabled()
+                && crate::mesh_emu::gpu_pack_enabled()
+                && !ring.slabs.is_empty()
+                && crate::mesh_emu::fits_single_packed_arena(
+                    emu.compute.stat_slot,
+                    emu.compute.group_bytes,
+                    ring.slab_capacity,
+                )
+                && crate::mesh_emu::packed_cs_sig(&emu.compute).is_some()
+                && crate::mesh_emu::packed_gfx_sig(&p.root, emu).is_some()
+            {
+                if let Some(job) = crate::mesh_emu::build_indirect_packed_job(
+                    list,
+                    (&args.buffer, offset),
+                    count_arg,
+                    stride,
+                    emu.compute.group_bytes,
+                    emu.compute.stat_slot,
+                ) && self.enqueue_mesh_draw_packed(list, p, PendingMeshKind::IndirectPacked { job })
+                {
+                    crate::mesh_emu::note_indirect(1);
+                    inc_drawn();
+                    return true;
+                }
+            }
+            // Batched fixed-window fallback (`LARP_MESH_EMU_GPU_PACK=0` or rare oversized draw).
             let (packed_groups, packed_splits) =
                 crate::mesh_emu::indirect_windows(ring.slab_capacity, emu.compute.group_bytes, emu.compute.stat_slot);
             if crate::mesh_emu::batch_enabled()

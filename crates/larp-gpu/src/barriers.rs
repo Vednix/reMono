@@ -1514,6 +1514,19 @@ pub(crate) fn mesh_emu_stats_copy_after(list: &HostList, stats: &ID3D12Resource)
     record_buffers(list, &[barrier]);
 }
 
+/// Orders a GPU-packed wave-cursor reset (`mode=3`) before subsequent atomic
+/// packer dispatches (`mode=4`) writing the same scratch counter buffer.
+pub(crate) fn mesh_emu_uav_buffer(list: &HostList, res: &ID3D12Resource) {
+    let barrier = Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        resource: res.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    record_buffers(list, &[barrier]);
+}
+
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     if barriers.is_empty() {
         return;

@@ -152,6 +152,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_KEEP_SR",
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
+    "LARP_ALIAS_FORCE_TIER1",
     "LARP_LATEWARP_PATH",
     "LARP_DISABLE_ECOQOS",
     "LARP_AUDIO_TIMING",
@@ -172,6 +173,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MESH_EMU_SLABS",
     "LARP_MESH_EMU_SORT",
     "LARP_MESH_EMU_HEADROOM",
+    "LARP_MESH_EMU_GPU_PACK",
     // Launcher/runtime paths, display, upscaler runtime and HUD knobs that
     // never alter shader translation or host PSO descriptions.
     "LARP_GAME_DIR",

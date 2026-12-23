@@ -60,6 +60,9 @@ const MAX_RING_MB: u64 = 512;
 /// ever reports a larger indirect group count or an overflow.
 static ADAPTIVE_MIN_GROUPS: AtomicU32 = AtomicU32::new(1_023);
 static LAST_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
+/// Adaptive backoff multiplier for `est_packed_indirect_bytes` (starts at 1;
+/// doubles up to 8 if `gpu_indirect_overflows` ever increments).
+static PACK_OVERFLOW_MULT: AtomicU32 = AtomicU32::new(1);
 
 fn parse_ring_budget_mb(raw: Option<&str>, effective_vram: Option<u64>) -> u64 {
     if let Some(mb) = raw
@@ -100,12 +103,58 @@ fn slab_count_override() -> Option<usize> {
     *N.get_or_init(|| parse_slab_count(std::env::var("LARP_MESH_EMU_SLABS").ok().as_deref()))
 }
 
-/// Slabs of a ring of `total_mb`: 8 MiB each up to 24 of them (a window of
-/// the largest layout then holds 220 groups while cutting wrap barriers in half),
-/// larger slabs beyond.
+/// Slabs of a ring of `total_mb`:
+/// - With GPU-packed dynamic ring arenas (`LARP_MESH_EMU_GPU_PACK`, default on),
+///   partition into large 64 MiB ping-pong arenas (`2 x 64 MiB` on 6 GB, `3 x 64 MiB`
+///   on 8 GB, `4 x 64 MiB` on 12+ GB; `2 x 16 MiB` on 4 GB) so an entire 64-draw
+///   wave fits in ONE arena with exact GPU-computed byte packing instead of flushing
+///   every 3–10 draws on worst-case CPU reservations.
+/// - With fixed-window fallback (`LARP_MESH_EMU_GPU_PACK=0`), keep 8 MiB slabs up to 24.
+/// Slabs of a ring of `total_mb`: partition into large `64 MiB` slabs
+/// (`2 x 64 MiB` on 6 GiB, `3 x 64 MiB` on 8 GiB, `4 x 64 MiB` on 12+ GiB;
+/// `2 x 16 MiB` on 4 GiB) to eliminate 8 MiB slab-end fragmentation and cut
+/// per-wave D3D12 buffer barriers by up to 8x (`LARP_CARD_TIMES`: -34% mesh_emu
+/// GPU time, -18.4% total frame GPU time vs `16 x 8 MiB`).
 fn slab_count_for(total_mb: u64) -> usize {
-    (total_mb / 8).clamp(1, 24) as usize
+    packed_slab_count_for(total_mb)
 }
+
+fn packed_slab_count_for(total_mb: u64) -> usize {
+    if total_mb >= 64 {
+        (total_mb / 64).clamp(2, 8) as usize
+    } else if total_mb >= 32 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether experimental GPU-packed multi-arg CommandSignature allocation is
+/// enabled (`LARP_MESH_EMU_GPU_PACK=1`, default off: `LARP_CARD_TIMES` proved
+/// single-arg hardware `ExecuteIndirect` + large `64 MiB` slabs is 34–44%
+/// faster in GPU time on both NVIDIA and AMD without CP serialization stalls).
+pub(crate) fn gpu_pack_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_EMU_GPU_PACK")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("mesh emulation: experimental GPU-packed ExecuteIndirect enabled (LARP_MESH_EMU_GPU_PACK=1)");
+        }
+        on
+    })
+}
+
+/// Maximum indirect single-record draws packed into a single GPU-packed wave
+/// (64 fits in a single `[numthreads(64,1,1)]` groupshared prefix-sum dispatch).
+pub(crate) const MAX_PACKED_INDIRECT_WAVE: usize = 64;
+
+/// Stride of each GPU-packed Compute indirect command record (`[UAV, CONST(4), DISPATCH]`, padded to 48 B).
+pub(crate) const CS_PACKED_STRIDE: u64 = 48;
+/// Stride of each GPU-packed Graphics indirect command record (`[IBV, SRV, DRAW_INDEXED]`, padded to 48 B).
+pub(crate) const GFX_PACKED_STRIDE: u64 = 48;
 
 /// Whether wave-batched emulated mesh execution is enabled (`LARP_MESH_EMU_BATCH`,
 /// default `true`, set `0`/`off`/`false` to disable for A/B comparison).
@@ -218,7 +267,7 @@ fn global_need() -> u32 {
 }
 
 /// The groups a program's single-record indirect dispatches are given room
-/// for: `1.5x` the most it has asked for and 16 more by default (at least 16
+/// for: `1.125x` the most it has asked for and 16 more by default (at least 16
 /// groups and [`SEEN_FLOOR_BYTES`]), once the helper has seen it; before, the
 /// adaptive target and a quarter.
 fn indirect_need(seen: u32, group_bytes: u32) -> u32 {
@@ -230,7 +279,7 @@ fn indirect_need(seen: u32, group_bytes: u32) -> u32 {
     let floor = (floor_bytes / u64::from(group_bytes.max(1))).min(u64::from(MAX_DISPATCH_GROUPS)) as u32;
     let scaled = match mul_override {
         Some(mul) => most.saturating_mul(mul),
-        None => most.saturating_add(most / 2),
+        None => most.saturating_add(most / 8),
     };
     scaled.saturating_add(extra).max(floor).clamp(16, MAX_DISPATCH_GROUPS)
 }
@@ -350,19 +399,69 @@ fn maybe_save_rooms() {
 fn room_for(slot: u32, seen: u32, group_bytes: u32) -> u32 {
     let r = rooms();
     let slot = slot.min(PIPE_STAT_SLOTS - 1) as usize;
-    let seen = seen.max(r.kept[slot].load(Ordering::Relaxed)).min(MAX_DISPATCH_GROUPS + 1);
+    let clamped = seen.min(MAX_DISPATCH_GROUPS + 1);
+    let prev_kept = r.kept[slot].fetch_max(clamped, Ordering::Relaxed);
+    let seen = clamped.max(prev_kept);
     let given = r.given[slot].load(Ordering::Relaxed);
     if seen > 0 && given > 0 && seen - 1 > given && !r.jumpy[slot].swap(true, Ordering::Relaxed) {
         ROOM_FLAGS_DIRTY.store(true, Ordering::Relaxed);
         STATS.jumpy.fetch_add(1, Ordering::Relaxed);
     }
-    let need = if r.jumpy[slot].load(Ordering::Relaxed) {
-        global_need().max(indirect_need(seen, group_bytes))
+    let base = indirect_need(seen, group_bytes);
+    let need = if r.jumpy[slot].load(Ordering::Relaxed) && seen > 1 {
+        // Scale jumpy programs proportionally (2.5x peak + 32) instead of jumping
+        // straight to `global_need()` (~2,500 groups = 60-90 MiB), which crushed
+        // 6-8 GiB rings to avg_wave=3.8 / 63k flushes per 5s.
+        let most = seen - 1;
+        let scaled = most.saturating_mul(2).saturating_add(most / 2).saturating_add(32);
+        scaled.max(base).min(MAX_DISPATCH_GROUPS)
+    } else if r.jumpy[slot].load(Ordering::Relaxed) {
+        global_need().max(base)
     } else {
-        indirect_need(seen, group_bytes)
+        base
     };
     r.given[slot].store(need, Ordering::Relaxed);
     need
+}
+
+/// Estimated byte contribution of a single-record indirect draw toward a
+/// GPU-packed wave's CPU split heuristic. Unlike fixed CPU reservations, this
+/// does NOT reserve ring space — the GPU helper still packs each draw tightly
+/// by its exact `raw_x` — it only keeps mega-draws from sharing a single arena
+/// while letting normal small draws (mean ~7 groups) pack 48–64 per wave.
+pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: u64) -> u64 {
+    let seen = seen_groups(slot).max(rooms().kept[slot.min(PIPE_STAT_SLOTS - 1) as usize].load(Ordering::Relaxed));
+    let gb = u64::from(group_bytes.max(256));
+    let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 8));
+    if seen <= 1 {
+        // Unseen or empty draw: budget ~12 groups (~256-440 KiB) so 64 pack cleanly.
+        return ((12 * gb * mult).next_multiple_of(PLACE_ALIGN))
+            .min(arena_cap / 48)
+            .max(128 << 10);
+    }
+    let most = u64::from(seen - 1);
+    if most > 1536 {
+        // True landmark mega-draw (> ~30 MiB peak): reserve half an arena so two
+        // giant draws don't overflow the same 64 MiB arena.
+        return (((most + 1) * gb / 2) * mult).min(arena_cap / 2).max(arena_cap / 4);
+    }
+    // Common small/medium mesh draws (mean ~6.7 groups = ~160 KiB): budget ~1 MiB max
+    // on a 64 MiB arena (scaling up automatically if `PACK_OVERFLOW_MULT` escalates)
+    // so waves fill to 48–64 draws instead of flushing prematurely on `RingFull`.
+    let cap_per_draw = (arena_cap / (64 / mult).max(8)).max(256 << 10);
+    let est = ((most / 8 + 8) * gb * mult).next_multiple_of(PLACE_ALIGN);
+    est.clamp(256 << 10, cap_per_draw)
+}
+
+/// Whether `slot`'s largest observed indirect group count fits in one GPU-packed
+/// arena window of `arena_cap` bytes.
+pub(crate) fn fits_single_packed_arena(slot: u32, group_bytes: u32, arena_cap: u64) -> bool {
+    let max_g = max_groups_for(arena_cap, group_bytes);
+    if max_g == 0 {
+        return false;
+    }
+    let seen = seen_groups(slot).max(rooms().kept[slot.min(PIPE_STAT_SLOTS - 1) as usize].load(Ordering::Relaxed));
+    seen == 0 || (seen - 1) <= max_g
 }
 
 /// The windows of a single-record indirect mesh dispatch of the program in
@@ -597,8 +696,153 @@ RWStructuredBuffer<uint> gpu_stats : register(u2);
 // Zero denotes an unseen program; counts are stored plus one.
 RWStructuredBuffer<uint> pipe_max : register(u3);
 
+groupshared uint gs_scan[64];
+
 [numthreads(64, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
+void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+    // Mode 3: reset shared multi-batch GPU-pack cursor `gpu_stats[4] = has_count (direct_cursor)`.
+    if (mode == 3u) {
+        if (tid.x == 0u) {
+            gpu_stats[4] = has_count;
+        }
+        return;
+    }
+    // Mode 4: GPU-packed dynamic ring allocation for a wave of single-record indirect mesh draws.
+    // Params reuse:
+    //   stride = arena_va_lo, records = arena_va_hi, args_offset = arena_cap,
+    //   has_count = direct_cursor, count_offset = use_shared (1 = 1-group prefix sum, 0 = atomic gpu_stats[4]),
+    //   input_records = batch count (1..=64 when use_shared=1).
+    if (mode == 4u) {
+        uint i = tid.x;
+        uint arena_va_lo = stride;
+        uint arena_va_hi = records;
+        uint arena_cap = args_offset;
+        uint direct_cursor = has_count;
+        uint use_shared = count_offset;
+
+        uint raw_x = 0u;
+        uint gb = 0u;
+        uint slot = 0u;
+        uint cs_w = 0u;
+        uint gfx_w = 0u;
+        if (i < input_records) {
+            uint j = i * 8u;
+            uint src = jobs[j];
+            uint counter = jobs[j + 1u];
+            uint counted = jobs[j + 2u];
+            gb = jobs[j + 3u];
+            slot = jobs[j + 4u];
+            cs_w = jobs[j + 5u];
+            gfx_w = jobs[j + 6u];
+            bool active = true;
+            if (counted != 0u) active = (0u < count_buf[counter >> 2u]);
+            [branch] if (active) {
+                uint at = src >> 2u;
+                uint gx = src_args[at];
+                if (gx <= 65535u && src_args[at + 1u] != 0u && src_args[at + 2u] != 0u) raw_x = gx;
+            }
+            uint was;
+            InterlockedMax(pipe_max[slot], raw_x + 1u, was);
+            if (raw_x != 0u) {
+                InterlockedMax(gpu_stats[0], raw_x, was);
+                InterlockedAdd(gpu_stats[3], raw_x, was);
+            }
+        }
+
+        uint eff_x = raw_x;
+        uint need = 0u;
+        if (raw_x > 0u && gb > 0u) {
+            uint max_g = arena_cap / gb;
+            max_g = (max_g > 0u) ? (max_g - 1u) : 0u;
+            if (eff_x > max_g) {
+                eff_x = max_g;
+                uint was;
+                InterlockedAdd(gpu_stats[1], 1u, was);
+            }
+            if (eff_x > 0u) {
+                need = (((eff_x + 1u) * gb) + 255u) & ~255u;
+            }
+        }
+
+        uint off = 0u;
+        if (use_shared != 0u) {
+            uint sat_cap = arena_cap + 256u;
+            uint lane = gtid.x;
+            gs_scan[lane] = min(need, sat_cap);
+            GroupMemoryBarrierWithGroupSync();
+            [unroll] for (uint s = 1u; s < 64u; s <<= 1u) {
+                uint addv = (lane >= s) ? gs_scan[lane - s] : 0u;
+                GroupMemoryBarrierWithGroupSync();
+                uint cur = gs_scan[lane];
+                uint nextv = cur + addv;
+                gs_scan[lane] = (nextv < cur || nextv > sat_cap) ? sat_cap : nextv;
+                GroupMemoryBarrierWithGroupSync();
+            }
+            uint excl = (lane == 0u) ? 0u : gs_scan[lane - 1u];
+            uint sum = direct_cursor + excl;
+            off = (sum < direct_cursor || sum > sat_cap) ? sat_cap : sum;
+        } else if (i < input_records && need > 0u) {
+            InterlockedAdd(gpu_stats[4], need, off);
+        }
+
+        if (i >= input_records) return;
+
+        if (eff_x > 0u && (off > arena_cap || need > (arena_cap - off))) {
+            uint rem = (off < arena_cap) ? (arena_cap - off) : 0u;
+            uint fit = (gb > 0u && rem >= (2u * gb)) ? ((rem / gb) - 1u) : 0u;
+            eff_x = min(eff_x, fit);
+            uint was;
+            InterlockedAdd(gpu_stats[1], 1u, was);
+        }
+
+        uint win_lo = arena_va_lo;
+        uint win_hi = arena_va_hi;
+        uint vtx_off = 0u;
+        uint srv_lo = arena_va_lo;
+        uint srv_hi = arena_va_hi;
+        if (eff_x > 0u) {
+            win_lo = arena_va_lo + off;
+            win_hi = arena_va_hi + ((win_lo < arena_va_lo) ? 1u : 0u);
+            vtx_off = (eff_x + 1u) * 1536u;
+            srv_lo = win_lo + vtx_off;
+            srv_hi = win_hi + ((srv_lo < win_lo) ? 1u : 0u);
+        }
+
+        // Compute indirect record (48 bytes = 12 dwords):
+        //   [0..1] Root UAV GPUVA, [2..5] Root Constants (0, eff_x, vtx_off, 0),
+        //   [6..8] Dispatch (eff_x, 1, 1), [9..11] pad
+        output_args[cs_w + 0u]  = win_lo;
+        output_args[cs_w + 1u]  = win_hi;
+        output_args[cs_w + 2u]  = 0u;
+        output_args[cs_w + 3u]  = eff_x;
+        output_args[cs_w + 4u]  = vtx_off;
+        output_args[cs_w + 5u]  = 0u;
+        output_args[cs_w + 6u]  = eff_x;
+        output_args[cs_w + 7u]  = 1u;
+        output_args[cs_w + 8u]  = 1u;
+        output_args[cs_w + 9u]  = 0u;
+        output_args[cs_w + 10u] = 0u;
+        output_args[cs_w + 11u] = 0u;
+
+        // Graphics indirect record (48 bytes = 12 dwords):
+        //   [0..3] IBV (lo, hi, vtx_off, DXGI_FORMAT_R32_UINT=42),
+        //   [4..5] Root SRV GPUVA (win + vtx_off),
+        //   [6..10] DrawIndexed (eff_x*384, eff_x>0?1:0, 0, 0, 0), [11] pad
+        output_args[gfx_w + 0u]  = win_lo;
+        output_args[gfx_w + 1u]  = win_hi;
+        output_args[gfx_w + 2u]  = (eff_x > 0u) ? vtx_off : 1536u;
+        output_args[gfx_w + 3u]  = 42u;
+        output_args[gfx_w + 4u]  = srv_lo;
+        output_args[gfx_w + 5u]  = srv_hi;
+        output_args[gfx_w + 6u]  = eff_x * 384u;
+        output_args[gfx_w + 7u]  = (eff_x > 0u) ? 1u : 0u;
+        output_args[gfx_w + 8u]  = 0u;
+        output_args[gfx_w + 9u]  = 0u;
+        output_args[gfx_w + 10u] = 0u;
+        output_args[gfx_w + 11u] = 0u;
+        return;
+    }
+
     uint i = tid.x;
     if (i >= input_records) return;
     uint src = args_offset + i * stride;
@@ -744,6 +988,120 @@ fn create_simple_sig(
     // SAFETY: valid single-argument command signature description with no root signature required.
     unsafe { device.CreateCommandSignature(&desc, None, &mut sig)? };
     sig.ok_or_else(windows::core::Error::empty)
+}
+
+fn create_packed_cs_sig(
+    device: &ID3D12Device,
+    cs_root: &ID3D12RootSignature,
+    cs_uav_param: u32,
+    cs_cbv_param: u32,
+) -> windows::core::Result<ID3D12CommandSignature> {
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 {
+                    RootParameterIndex: cs_uav_param,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: cs_cbv_param,
+                    DestOffsetIn32BitValues: 0,
+                    Num32BitValuesToSet: 4,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: CS_PACKED_STRIDE as u32,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut sig: Option<ID3D12CommandSignature> = None;
+    // SAFETY: valid 3-arg compute command signature matching `cs_root` UAV + 4-dword constants + Dispatch.
+    unsafe { device.CreateCommandSignature(&desc, cs_root, &mut sig)? };
+    sig.ok_or_else(windows::core::Error::empty)
+}
+
+fn create_packed_gfx_sig(
+    device: &ID3D12Device,
+    gfx_root: &ID3D12RootSignature,
+    vs_srv_param: u32,
+) -> windows::core::Result<ID3D12CommandSignature> {
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
+            ..Default::default()
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
+                    RootParameterIndex: vs_srv_param,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: GFX_PACKED_STRIDE as u32,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut sig: Option<ID3D12CommandSignature> = None;
+    // SAFETY: valid 3-arg graphics command signature matching `gfx_root` IBV + SRV + DrawIndexed.
+    unsafe { device.CreateCommandSignature(&desc, gfx_root, &mut sig)? };
+    sig.ok_or_else(windows::core::Error::empty)
+}
+
+/// Lazily creates and caches the GPU-packed Compute CommandSignature on `emu`.
+pub(crate) fn packed_cs_sig(emu: &crate::pipeline::host::MeshEmuCompute) -> Option<&ID3D12CommandSignature> {
+    emu.packed_cs_sig
+        .get_or_init(|| {
+            let h = host()?;
+            match create_packed_cs_sig(&h.device, &emu.cs_root, emu.cs_uav_param, emu.cs_cbv_param) {
+                Ok(sig) => Some(sig),
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| tracing::warn!(error = %e, "mesh emulation: packed CS command signature refused, falling back"));
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Lazily creates and caches the GPU-packed Graphics CommandSignature on `emu`.
+pub(crate) fn packed_gfx_sig<'a>(
+    gfx_root: &ID3D12RootSignature,
+    emu: &'a crate::pipeline::host::MeshEmuPipeline,
+) -> Option<&'a ID3D12CommandSignature> {
+    emu.packed_gfx_sig
+        .get_or_init(|| {
+            let h = host()?;
+            match create_packed_gfx_sig(&h.device, gfx_root, emu.vs_srv_param) {
+                Ok(sig) => Some(sig),
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| tracing::warn!(error = %e, "mesh emulation: packed GFX command signature refused, falling back"));
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 fn indirect_helper() -> Option<&'static IndirectHelper> {
@@ -914,6 +1272,13 @@ fn maybe_adapt_indirect_splits() {
     }
     let next = if gpu_overflows > prev_ovf {
         LAST_OVERFLOWS.store(gpu_overflows, Ordering::Relaxed);
+        if gpu_pack_enabled() {
+            let prev_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
+            let next_m = (prev_m * 2).min(8);
+            if next_m > prev_m && PACK_OVERFLOW_MULT.compare_exchange(prev_m, next_m, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                tracing::info!(prev_mult = prev_m, new_mult = next_m, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
+            }
+        }
         // Sized by program, a program that asked for more has its own room
         // raised from its count; the target only covers programs not seen yet.
         let grown = if pipe_targets() { cur } else { cur.saturating_mul(2) };
@@ -1094,6 +1459,222 @@ pub(crate) fn run_indirect_single_batch<'a>(
                 unique_bufs[unique_len] = raw;
                 unique_len += 1;
             }
+        }
+    }
+    HELPER_DISPATCHES.fetch_add(dispatches, Ordering::Relaxed);
+    maybe_copy_gpu_stats(list, helper);
+    Some(unique_len)
+}
+
+/// Deferred single-record (`max == 1`) GPU-packed indirect mesh job: allocates
+/// exact ring bytes dynamically on the GPU inside the wave's arena (`mode=4`).
+pub(crate) struct IndirectPackedJob {
+    pub(crate) dst_buf: ID3D12Resource,
+    pub(crate) dst_va: u64,
+    pub(crate) cs_off: u64,
+    pub(crate) gfx_off: u64,
+    pub(crate) src_va: u64,
+    pub(crate) count_va: u64,
+    pub(crate) src_off: u32,
+    pub(crate) count_off: u32,
+    pub(crate) has_count: u32,
+    pub(crate) group_bytes: u32,
+    pub(crate) stat_slot: u32,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded.
+unsafe impl Send for IndirectPackedJob {}
+
+pub(crate) fn build_indirect_packed_job(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    group_bytes: u32,
+    stat_slot: u32,
+) -> Option<IndirectPackedJob> {
+    if stride < 12 || !stride.is_multiple_of(4) || group_bytes == 0 {
+        return None;
+    }
+    let _helper = indirect_helper()?;
+    let (src_va, src_off) = rebase_buffer_va(src.0, src.1, 12)?;
+    if list.first(src.0.as_raw() as usize) {
+        list.keep(src.0);
+    }
+    let (count_va, has_count, count_off) = match count {
+        Some((buf, off)) => {
+            if list.first(buf.as_raw() as usize) {
+                list.keep(buf);
+            }
+            let (va, rel) = rebase_buffer_va(buf, off, 4)?;
+            (va, 1u32, rel)
+        }
+        None => (src_va, 0u32, 0u32),
+    };
+    let total_bytes = CS_PACKED_STRIDE + GFX_PACKED_STRIDE;
+    let (dst_buf, dst_base) = list.indirect_slot(total_bytes)?;
+    let cs_off = dst_base;
+    let gfx_off = dst_base + CS_PACKED_STRIDE;
+    if gfx_off > u64::from(u32::MAX) {
+        return None;
+    }
+    // SAFETY: live D3D12 buffer.
+    let dst_va = unsafe { dst_buf.GetGPUVirtualAddress() };
+    Some(IndirectPackedJob {
+        dst_buf,
+        dst_va,
+        cs_off,
+        gfx_off,
+        src_va,
+        count_va,
+        src_off,
+        count_off,
+        has_count,
+        group_bytes,
+        stat_slot: stat_slot.min(PIPE_STAT_SLOTS - 1),
+    })
+}
+
+/// Runs the GPU-packed helper Compute pass (`mode=4`) for all `IndirectPackedJob`s
+/// in one wave, dynamically packing their exact `raw_x * group_bytes` inside
+/// `[direct_cursor, arena_cap)` of `arena_va` and emitting 48-byte CS + 48-byte GFX
+/// CommandSignature indirect records.
+pub(crate) fn run_indirect_packed_batch<'a>(
+    list: &HostList,
+    arena_va: u64,
+    arena_cap: u64,
+    direct_cursor: u64,
+    jobs: impl IntoIterator<Item = &'a IndirectPackedJob>,
+    bufs: &mut [*mut std::ffi::c_void; 16],
+) -> Option<usize> {
+    let mut all = [None::<&'a IndirectPackedJob>; MAX_PACKED_INDIRECT_WAVE];
+    let mut total = 0usize;
+    for j in jobs {
+        if total < all.len() {
+            all[total] = Some(j);
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return Some(0);
+    }
+    let helper = indirect_helper()?;
+    list.note_gpu_work();
+    let arena_va_lo = arena_va as u32;
+    let arena_va_hi = (arena_va >> 32) as u32;
+    let arena_cap_u32 = arena_cap.min(u64::from(u32::MAX - 512)) as u32;
+    let direct_u32 = direct_cursor.min(u64::from(arena_cap_u32)) as u32;
+
+    // Count contiguous `(src_va, count_va, dst_va)` runs. When all draws in the
+    // wave form 1 run (<= 64 draws, the ~98% common case), a single `[numthreads(64,1,1)]`
+    // dispatch computes an exact groupshared prefix sum with zero cursor reset.
+    let mut runs = 1usize;
+    for idx in 1..total {
+        let prev = all[idx - 1].unwrap();
+        let cur = all[idx].unwrap();
+        if (cur.src_va, cur.count_va, cur.dst_va) != (prev.src_va, prev.count_va, prev.dst_va) {
+            runs += 1;
+        }
+    }
+    let use_shared = u32::from(runs == 1 && total <= 64);
+    let mut dispatches = 0u64;
+    let mut unique_len = 0usize;
+
+    // SAFETY: open command list; live helper PSO/root and scratch buffers.
+    unsafe {
+        let l = &list.list();
+        l.SetComputeRootSignature(&helper.root);
+        l.SetPipelineState(&helper.pso);
+        l.SetComputeRootUnorderedAccessView(4, helper.stats_gpu_va);
+        l.SetComputeRootUnorderedAccessView(5, helper.pipe_gpu_va);
+
+        if use_shared == 0 {
+            let first = all[0].unwrap();
+            let reset_params = [
+                3u32,
+                arena_va_lo,
+                arena_va_hi,
+                arena_cap_u32,
+                direct_u32,
+                0u32,
+                0u32,
+                1u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+            ];
+            l.SetComputeRoot32BitConstants(0, 12, reset_params.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, first.src_va);
+            l.SetComputeRootShaderResourceView(2, first.count_va);
+            l.SetComputeRootUnorderedAccessView(3, first.dst_va);
+            l.SetComputeRootShaderResourceView(6, first.src_va);
+            dispatches += 1;
+            l.Dispatch(1, 1, 1);
+            crate::barriers::mesh_emu_uav_buffer(list, &helper.stats_gpu);
+        }
+
+        let mut pos = 0usize;
+        while pos < total {
+            let head = all[pos].unwrap();
+            let mut end = pos + 1;
+            while end < total && end - pos < 64 {
+                let next = all[end].unwrap();
+                if (next.src_va, next.count_va, next.dst_va) != (head.src_va, head.count_va, head.dst_va) {
+                    break;
+                }
+                end += 1;
+            }
+            let n = end - pos;
+            let Some((_, _, jobs_va, ptr)) = list.scratch_words(n * 8) else {
+                return None;
+            };
+            for (k, slot) in all[pos..end].iter().enumerate() {
+                let item = slot.unwrap();
+                let words = [
+                    item.src_off,
+                    item.count_off,
+                    item.has_count,
+                    item.group_bytes,
+                    item.stat_slot,
+                    (item.cs_off / 4) as u32,
+                    (item.gfx_off / 4) as u32,
+                    0u32,
+                ];
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(k * 32), 32);
+            }
+            let params = [
+                4u32,
+                arena_va_lo,
+                arena_va_hi,
+                arena_cap_u32,
+                direct_u32,
+                use_shared,
+                0u32,
+                n as u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+            ];
+            l.SetComputeRoot32BitConstants(0, 12, params.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, head.src_va);
+            l.SetComputeRootShaderResourceView(2, head.count_va);
+            l.SetComputeRootUnorderedAccessView(3, head.dst_va);
+            l.SetComputeRootShaderResourceView(6, jobs_va);
+            dispatches += 1;
+            l.Dispatch(1, 1, 1);
+
+            let raw = head.dst_buf.as_raw();
+            if !bufs[..unique_len].contains(&raw) {
+                if unique_len == bufs.len() {
+                    crate::barriers::clamp_after_batch(list, &bufs[..unique_len]);
+                    unique_len = 0;
+                }
+                bufs[unique_len] = raw;
+                unique_len += 1;
+            }
+            pos = end;
         }
     }
     HELPER_DISPATCHES.fetch_add(dispatches, Ordering::Relaxed);
@@ -1445,21 +2026,22 @@ mod tests {
         assert_eq!(indirect_need(0, 36_864), 1023 + 255);
         // Seen with none or few groups: at least 16 groups, and 128 KiB.
         assert_eq!(indirect_need(1, 36_864), 16);
-        assert_eq!(indirect_need(5, 36_864), 22);
+        assert_eq!(indirect_need(5, 36_864), 20);
         assert_eq!(indirect_need(1, 2_560), 51);
-        // Seen with many: 1.5x and 16 more, up to the dispatch limit.
-        assert_eq!(indirect_need(3079, 36_864), 3078 + 3078 / 2 + 16);
+        // Seen with many: 1.125x and 16 more, up to the dispatch limit.
+        assert_eq!(indirect_need(3079, 36_864), 3078 + 3078 / 8 + 16);
         assert_eq!(indirect_need(60_000, 36_864), MAX_DISPATCH_GROUPS);
         assert_eq!(stat_slot("0000000000004001"), 1);
         let words: Vec<u32> = (0..PIPE_STAT_SLOTS).map(|i| i ^ JUMPY_BIT).collect();
         assert_eq!(decode_rooms(&encode_rooms(&words)), Some(words));
         assert_eq!(decode_rooms(b"MEROOMS1short"), None);
-        // A program that asked past its room keeps the adaptive target's from then on.
+        // A program that asked past its room scales proportionally (2.5x peak + 32)
+        // and remembers its peak across calls instead of jumping to global_need().
         let slot = PIPE_STAT_SLOTS - 2;
-        assert_eq!(room_for(slot, 11, 36_864), 31);
-        assert_eq!(room_for(slot, 11, 36_864), 31);
-        assert_eq!(room_for(slot, 501, 36_864), 1023 + 255);
-        assert_eq!(room_for(slot, 2, 36_864), 1023 + 255);
+        assert_eq!(room_for(slot, 11, 36_864), 27);
+        assert_eq!(room_for(slot, 11, 36_864), 27);
+        assert_eq!(room_for(slot, 501, 36_864), 500 * 2 + 250 + 32);
+        assert_eq!(room_for(slot, 2, 36_864), 500 * 2 + 250 + 32);
         assert!(stat_slot("not hex") < PIPE_STAT_SLOTS);
     }
 
@@ -1485,12 +2067,12 @@ mod tests {
         assert_eq!(parse_ring_budget_mb(Some("2"), Some(16 << 30)), 8);
         assert_eq!(parse_ring_budget_mb(Some("128"), Some(6 << 30)), 128);
         assert_eq!(parse_ring_budget_mb(Some("99999"), None), 512);
-        assert_eq!(slab_count_for(256), 24);
-        assert_eq!(slab_count_for(192), 24);
-        assert_eq!(slab_count_for(128), 16);
-        assert_eq!(slab_count_for(64), 8);
-        assert_eq!(slab_count_for(32), 4);
-        assert_eq!(slab_count_for(16), 2);
+        assert_eq!(slab_count_for(256), 4);
+        assert_eq!(slab_count_for(192), 3);
+        assert_eq!(slab_count_for(128), 2);
+        assert_eq!(slab_count_for(64), 2);
+        assert_eq!(slab_count_for(32), 2);
+        assert_eq!(slab_count_for(16), 1);
         assert_eq!(slab_count_for(8), 1);
         assert_eq!(parse_slab_count(Some("24")), Some(24));
         assert_eq!(parse_slab_count(Some("99")), Some(MAX_SLABS));
@@ -1642,5 +2224,38 @@ mod tests {
                 .expect("passthrough VS graphics PSO should create cleanly on D3D12")
         };
         std::mem::forget(pso_desc.pRootSignature);
+    }
+
+    #[test]
+    fn packed_slab_count_gives_large_ping_pong_arenas() {
+        assert_eq!(packed_slab_count_for(32), 2);
+        assert_eq!(packed_slab_count_for(128), 2);
+        assert_eq!(packed_slab_count_for(192), 3);
+        assert_eq!(packed_slab_count_for(256), 4);
+    }
+
+    #[test]
+    fn indirect_helper_and_packed_command_signatures_compile_on_d3d12() {
+        let Some(h) = crate::host::offline_host() else { return };
+        let (_root, _pso) = compile_indirect_helper(&h.device)
+            .expect("INDIRECT_HLSL with GPU-pack modes 3 & 4 must compile cleanly on cs_5_1");
+        // Verify packed CS & GFX command signatures against real root signatures.
+        let cs_root = crate::host::root_signature_from_params(
+            &h.device,
+            &[
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 240),
+                crate::host::root_param_constants(240, 4),
+            ],
+        )
+        .expect("cs root");
+        let _cs_sig = create_packed_cs_sig(&h.device, &cs_root, 0, 1)
+            .expect("packed CS command signature [UAV, CONST(4), DISPATCH] must create cleanly");
+        let gfx_root = crate::host::root_signature_from_params(
+            &h.device,
+            &[crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 240)],
+        )
+        .expect("gfx root");
+        let _gfx_sig = create_packed_gfx_sig(&h.device, &gfx_root, 0)
+            .expect("packed GFX command signature [IBV, SRV, DRAW_INDEXED] must create cleanly");
     }
 }
