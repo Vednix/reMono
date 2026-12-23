@@ -284,6 +284,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LANGUAGE",
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
+    "LARP_LOW_VRAM_FG",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -553,6 +554,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.frame_latency == 2 {
         child.env("LARP_FRAME_LATENCY", "2");
+    }
+    if launch.low_vram_fg {
+        child.env("LARP_LOW_VRAM_FG", "1");
     }
     apply_mesh_options(&mut child, launch);
     child.env("LARP_LOADING_ART", if launch.loading_art { "1" } else { "0" });

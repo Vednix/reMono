@@ -6285,7 +6285,7 @@ impl State {
             let mut ran = role == Role::Resolve
                 && crate::ambient::resolve_without_depth(list, image, [of.Width as u32, of.Height]);
             if role == Role::Resolve && !crate::rt::on() && crate::ambient::resolve_spec_scale() > 0.0 {
-                ran |= self.clamp_resolve_specular_uavs(list, host_heap, [of.Width as u32, of.Height]);
+                ran |= self.clamp_resolve_specular_uavs(list, host_heap, [of.Width as u32, of.Height], !ran);
             }
             return ran;
         };
@@ -6308,7 +6308,7 @@ impl State {
             },
         );
         if role == Role::Resolve && !crate::rt::on() && crate::ambient::resolve_spec_scale() > 0.0 {
-            ran |= self.clamp_resolve_specular_uavs(list, host_heap, [of.Width as u32, of.Height]);
+            ran |= self.clamp_resolve_specular_uavs(list, host_heap, [of.Width as u32, of.Height], !ran);
         }
         ran
     }
@@ -6318,6 +6318,7 @@ impl State {
         list: &HostList,
         host_heap: &crate::descriptor::host::HostHeap,
         size: [u32; 2],
+        needs_leading_barrier: bool,
     ) -> bool {
         let mut targets: [(D3D12_GPU_DESCRIPTOR_HANDLE, bool); 5] =
             [(D3D12_GPU_DESCRIPTOR_HANDLE::default(), false); 5];
@@ -6391,7 +6392,7 @@ impl State {
             targets[count] = (handle, packed);
             count += 1;
         }
-        crate::ambient::clamp_resolve_specular(list, &targets[..count], size)
+        crate::ambient::clamp_resolve_specular(list, &targets[..count], size, needs_leading_barrier)
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of

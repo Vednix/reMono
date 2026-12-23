@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.2+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.6+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -16,7 +16,7 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 | **Home (`Início`)** | **Estimated VRAM Bar** | Real-time VRAM estimate vs. your GPU's usable Windows DXGI ceiling |
 | **Home (`Início`)** | **Quick Settings** | Console Profile (`Series X` / `Series S`), Output Resolution, Upscaler & Quality, Ray Tracing preset, World Draw/Traffic/Crowd %, DLSS 5 Neural Rendering, Frame Generation, FPS Cap, Shader Preload |
 | **Settings (`Configurações`)** | **Main (`Principais`)** | Console Profile, Output Resolution (`LARP_RESOLUTION`), Display Mode (`Borderless` / `Windowed`), HDR10, FPS Cap (`20 / 30 / 40 / 60`), VSync / Allow Tearing (VRR) / Ultrawide, Ray Tracing, Draw Distance (`20%–125%`), Traffic & Crowd Density (`0%–125%`), Texture Detail (`Full`, `1 level down`, `2 levels down`), 1st-Person Camera & FOV, Camera Post-Effects |
-| **Settings (`Configurações`)** | **Upscaling, DLSS 5 & FG** | Upscaler (`Auto / Off / DLSS / FSR / XeSS`), Upscaler Mode (`Native / Ultra Quality / Quality / Balanced / Performance / Ultra Performance`), DLSS Preset (`M / K / ...`), Sharpening (`RCAS / CAS`), DLSS Ray Reconstruction, NVIDIA Reflex (`Off / On / Boost`), Neural Rendering (DLSS 5), Frame Generation (`Off / 2x / 3x / 4x`), Frame Generator (`DLSS / FSR / XeSS`), Built-in MFG-Unlocker |
+| **Settings (`Configurações`)** | **Upscaling, DLSS 5 & FG** | Upscaler (`Auto / Off / DLSS / FSR / XeSS`), Upscaler Mode (`Native / Ultra Quality / Quality / Balanced / Performance / Ultra Performance`), DLSS Preset (`M / K / ...`), Sharpening (`RCAS / CAS`), DLSS Ray Reconstruction, NVIDIA Reflex (`Off / On / Boost`), Neural Rendering (DLSS 5), Frame Generation (`Off / 2x / 3x / 4x`), Frame Generator (`DLSS / FSR / XeSS`), **Low-VRAM Frame Generation Mode (`LARP_LOW_VRAM_FG`)**, Built-in MFG-Unlocker |
 | **Settings (`Configurações`)** | **reMono Optimizations** | **ReBAR Direct Slab (`Auto / Force On / Off`)**, CPU & D3D12 in-memory micro-optimizations (per-flag toggles visible in **Advanced Mode**) |
 | **Settings (`Configurações`)** | **Performance, HUD & Logs** | Shader PSO Preload (`Off / Essential / Auto / Full / Max`), Lazy Pipelines (`Off` recommended after compiling shaders), Process Priority (`Normal` safest — avoid raising with Frame Generation), F9 HUD Mode/Corner/Memory Unit/Graph Style, Async Audio DSP, **Save / Restore My Config**, **Factory Defaults**, Lightweight Gameplay Logs (7-day auto-cleanup) |
 | **Settings (`Configurações`)** | **Advanced & Paths** | D3D12 Queue flags, Subrender Workers (`5–8`), Manual Stream / VRAM / RAM Target overrides, Game / Executable / Data / Cache / `shader-replace` Paths, and internal `[untested]` engine options (**Advanced Mode only**) |
@@ -37,14 +37,14 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
   - Check **Limiter** (`GPU`, `CPU`, `VRAM`, `Cap`), **VRAM Used / Budget**, **Shared VRAM**, **1% Low**, and **Frames > 50 ms**.
 - **`F10`**: Opens the in-game Graphics & Controls menu (`Quick` and `Advanced` modes).
   - Changes marked **Live** apply immediately; changes marked **Restart** take effect on next launch.
-  - On **4 GB GPUs**, FSR Frame Generation (`2x`) applies live in `F10`, but restarting after enabling reserves an extra ~250 MB of VRAM headroom automatically.
+  - On **4 GB GPUs**, enable **Low-VRAM Frame Generation Mode (`LARP_LOW_VRAM_FG`)** in the Launcher before launching so `Copies` and UI overlay headroom (~325+ MiB) are reserved before the world loads, allowing FSR Frame Generation (`2x`) to run without VRAM overflows.
 
 ---
 
 ## 3. Recommended Hardware Tiers & Tuning Rules
 
 ### Hardware Feature Minimums (DirectX 12)
-- **Hardware Mesh Shaders (DX12 Tier 1 + SM 6.6):** **Required in `v1.2.2`.** Supported on **NVIDIA GTX 1650/1660 (Turing) / RTX 20–50**, **AMD RX 6000/7000/9000 (RDNA 2+)**, and **Intel Arc**. Older GPUs without Mesh Shaders (**NVIDIA GTX 1000 Pascal**, **AMD RX 5000 RDNA 1**) cannot render 3D world geometry yet (software Mesh Shader emulation is planned for `v1.2.3`).
+- **Mesh Shaders (DX12 Tier 1 + SM 6.6) & Emulation (`v1.2.3+`):** Native hardware Mesh Shaders are supported on **NVIDIA GTX 1650/1660 (Turing) / RTX 20–50**, **AMD RX 6000/7000/9000 (RDNA 2+)**, and **Intel Arc**. Older GPUs without hardware Mesh Shaders (**NVIDIA GTX 1000 Pascal**, **AMD RX 5000 RDNA 1**) are automatically supported via built-in DirectX 12 compute Mesh Shader emulation (`LARP_MESH_EMU`, `128 MiB` ring on 6 GB / `192 MiB` on 8 GB).
 - **Resizable BAR / SAM (BIOS):** Supported on **NVIDIA RTX 3000+**, **AMD RX 6000+**, and **Intel Arc** (critical on Intel Arc; optional on 8 GB GPUs; recommended on 12 GB+ GPUs). GTX 10/16, RTX 20, and RX 5000 do not support ReBAR.
 
 ### System RAM Requirements
@@ -55,8 +55,9 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 ### GPU & VRAM Tiers
 | GPU Tier | Profile | Output Resolution | Upscaler & Mode | Textures | World (`Draw / Traffic / Crowd`) | RT | ReBAR Direct | Preload | Frame Gen |
 |---|---|---|---|---|---|---|---|---|---|
-| **4 GB / Non-RT** (e.g., GTX 1650) | **Series S** | `1920×1080` (or `1600×900` / `720p` for higher FPS) | **FSR Performance** (or Balanced at 900p/720p) | `2 levels down` | `70% / 50% / 50%` (mission-safe) | Auto **Off** (SM 6.6 Non-RT shaders) | **Off** | `Essential` | Off (30 FPS cap) or **FSR 2×** |
-| **6–8 GB VRAM** (e.g., GTX 1660, RTX 3060 8GB, RTX 4060, RTX 5060, RX 6600) | **Series S** | `1920×1080` | **DLSS / FSR Quality** | `Full` (or `1 level down` if VRAM > 95%) | `100% / 100% / 100%` | **RT Console** (RTX/RDNA2+) or Auto **Off** (GTX 1660) | **Off** (never force On under 12 GB) | `Essential` | Off or `2x` (check VRAM headroom) |
+| **4 GB / Non-RT** (e.g., GTX 1650) | **Series S** | `1280×720` | **FSR Performance** (`640×368` internal) | `2 levels down` | `70% / 50% / 50%` (mission-safe) | Auto **Off** (SM 6.6 Non-RT shaders) | **Off** | `Essential` | Off (30 FPS cap) or **FSR 2× + Low-VRAM FG** |
+| **6 GB Entry** (e.g., GTX 1060 6GB) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` | `80% / 65% / 65%` | Auto **Off** (Mesh Emu `128 MiB` ring) | **Off** | `Essential` | Off (30 FPS cap) |
+| **8 GB Mid** (e.g., RX 5700, RTX 4060, RTX 5060, RX 6600) | **Series S** | `1920×1080` (or native if `< 1080p`) | **DLSS / FSR Quality** | `1 level down` (RT) / `Full` (Non-RT) | `100%` (or `85/70/70%` on 6C + RT) | **RT Console** (RTX/RDNA2+) or Auto **Off** (RX 5700) | **Off** (never force On under 12 GB) | `Essential` | Off or `2x` (check VRAM headroom) |
 | **10–12 GB VRAM** (e.g., RTX 3060 12GB, RTX 4070, RX 6700 XT) | **Series X** (12 GB) or **Series S** (10 GB) | `2560×1440` (or native) | **DLSS / FSR Quality** | `Full` | `100% / 100% / 100%` | **RT Console** (+ `Ray Recon` on RTX) | `Auto` (On >= 12 GB with BIOS ReBAR) | `Auto` | `2x` optional |
 | **16 GB+ VRAM** (e.g., RTX 4070 Ti Super, RTX 5070 Ti, RTX 5080, RX 7800 XT+) | **Series X** | Native (`1440p` / `4K`) | **DLSS / FSR Quality** | `Full` | `100% / 100% / 100%` | **RT Console** + **Ray Recon** (RTX) | `Auto` (ensure BIOS ReBAR is On) | `Auto` / `Full` | `2x–4x` optional |
 
@@ -84,7 +85,7 @@ When a user pastes the reMono diagnostic prompt and attaches their `reMono-logs-
 4. **Hitches (`>= 50 ms` / `>= 100 ms`) & RAM Pressure:**
    - If RAM `<= 10 GB`: inform the user that **16 GB RAM is the minimum** for playable performance on Windows.
    - If RAM `<= 16 GB` or VRAM `<= 8 GB` and `Preload = Full/Max`: switch to **Settings → Performance, HUD & Logs → Shader Preload → `Essential` (`drawn`)**.
-   - If `MeshShaders=false`: explain that GTX 1000 (Pascal) / RX 5000 (RDNA 1) lack DX12 hardware Mesh Shaders, so 3D world geometry cannot render in `v1.2.2`.
+   - If `MeshShaders=false`: verify built-in Mesh Shader emulation is active (`128 MiB` ring on 6 GB, `192 MiB` on 8 GB) and keep `Output Resolution` capped at `720p` (GTX 1060) or `1080p` (RX 5700).
    - If `BIOS ReBAR = Disabled` on an **Intel Arc** or `12 GB+` RTX 30+/RX 6000+ GPU: recommend enabling **Above 4G Decoding + Resizable BAR** in motherboard BIOS (do NOT recommend BIOS ReBAR on GTX 10/16, RTX 20, or RX 5000).
    - Keep **Process Priority = `Normal`** whenever Frame Generation is active.
 5. **Valid Exact Settings Values (`settings.ini`):**

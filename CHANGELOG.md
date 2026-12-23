@@ -2,6 +2,31 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.6
+
+Major CPU, reflection-stability, and 4 GB VRAM + Frame Generation release — slashes `LARP_HEAP_DIRECT` false-sharing overhead (`-1.71 ms/frame` on submit), eliminates patchy temporal specular ("butterfly") floor reflections via signed depth validity filtering, recovers **326+ MiB** of local VRAM on 4 GB GPUs so FSR Frame Generation 2× runs with `0` budget overflows, speeds up non-RT diffuse/AO compute passes, and upgrades Launcher search tags, `×16` internal resolution accuracy, and the 4 GB Performance preset. **100% base shader-translation compatible with `v1.1.0`–`v1.2.5`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero base DXIL retranslation; only the updated reflection replacement refreshes on next launch).
+
+### Engine (`reMono.exe`)
+- **Direct Heap-Feed 4 KiB Stripes & Streaming CPU Reductions (`heapfeed/direct.rs`, `host.rs`, `mips.rs`):**
+  - Narrowed `LARP_HEAP_DIRECT` in-flight hazard tracking from `64 KiB` blocks to `4 KiB` page stripes (`STRIPE_SHIFT = 12`) with post-cut telemetry, raising in-place direct upload hit rates from `57.9%–70.0%` to `79.4%–85.2%` (`-88%` to `-91%` false-sharing fallbacks) and cutting submit-thread `buffers + heap_tiles` overhead by **`-1.71 ms/frame`** (`3.99 → 2.28 ms/frame`).
+  - Elided empty `small_list` recordings, skipped unchanged upload slots, and lazily deferred `detile_gpu::pass_ready()` initialization in `mips_send` (`host.rs`).
+  - Lowered `burst_min_batch` from `8` to `4` and split CPU vs. GPU detile throughput counters (`cpu_detiled_kib` / `gpu_detiled_kib`) in `mips.rs`.
+- **Temporal Specular Floor Reflection Fix (`shader-replace/34fb51b8a0312e82.compute.dxil`):**
+  - Fixed `CS_ScreenProbes_TemporalResolve` (`34fb51b8a0312e82.compute.hlsl`) to preserve the signed `prevDepth` specular validity bit instead of stripping it with `abs()`, filtering and renormalizing specular history strictly across valid specular neighbors and guarding `tonemap_inv` against near-zero denominators.
+  - Eliminates dark/bright patchy temporal specular artifacts on glossy indoor wooden floors and sunbeam reflections across both Hardware-RT and Non-RT GPUs while keeping `translator-id` unchanged.
+- **4 GB VRAM Recovery, Opt-In `LARP_LOW_VRAM_FG=1` & Non-RT GPU Speedups (`ownedslab.rs`, `cardmem.rs`, `dlssfg.rs`, `ambient.rs`, `draw.rs`, `pipeline/manifest.rs`):**
+  - Segregated `ownedslab` reuse pools into 4 explicit `(Owned | Uploaded) × (Card | L0)` buckets so L0 spillover allocations can never reuse local VRAM slabs.
+  - Added opt-in `LARP_LOW_VRAM_FG=1` prospective headroom reservation (`cardmem.rs`, registered as runtime-only in `pipeline/manifest.rs`), engaging FG spill and placement caps (`may_place`, `placement_room`, `compaction_threshold`) before the world loads on 4 GB discrete GPUs — cutting `Copies` from **`608 → 319 MiB` (`-289 MiB`, `-47.5%`)**.
+  - Downsampled oversized 4K (`3840×2160`) SDR UI overlay planes to output resolution during Frame Generation on 4 GB VRAM budgets, capped low-VRAM FG input copy slots (`6`), and reaped idle `COPIES` once FG turns off — cutting the `FrameGen` VRAM pool from **`54 → 17 MiB` (`-37 MiB`, `-68.5%`)** and holding 4 GB FSR FG 2× well under budget (`2,873 / 3,267 MiB`, `228 MiB` minimum headroom, `0` budget hits).
+  - Added uniform outdoor early-exit in non-RT `ambient.rs` (`clear_air`, `reflect_light`, `bound_light`), elided a redundant global UAV barrier between resolve and specular clamps, and auto-enabled `48×27` diffuse probes (`-43.8%` gather pairs) + `6` AO taps (`-25%` AO samples) on 4 GB non-RT budgets.
+
+### Launcher (`reMono-Launcher.exe`)
+- **4 GB Performance Preset & Opt-In Low-VRAM FG UI (`views.ts`, `main.ts`, `config.rs`, `process.rs`):**
+  - Upgraded the 4 GB entry hardware recommendation (`Ultra-Compact 720p Performance`) to `1280×720` + `FSR Performance` (`640×368` internal, `-42.1%` pixels vs. Quality), `motion_blur=off`, and `water_reflection_ssr=off`, automatically wiring `LARP_LOW_VRAM_FG=1` when opting into 2× Frame Generation.
+  - Added a dedicated `Low-VRAM Frame Generation Mode (LARP_LOW_VRAM_FG)` toggle under `Settings -> Upscaling`, ensured `More FPS (Series S)` stays at `720p` on entry GPUs, and managed `LARP_LOW_VRAM_FG` cleanly in `process.rs`.
+- **Spotlight Search Tags (`Ctrl+F`), Exact `×16` Render Resolution & Naming Consistency (`spotlight.ts`, `views.ts`, `i18n.ts`, `style.css`):**
+  - Added visual keyword tag pills and `LARP_*` environment-variable indexing to Spotlight search results, wired `data-setting-key` jump-highlighting across every Settings row, unified `Shader PSO Preload` naming (`EN`/`PT-BR`), and updated the internal render-resolution pill to round to the engine's exact `16`-pixel grid (`640×368`, `848×480`, etc.).
+
 ## 1.2.5
 
 Focused Engine + Launcher fix release — restores bright daytime outdoor lighting and glossy car-paint reflections on non-RT GPUs (while preserving clean indoor lighting), eliminates the 6 GB Mesh-Shader emulation barrier bottleneck (doubling GPU utilization on GTX 1060 6GB), fixes clicking the boot intro curtain to focus the game window, and upgrades `1-Click Auto-Hardware` to classify GPUs by real compute tier + VRAM (never overshooting 4K on mid-tier cards or 1080p on entry/legacy cards). **100% base shader-translation compatible with `v1.1.0`–`v1.2.4`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero base DXIL retranslation).

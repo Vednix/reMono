@@ -155,6 +155,8 @@ pub struct LaunchOptions {
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    /// Opt-in 4 GB VRAM headroom reservation before world load (`LARP_LOW_VRAM_FG=1`).
+    pub low_vram_fg: bool,
     pub force_mesh_emulation: bool,
     pub mesh_ring_mb: Option<u32>,
     /// Controls how many graphics_no_depth PSOs are preloaded into RAM at startup:
@@ -248,6 +250,7 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
+            low_vram_fg: false,
             force_mesh_emulation: false,
             mesh_ring_mb: None,
             preload_no_depth: "auto".into(),

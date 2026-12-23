@@ -81,13 +81,17 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -575,7 +579,16 @@ fn wants_inputs() -> bool {
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
+const COPY_SLOTS_LOW_VRAM: usize = 6;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+fn copy_slots_limit() -> usize {
+    if crate::cardmem::low_vram_fg_reserved() && crate::cardmem::ultra_tight_budget() {
+        COPY_SLOTS_LOW_VRAM
+    } else {
+        COPY_SLOTS
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -585,6 +598,10 @@ enum CopySlot {
 }
 
 fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> {
+    copy_slot_with_limit(pool, copy_slots_limit(), fits)
+}
+
+fn copy_slot_with_limit<T>(pool: &[Arc<T>], limit: usize, fits: impl Fn(&T) -> bool) -> Option<CopySlot> {
     let mut idle = None;
     for (index, copies) in pool.iter().enumerate() {
         if Arc::strong_count(copies) == 1 {
@@ -594,7 +611,20 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
             idle = Some(index);
         }
     }
-    idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
+    idle.map(CopySlot::Replace).or_else(|| (pool.len() < limit).then_some(CopySlot::New))
+}
+
+/// Idempotently releases idle input-copy pairs once FG/NR/Warp are all off and
+/// in-flight lists have dropped their Arc references, eliminating the ~10 MiB
+/// residual `FrameGen` footprint after disabling Frame Generation.
+fn reap_idle_copies_when_off() {
+    if wants_inputs() || wanted().1 != 0 {
+        return;
+    }
+    let mut pool = held(&COPIES);
+    if !pool.is_empty() {
+        pool.retain(|copies| Arc::strong_count(copies) > 1);
+    }
 }
 
 /// Inputs by title list until submission, or `None` for a dispatch whose
@@ -1031,7 +1061,8 @@ struct OwnList {
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    /// `(copy_texture, viewed_format, downsampled_via_blit)`
+    over: Vec<(ID3D12Resource, DXGI_FORMAT, bool)>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
@@ -1233,7 +1264,7 @@ impl Presenting {
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
+                    for (plane, viewed, _) in &pictures.over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
@@ -1311,14 +1342,45 @@ impl Presenting {
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
-        // written by copies and read by the draw.
+        // written by copies and read by the draw. On 4 GB-class SDR displays,
+        // downsample oversized 4K UI planes into output-sized targets (~3.5 MiB
+        // at 720p vs 31.6 MiB at 4K = ~28 MiB saved inside `FrameGen`).
+        let downsample_ui = crate::cardmem::ultra_tight_budget() && !crate::hdr::hdr_active();
         let over = over_descs
             .into_iter()
             .zip(over)
             .map(|(mut desc, plane)| {
+                let sdr_rgba = matches!(
+                    plane.1,
+                    DXGI_FORMAT_R8G8B8A8_UNORM
+                        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                        | DXGI_FORMAT_B8G8R8A8_UNORM
+                        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                );
+                let shrink = downsample_ui
+                    && sdr_rgba
+                    && desc.MipLevels == 1
+                    && desc.DepthOrArraySize == 1
+                    && desc.SampleDesc.Count == 1
+                    && (desc.Width > u64::from(size[0]) || desc.Height > size[1]);
                 desc.Alignment = 0;
-                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+                if shrink {
+                    desc.Width = u64::from(size[0]);
+                    desc.Height = size[1];
+                    desc.Format = plane.1;
+                    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::info!(
+                            output = format_args!("{}x{}", size[0], size[1]),
+                            format = plane.1.0,
+                            "frame generation: downsampling oversized UI overlay plane to output size on 4 GB VRAM budget"
+                        );
+                    }
+                } else {
+                    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                }
+                Some((texture(&desc, OVER_REST)?, plane.1, shrink))
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -1507,6 +1569,8 @@ pub(crate) fn present(
     let mut presenting = held(&PRESENTING);
     if target.1 == 0 && generated_each() == 0 {
         drop_finished(&mut presenting);
+        drop(presenting);
+        reap_idle_copies_when_off();
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
@@ -1607,18 +1671,29 @@ pub(crate) fn present(
         // their states of rest, which they are left in.
         unsafe {
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+            for ((_, _, shrink), plane) in pictures.over.iter().zip(over) {
+                let access = if *shrink {
+                    crate::barriers::ACCESS_SHADER_RESOURCE
+                } else {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                };
+                let (there, from) = crate::barriers::bracket(plane.0, access);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+            for ((ours, viewed, shrink), plane) in pictures.over.iter().zip(over) {
+                if *shrink {
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    crate::planes::record(host, list, ours, size, *viewed, &plane.0.texture, plane.1, false);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_RENDER_TARGET, OVER_REST)]);
+                } else {
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(ours, &plane.0.texture);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                }
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(

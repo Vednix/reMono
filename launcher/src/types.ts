@@ -37,6 +37,7 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
+  lowVramFg: boolean
   forceMeshEmulation: boolean
   meshRingMb: number | null
   preloadNoDepth: string

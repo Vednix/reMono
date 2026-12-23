@@ -55,8 +55,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0.
-const SPAN: usize = 64 << 10;
+/// size from address 0. 4 KiB matches page granularity and cuts false sharing
+/// across small (<1 KiB) constant/buffer writes by 16x vs 64 KiB (~712 KiB
+/// of mark arrays for a 174 MiB fed heap).
+const SPAN: usize = 4 << 10;
 
 /// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
 /// community direct-heap upload option). Defaults off because
@@ -204,8 +206,9 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
-/// mark (copy pending, submission in flight) and bytes; since the last line.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// mark (copy pending, submission in flight, post-cut window) and bytes;
+/// since the last line.
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
@@ -232,8 +235,8 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        COUNTS[6].fetch_add(1, Relaxed);
+        COUNTS[7].fetch_add((to - from) as u64, Relaxed);
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
@@ -367,21 +370,24 @@ pub(super) fn wait_written(epoch: u64) {
 
 /// The meter's line (`heapfeed::line`), when in use.
 pub(super) fn line(frames: f64) {
-    let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if MARKS.get().is_none() {
         return;
     }
-    let all = c[0] + c[2] + c[4];
+    let all = c[0] + c[2] + c[4] + c[6];
     tracing::info!(
         "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
-         the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
+         the stripe seen by a submission in flight {:.1} ({:.3} MB), \
+         post-cut {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
         c[3] as f64 / 1e6 / frames,
         c[4] as f64 / frames,
         c[5] as f64 / 1e6 / frames,
+        c[6] as f64 / frames,
+        c[7] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
 }
@@ -560,5 +566,15 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+
+    #[test]
+    fn adjacent_4k_pages_do_not_false_share() {
+        assert_eq!(SPAN, 4096);
+        let m = Marks::new(64 * 1024);
+        m.sent([(0, 64 * 1024)].into_iter(), 1);
+        m.queued(0, 256);
+        assert_eq!(m.check(0, 256, 2, 2), Verdict::CopyPending);
+        assert_eq!(m.check(4096, 4096 + 256, 2, 2), Verdict::InPlace);
     }
 }

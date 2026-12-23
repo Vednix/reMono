@@ -1386,7 +1386,7 @@ pub(crate) fn opt_burst_tex_premake() -> bool {
 }
 
 fn burst_min_batch() -> usize {
-    if opt_burst_tex_premake() { 8 } else { 64 }
+    if opt_burst_tex_premake() { 4 } else { 64 }
 }
 
 /// Fan out creation of `pending` unmade host textures across the background
@@ -1832,8 +1832,10 @@ fn detile(
             crate::detile_gpu::prepare(layout, level - shift, source, f, n)
         })();
         if let Some(prepared) = source {
+            let detiled = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
             d.done.push((level, slice));
-            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            add(count, detiled);
+            add(GPU_DETILED_BYTES, detiled);
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
             cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
@@ -3681,7 +3683,8 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const COUNTS: usize = 55;
+const GPU_DETILED_BYTES: usize = 55;
+const COUNTS: usize = 56;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3691,7 +3694,7 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     if matches!(i, GROWN | SHRUNK | READ_BYTES | DROPPED_BYTES | LANDING_US | FALLBACK | EARLY_FULL
-        | FROM_KEPT | FROM_SHOWN | NOT_FOUND | READ_BYTES_SAVED | WAIT_US | DETILED_BYTES | LOADED_BYTES | CARD_BYTES) {
+        | FROM_KEPT | FROM_SHOWN | NOT_FOUND | READ_BYTES_SAVED | WAIT_US | DETILED_BYTES | LOADED_BYTES | GPU_DETILED_BYTES | CARD_BYTES) {
         FRAME[i].fetch_add(n, Relaxed);
     }
 }
@@ -3834,6 +3837,8 @@ pub(crate) fn line(frames: f64) {
     {
         let take = |i: usize| FRAME[i].swap(0, Relaxed);
         let detiled_kib = (take(DETILED_BYTES) + take(LOADED_BYTES)) >> 10;
+        let gpu_detiled_kib = take(GPU_DETILED_BYTES) >> 10;
+        let cpu_detiled_kib = detiled_kib.saturating_sub(gpu_detiled_kib);
         let card_copy_kib = take(CARD_BYTES) >> 10;
         let (grows, shrinks, bytes, evicted, wait, inline, full) = (
             take(GROWN), take(SHRUNK), take(READ_BYTES), take(DROPPED_BYTES),
@@ -3843,7 +3848,7 @@ pub(crate) fn line(frames: f64) {
             take(NOT_FOUND), take(READ_BYTES_SAVED), take(WAIT_US));
         if grows | shrinks | bytes | evicted | wait | inline | full | reused | shared | misses | saved | readback != 0 {
             tracing::info!(
-                reused, shared, misses, detiled_kib, card_copy_kib, saved_kib = saved >> 10, readback_us = readback,
+                reused, shared, misses, detiled_kib, cpu_detiled_kib, gpu_detiled_kib, card_copy_kib, saved_kib = saved >> 10, readback_us = readback,
                 frames, grows, shrinks, read_kib = bytes >> 10, evicted_kib = evicted >> 10,
                 landing_wait_us = wait, inline_detile = inline, early_full = full,
                 "texture stream interval"

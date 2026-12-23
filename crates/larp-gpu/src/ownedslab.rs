@@ -190,7 +190,9 @@ static DIRECT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&DIRECT_CO
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolKind {
     Owned = 0,
-    Uploaded = 1,
+    OwnedL0 = 1,
+    Uploaded = 2,
+    UploadedL0 = 3,
 }
 
 struct ReuseHeap<H> {
@@ -254,7 +256,7 @@ impl<H> ReuseHeap<H> {
 }
 
 struct ReuseSlabs<H> {
-    pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
+    pools: Mutex<[Vec<ReuseHeap<H>>; 4]>,
     counts: &'static Counts,
     over_budget: fn() -> bool,
 }
@@ -281,7 +283,7 @@ fn growth_allowed(explicit: bool, cap: u64, may_grow_card: impl FnOnce(u64) -> b
 
 impl<H> ReuseSlabs<H> {
     const fn new(counts: &'static Counts, over_budget: fn() -> bool) -> Self {
-        Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
+        Self { pools: Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]), counts, over_budget }
     }
 
     fn sweep(&self, idle: impl Fn(u64) -> bool) {
@@ -591,13 +593,19 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
     let tight = crate::cardmem::tight_budget();
-    let copies_spill_pct = crate::cardmem::copies_spill_pct();
-    let spill_l0 = pool == PoolKind::Owned
-        && crate::cardmem::ultra_tight_budget()
+    let spill_l0 = crate::cardmem::ultra_tight_budget()
         && !crate::host::is_uma()
-        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * copies_spill_pct / 100);
+        && crate::cardmem::should_spill_copies_l0(size);
+    // Keep local VRAM and PC RAM (L0) reuse pools strictly segregated so an
+    // L0 spill request never silently takes a local VRAM slot (or vice versa).
+    let placed_pool = match (pool, spill_l0) {
+        (PoolKind::Owned | PoolKind::OwnedL0, true) => PoolKind::OwnedL0,
+        (PoolKind::Owned | PoolKind::OwnedL0, false) => PoolKind::Owned,
+        (PoolKind::Uploaded | PoolKind::UploadedL0, true) => PoolKind::UploadedL0,
+        (PoolKind::Uploaded | PoolKind::UploadedL0, false) => PoolKind::Uploaded,
+    };
     let slot = REUSE_SLABS.allocate(
-        pool,
+        placed_pool,
         size,
         reuse_capacity(tight),
         !matches!(ZERO_SOURCE.get(), Some(None)),
@@ -608,9 +616,9 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     if needs_zero {
         zero_source()?;
     }
-    let buffer = match pool {
-        PoolKind::Owned => host.owned_title_buffer(size, Some((&slot.heap, slot.offset)))?,
-        PoolKind::Uploaded => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
+    let buffer = match placed_pool {
+        PoolKind::Owned | PoolKind::OwnedL0 => host.owned_title_buffer(size, Some((&slot.heap, slot.offset)))?,
+        PoolKind::Uploaded | PoolKind::UploadedL0 => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
     };
     let unknown = SlotTag::unknown(slot);
     // SAFETY: the resource retains the tag through its final COM release.
@@ -848,5 +856,17 @@ mod tests {
         assert_eq!(slabs.counts.reserved.load(Relaxed), 4 << 20);
         drop(first);
         assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn card_and_l0_reuse_pools_stay_segregated() {
+        let slabs = reusable(|| false);
+        let card = slot(slabs, PoolKind::Owned, ALIGN);
+        let l0 = slot(slabs, PoolKind::OwnedL0, ALIGN);
+        let up_card = slot(slabs, PoolKind::Uploaded, ALIGN);
+        let up_l0 = slot(slabs, PoolKind::UploadedL0, ALIGN);
+        assert_ne!(card.heap_id, l0.heap_id);
+        assert_ne!(up_card.heap_id, up_l0.heap_id);
+        assert_ne!(card.heap_id, up_card.heap_id);
     }
 }

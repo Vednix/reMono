@@ -364,8 +364,8 @@ function estimateRenderResolution(
   }
   const ow = Number(match[1])
   const oh = Number(match[2])
-  const rw = Math.round((ow * scale) / 2) * 2
-  const rh = Math.round((oh * scale) / 2) * 2
+  const rw = Math.max(16, Math.round((ow * scale) / 16) * 16)
+  const rh = Math.max(16, Math.round((oh * scale) / 16) * 16)
   if (scale >= 0.999) {
     return lang === 'en' ? `Internal ${ow}×${oh} (100% Native)` : `Interno ${ow}×${oh} (100% Nativo)`
   }
@@ -392,6 +392,7 @@ export interface RecommendedPresetPlan {
     streamBudget: null
     cardBudget: null
     lazyPipelines: false
+    lowVramFg: boolean
   }
   settings: Values
   rows: { label: string; value: string; note?: string }[]
@@ -452,9 +453,18 @@ function estimateInternalResText(
             : upMode === 'ultra performance'
               ? 1 / 3
               : 1.0
-  const iw = Math.round((w * scale) / 2) * 2
-  const ih = Math.round((h * scale) / 2) * 2
-  const modeLabel = upMode === 'ultra quality' ? 'Ultra Quality' : 'Quality'
+  const iw = Math.max(16, Math.round((w * scale) / 16) * 16)
+  const ih = Math.max(16, Math.round((h * scale) / 16) * 16)
+  const modeLabel =
+    upMode === 'ultra quality'
+      ? 'Ultra Quality'
+      : upMode === 'balanced'
+        ? 'Balanced'
+        : upMode === 'performance'
+          ? 'Performance'
+          : upMode === 'ultra performance'
+            ? 'Ultra Performance'
+            : 'Quality'
   return lang === 'en'
     ? `~${iw}×${ih} internal via ${upscalerDisp} ${modeLabel}`
     : `~${iw}×${ih} interno c/ ${upscalerDisp} ${modeLabel}`
@@ -492,7 +502,9 @@ export function computeRecommendedPresetPlan(
   if (computeTier === 'entry') {
     const is4Gb = vramGb < 5.5
     const res = '1280x720'
-    const intHint = estimateInternalResText(res, upscalerDisp, 'quality', lang)
+    const entryUpMode = is4Gb ? 'performance' : 'quality'
+    const entryUpDisp = is4Gb ? 'Performance (50%)' : 'Quality (67%)'
+    const intHint = estimateInternalResText(res, upscalerDisp, entryUpMode, lang)
     const resDisp = `1280×720 (720p HD · ${intHint})`
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const texVal = is4Gb ? '2 levels down' : '1 level down'
@@ -503,18 +515,22 @@ export function computeRecommendedPresetPlan(
     const trafficVal = is4Gb ? '50%' : '65%'
     const crowdVal = is4Gb ? '50%' : '65%'
     const densityDisp = is4Gb ? '70% / 50% / 50%' : '80% / 65% / 65%'
+    const entryLowVramFg = is4Gb && includeFg
+    const entryFgRowValue = entryLowVramFg
+      ? `2× (${fgGenDisp} · Low-VRAM FG)`
+      : fgRowValue
     return {
       tier: '4gb',
       tierLabel: is4Gb
-        ? en ? 'Entry GPU (4 GB) · Ultra-Compact 720p' : 'GPU de Entrada (4 GB) · Ultra-Compacto 720p'
+        ? en ? 'Entry GPU (4 GB) · Ultra-Compact 720p Performance' : 'GPU de Entrada (4 GB) · Ultra-Compacto 720p Performance'
         : en ? 'Entry / Legacy GPU · Balanced 720p (-1 Textures)' : 'GPU de Entrada / Legada · 720p Equilibrado (Texturas -1)',
       tierNote: is4Gb
         ? en
-          ? '720p + Quality upscaling keeps ~300 MB more VRAM free than 1080p Performance while keeping a clean image; L0 RAM spill stays active below the ~3.0 GB DXGI target.'
-          : '720p + upscaling Quality economiza ~300 MB extras de VRAM frente a 1080p Performance mantendo imagem limpa; o spill L0 mantém a VRAM abaixo do alvo de ~3,0 GB.'
+          ? '720p + Performance upscaling (640×368 internal) cuts GPU pixel load by 42% vs Quality, disables heavy Motion Blur/Water SSR, and automatically enables Low-VRAM FG headroom + 4K UI downsample if you opt into FG 2×.'
+          : '720p + upscaling Performance (640×368 interno) reduz em 42% a carga de pixels na GPU frente ao Quality, desliga Motion Blur/Water SSR pesados e ativa automaticamente o Modo Low-VRAM FG + redução de overlays 4K caso você ligue o FG 2×.'
         : en
-          ? '720p output + Quality upscaling (~480p internal) with Textures -1 and lighter traffic/draw gives far higher FPS and stable pacing on legacy/entry GPUs (even on 1080p–4K monitors).'
-          : 'Saída 720p + upscaling Quality (~480p interno) com Texturas -1 e densidade reduzida entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas (mesmo em monitores 1080p–4K).',
+          ? '720p output + Quality upscaling (848×480 internal) with Textures -1, lighter traffic/draw, and Motion Blur/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs (even on 1080p–4K monitors).'
+          : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, densidade reduzida e Motion Blur/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas (mesmo em monitores 1080p–4K).',
       launch: {
         console: 'series-s',
         resolution: res,
@@ -524,10 +540,11 @@ export function computeRecommendedPresetPlan(
         streamBudget: null,
         cardBudget: null,
         lazyPipelines: false,
+        lowVramFg: entryLowVramFg,
       },
       settings: {
         upscaler,
-        upscaler_mode: 'quality',
+        upscaler_mode: entryUpMode,
         upscaler_sharpening: 'default',
         upscaler_sharpener: 'default',
         scaling_mode: 'default',
@@ -537,6 +554,8 @@ export function computeRecommendedPresetPlan(
         draw_scale: drawVal,
         traffic_density: trafficVal,
         crowd_density: crowdVal,
+        motion_blur: 'off',
+        water_reflection_ssr: 'off',
         frame_rate: '30',
         frame_generation: fgMode,
         frame_generator: fgGen,
@@ -549,7 +568,7 @@ export function computeRecommendedPresetPlan(
       rows: [
         { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series S' },
         { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
-        { label: 'Upscaler', value: `${upscalerDisp} · Quality (67%)` },
+        { label: 'Upscaler', value: `${upscalerDisp} · ${entryUpDisp}` },
         {
           label: 'Ray Tracing',
           value: supportsRt
@@ -565,13 +584,13 @@ export function computeRecommendedPresetPlan(
           note: en ? 'Mission-safe' : 'Não afeta missões',
         },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '30 FPS' },
-        { label: 'Frame Generation', value: fgRowValue },
-        { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
-        { label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct', value: `${formatPreloadLabel('drawn', lang)} · ReBAR Auto (Off)` },
+        { label: 'Frame Generation', value: entryFgRowValue },
+        { label: en ? 'DLSS 5 / Heavy PostFX' : 'DLSS 5 / Efeitos Pesados', value: en ? 'Off (Motion Blur & Water SSR Off)' : 'Desligado (Motion Blur e Water SSR Off)' },
+        { label: en ? 'Shader Preload (RAM) / ReBAR' : 'Pré-carga na RAM / ReBAR', value: `${formatPreloadLabel('drawn', lang)} · ReBAR Auto (Off)` },
       ],
       toastMsg: en
-        ? `Entry GPU Recommended Preset applied (Series S · 720p · ${upscalerDisp} Quality · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`
-        : `Preset Recomendado GPU de Entrada aplicado (Series S · 720p · ${upscalerDisp} Quality · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`,
+        ? `Entry GPU Recommended Preset applied (Series S · 720p · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`
+        : `Preset Recomendado GPU de Entrada aplicado (Series S · 720p · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`,
     }
   }
 
@@ -660,6 +679,7 @@ export function computeRecommendedPresetPlan(
         streamBudget: null,
         cardBudget: null,
         lazyPipelines: false,
+        lowVramFg: false,
       },
       settings: {
         upscaler,
@@ -700,7 +720,7 @@ export function computeRecommendedPresetPlan(
         { label: 'Frame Generation', value: fgRowValue },
         { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
         {
-          label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
+          label: en ? 'Shader Preload (RAM) / ReBAR' : 'Pré-carga na RAM / ReBAR',
           value: `${formatPreloadLabel(preload, lang)} · ${rebarPill}`,
         },
       ],
@@ -749,6 +769,7 @@ export function computeRecommendedPresetPlan(
       streamBudget: null,
       cardBudget: null,
       lazyPipelines: false,
+      lowVramFg: false,
     },
     settings: {
       upscaler,
@@ -785,7 +806,7 @@ export function computeRecommendedPresetPlan(
       { label: 'Frame Generation', value: fgRowValue },
       { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
       {
-        label: en ? 'Shader Preload / ReBAR' : 'Pré-carga / ReBAR Direct',
+        label: en ? 'Shader Preload (RAM) / ReBAR' : 'Pré-carga na RAM / ReBAR',
         value: `${formatPreloadLabel(preload, lang)} · ReBAR Auto (On)`,
       },
     ],
@@ -1283,6 +1304,7 @@ const EXPLICIT_IMPACTS: Record<string, ImpactTag[]> = {
   reflex: [{ kind: 'lat' }],
   neural_rendering: [{ kind: 'gpu', level: 'high' }, { kind: 'vram', level: 'med' }, { kind: 'exp' }],
   frame_generation: [{ kind: 'vram', level: 'med' }, { kind: 'gpu', level: 'med' }, { kind: 'lat' }],
+  low_vram_fg: [{ kind: 'vram', level: 'high' }, { kind: 'gpu', level: 'low' }],
   preload: [{ kind: 'ram', level: 'high' }, { kind: 'cpu', level: 'low' }],
   lazy_pipelines: [{ kind: 'cpu', level: 'high' }, { kind: 'ram', level: 'low' }],
   process_priority: [{ kind: 'cpu', level: 'low' }, { kind: 'lat' }],
@@ -1484,10 +1506,12 @@ function estimateVramUsage(s: AppState): VramEstimate {
   const nrGb = nrOn ? 0.35 + 0.4 * nrScaleNum : 0
   const fg = (s.settings['frame_generation'] ?? 'default').toLowerCase()
   const fgMult = fg === '4x' ? 4 : fg === '3x' ? 3 : fg === '2x' ? 2 : 0
-  const fgGb = fgMult > 0 ? 0.28 + outPixelsM * 0.07 + (fgMult - 2) * 0.1 : 0
+  const lowVramFgActive = Boolean(cfg.launch.lowVramFg) && ultraTight && fgMult > 0
+  const fgGb = fgMult > 0
+    ? (0.28 + outPixelsM * 0.07 + (fgMult - 2) * 0.1) * (lowVramFgActive ? 0.65 : 1.0)
+    : 0
   const rtFxGb = rtGb + upGb + rrGb + nrGb + fgGb
-
-  const totalGb = baseTargetsGb + texturesGb + rtFxGb
+  const totalGb = Math.max(0.9, baseTargetsGb - (lowVramFgActive ? 0.18 : 0)) + texturesGb + rtFxGb
   let status: 'ok' | 'warn' | 'bad' = 'ok'
   if (usableBudgetGb != null) {
     if (totalGb > usableBudgetGb * 1.04) status = 'bad'
@@ -1705,7 +1729,7 @@ function renderRtPresetRow(s: AppState): string {
       return ''
     }
     return `
-      <div class="setting-row">
+      <div class="setting-row${s.tab === 'settings' && s.highlightKey === 'rt_preset' ? ' spotlight-hit' : ''}" data-setting-key="rt_preset">
         <div class="setting-info">
           <div class="setting-label">
             Ray Tracing (RT)
@@ -1765,7 +1789,7 @@ function renderRtPresetRow(s: AppState): string {
             : '<strong>Padrão recomendado:</strong> qualidade original do Xbox Series X|S via Hardware DXR (fidelidade 1:1 testada).'
 
   return `
-    <div class="setting-row">
+    <div class="setting-row${s.tab === 'settings' && s.highlightKey === 'rt_preset' ? ' spotlight-hit' : ''}" data-setting-key="rt_preset">
       <div class="setting-info">
         <div class="setting-label">
           Ray Tracing (RT)
@@ -2009,8 +2033,8 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
           }</h3>
           <p>${
             lang === 'en'
-              ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono automatically spills excess geometry and textures to PC RAM (L0) to stay under 3.0 GB.${noRtNote} For best playability, use <strong>Series S · 1080p · FSR Performance · Textures -2 · 30 FPS</strong>.`
-              : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono move automaticamente o excesso de geometria e texturas para a RAM do PC (L0) para ficar abaixo de 3,0 GB.${noRtNote} Recomendamos <strong>Series S · 1080p · FSR Performance · Texturas -2 · 30 FPS</strong>.`
+              ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono automatically spills excess geometry and textures to PC RAM (L0) to stay under 3.0 GB.${noRtNote} For best playability, use <strong>Series S · 720p · FSR Performance (640×368) · Textures -2 · 30 FPS</strong>.`
+              : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono move automaticamente o excesso de geometria e texturas para a RAM do PC (L0) para ficar abaixo de 3,0 GB.${noRtNote} Recomendamos <strong>Series S · 720p · FSR Performance (640×368) · Texturas -2 · 30 FPS</strong>.`
           }</p>
         </div>
         <button type="button" class="btn sm primary" data-action="open-preset-preview">${
@@ -2269,26 +2293,34 @@ function renderHome(s: AppState): string {
       const autoUpMode = isInt ? 'Ultra Quality' : 'Quality'
       const dw = hw?.desktopWidth ?? 1920
       const dh = hw?.desktopHeight ?? 1080
+      const computeTier = classifyGpuComputeTier(hw)
+      const isEntry = computeTier === 'entry'
+      const is4Gb = vramGb < 5.5
       const recSummary =
-        vramGb < 5.5
+        is4Gb
           ? lang === 'en'
-            ? `Series S · 1080p · ${autoUp} Performance · 70/50/50% · Textures -2 · 30 FPS (<3 GB VRAM).`
-            : `Series S · 1080p · ${autoUp} Performance · 70/50/50% · Texturas -2 · 30 FPS (<3 GB VRAM).`
-          : vramGb < 11.5
+            ? `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Textures -2 · 30 FPS (<3 GB VRAM).`
+            : `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Texturas -2 · 30 FPS (<3 GB VRAM).`
+          : isEntry
             ? lang === 'en'
-              ? `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Direct OFF).`
-              : `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Direct OFF).`
-            : lang === 'en'
-              ? `Series X · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Auto RAM Preload.`
-              : `Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Preload automático.`
+              ? `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Textures -1 · 30 FPS.`
+              : `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Texturas -1 · 30 FPS.`
+            : vramGb < 11.5
+              ? lang === 'en'
+                ? `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Auto Off).`
+                : `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Auto Off).`
+              : lang === 'en'
+                ? `Series X · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Auto RAM Preload.`
+                : `Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Preload automático.`
       const maxSummary =
         lang === 'en'
           ? `Full Series X visuals · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS cap.`
           : `Visual completo Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · limite 60 FPS.`
+      const fpsResLabel = isEntry ? '720p HD' : dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'
       const fpsSummary =
         lang === 'en'
-          ? `Series S · ${dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'} · ${autoUp} ${vramGb < 5.5 ? 'Performance · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
-          : `Series S · ${dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'} · ${autoUp} ${vramGb < 5.5 ? 'Performance · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
+          ? `Series S · ${fpsResLabel} · ${autoUp} ${is4Gb ? 'Performance · 30 FPS' : isEntry ? 'Quality · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
+          : `Series S · ${fpsResLabel} · ${autoUp} ${is4Gb ? 'Performance · 30 FPS' : isEntry ? 'Quality · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
       return `
     <div class="preset-grid">
       <button type="button" class="preset-card" data-action="open-preset-preview">
@@ -2303,7 +2335,7 @@ function renderHome(s: AppState): string {
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-s-fps">
         <div class="preset-tag">${lang === 'en' ? 'Higher Smoothness' : 'Mais Fluidez'}</div>
-        <strong>${lang === 'en' ? 'More FPS · Series S (1080p)' : 'Mais FPS · Series S (1080p)'}</strong>
+        <strong>${lang === 'en' ? `More FPS · Series S (${isEntry ? '720p' : '1080p'})` : `Mais FPS · Series S (${isEntry ? '720p' : '1080p'})`}</strong>
         <span>${esc(fpsSummary)}</span>
       </button>
     </div>
@@ -2478,7 +2510,11 @@ function renderHome(s: AppState): string {
             ${esc(t(lang, 'home.fpsCap'))}
             <span class="pill ${fpsCap === '60' ? 'ok' : 'warn'}">${lang === 'en' ? 'Cap' : 'Limite'}: ${fpsCap === 'default' ? '30' : esc(fpsCap)} FPS</span>
           </div>
-          <div class="setting-desc"><strong>Console (30)</strong> mantém a trava padrão do Xbox (30 FPS). Escolha <strong>60</strong> para jogar fluido no PC (sincroniza automaticamente com o menu F10).</div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? '<strong>Console (30)</strong> keeps the default Xbox 30 FPS cap. Choose <strong>60</strong> for smooth PC play (live-synced with F10).'
+              : '<strong>Console (30)</strong> mantém a trava padrão do Xbox (30 FPS). Escolha <strong>60</strong> para jogar fluido no PC (sincroniza automaticamente com o menu F10).'
+          }</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons(
@@ -2579,10 +2615,22 @@ function renderHome(s: AppState): string {
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-label">
-            Modo Rápido (Lazy Pipelines)
-            <span class="pill ${cfg.launch.lazyPipelines ? 'warn' : 'ok'}">${cfg.launch.lazyPipelines ? 'Ativo (compila jogando)' : 'Desligado (Recomendado)'}</span>
+            ${lang === 'en' ? 'Quick Start Mode (Lazy Pipelines)' : 'Modo Rápido (Lazy Pipelines)'}
+            <span class="pill ${cfg.launch.lazyPipelines ? 'warn' : 'ok'}">${
+              cfg.launch.lazyPipelines
+                ? lang === 'en'
+                  ? 'Active (compiles in-game)'
+                  : 'Ativo (compila jogando)'
+                : lang === 'en'
+                  ? 'Off (Recommended)'
+                  : 'Desligado (Recomendado)'
+            }</span>
           </div>
-          <div class="setting-desc">Use apenas se quiser pular o carregamento inicial. Depois de compilar <strong>Básico</strong> ou <strong>Recomendado</strong>, deixe <strong>Desligado</strong> para evitar travamentos e áreas sem carregar ao dirigir rápido.</div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Use only to skip initial loading. After pre-compiling <strong>Basic</strong> or <strong>Recommended</strong> shaders, keep <strong>Off</strong> to prevent driving stutters and unloaded areas.'
+              : 'Use apenas se quiser pular o carregamento inicial. Depois de compilar <strong>Básico</strong> ou <strong>Recomendado</strong>, deixe <strong>Desligado</strong> para evitar travamentos e áreas sem carregar ao dirigir rápido.'
+          }</div>
         </div>
         <div class="setting-ctrl">
           ${toggleBtn('launch-toggle', cfg.launch.lazyPipelines, 'lazyPipelines')}
@@ -4150,9 +4198,9 @@ function renderSettingsTab(s: AppState): string {
 
     body = `
       <div class="card">
-        <div class="card-title"><span>Tela, Resolução &amp; Console</span></div>
+        <div class="card-title"><span>${lang === 'en' ? 'Display, Resolution &amp; Console' : 'Tela, Resolução &amp; Console'}</span></div>
         <div class="setting-row${hitCls('console')}" data-setting-key="console">
-          <div class="setting-info"><div class="setting-label">Perfil de Console ${renderImpactBadges('console', false, lang)}</div><div class="setting-desc">Series X entrega qualidade máxima; Series S economiza VRAM/CPU.</div></div>
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Console Profile' : 'Perfil de Console'} ${renderImpactBadges('console', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Series X delivers full quality; Series S reduces VRAM/CPU load.' : 'Series X entrega qualidade máxima; Series S economiza VRAM/CPU.'}</div></div>
           <div class="setting-ctrl">
             ${segButtons('launch-console', cfg.launch.console, [
               { value: 'series-x', label: 'Xbox Series X' },
@@ -4161,35 +4209,35 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row${hitCls('resolution')}" data-setting-key="resolution">
-          <div class="setting-info"><div class="setting-label">Resolução de Saída ${renderImpactBadges('resolution', false, lang)}</div><div class="setting-desc">Define a resolução real da janela/tela (LARP_RESOLUTION).</div></div>
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Output Resolution' : 'Resolução de Saída'} ${renderImpactBadges('resolution', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Sets the actual output window/display resolution (LARP_RESOLUTION).' : 'Define a resolução real da janela/tela (LARP_RESOLUTION).'}</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-resolution">
               ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang, resolveAutoResolution('default', cfg.launch.console, cfg.launch.ultrawide, hw)))}</option>`).join('')}
             </select>
           </div>
         </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Modo de Tela (Fullscreen / Janela) ${renderImpactBadges('display_mode', false, lang)}</div><div class="setting-desc">Tela Cheia sem Bordas usa Direct Flip com Alt+Tab instantâneo (Alt+Enter alterna no jogo).</div></div>
+        <div class="setting-row${hitCls('display_mode')}" data-setting-key="display_mode">
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Display Mode (Fullscreen / Windowed)' : 'Modo de Tela (Fullscreen / Janela)'} ${renderImpactBadges('display_mode', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Borderless Fullscreen uses Direct Flip with instant Alt+Tab (Alt+Enter toggles in-game).' : 'Tela Cheia sem Bordas usa Direct Flip com Alt+Tab instantâneo (Alt+Enter alterna no jogo).'}</div></div>
           <div class="setting-ctrl">
             ${segButtons('setting-display_mode', displayMode, [
-              { value: 'default', label: 'Padrão (Tela Cheia)' },
-              { value: 'borderless', label: 'Tela Cheia (Borderless)' },
-              { value: 'windowed', label: 'Janela' },
+              { value: 'default', label: lang === 'en' ? 'Default (Fullscreen)' : 'Padrão (Tela Cheia)' },
+              { value: 'borderless', label: lang === 'en' ? 'Borderless Fullscreen' : 'Tela Cheia (Borderless)' },
+              { value: 'windowed', label: lang === 'en' ? 'Windowed' : 'Janela' },
             ])}
           </div>
         </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">HDR10 ${renderImpactBadges('hdr', false, lang)}</div><div class="setting-desc">Saída BT.2020 PQ (requer HDR ativado no Windows; volta para SDR se o monitor não suportar).</div></div>
+        <div class="setting-row${hitCls('hdr')}" data-setting-key="hdr">
+          <div class="setting-info"><div class="setting-label">HDR10 ${renderImpactBadges('hdr', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'BT.2020 PQ output (requires Windows HDR enabled; falls back to SDR automatically).' : 'Saída BT.2020 PQ (requer HDR ativado no Windows; volta para SDR se o monitor não suportar).'}</div></div>
           <div class="setting-ctrl">
             ${segButtons('setting-hdr', hdrMode, [
-              { value: 'default', label: 'Padrão (Off)' },
+              { value: 'default', label: lang === 'en' ? 'Default (Off)' : 'Padrão (Off)' },
               { value: 'off', label: 'Off' },
               { value: 'on', label: 'On (HDR10)' },
             ])}
           </div>
         </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Limite de FPS ${renderImpactBadges('frame_rate', false, lang)}</div><div class="setting-desc"><strong>Console (30)</strong> mantém a trava do Xbox; <strong>60</strong> destrava para 60 FPS no PC.</div></div>
+        <div class="setting-row${hitCls('frame_rate')}" data-setting-key="frame_rate">
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Native FPS Cap' : 'Limite de FPS'} ${renderImpactBadges('frame_rate', false, lang)}</div><div class="setting-desc">${lang === 'en' ? '<strong>Console (30)</strong> matches Xbox pacing; <strong>60</strong> unlocks 60 FPS on PC.' : '<strong>Console (30)</strong> mantém a trava do Xbox; <strong>60</strong> destrava para 60 FPS no PC.'}</div></div>
           <div class="setting-ctrl">
             ${segButtons(
               'setting-frame_rate',
@@ -4198,8 +4246,8 @@ function renderSettingsTab(s: AppState): string {
             )}
           </div>
         </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">VSync · Allow Tearing (VRR) · Ultrawide ${renderImpactBadges('vsync_group', false, lang)}</div><div class="setting-desc">Deixe VSync OFF + Tearing ON para menor latência em monitores G-Sync/FreeSync.</div></div>
+        <div class="setting-row${hitCls('vsync_group')}" data-setting-key="vsync_group">
+          <div class="setting-info"><div class="setting-label">VSync · Allow Tearing (VRR) · Ultrawide ${renderImpactBadges('vsync_group', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Keep VSync OFF + Tearing ON for lowest latency on G-Sync/FreeSync displays.' : 'Deixe VSync OFF + Tearing ON para menor latência em monitores G-Sync/FreeSync.'}</div></div>
           <div class="setting-ctrl">
             <span style="font-size:11.5px;color:var(--fg-muted)">VSync:</span>${toggleBtn('launch-toggle', cfg.launch.vsync, 'vsync')}
             <span style="font-size:11.5px;color:var(--fg-muted)">Tearing:</span>${toggleBtn('launch-toggle', cfg.launch.allowTearing, 'allowTearing')}
@@ -4229,8 +4277,8 @@ function renderSettingsTab(s: AppState): string {
     const upDeps = collectMissingConfigDeps(s, lang)
     body = `
       <div class="card">
-        <div class="card-title"><span>Super Resolução (DLSS · FSR · XeSS)</span></div>
-        <div class="setting-row">
+        <div class="card-title"><span>${lang === 'en' ? 'Super Resolution (DLSS · FSR · XeSS)' : 'Super Resolução (DLSS · FSR · XeSS)'}</span></div>
+        <div class="setting-row${hitCls('upscaler')}" data-setting-key="upscaler">
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Upscaler & Quality' : 'Upscaler & Qualidade'}
@@ -4258,12 +4306,12 @@ function renderSettingsTab(s: AppState): string {
         ${
           !hw || hw.supportsDlss || isAdvanced(s)
             ? `
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Preset DLSS ${
+        <div class="setting-row${hitCls('dlssPreset')}" data-setting-key="dlssPreset">
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'DLSS Model Preset' : 'Preset DLSS'} ${
             hw && !hw.supportsDlss
               ? `<span class="pill warn">${lang === 'en' ? 'RTX only' : 'Somente RTX'}</span>`
               : ''
-          } ${renderImpactBadges('dlss_preset', false, lang)}</div><div class="setting-desc">Modelo interno do DLSS (K = Transformer estável, M = mais recente).</div></div>
+          } ${renderImpactBadges('dlss_preset', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Internal DLSS Transformer model (K = stable reference, M = latest).' : 'Modelo interno do DLSS (K = Transformer estável, M = mais recente).'}</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-select" data-key="dlssPreset" ${hw && !hw.supportsDlss ? 'disabled' : ''}>
               ${['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A']
@@ -4336,8 +4384,8 @@ function renderSettingsTab(s: AppState): string {
         `
               : ''
             : `
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5) ${renderImpactBadges('neural_rendering', false, lang)}</div><div class="setting-desc">Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).</div>${renderInlineDepAlerts(s, upDeps, 'dlss5', lang)}</div>
+        <div class="setting-row${hitCls('neural_rendering')}" data-setting-key="neural_rendering">
+          <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5) ${renderImpactBadges('neural_rendering', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Experimental. RTX 50 uses signed NGX (<code>dlss-nr</code>); RTX 20/30/40 uses openNR (<code>dlss-nr-compat</code>).' : 'Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).'}</div>${renderInlineDepAlerts(s, upDeps, 'dlss5', lang)}</div>
           <div class="setting-ctrl">
             ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
               { value: 'off', label: 'Off' },
@@ -4352,8 +4400,8 @@ function renderSettingsTab(s: AppState): string {
         </div>
         `
         }
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Frame Generation &amp; Gerador ${renderImpactBadges('frame_generation', false, lang)}</div><div class="setting-desc">DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.</div>${renderInlineDepAlerts(s, upDeps, 'fg', lang)}</div>
+        <div class="setting-row${hitCls('frame_generation')}" data-setting-key="frame_generation">
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Frame Generation &amp; Generator' : 'Frame Generation &amp; Gerador'} ${renderImpactBadges('frame_generation', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'DLSS 2×–4× uses Streamline (+ MFG-Unlocker on RTX 20/30/40); FSR and XeSS work on any GPU.' : 'DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.'}</div>${renderInlineDepAlerts(s, upDeps, 'fg', lang)}</div>
           <div class="setting-ctrl">
             ${segButtons(
               'setting-frame_generation',
@@ -4369,6 +4417,21 @@ function renderSettingsTab(s: AppState): string {
               })),
             )}
           </div>
+        </div>
+        <div class="setting-row${hitCls('lowVramFg')}" data-setting-key="lowVramFg">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Low-VRAM Frame Generation Mode (4 GB)' : 'Modo Frame Generation para 4 GB VRAM'}
+              <span class="pill ${cfg.launch.lowVramFg ? 'ok' : 'info'}">LARP_LOW_VRAM_FG</span>
+              ${renderImpactBadges('low_vram_fg', false, lang)}
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Recommended for 4 GB GPUs when enabling FSR/XeSS Frame Generation: reserves VRAM headroom before world load, spills Title Memory Copies to L0 RAM earlier, downsamples 4K UI overlays, and caps FG copy slots to 6.'
+                : 'Recomendado para GPUs de 4 GB ao ligar FSR/XeSS Frame Generation: reserva folga de VRAM antes de carregar o mapa, move Title Memory Copies para RAM L0 mais cedo, reduz overlays 4K e limita os slots FG a 6.'
+            }</div>
+          </div>
+          <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.lowVramFg, 'lowVramFg')}</div>
         </div>
         ${
           !hw || hw.supportsDlss || isAdvanced(s)
@@ -4539,11 +4602,11 @@ function renderSettingsTab(s: AppState): string {
     const panelScaleDef = defByKey('panel_scale')
     body = `
       <div class="card">
-        <div class="card-title"><span>Memória, Pipelines &amp; HUD F9</span></div>
-        <div class="setting-row">
+        <div class="card-title"><span>${lang === 'en' ? 'Memory, Pipelines &amp; F9 HUD' : 'Memória, Pipelines &amp; HUD F9'}</span></div>
+        <div class="setting-row${hitCls('preloadNoDepth')}" data-setting-key="preloadNoDepth">
           <div class="setting-info">
-            <div class="setting-label">${lang === 'en' ? 'Shader Pipeline Preload in RAM' : 'Pré-carregamento de PSOs na RAM'} <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(formatPreloadLabel(preloadRec, lang))}</span> ${renderImpactBadges('preload', false, lang)}</div>
-            <div class="setting-desc">${lang === 'en' ? 'Preloads graphics_no_depth pipelines into RAM on boot to eliminate shadow stutters.' : 'Carrega pipelines graphics_no_depth na RAM ao abrir o jogo para eliminar travamentos de sombras.'}</div>
+            <div class="setting-label">${esc(t(lang, 'home.ramPreload'))} <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(formatPreloadLabel(preloadRec, lang))}</span> ${renderImpactBadges('preload', false, lang)}</div>
+            <div class="setting-desc">${esc(t(lang, 'home.ramPreloadDesc'))}</div>
           </div>
           <div class="setting-ctrl">
             ${segButtons(
@@ -4553,23 +4616,23 @@ function renderSettingsTab(s: AppState): string {
             )}
           </div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('forceMeshEmulation')}" data-setting-key="forceMeshEmulation">
           <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Force Mesh Shader emulation' : 'Forçar emulação de Mesh Shaders'}</div>
             <div class="setting-desc">${lang === 'en' ? 'Automatic on unsupported GPUs. Force only for testing.' : 'Automática em GPUs sem suporte nativo. Force apenas para testes.'}</div></div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.forceMeshEmulation, 'forceMeshEmulation')}</div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('meshRingMb')}" data-setting-key="meshRingMb">
           <div class="setting-info">
             <div class="setting-label">${lang === 'en' ? 'Mesh emulation buffer (LARP_MESH_EMU_MB)' : 'Buffer de emulação de Mesh Shaders (LARP_MESH_EMU_MB)'}</div>
             <div class="setting-desc">${lang === 'en' ? 'Auto uses 128 MiB on 6 GB GPUs (16 slabs), 192 MiB on 8 GB, and 256 MiB on 12 GB+.' : 'Auto usa 128 MiB em GPUs de 6 GB (16 slabs), 192 MiB em 8 GB e 256 MiB em 12 GB+.'}</div>
           </div>
           <div class="setting-ctrl"><select data-action="launch-mesh-ring">${[0, 32, 64, 96, 128, 160, 192, 256, 512].map(n => `<option value="${n}" ${(cfg.launch.meshRingMb ?? 0) === n ? 'selected' : ''}>${n ? `${n} MiB` : 'Auto'}</option>`).join('')}</select></div>
         </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Modo Rápido (Lazy Pipelines) ${renderImpactBadges('lazy_pipelines', false, lang)}</div><div class="setting-desc">Deixe <strong>Desligado</strong> após pré-compilar shaders para evitar travamentos e áreas sem carregar ao dirigir rápido.</div></div>
+        <div class="setting-row${hitCls('lazyPipelines')}" data-setting-key="lazyPipelines">
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Quick Start Mode (Lazy Pipelines)' : 'Modo Rápido (Lazy Pipelines)'} ${renderImpactBadges('lazy_pipelines', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Keep <strong>Off</strong> after pre-compiling shaders to prevent driving stutters and unloaded areas.' : 'Deixe <strong>Desligado</strong> após pré-compilar shaders para evitar travamentos e áreas sem carregar ao dirigir rápido.'}</div></div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.lazyPipelines, 'lazyPipelines')}</div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('processPriority')}" data-setting-key="processPriority">
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Process Priority (Windows)' : 'Prioridade do Processo (Windows)'}
@@ -4594,8 +4657,8 @@ function renderSettingsTab(s: AppState): string {
             ])}
           </div>
         </div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">HUD de Desempenho (F9)</div><div class="setting-desc">Define o modo inicial e canto da tela (F9 alterna ao vivo durante o jogo).</div></div>
+        <div class="setting-row${hitCls('perfOverlayMode')}" data-setting-key="perfOverlayMode">
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Performance HUD (F9)' : 'HUD de Desempenho (F9)'}</div><div class="setting-desc">${lang === 'en' ? 'Sets the initial mode and screen corner (press F9 in-game to cycle modes).' : 'Define o modo inicial e canto da tela (F9 alterna ao vivo durante o jogo).'}</div></div>
           <div class="setting-ctrl">
             ${segButtons('launch-perf-mode', cfg.launch.perfOverlayMode === 'mini-reMono' ? 'mini-remono' : cfg.launch.perfOverlayMode, [
               { value: 'off', label: 'Off' },
@@ -4635,9 +4698,9 @@ function renderSettingsTab(s: AppState): string {
             ])}
           </div>
         </div>
-        ${panelScaleDef ? renderDefRow(panelScaleDef, 'Tamanho do HUD F9', 'Escala o texto e o painel de métricas do F9 (75% a 200%).') : ''}
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Áudio DSP Assíncrono (LARP_AUDIO_ASYNC) ${renderImpactBadges('audio_async', false, lang)}</div><div class="setting-desc">Mantém decodificação Opus e DSP/Reverb em threads dedicadas fora da thread principal.</div></div>
+        ${panelScaleDef ? renderDefRow(panelScaleDef, lang === 'en' ? 'F9 HUD Scale' : 'Tamanho do HUD F9', lang === 'en' ? 'Scales F9 overlay text and panel size (75% to 200%).' : 'Escala o texto e o painel de métricas do F9 (75% a 200%).') : ''}
+        <div class="setting-row${hitCls('audioAsync')}" data-setting-key="audioAsync">
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Async Audio DSP Threading (LARP_AUDIO_ASYNC)' : 'Áudio DSP Assíncrono (LARP_AUDIO_ASYNC)'} ${renderImpactBadges('audio_async', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Keeps Opus decoding and DSP/Reverb on dedicated threads off the main game thread.' : 'Mantém decodificação Opus e DSP/Reverb em threads dedicadas fora da thread principal.'}</div></div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.audioAsync, 'audioAsync')}</div>
         </div>
       </div>
@@ -4677,7 +4740,7 @@ function renderSettingsTab(s: AppState): string {
             <button type="button" class="btn sm warn" data-action="open-factory-reset-modal">${lang === 'en' ? 'Factory Defaults' : 'Padrão de Fábrica'}</button>
           </div>
         </div>
-        <div class="setting-row setting-row-noborder">
+        <div class="setting-row setting-row-noborder${hitCls('keepGameplayLogs')}" data-setting-key="keepGameplayLogs">
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Keep lightweight gameplay logs' : 'Manter logs leves de gameplay'}
@@ -4694,9 +4757,9 @@ function renderSettingsTab(s: AppState): string {
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Inicialização &amp; Idioma</span></div>
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Idioma / Language</div><div class="setting-desc">Idioma da interface do reMono Launcher.</div></div>
+        <div class="card-title"><span>${lang === 'en' ? 'Startup &amp; Language' : 'Inicialização &amp; Idioma'}</span></div>
+        <div class="setting-row${hitCls('language')}" data-setting-key="language">
+          <div class="setting-info"><div class="setting-label">Idioma / Language</div><div class="setting-desc">${lang === 'en' ? 'Interface language for reMono Launcher and LARP_LANGUAGE.' : 'Idioma da interface do reMono Launcher e LARP_LANGUAGE.'}</div></div>
           <div class="setting-ctrl">
             ${segButtons('launch-lang', cfg.launch.language, [
               { value: 'pt-BR', label: 'Português (BR)' },
@@ -4760,7 +4823,7 @@ function renderSettingsTab(s: AppState): string {
                 const autoWorkers = Math.max(6, Math.min(8, Math.floor((s.hardware?.logicalCores ?? 16) / 2)))
                 const workerChoices = [5, 6, 7, 8].filter((n) => n <= physCap || n === cfg.launch.subrenderWorkers)
                 return `
-        <div class="setting-row">
+        <div class="setting-row${hitCls('subrenderWorkers')}" data-setting-key="subrenderWorkers">
           <div class="setting-info">
             <div class="setting-label">${lang === 'en' ? 'Subrender Recording Workers' : 'Subrender Workers (Threads de Gravação)'} <span class="pill info">${lang === 'en' ? 'Advanced Mode' : 'Modo Avançado'}</span></div>
             <div class="setting-desc">${
@@ -4776,7 +4839,7 @@ function renderSettingsTab(s: AppState): string {
             </select>
           </div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row${hitCls('frameLatency')}" data-setting-key="frameLatency">
           <div class="setting-info">
             <div class="setting-label">${lang === 'en' ? 'Swap-Chain Frame Latency' : 'Latência de Quadros (Swap-Chain)'} <span class="pill info">LARP_FRAME_LATENCY</span></div>
             <div class="setting-desc">${
@@ -4795,14 +4858,14 @@ function renderSettingsTab(s: AppState): string {
               })()
             : ''
         }
-        <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Stream Budget (MB) ${renderImpactBadges('stream_budget', false, lang)}</div><div class="setting-desc">Em branco = automático (${cfg.launch.console === 'series-s' ? 3977 : 6236} MB nativo).</div></div>
+        <div class="setting-row${hitCls('streamBudget')}" data-setting-key="streamBudget">
+          <div class="setting-info"><div class="setting-label">Stream Budget (MB) ${renderImpactBadges('stream_budget', false, lang)}</div><div class="setting-desc">${lang === 'en' ? `Blank = automatic (${cfg.launch.console === 'series-s' ? 3977 : 6236} MB native).` : `Em branco = automático (${cfg.launch.console === 'series-s' ? 3977 : 6236} MB nativo).`}</div></div>
           <div class="setting-ctrl">
             <input type="number" style="width:110px" placeholder="Auto" min="1" value="${cfg.launch.streamBudget ?? ''}" data-action="launch-stream-budget">
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Orçamento de VRAM (MiB) &amp; Meta de RAM privada (MiB)</div><div class="setting-desc">VRAM orienta o streaming; Meta de RAM apenas destaca em amarelo no F9 (monitoramento).</div></div>
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'VRAM Card Budget (MiB) &amp; Private RAM Target (MiB)' : 'Orçamento de VRAM (MiB) &amp; Meta de RAM privada (MiB)'}</div><div class="setting-desc">${lang === 'en' ? 'VRAM guides streaming/L0 spill; RAM Target highlights yellow in F9 HUD for monitoring.' : 'VRAM orienta o streaming; Meta de RAM apenas destaca em amarelo no F9 (monitoramento).'}</div></div>
           <div class="setting-ctrl">
             <span style="font-size:11.5px;color:var(--fg-muted)">VRAM:</span>
             <input type="number" style="width:96px" placeholder="Auto" min="1" value="${cfg.launch.cardBudget ?? ''}" data-action="launch-card-budget">
@@ -4812,8 +4875,8 @@ function renderSettingsTab(s: AppState): string {
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-title"><span>Caminhos do Jogo e Cache</span></div>
+      <div class="card${hitCls('paths')}" data-setting-key="paths">
+        <div class="card-title"><span>${lang === 'en' ? 'Game &amp; Cache Paths' : 'Caminhos do Jogo e Cache'}</span></div>
         ${(
           [
             ['gameDir', 'Pasta do Jogo (MicrosoftGame.config)', true],
@@ -5636,6 +5699,11 @@ export function renderSpotlightListHtml(s: AppState): string {
         <div class="spotlight-item-main">
           <div class="spotlight-item-title">${esc(item.title)}</div>
           <div class="spotlight-item-sub">${esc(item.subtitle)}</div>
+          ${
+            item.tags && item.tags.length > 0
+              ? `<div class="spotlight-tags">${item.tags.map((tg) => `<span class="spotlight-tag">${esc(tg)}</span>`).join('')}</div>`
+              : ''
+          }
         </div>
         <span class="pill info">${esc(item.category)}</span>
       </button>
@@ -5851,13 +5919,17 @@ function renderModals(s: AppState): string {
               <div>
                 <h3>${lang === 'en' ? 'Frame Generation (Optional)' : 'Frame Generation (Opcional)'}</h3>
                 <p>${
-                  tightVramForFg
+                  vramGbNum < 5.5
                     ? lang === 'en'
-                      ? 'We recommend testing <strong>Native (FG Off)</strong> first on <= 8 GB GPUs — Frame Generation uses ~400–600 MB extra VRAM and can hurt 1% Low if VRAM is near the limit.'
-                      : 'Recomendamos testar em <strong>Nativo (FG Desligado)</strong> primeiro em GPUs de <= 8 GB — o Frame Generation usa ~400–600 MB extras de VRAM e pode piorar o 1% Low se a VRAM estiver no limite.'
-                    : lang === 'en'
-                      ? 'Test <strong>Native (FG Off)</strong> first for cleanest baseline pacing, or enable 2× Frame Generation right away.'
-                      : 'Teste em <strong>Nativo (FG Desligado)</strong> primeiro para validar o desempenho base, ou já ative o Frame Generation 2× agora.'
+                      ? 'We recommend testing <strong>Native (FG Off)</strong> first on 4 GB GPUs. If you enable <strong>FG 2×</strong> here, reMono automatically turns on <strong>Low-VRAM FG Mode</strong> (<code>LARP_LOW_VRAM_FG=1</code>) to reserve VRAM headroom and downsample 4K UI overlays.'
+                      : 'Recomendamos testar em <strong>Nativo (FG Desligado)</strong> primeiro em GPUs de 4 GB. Se você ligar <strong>FG 2×</strong> aqui, o reMono ativa automaticamente o <strong>Modo Low-VRAM FG</strong> (<code>LARP_LOW_VRAM_FG=1</code>) para reservar folga de VRAM e reduzir overlays 4K.'
+                    : tightVramForFg
+                      ? lang === 'en'
+                        ? 'We recommend testing <strong>Native (FG Off)</strong> first on <= 8 GB GPUs — Frame Generation uses ~400–600 MB extra VRAM and can hurt 1% Low if VRAM is near the limit.'
+                        : 'Recomendamos testar em <strong>Nativo (FG Desligado)</strong> primeiro em GPUs de <= 8 GB — o Frame Generation usa ~400–600 MB extras de VRAM e pode piorar o 1% Low se a VRAM estiver no limite.'
+                      : lang === 'en'
+                        ? 'Test <strong>Native (FG Off)</strong> first for cleanest baseline pacing, or enable 2× Frame Generation right away.'
+                        : 'Teste em <strong>Nativo (FG Desligado)</strong> primeiro para validar o desempenho base, ou já ative o Frame Generation 2× agora.'
                 }</p>
               </div>
               <button type="button" class="btn sm ${s.presetPreviewFg ? 'primary' : ''}" data-action="toggle-preset-preview-fg">${

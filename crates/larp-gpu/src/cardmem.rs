@@ -137,7 +137,7 @@ impl Figures {
     /// of it, at least [`MARGIN_LEAST`].
     /// (upstream PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        Self::target_for(self.budget, crate::dlssfg::generated_each() > 0)
+        Self::target_for(self.budget, fg_pressure_for(self.budget))
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -640,7 +640,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_since(f, look.placed, upscaler_on_for(f.budget)) {
         return false;
     }
     look.placed += bytes;
@@ -669,10 +669,11 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
-fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+/// Whether Ray Reconstruction, Frame Generation, or prospective 4 GB
+/// `LARP_LOW_VRAM_FG=1` reservation is active for `budget`, so takes card
+/// memory of its own ([`placement_cap`]). Safe to call while `LOOK` is held.
+fn upscaler_on_for(budget: u64) -> bool {
+    crate::rr::ready() || fg_pressure_for(budget)
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
@@ -680,7 +681,7 @@ fn upscaler_on() -> bool {
 /// A copy can still spill earlier because [`may_place`] also counts the
 /// request and placements since the sample. Adapted from Arkenoz's reMono #1008.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    compaction_threshold_for(f, upscaler_on())
+    compaction_threshold_for(f, upscaler_on_for(f.budget))
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
@@ -690,7 +691,7 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on_for(f.budget)))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -740,6 +741,36 @@ pub(crate) fn effective_budget() -> Option<u64> {
     }
     let asked = ASKED.load(Relaxed);
     (asked > 0).then_some(asked)
+}
+
+/// Opt-in 4 GB Frame Generation headroom reservation (`LARP_LOW_VRAM_FG=1`).
+/// Engages FG spill thresholds prospectively before world load on 4 GB-class
+/// discrete GPUs without spoofing `dlssfg::generated_each()`.
+pub fn low_vram_fg_reserved() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LOW_VRAM_FG")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("card memory: LARP_LOW_VRAM_FG=1 active (prospective 4 GB Frame Generation headroom reservation)");
+        }
+        on
+    })
+}
+
+/// Pure budget-aware check (never calls `figures()` / `LAST.lock()`, safe inside
+/// `Figures::target()` while `LAST` is held): true when Frame Generation is active
+/// or `LARP_LOW_VRAM_FG=1` is enabled on a 4 GB-class (`< 5 GiB`) budget.
+#[inline]
+pub(crate) fn fg_pressure_for(budget: u64) -> bool {
+    crate::dlssfg::generated_each() > 0 || (low_vram_fg_reserved() && budget > 0 && budget < (5 << 30))
+}
+
+/// True when FG VRAM reservation policies should apply: either Frame Generation
+/// is actively running or the user opted into `LARP_LOW_VRAM_FG=1` on a 4 GB card.
+#[inline]
+pub(crate) fn fg_pressure_active() -> bool {
+    crate::dlssfg::generated_each() > 0 || (low_vram_fg_reserved() && ultra_tight_budget())
 }
 
 /// True on 4 GB-class GPUs (effective DXGI or `--card-budget` under 5 GiB).
@@ -823,25 +854,28 @@ pub(crate) fn should_spill_streamed_l0() -> bool {
     if !on || crate::host::is_uma() {
         return false;
     }
-    let fg = crate::dlssfg::generated_each() > 0;
-    figures().is_some_and(|f| streamed_l0_spill_needed(f, ultra_tight_budget(), fg))
+    let Some(f) = figures() else { return false };
+    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    streamed_l0_spill_needed(f, ultra, fg_pressure_for(f.budget))
 }
 
 /// Whether read-only texture objects on a 4 GB-class discrete GPU should spill
 /// to PC RAM (`L0`) to protect local VRAM headroom for render targets.
 pub(crate) fn should_spill_texture_object_l0() -> bool {
-    if !ultra_tight_budget() || crate::host::is_uma() {
+    if crate::host::is_uma() {
         return false;
     }
-    let fg = crate::dlssfg::generated_each() > 0;
-    figures().is_some_and(|f| texture_object_l0_spill_needed(f, true, fg))
+    let Some(f) = figures() else { return false };
+    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    texture_object_l0_spill_needed(f, ultra, fg_pressure_for(f.budget))
 }
 
 /// Whether a Title Memory Copy of `size` bytes should spill to PC shared memory (`L0`)
 /// instead of staying in fast local VRAM.
 pub(crate) fn should_spill_copies_l0(size: u64) -> bool {
-    let fg = crate::dlssfg::generated_each() > 0;
-    figures().is_some_and(|f| copies_l0_spill_needed(f, size, ultra_tight_budget(), fg))
+    let Some(f) = figures() else { return false };
+    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    copies_l0_spill_needed(f, size, ultra, fg_pressure_for(f.budget))
 }
 
 /// Percentage of DXGI card budget above which `LARP_OBJECT_DIRECT` backs off
@@ -893,7 +927,7 @@ pub(crate) fn direct_upload_pressure_ok(bytes: u64) -> bool {
 /// owned Title Memory Copies into PC RAM (`L0`). Lowered from 70% to 50%
 /// when Frame Generation is active to preserve VRAM headroom for FG buffers.
 pub(crate) fn copies_spill_pct() -> u64 {
-    if crate::dlssfg::generated_each() > 0 { 50 } else { 85 }
+    if fg_pressure_active() { 50 } else { 85 }
 }
 
 /// Percentage of effective card budget at which proactive cache/slab reclamation
@@ -1329,5 +1363,19 @@ mod tests {
         assert!(!copies_l0_spill_needed(at50, 16 << 20, true, false));
         assert!(copies_l0_spill_needed(at50, 16 << 20, true, true));
         assert!(copies_l0_spill_needed(at86, 16 << 20, true, false));
+    }
+
+    #[test]
+    fn target_does_not_reenter_look_lock() {
+        // `look()`, `may_place()`, and `placement_room()` run while holding `LOOK`.
+        // Verify none of the budget-aware FG helpers re-enter `figures()` / `LOOK.lock()`.
+        let _guard = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let f4 = Figures { budget: 3267 << 20, system: 3267 << 20, used: 2000 << 20 };
+        let f16 = Figures { budget: 15200 << 20, system: 15200 << 20, used: 8000 << 20 };
+        assert!(f4.target() < f4.budget);
+        assert!(f16.target() < f16.budget);
+        let _ = placement_room_since(f4, 0, upscaler_on_for(f4.budget));
+        let _ = compaction_threshold(f4);
+        assert_eq!(placement_cap(f4.budget, false) - placement_cap(f4.budget, true), UPSCALER_ROOM);
     }
 }

@@ -44,6 +44,7 @@ import type {
 } from './types'
 import { buildSpotlightCatalog, filterSpotlightItems, type SpotlightItem } from './spotlight'
 import {
+  classifyGpuComputeTier,
   computeRecommendedPresetPlan,
   essentialRuntimeIdsForGpu,
   renderApp,
@@ -1222,6 +1223,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.streamBudget = plan.launch.streamBudget
       state.config.launch.cardBudget = plan.launch.cardBudget
       state.config.launch.lazyPipelines = plan.launch.lazyPipelines
+      state.config.launch.lowVramFg = plan.launch.lowVramFg
       state.config.launch.subrenderWorkers = 0
       state.config.launch.frameLatency = 1
       // Reset manual/experimental overrides so old settings never leak into Auto-Hardware
@@ -1273,6 +1275,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.rebarDirectMode = 'auto'
         state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
         state.config.launch.lazyPipelines = false
+        state.config.launch.lowVramFg = false
         state.config.launch.subrenderWorkers = 0
         state.config.launch.dlssPreset = 'default'
         state.config.launch.dlssInt8 = 'off'
@@ -1310,29 +1313,38 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.benchmarkNotice = { text: msg, tone: 'ok' }
         showToast(msg)
       } else if (value === 'series-s-fps') {
+        const isEntry = classifyGpuComputeTier(hw) === 'entry'
+        const is4Gb = vramGb < 5.5
         state.config.launch.console = 'series-s'
-        state.config.launch.resolution = dw < 1920 || dh < 1080 ? 'default' : '1920x1080'
+        state.config.launch.resolution = isEntry
+          ? '1280x720'
+          : dw < 1920 || dh < 1080
+            ? 'default'
+            : '1920x1080'
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
         state.config.launch.cardBudget = null
         state.config.launch.rebarDirectMode = 'auto'
         state.config.launch.preloadNoDepth = vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
         state.config.launch.rt = supportsRt ? state.config.launch.rt : 'off'
         state.config.launch.lazyPipelines = false
+        state.config.launch.lowVramFg = false
         state.config.launch.subrenderWorkers = 0
         state.config.launch.dlssPreset = 'default'
         state.config.launch.dlssInt8 = 'off'
         state.config.launch.forceMeshEmulation = false
         state.config.launch.remonoOptOverrides = {}
-        const upMode = vramGb < 5.5 ? 'performance' : defaultUpMode
-        const fps = vramGb < 5.5 ? '30' : '60'
+        const upMode = is4Gb ? 'performance' : defaultUpMode
+        const fps = isEntry ? '30' : '60'
         await persistConfigNow()
         await saveSettingsBatch({
           upscaler,
           upscaler_mode: upMode,
-          texture_detail: vramGb < 5.5 ? '2 levels down' : 'default',
-          draw_scale: vramGb < 5.5 ? '70%' : 'default',
-          traffic_density: vramGb < 5.5 ? '50%' : 'default',
-          crowd_density: vramGb < 5.5 ? '50%' : 'default',
+          texture_detail: is4Gb ? '2 levels down' : isEntry ? '1 level down' : 'default',
+          draw_scale: is4Gb ? '70%' : isEntry ? '80%' : 'default',
+          traffic_density: is4Gb ? '50%' : isEntry ? '65%' : 'default',
+          crowd_density: is4Gb ? '50%' : isEntry ? '65%' : 'default',
+          motion_blur: 'off',
+          water_reflection_ssr: 'off',
           frame_generator: supportsDlss ? 'dlss' : 'fsr',
           frame_rate: fps,
           ray_reconstruction: 'off',
@@ -1340,7 +1352,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           neural_rendering_scale: '100%',
           frame_warp: 'default',
         })
-        const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : '1920×1080'
+        const resTxt = state.config.launch.resolution === 'default' ? `${dw}×${dh}` : state.config.launch.resolution.replace('x', '×')
         showToast(
           lang === 'en'
             ? `Higher Smoothness — Series S applied (${resTxt} · ${upscaler.toUpperCase()} ${upMode} · ${fps} FPS)!`

@@ -102,7 +102,7 @@ float3 tonemap_fwd(float3 c, float s)
 
 float3 tonemap_inv(float3 c, float s)
 {
-    return c / mad(-dot(c, LUMA_WEIGHTS), s, 1.0f);
+    return c / max(1e-4f, mad(-dot(c, LUMA_WEIGHTS), s, 1.0f));
 }
 
 float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
@@ -260,6 +260,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     int    effHistCount = 1;
     float  negMaxPrevDepth = asfloat(0x80000000u);
     float  prevExp = 0.0f;
+    bool4  prevHasSpec = bool4(false, false, false, false);
 
     bool reprojInBounds = (enableReproj != 0u) &
         (abs(mad(prevUV.x, 2.0f, -1.0f)) < 1.0f) &
@@ -271,7 +272,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
-        float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+        float4 gPrevDepthRaw = prevDepthTex.GatherRed(s0, gatherUV);
+        float4 gPrevDepth = abs(gPrevDepthRaw);
+        prevHasSpec = (gPrevDepthRaw < 0.0f);
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
@@ -495,9 +498,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
-            float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
-            tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+            float4 specW = select(prevHasSpec, reprojW, 0.0f);
+            float  specWSum = specW.x + specW.y + specW.z + specW.w;
+            if (specWSum > 0.0f)
+            {
+                float3 prevSpec = (weighted_gather_rgb(specW, gSpecR, gSpecG, gSpecB) / specWSum) * prevExp;
+                float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
+                tmSpec = lerp(tmSpec, tmPrevSpec, saturate((blendFactor * specHistFactor) * viewAlign));
+            }
         }
 
         float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;

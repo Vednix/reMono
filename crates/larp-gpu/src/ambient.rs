@@ -1240,7 +1240,13 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 #else
     uint count=CELLS;
 #endif
+    // FXC (`cs_5_1`) requires a compile-time-uniform loop bound around
+    // `GroupMemoryBarrierWithGroupSync()`; empty trailing tiles skip both
+    // buffer loads (`idx < count`) and inner ALU work (`tile < count`).
     for (uint tile = 0; tile < CELLS; tile += 128) {
+        if (tile > 0u) {
+            GroupMemoryBarrierWithGroupSync();
+        }
         uint idx = tile + tid;
 #ifdef COHERENT_GATHER
         if(idx<count) {
@@ -1269,7 +1275,6 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
                 blue += L.b * moment;
             }
         }
-        GroupMemoryBarrierWithGroupSync();
     }
     if (!valid) {
         if (at.x == 0 && at.y == 0) points[POINTS_READY] = 0;
@@ -1306,6 +1311,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (outdoor >= 0.999) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
     float3 seen_there = local_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb);
@@ -1319,8 +1326,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 #endif
     float3 c = scattered[at];
     float has = dot(c, LUMA);
-    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
-    if (has > cap && outdoor < 0.999) {
+    if (has > cap) {
         float3 clamped = c * (cap / has);
         scattered[at] = lerp(clamped, c, outdoor);
     }
@@ -1339,6 +1345,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (outdoor >= 0.999) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
@@ -1379,10 +1387,6 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
-    if (outdoor >= 0.999) {
-        return;
-    }
     float3 orig = reflected[at.xy];
     orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     float3 indoor_res = mix_specular(found, orig, constant);
@@ -1406,6 +1410,10 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+#ifdef BOUND_SKY
+    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (outdoor >= 0.999) return;
+#endif
     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
     if (no_ray != 0) {
         float limit = dot(found, LUMA) * 1.25;
@@ -1423,10 +1431,6 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     }
 #endif
 #ifdef BOUND_SKY
-    float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
-    if (outdoor >= 0.999) {
-        return;
-    }
     float3 orig = reflected[at.xy];
     orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     float3 indoor_res = mix_specular(found, orig, constant);
@@ -1878,10 +1882,12 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     } else {
         (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None)
     };
+    let ultra_tight_non_rt = !crate::rt::on() && crate::cardmem::ultra_tight_budget();
     let probes = match std::env::var("LARP_AMBIENT_PROBE_GRID").as_deref() {
         Ok("48") => 48,
         Ok("64") => 64,
         Ok("80") => 80,
+        _ if ultra_tight_non_rt => 48,
         _ if !crate::rt::on() => 64,
         _ => 80,
     };
@@ -1894,6 +1900,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         Ok("6") => 6,
         Ok("8") => 8,
         Ok("12") => 12,
+        _ if ultra_tight_non_rt => 6,
         _ if !crate::rt::on() => 8,
         _ => 12,
     };
@@ -2631,6 +2638,7 @@ pub(crate) fn clamp_resolve_specular(
     list: &HostList,
     targets: &[(D3D12_GPU_DESCRIPTOR_HANDLE, bool)],
     size: [u32; 2],
+    needs_leading_barrier: bool,
 ) -> bool {
     if crate::rt::on() || targets.is_empty() || size.contains(&0) {
         return false;
@@ -2665,7 +2673,9 @@ pub(crate) fn clamp_resolve_specular(
                 list.ambient_used();
                 list.keep(&pass.cells);
                 list.keep(&pass.points);
-                uav_barrier(l);
+                if needs_leading_barrier {
+                    uav_barrier(l);
+                }
                 l.SetComputeRootSignature(&pass.root);
                 l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
                 l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
