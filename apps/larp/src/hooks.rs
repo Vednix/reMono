@@ -3011,7 +3011,8 @@ pub fn remono_re_patches(blake3_hex: &str, base: usize) {
     //     plus direct `call 0x4dccb20` (skipping `vzeroupper` + thunk at `0x4dcc93f`) and inlining
     //     all 6 remaining `call 0x4f4b620` (`pause; ret`) spin-wait calls into `pause; nop3`.
     if env_remono_on("LARP_REMONO_SCARLETT_W3", Some("LARP_OPT_SCARLETT_W3")) {
-        remono_scarlett_w3(base);
+        let skip_pacer_pause = cfg!(windows) && env_remono_on("LARP_REMONO_PACER_YIELD", None);
+        remono_scarlett_w3(base, skip_pacer_pause);
     }
     // 12. LARP_REMONO_SCARLETT_W4 (default ON): Wave 4A Scarlett `.exe` hot-function optimizations:
     //     - `0x4da33f0` (jobs #1 title function, 3.05 ms/f): in-place zero-push pure leaf (297B <= 312B)
@@ -3349,7 +3350,7 @@ fn alloc_near_code_page(base: usize) -> Option<usize> {
 }
 
 /// Applies Wave 3 Scarlett `.exe` micro-optimizations (`LARP_OPT_SCARLETT_W3`).
-fn remono_scarlett_w3(base: usize) {
+fn remono_scarlett_w3(base: usize, skip_pacer_pause: bool) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn VirtualProtect(addr: *const c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
@@ -3359,13 +3360,17 @@ fn remono_scarlett_w3(base: usize) {
     const PAGE_EXECUTE_READ: u32 = 0x20;
 
     // 1. Inline the 6 remaining direct `call 0x4f4b620` (`pause; ret`) -> `pause; nop3` (`f3 90 0f 1f 00`).
-    //    (The 7th site `0x4ba2` is already replaced by `LARP_OPT_TTAS_SPINLOCK`.)
+    //    (The 7th site `0x4ba2` is already replaced by `LARP_OPT_TTAS_SPINLOCK`; `0x0120_72D` is left
+    //    intact when `LARP_REMONO_PACER_YIELD` replaces it with a `SwitchToThread` call site.)
     const PAUSE_SITES: [usize; 6] = [
         0x0054_998, 0x0056_232, 0x0120_72D, 0x0C75_49F, 0x2482_C2F, 0x4F4B_604,
     ];
     const PAUSE_NOP3: [u8; 5] = [0xF3, 0x90, 0x0F, 0x1F, 0x00];
     let mut pause_ok = 0usize;
     for rva in PAUSE_SITES {
+        if skip_pacer_pause && rva == 0x0120_72D {
+            continue;
+        }
         let rel = (0x04F4_B620_i64 - (rva as i64 + 5)) as i32;
         let rb = rel.to_le_bytes();
         let old = [0xE8, rb[0], rb[1], rb[2], rb[3]];

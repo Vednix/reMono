@@ -501,11 +501,27 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// Hide Native when the active profile, output or backend cannot use it.
+/// Hide choices the active profile, output or generator cannot use:
+/// - Native (DLAA 100%) when the active profile/upscaler cannot run it;
+/// - Frame Generation 3x/4x when the active generator caps at 2x (e.g. AMD FSR 3.1).
 fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
-    matches!(def.target, Target::UpscalerScale)
+    if matches!(def.target, Target::UpscalerScale)
         && pick(index).is_some_and(|i| def.choices[i].value == 1.0)
         && !larp_gpu::dlss::native_available()
+    {
+        return true;
+    }
+    if matches!(def.target, Target::FrameGeneration)
+        && let Some(i) = pick(index)
+        && def.choices[i].value > 1.0
+    {
+        if let Ok((_gen, most)) = larp_gpu::dlssfg::offered()
+            && most <= 1
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The next choice from `from` by `step` (1 or `n - 1`) of `n`, past hidden choices.

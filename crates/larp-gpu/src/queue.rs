@@ -489,7 +489,12 @@ fn release_held_flagged(all: bool, by: Releaser) {
 
 fn coalesce_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_QUEUE_COALESCE").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_QUEUE_COALESCE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    })
 }
 
 // Fence waits and signals are hard boundaries, even at forced presents.
@@ -1161,11 +1166,23 @@ pub(crate) fn presented() -> u64 {
 }
 
 /// Maximum grace period at `present()` for a close-racing CPU-gate memory value
-/// store before forcing held queue submissions. Zero overhead when no queue waits.
-const PRESENT_VALUE_GRACE: std::time::Duration = std::time::Duration::from_millis(2);
+/// store before forcing held queue submissions (`LARP_PRESENT_VALUE_GRACE_MS`,
+/// default 12 ms). Zero overhead when no queue waits (`WAITING_LEN == 0`).
+fn present_value_grace() -> std::time::Duration {
+    static GRACE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let ms = std::env::var("LARP_PRESENT_VALUE_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(12)
+            .min(50);
+        std::time::Duration::from_millis(ms)
+    })
+}
 
-/// Non-blocking check for whether any waiting queue currently stands at an
-/// unmet [`Held::Value`]. Returns `None` if a queue lock is contested.
+/// Non-blocking check for whether any waiting queue currently holds an unmet
+/// [`Held::Value`] at or immediately behind already-satisfied fence waits.
+/// Returns `None` if a queue lock is contested.
 fn probe_unmet_value_wait() -> Option<bool> {
     if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return Some(false);
@@ -1175,8 +1192,20 @@ fn probe_unmet_value_wait() -> Option<bool> {
         // SAFETY: a live queue; one is freed and taken off the list only with `WAITING` locked.
         let held = unsafe { &(*(q as *const Queue)).held };
         let guard = held.try_lock().ok()?;
-        if matches!(guard.front(), Some(Held::Value(wait)) if !wait.met()) {
-            return Some(true);
+        for item in guard.iter() {
+            match item {
+                Held::Wait(fence, value) => {
+                    if crate::fence::value(fence.as_this()) < *value {
+                        break;
+                    }
+                }
+                Held::Value(wait) => {
+                    if !wait.met() {
+                        return Some(true);
+                    }
+                }
+                Held::Run(..) | Held::Signal(..) => break,
+            }
         }
     }
     Some(false)
@@ -1185,7 +1214,7 @@ fn probe_unmet_value_wait() -> Option<bool> {
 /// Gives a close-racing CPU write-back store up to `grace` to satisfy an unmet
 /// [`Held::Value`] at `present()`, draining cleanly before the forced fallback.
 fn wait_for_cpu_gate_at_present(grace: std::time::Duration) {
-    if probe_unmet_value_wait() == Some(false) {
+    if grace.is_zero() || probe_unmet_value_wait() == Some(false) {
         return;
     }
     let start = std::time::Instant::now();
@@ -1203,10 +1232,10 @@ fn wait_for_cpu_gate_at_present(grace: std::time::Duration) {
         if elapsed >= grace {
             return;
         }
-        if elapsed < std::time::Duration::from_micros(250) {
+        if elapsed < std::time::Duration::from_micros(500) {
             std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_micros(50));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 }
@@ -1237,7 +1266,7 @@ extern "system" fn present(
     if crate::host::late() {
         release_held(false, Releaser::Present);
     }
-    wait_for_cpu_gate_at_present(PRESENT_VALUE_GRACE);
+    wait_for_cpu_gate_at_present(present_value_grace());
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence or memory value: a wait is not kept across frames.
     //

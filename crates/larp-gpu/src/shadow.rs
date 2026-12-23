@@ -2550,12 +2550,12 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
             let buffer = match &place {
-                crate::poolheap::Where::Placed(heap, offset) => host()?
+                crate::poolheap::Where::Placed(heap, offset, placement) => host()?
                     .owned_title_buffer(size, Some((heap, *offset)))
-                    .filter(|buffer| crate::poolheap::hold(buffer, heap)),
-                crate::poolheap::Where::Tiled(heap, tiles) => host()?
+                    .filter(|buffer| crate::poolheap::hold_placed(buffer, heap, *placement)),
+                crate::poolheap::Where::Tiled(heap, tiles, placement) => host()?
                     .owned_title_buffer_reserved(size)
-                    .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
+                    .filter(|buffer| crate::poolheap::map(buffer, heap, tiles, *placement)),
             };
             if buffer.is_none() {
                 crate::poolheap::refused();
@@ -4862,6 +4862,37 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         crate::descriptor::stage::changed,
         crate::host::retire,
     );
+}
+
+/// Retires any cached shadow buffer still backed by a superseded alias-pool
+/// placement (`< retired_before`). Called after both GPU queues have settled
+/// following a live frame reset so no orphaned pool buffer can pin a freed
+/// 1.2 GB alias-pool heap forever.
+pub(crate) fn retire_pool_placement(retired_before: u64) -> u32 {
+    if retired_before == 0 {
+        return 0;
+    }
+    let mut retired: Vec<(u64, u64, Arc<Shadow>)> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for (&(start, _), entry) in map.iter_mut() {
+            if entry
+                .shadow
+                .as_ref()
+                .and_then(|s| crate::poolheap::resource_placement(&s.buffer))
+                .is_some_and(|p| p < retired_before)
+                && let Some(shadow) = entry.shadow.take()
+            {
+                retired.push((start, entry.end, shadow));
+            }
+        }
+    }
+    let count = retired.len() as u32;
+    for (start, end, shadow) in retired {
+        crate::descriptor::stage::changed(start, end);
+        crate::host::retire(shadow);
+    }
+    count
 }
 
 /// The title buffer holding `address`, as (start, length), without making

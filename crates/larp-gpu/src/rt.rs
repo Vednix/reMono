@@ -208,7 +208,7 @@ pub(crate) fn simulate_no_rt() -> bool {
 }
 
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
-fn off() -> bool {
+pub(crate) fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
         let value = std::env::var("LARP_RT").unwrap_or_default();

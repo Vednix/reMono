@@ -2079,6 +2079,9 @@ fn host_for(usage: HostUse) -> Option<&'static Host> {
             crate::ownedslab::log_mode();
             crate::query::prewarm(8);
             crate::detile_gpu::prewarm();
+            if host.is_some_and(|h| h.rt_absent) || crate::rt::off() {
+                crate::ambient::prewarm();
+            }
         }
     }
     host
@@ -4056,20 +4059,42 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+fn keep_scratch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_OPT_KEEP_SCRATCH").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    })
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
         let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
-        SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        give_chunks_to_capped(chunks, &SPARE, &ALIVE, Some(cap));
     }
 }
 
+#[cfg(test)]
 fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
+    give_chunks_to_capped(chunks, pool, alive, None);
+}
+
+fn give_chunks_to_capped<T>(
+    chunks: &mut Vec<(T, u64)>,
+    pool: &Mutex<Spare<T>>,
+    alive: &[AtomicU64; 8],
+    cap: Option<u64>,
+) {
     {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cap) = cap {
+            spare.cap = cap;
+        }
         let (count, bytes) = (chunks.len(), spare.bytes);
         spare.give(chunks);
         if chunks.len() != count {
@@ -11973,9 +11998,18 @@ impl Host {
             // touching descriptors or starting this submission. No pool,
             // view or slot lock is held while waiting for the relay.
             self.settle(&mut submitted, WHY_SYNC);
-            if let Some(keys) = crate::poolheap::reset_views() {
-                let slots = crate::descriptor::unmake_reset_views(&keys);
-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+            if let Some(sweep) = crate::poolheap::reset_views() {
+                let slots = crate::descriptor::unmake_reset_views(&sweep.keys, sweep.retired_before);
+                for &(start, end) in &sweep.retired_ranges {
+                    crate::descriptor::stage::changed(start as u64, end as u64);
+                }
+                let shadows = crate::shadow::retire_pool_placement(sweep.retired_before);
+                tracing::info!(
+                    slots,
+                    shadows,
+                    retired_before = sweep.retired_before,
+                    "alias pool: cleared stale host views and buffers after a frame reset"
+                );
             }
         }
         let behind = late && flying();
@@ -12202,8 +12236,9 @@ impl Host {
             }
             Some(waits)
         });
-        let lists_at = std::time::Instant::now();
         let profile = crate::overlay::perf::thread_profile();
+        let job_prof = crate::overlay::perf::job_profile();
+        let lists_at = (profile || early_heap_at.is_some()).then(std::time::Instant::now);
         let mut deferred_ns = 0u64;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -12306,7 +12341,7 @@ impl Host {
         if !own {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
-        let flush_at = std::time::Instant::now();
+        let flush_at = profile.then(std::time::Instant::now);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
@@ -12338,13 +12373,13 @@ impl Host {
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
-        let textures_at = std::time::Instant::now();
+        let textures_at = profile.then(std::time::Instant::now);
         // Flush alias-pool tile mappings first in case any texture target is
         // a newly created tiled alias-pool member.
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
-        let buffers_at = std::time::Instant::now();
+        let buffers_at = profile.then(std::time::Instant::now);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12398,14 +12433,14 @@ impl Host {
         late_pieces.mark(upload_times::LATE_PIECES);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
-        let small_at = std::time::Instant::now();
+        let small_at = (profile || job_prof).then(std::time::Instant::now);
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
-        let heap_at = std::time::Instant::now();
-        if crate::overlay::perf::job_profile() {
-            upload_times::add(upload_times::LATE, (heap_at - small_at).as_micros() as u64);
+        let heap_at = (profile || job_prof).then(std::time::Instant::now);
+        if let (true, Some(sa), Some(ha)) = (job_prof, small_at, heap_at) {
+            upload_times::add(upload_times::LATE, (ha - sa).as_micros() as u64);
         }
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
@@ -12422,14 +12457,14 @@ impl Host {
         let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
-        let signal_at = std::time::Instant::now();
+        let signal_at = profile.then(std::time::Instant::now);
         self.signal_copies();
-        let tiles_at = std::time::Instant::now();
+        let tiles_at = profile.then(std::time::Instant::now);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
-        let card_at = std::time::Instant::now();
+        let card_at = profile.then(std::time::Instant::now);
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (upstream#5693).
         crate::poolheap::send(self);
@@ -12450,39 +12485,60 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
-        if crate::overlay::perf::thread_profile() {
+        if profile {
             DEFERRED_NS.fetch_add(deferred_ns, Ordering::Relaxed);
-            let times = [called, locked, started, lists_at, flush_at, textures_at, buffers_at, small_at, heap_at, signal_at, tiles_at, card_at, prepared];
+            let (la, fa, ta, ba, sa, ha, siga, tila, ca) = (
+                lists_at.unwrap(),
+                flush_at.unwrap(),
+                textures_at.unwrap(),
+                buffers_at.unwrap(),
+                small_at.unwrap(),
+                heap_at.unwrap(),
+                signal_at.unwrap(),
+                tiles_at.unwrap(),
+                card_at.unwrap(),
+            );
+            let times = [called, locked, started, la, fa, ta, ba, sa, ha, siga, tila, ca, prepared];
             if (prepared - called).as_millis() >= 16 {
                 tracing::info!(tid = thread_id(), submission = this_submission,
                     lock_us = (locked - called).as_micros() as u64, before_us = (started - locked).as_micros() as u64,
-                    objects_us = (small_at - buffers_at).as_micros() as u64, uploads_us = (heap_at - small_at).as_micros() as u64,
-                    heap_and_tiles_us = (card_at - heap_at).as_micros() as u64, "slow buffer stages");
+                    objects_us = (sa - ba).as_micros() as u64, uploads_us = (ha - sa).as_micros() as u64,
+                    heap_and_tiles_us = (ca - ha).as_micros() as u64, "slow buffer stages");
             }
             for (counter, pair) in STAGE_US.iter().zip(times.windows(2)) {
                 counter.fetch_add((pair[1] - pair[0]).as_micros() as u64, Ordering::Relaxed);
             }
         }
-        if let (Some(heap), Some(uploads)) = (early_heap_at, uploads_at)
-            && lists_at.duration_since(started).as_millis() >= 8
+        if let (Some(heap), Some(uploads), Some(la)) = (early_heap_at, uploads_at, lists_at)
+            && la.duration_since(started).as_millis() >= 8
         {
             tracing::info!(submission = this_submission, lists = runs.len(),
                 heap_us = (heap - started).as_micros() as u64,
                 early_uploads_us = (uploads - heap).as_micros() as u64,
-                refresh_plan_us = (lists_at - uploads).as_micros() as u64, "slow setup stages");
+                refresh_plan_us = (la - uploads).as_micros() as u64, "slow setup stages");
         }
         if prepared.duration_since(started).as_millis() >= 25 {
-            // Wall times include waits; settled_us overlaps the stage breakdown.
-            tracing::info!(
-                submission = this_submission, lists = runs.len(),
-                setup_us = (lists_at - started).as_micros() as u64,
-                lists_us = (flush_at - lists_at).as_micros() as u64,
-                flush_and_pieces_us = (textures_at - flush_at).as_micros() as u64,
-                textures_us = (buffers_at - textures_at).as_micros() as u64,
-                buffers_us = (card_at - buffers_at).as_micros() as u64,
-                card_before_us = (prepared - card_at).as_micros() as u64,
-                settled_us = settled.as_micros() as u64, "slow submission stages"
-            );
+            if let (Some(la), Some(fa), Some(ta), Some(ba), Some(ca)) =
+                (lists_at, flush_at, textures_at, buffers_at, card_at)
+            {
+                // Wall times include waits; settled_us overlaps the stage breakdown.
+                tracing::info!(
+                    submission = this_submission, lists = runs.len(),
+                    setup_us = (la - started).as_micros() as u64,
+                    lists_us = (fa - la).as_micros() as u64,
+                    flush_and_pieces_us = (ta - fa).as_micros() as u64,
+                    textures_us = (ba - ta).as_micros() as u64,
+                    buffers_us = (ca - ba).as_micros() as u64,
+                    card_before_us = (prepared - ca).as_micros() as u64,
+                    settled_us = settled.as_micros() as u64, "slow submission stages"
+                );
+            } else {
+                tracing::info!(
+                    submission = this_submission, lists = runs.len(),
+                    total_us = (prepared - started).as_micros() as u64,
+                    settled_us = settled.as_micros() as u64, "slow submission stages"
+                );
+            }
         }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -13385,7 +13441,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.finish_pending_close();
-        self.clear();
+        self.clear_inner(keep_scratch_enabled() && !crate::cardmem::tight_budget());
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -13460,6 +13516,10 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        self.clear_inner(false);
+    }
+
+    fn clear_inner(&self, keep_first_scratch: bool) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
@@ -13527,9 +13587,23 @@ impl HostList {
         if dirty & DIRTY_SCRATCH != 0 {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
-            // Every submission of the list has run: nothing reads its
-            // scratch memory any more, and the next list to ask takes it.
-            give_chunks(&mut scratch.chunks);
+            if keep_first_scratch
+                && !scratch.chunks.is_empty()
+                && scratch.chunks[0].1 == SCRATCH_FIRST
+            {
+                // Keep the list's small 256 KiB first chunk across resets on
+                // non-tight VRAM GPUs to avoid global `SPARE` lock + `ALIVE`
+                // atomic contention on every command list; still return any
+                // overflow chunks immediately.
+                if scratch.chunks.len() > 1 {
+                    let mut extra: Vec<(Chunk, u64)> = scratch.chunks.drain(1..).collect();
+                    give_chunks(&mut extra);
+                }
+            } else {
+                // Every submission of the list has run: nothing reads its
+                // scratch memory any more, and the next list to ask takes it.
+                give_chunks(&mut scratch.chunks);
+            }
         }
     }
 

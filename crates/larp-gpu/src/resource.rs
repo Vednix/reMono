@@ -2420,11 +2420,11 @@ fn host_texture(
         let mut texture: Option<ID3D12Resource> = None;
         if let Some(place) = &in_pool {
             let offset = match place {
-                crate::poolheap::Where::Placed(_, offset) => *offset,
+                crate::poolheap::Where::Placed(_, offset, _) => *offset,
                 crate::poolheap::Where::Tiled(..) => 0,
             };
             let made = match place {
-                crate::poolheap::Where::Placed(pool_heap, offset) => {
+                crate::poolheap::Where::Placed(pool_heap, offset, _) => {
                     let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
                     // SAFETY: as the committed creation below, in a live heap at
                     // an offset of its layout's.
@@ -2459,8 +2459,12 @@ fn host_texture(
                 }
             };
             let held = |t: &ID3D12Resource| match place {
-                crate::poolheap::Where::Placed(pool_heap, _) => crate::poolheap::hold(t, pool_heap),
-                crate::poolheap::Where::Tiled(pool_heap, tiles) => crate::poolheap::map(t, pool_heap, tiles),
+                crate::poolheap::Where::Placed(pool_heap, _, placement) => {
+                    crate::poolheap::hold_placed(t, pool_heap, *placement)
+                }
+                crate::poolheap::Where::Tiled(pool_heap, tiles, placement) => {
+                    crate::poolheap::map(t, pool_heap, tiles, *placement)
+                }
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if held(&t) => {

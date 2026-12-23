@@ -58,6 +58,10 @@ const RECORD: usize = 32;
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUEUE_COALESCE",
+    "LARP_OPT_USER_EVENTS",
+    "LARP_OPT_USER_EVENT_SPIN",
+    "LARP_OPT_KEEP_SCRATCH",
+    "LARP_LARGE_PAGES",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",

@@ -36,6 +36,12 @@ const MIB: usize = 1 << 20;
 
 mod large;
 
+/// Enables `SeLockMemoryPrivilege` for process-wide 2 MiB OS pages (XMem CPU
+/// pools + `mimalloc`) when `LARP_LARGE_PAGES` is active.
+pub fn enable_large_pages_for_allocator() -> bool {
+    large::enable_for_allocator()
+}
+
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 

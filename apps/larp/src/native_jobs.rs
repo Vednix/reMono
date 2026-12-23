@@ -23,9 +23,10 @@ use std::arch::x86_64::{
     _mm256_cmpgt_epi32, _mm256_cvtepu8_epi32, _mm256_fmadd_ps, _mm256_loadu_ps,
     _mm256_loadu_si256, _mm256_movemask_pd, _mm256_movemask_ps, _mm256_mul_ps, _mm256_or_si256,
     _mm256_permutevar8x32_epi32, _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_setr_epi32,
-    _mm256_setzero_si256, _mm256_storeu_ps, _mm256_storeu_si256, _mm256_sub_ps,
+    _mm256_setzero_ps, _mm256_setzero_si256, _mm256_storeu_ps, _mm256_storeu_si256, _mm256_sub_ps,
     _mm256_testz_si256,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RETAIL_1021: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -317,6 +318,71 @@ unsafe fn sphere_select_avx2(
     }
 }
 
+/// Global pointer address of retail audio buffer pool manager (`base + 0x0A92_3120`).
+static AUDIO_POOL_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Zeroes all 1 KiB (256-float) audio mix buffers listed at `[ctx + 0x628]`
+/// (`count` u16 indices at `[ctx + 0x7d0]`) in one hoisted AVX2 loop,
+/// eliminating `count` nested `0x4d9f670 -> 0x4d9f6a0 -> 0x4d9f6c0` calls,
+/// per-buffer `vzeroupper` transitions, and repeated global pointer reloads.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn zero_audio_buffers_avx2(pool_base: *mut u8, indices: *const u16, count: u32) {
+    let zero = _mm256_setzero_ps();
+    let mut i = 0usize;
+    let n = count as usize;
+    while i < n {
+        // SAFETY: caller verified `indices[0..n]` and `pool_base + (idx << 10)` for `idx <= 0xfffe`.
+        let idx = unsafe { *indices.add(i) } as usize;
+        if idx <= 0xFFFE {
+            let dst = unsafe { pool_base.add(idx << 10) } as *mut f32;
+            let mut off = 0usize;
+            while off < 256 {
+                unsafe {
+                    _mm256_storeu_ps(dst.add(off), zero);
+                    _mm256_storeu_ps(dst.add(off + 8), zero);
+                    _mm256_storeu_ps(dst.add(off + 16), zero);
+                    _mm256_storeu_ps(dst.add(off + 24), zero);
+                }
+                off += 32;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Replacement for retail `+0x12072d` (`call 0x144f4b620`, a `pause; ret` inside
+/// the 2.0 ms `QueryPerformanceCounter` busy-wait loop of `+0x120530`). Yielding the
+/// logical processor via `SwitchToThread` instead of busy-spinning frees ~0.18 CPU
+/// cores on saturated 6C/8C CPUs while keeping sub-millisecond wakeup latency.
+#[cfg(all(windows, target_arch = "x86_64"))]
+extern "system" fn pacer_yield_entry() {
+    unsafe extern "system" {
+        fn SwitchToThread() -> i32;
+    }
+    // SAFETY: Win32 `SwitchToThread` takes no arguments and preserves all Win64 callee-saved state.
+    unsafe {
+        let _ = SwitchToThread();
+    }
+}
+
+/// Replacement for retail `+0x4d9f630` (top `#1` hotspot in title image at ~4.0%).
+#[cfg(target_arch = "x86_64")]
+extern "system" fn zero_audio_buffers_entry(ctx: usize) {
+    // SAFETY: installed only after verifying AVX2 support and retail `+0x4d9f630` bytes.
+    unsafe {
+        let count = *((ctx + 0x7D0) as *const u32);
+        if count == 0 {
+            return;
+        }
+        let mgr_ptr = AUDIO_POOL_GLOBAL.load(Ordering::Relaxed) as *const usize;
+        let mgr = *mgr_ptr;
+        let pool_base = *((mgr + 0x28) as *const *mut u8);
+        let indices = (ctx + 0x628) as *const u16;
+        zero_audio_buffers_avx2(pool_base, indices, count);
+    }
+}
+
 /// Replacement for retail `+0x54c03e0`.
 #[cfg(target_arch = "x86_64")]
 extern "system" fn sphere_select_entry(
@@ -398,6 +464,45 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::info!(
             ok = r.is_ok(),
             "reMono (LARP_REMONO_AT_POOL_GROW): expanded 48B fixed pool 20k -> 80k entries (+0xcc83ec)"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if env_enabled("LARP_REMONO_AUDIO_ZERO_LOOP") && std::is_x86_feature_detected!("avx2") {
+        // `+0x4d9f630`: `push rsi; push rdi; sub rsp, 0x28; cmp dword ptr [rcx+0x7d0], 0` (13 bytes)
+        const ENTRY_13: [u8; 13] = [
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0xB9, 0xD0, 0x07, 0x00, 0x00, 0x00,
+        ];
+        AUDIO_POOL_GLOBAL.store(base + 0x0A92_3120, Ordering::Relaxed);
+        // SAFETY: byte-verified retail 1.0.2.1 entry point placed before title threads run.
+        let r = unsafe {
+            larp_loader::replace(
+                base + 0x04D9_F630,
+                &ENTRY_13,
+                zero_audio_buffers_entry as *const () as usize,
+            )
+        };
+        tracing::info!(
+            ok = r.is_ok(),
+            "reMono (LARP_REMONO_AUDIO_ZERO_LOOP): hoisted AVX2 1 KiB audio mix buffer zeroer (+0x4d9f630)"
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if env_enabled("LARP_REMONO_PACER_YIELD") {
+        // `+0x12072d`: `call 0x144f4b620` (`e8 ee ae e2 04`) inside `+0x120530`'s 2.0 ms QPC spin loop.
+        const CALL_5: [u8; 5] = [0xE8, 0xEE, 0xAE, 0xE2, 0x04];
+        // SAFETY: byte-verified retail 1.0.2.1 call site with 16-byte aligned 0x40-byte stack frame.
+        let r = unsafe {
+            larp_loader::call_site(
+                base + 0x0012_072D,
+                &CALL_5,
+                pacer_yield_entry as *const () as usize,
+            )
+        };
+        tracing::info!(
+            ok = r.is_ok(),
+            "reMono (LARP_REMONO_PACER_YIELD): replaced 2ms QPC busy-spin pause with SwitchToThread (+0x12072d)"
         );
     }
 }
@@ -672,5 +777,31 @@ mod tests {
         assert_eq!(table.free, &mut node as *mut TestNode as usize);
         let state = unsafe { *((owner_addr + 0x000F_001C) as *const u32) };
         assert_eq!(state, 0x3000);
+    }
+
+    #[test]
+    fn zero_audio_buffers_avx2_clears_selected_slots_and_skips_invalid() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // 8 slots * 1024 bytes, filled with non-zero sentinel pattern.
+        let mut pool = vec![0xA5u8; 8 * 1024];
+        let indices: [u16; 4] = [1, 0xFFFF, 5, 0];
+        unsafe {
+            zero_audio_buffers_avx2(pool.as_mut_ptr(), indices.as_ptr(), indices.len() as u32);
+        }
+        for slot in 0..8usize {
+            let slice = &pool[slot * 1024..(slot + 1) * 1024];
+            if matches!(slot, 0 | 1 | 5) {
+                assert!(slice.iter().all(|&b| b == 0), "slot {slot} was not zeroed");
+            } else {
+                assert!(slice.iter().all(|&b| b == 0xA5), "slot {slot} was clobbered");
+            }
+        }
+        // Zero count is a safe no-op.
+        unsafe {
+            zero_audio_buffers_avx2(pool.as_mut_ptr(), indices.as_ptr(), 0);
+        }
+        assert!(pool[2 * 1024..3 * 1024].iter().all(|&b| b == 0xA5));
     }
 }

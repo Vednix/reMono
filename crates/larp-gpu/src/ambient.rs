@@ -1190,9 +1190,9 @@ void compact_cells(uint tid:SV_GroupIndex) {
         float sky_frac = float(sky_cnt[0]) / float(CELLS);
         float far_frac = float(far_cnt[0]) / float(CELLS);
         float top_open = float(top_open_cnt[0]) / float(CX * 12u);
-        float raw_out = smoothstep(0.42, 0.68, top_open) * max(
-            smoothstep(0.12, 0.25, sky_frac),
-            smoothstep(0.28, 0.48, far_frac)
+        float raw_out = smoothstep(0.16, 0.42, top_open) * max(
+            smoothstep(0.05, 0.15, sky_frac),
+            smoothstep(0.20, 0.40, far_frac)
         );
         float4 prev_pc = cells[PACKED_COUNT];
         float prev_out = (prev_pc.w > 0.5 && finite1(prev_pc.z)) ? saturate(prev_pc.z) : raw_out;
@@ -1353,6 +1353,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (outdoor >= 0.999) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
@@ -1396,9 +1397,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 orig = reflected[at.xy];
     orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     float3 indoor_res = mix_specular(found, orig, constant);
-    float3 outdoor_top = max(found * 4.0, max(cells[CELLS].rgb, 0.0) * 4.0);
-    float3 outdoor_res = clamp(orig, found * 0.35, max(outdoor_top, found * 0.35));
-    reflected[at.xy] = lerp(indoor_res, outdoor_res, outdoor);
+    reflected[at.xy] = lerp(indoor_res, orig, outdoor);
 }
 #endif
 
@@ -1420,6 +1419,7 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     if (at.x >= w || at.y >= h) return;
 #ifdef BOUND_SKY
     float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+    if (outdoor >= 0.999) return;
 #endif
     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
     if (no_ray != 0) {
@@ -1441,9 +1441,7 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     float3 orig = reflected[at.xy];
     orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     float3 indoor_res = mix_specular(found, orig, constant);
-    float3 outdoor_top = max(found * 4.0, max(cells[CELLS].rgb, 0.0) * 4.0);
-    float3 outdoor_res = clamp(orig, found * 0.35, max(outdoor_top, found * 0.35));
-    reflected[at.xy] = lerp(indoor_res, outdoor_res, outdoor);
+    reflected[at.xy] = lerp(indoor_res, orig, outdoor);
 #else
     reflected[at.xy] = found;
 #endif
@@ -1541,6 +1539,7 @@ void raise_without_depth(uint3 at : SV_DispatchThreadID) {
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
+    if (no_ray != 0 && constant == 0.0 && outdoor_factor() >= 0.999) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
@@ -1681,18 +1680,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 indoor_was = limit_probe_light(was, found, most, no_ray);
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 indoor_now = max(indoor_was, found * least);
-    // Outdoors (`outdoor -> 1.0`) in non-RT mode, raw `was` contains stale/unbuilt
-    // screen-probe checkerboards (sharp white/grey square tiles on canopies, foliage,
-    // and concrete) alongside dead 0.0 shadow tiles on vehicles and streets. Keep a
-    // wider non-feedback outdoor band `[0.65 * least, 2.25] * found` (0.65 * 0.72 < 1)
-    // so daylight contrast stays vivid while probe blocks and dark blotches vanish.
-    float3 outdoor_was = no_ray != 0
-        ? min(was, max(found, 0.0) * 2.25)
-        : indoor_was;
-    float3 outdoor_now = no_ray != 0
-        ? max(outdoor_was, found * (least * 0.65))
-        : indoor_now;
-    float3 now = lerp(indoor_now, outdoor_now, outdoor);
+    // Outdoors (`outdoor -> 1.0`), blend straight back to the title's sanitized GI
+    // (`was`) without clamping to `found`: clamping daylight sky GI down to
+    // screen-space radiance triggers a runaway darkening feedback loop on RDNA 1
+    // that crushes daytime streets, backyards, and vehicles to near-black.
+    float3 now = lerp(indoor_now, was, outdoor);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -1729,24 +1721,26 @@ uint pack_spec(float3 c) {
 void clamp_spec_packed(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float outdoor = outdoor_factor();
+    if (outdoor >= 0.999) return;
     float3 was = unpack_spec(spec_u[at.xy]);
     was = finite3(was) ? max(was, 0.0) : 0.0;
-    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level) * lerp(1.0, 3.5, outdoor);
-    spec_u[at.xy] = pack_spec(min(was, cap));
+    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+    spec_u[at.xy] = pack_spec(lerp(min(was, cap), was, outdoor));
 }
 #endif
 
 #ifdef CLAMP_SPEC_FLOAT
-RWTexture2D<float3> spec_f : register(u0);
+RWTexture2D<float4> spec_f : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void clamp_spec_float(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float outdoor = outdoor_factor();
-    float3 was = spec_f[at.xy];
-    was = finite3(was) ? max(was, 0.0) : 0.0;
-    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level) * lerp(1.0, 3.5, outdoor);
-    spec_f[at.xy] = min(was, cap);
+    if (outdoor >= 0.999) return;
+    float4 orig = spec_f[at.xy];
+    float3 was = finite3(orig.rgb) ? max(orig.rgb, 0.0) : 0.0;
+    float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+    spec_f[at.xy] = float4(lerp(min(was, cap), was, outdoor), orig.a);
 }
 #endif
 "#;
@@ -2049,6 +2043,15 @@ fn pass() -> Option<&'static Pass> {
         }
     });
     PASS.get()?.as_ref()
+}
+
+/// Start compiling the non-RT indirect-lighting fallback pipelines asynchronously
+/// right after device creation so they finish during startup/menus instead of
+/// leaving the first ~10 seconds of world gameplay pitch black.
+pub(crate) fn prewarm() {
+    if aside() && !crate::rt::on() && (set() != Set::Off || specular().is_some()) {
+        let _ = pass();
+    }
 }
 
 /// For the light of a mirror's view: what the resolve's

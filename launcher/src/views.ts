@@ -11,7 +11,107 @@ import type { AdviceItem, BenchmarkSummary, Hardware, Lang, ModEntry, SetupCheck
 const UPSCALERS = ['default', 'off', 'dlss', 'fsr', 'xess']
 const FG_MODES = ['default', 'off', '2x', '3x', '4x']
 const FG_GENS = ['default', 'dlss', 'fsr', 'xess']
-const FPS_CAPS = ['default', '20', '30', '40', '60']
+const FPS_CAPS = ['default', '20', '30', '40', '60', '90', '120']
+
+/**
+ * High-fidelity PS5 Pro console preset (runs on top of Xbox Series X base profile,
+ * adding +~1.05 GB VRAM for Ultra BVH/vehicle textures, High GI/reflections/shadows,
+ * unclamped volumetric raymarch, MSAA map, and VRS).
+ */
+export const PS5_PRO_SETTINGS: Record<string, string> = {
+  bvh_quality: 'ultra',
+  rt_directional_shadows: 'low',
+  rt_lod_light_shadows: 'on',
+  rt_dynamic_shadows: 'on',
+  global_illumination_quality: 'high',
+  reflection_quality: 'high',
+  mirror_quality: 'high',
+  directional_shadow_quality: 'high',
+  local_shadow_quality: 'high',
+  shadow_soft_shadows: 'high',
+  directional_screen_space_shadow_quality: '2',
+  lighting_quality: 'high',
+  particle_quality: 'high',
+  subsurface_scatter_quality: 'high',
+  tessellation: 'high',
+  texture_quality: 'high',
+  volumetrics_quality: 'medium',
+  water_quality: 'high',
+  async_compute_enabled: 'on',
+  damage_models_enabled: 'on',
+  decal_quality: 'high',
+  decoration_resolution_shift: '0',
+  deepsurface_quality: 'high',
+  fur_display_quality: 'high',
+  hair_gpu_memory_budget: 'high',
+  hair_simulation_quality: 'high',
+  texture_streaming_quality: 'medium',
+  ped_max_texture_quality: 'high',
+  ped_prop_max_texture_quality: 'high',
+  pom_quality: 'high',
+  shadow_alpha_shadow_quality: 'high',
+  shadow_alpha_tinted_shadows: 'on',
+  shadow_grass_shadows: 'high',
+  shadow_long_shadows: 'on',
+  shadow_particle_shadows: 'on',
+  tree_tessellation_enabled: 'off',
+  vehicle_max_texture_quality: 'ultra',
+  vehicle_hd_count: '2',
+  volumetrics_lighting_quality: 'medium',
+  volumetrics_raymarch_resolution_unclamped: 'on',
+  water_lighting_quality: 'high',
+  water_simulation_quality: 'high',
+  water_surface_wave_sim_quality: 'high',
+  weapon_max_texture_quality: 'medium',
+  map_msaa: 'on',
+  vrs_enabled: 'on',
+  timecycle_quality: 'medium',
+}
+
+export function effectiveConsoleProfile(s: AppState): 'series-s' | 'series-x' | 'ps5-pro' {
+  const base = s.config?.launch.console === 'series-s' ? 'series-s' : 'series-x'
+  if (base !== 'series-x') return 'series-s'
+  const entries = Object.entries(PS5_PRO_SETTINGS)
+  let matched = 0
+  for (const [k, v] of entries) {
+    if ((s.settings[k] ?? '').trim().toLowerCase() === v) matched++
+  }
+  return matched >= entries.length - 4 ? 'ps5-pro' : 'series-x'
+}
+
+export function fgCapInfo(
+  s: AppState,
+  lang: Lang,
+): { max2x: boolean; reason: string | null; generator: 'dlss' | 'fsr' | 'xess' } {
+  const hw = s.hardware
+  const gpu = (hw?.gpu ?? '').toLowerCase()
+  const isIntel = /\bintel\b|\barc\b/.test(gpu) && !/\bnvidia\b|\bgeforce\b|\brtx\b|\bradeon\b|\bamd\b/.test(gpu)
+  const supportsDlss = hw ? hw.supportsDlss : /\brtx\b/.test(gpu)
+  const rawGen = (s.settings['frame_generator'] ?? 'default').trim().toLowerCase()
+  const generator: 'dlss' | 'fsr' | 'xess' =
+    rawGen === 'dlss' || rawGen === 'fsr' || rawGen === 'xess'
+      ? rawGen
+      : supportsDlss
+        ? 'dlss'
+        : isIntel
+          ? 'xess'
+          : 'fsr'
+  if (generator === 'fsr') {
+    return {
+      max2x: true,
+      generator,
+      reason: lang === 'en' ? 'FSR 3.1: max 2×' : 'FSR 3.1: máx. 2×',
+    }
+  }
+  if (generator === 'xess' && !isIntel) {
+    return {
+      max2x: true,
+      generator,
+      reason: lang === 'en' ? 'XeSS FG: max 2× (non-Arc)' : 'XeSS FG: máx. 2× (não-Arc)',
+    }
+  }
+  return { max2x: false, generator, reason: null }
+}
 
 function threadOptions(logicalCores: number): number[] {
   const max = Math.max(4, logicalCores || 8)
@@ -1269,11 +1369,15 @@ function countEnabledRemonoOpts(s: AppState, group?: 'cpu' | 'd3d12'): { on: num
   return { on, total: list.length }
 }
 
-function segButtons(action: string, current: string, items: { value: string; label: string }[]): string {
+function segButtons(
+  action: string,
+  current: string,
+  items: { value: string; label: string; disabled?: boolean; title?: string }[],
+): string {
   return `<div class="seg">${items
     .map(
       (i) =>
-        `<button type="button" class="${current === i.value ? 'active' : ''}" data-action="${action}" data-value="${esc(i.value)}">${esc(i.label)}</button>`,
+        `<button type="button" class="${current === i.value ? 'active' : ''}" data-action="${action}" data-value="${esc(i.value)}"${i.disabled ? ' disabled' : ''}${i.title ? ` title="${esc(i.title)}"` : ''}>${esc(i.label)}</button>`,
     )
     .join('')}</div>`
 }
@@ -1494,7 +1598,8 @@ function estimateVramUsage(s: AppState): VramEstimate {
   const renderPixelsM = outPixelsM * scale * scale
 
   // 1. Base engine, geometry, buffers, targets & driver/PSO footprint
-  let baseGb = seriesS ? 1.55 : 2.25
+  const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
+  let baseGb = seriesS ? 1.55 : isPs5Pro ? 2.8 : 2.25
   if (ultraTight) {
     // 4 GB ultra-tight mode spills Title Memory Copies & overflow geometry to PC RAM (L0)
     baseGb -= 0.78
@@ -1532,7 +1637,7 @@ function estimateVramUsage(s: AppState): VramEstimate {
   }
   const worldScale = (parsePct('draw_scale') + parsePct('traffic_density') + parsePct('crowd_density')) / 300
   const worldDelta = (worldScale - 1.0) * 0.45
-  let texturesGb = (seriesS ? 1.85 : 2.75) * streamFactor * texFactor + worldDelta
+  let texturesGb = (seriesS ? 1.85 : isPs5Pro ? 3.23 : 2.75) * streamFactor * texFactor + worldDelta
   if (ultraTight) {
     // Overflow streamed textures spill to PC RAM (L0) once VRAM reaches ceiling
     texturesGb = Math.min(texturesGb, 0.72)
@@ -2172,7 +2277,10 @@ function renderHome(s: AppState): string {
         <p>${esc(t(lang, 'home.subtitle'))}</p>
       </div>
       <div class="header-actions">
-        <span class="pill info">${cfg.launch.console === 'series-x' ? 'Xbox Series X' : 'Xbox Series S'}</span>
+        <span class="pill info">${(() => {
+          const cp = effectiveConsoleProfile(s)
+          return cp === 'ps5-pro' ? 'PS5 Pro (Series X+)' : cp === 'series-x' ? 'Xbox Series X' : 'Xbox Series S'
+        })()}</span>
         <span class="pill ${hw && !hw.supportsRt ? 'info' : cfg.launch.rt === 'off' ? 'warn' : 'ok'}">${
           hw && !hw.supportsRt
             ? lang === 'en'
@@ -2401,8 +2509,16 @@ function renderHome(s: AppState): string {
           <div class="setting-desc">${esc(t(lang, 'home.consoleDesc'))}</div>
         </div>
         <div class="setting-ctrl">
-          ${segButtons('launch-console', cfg.launch.console, [
+          ${segButtons('launch-console', effectiveConsoleProfile(s), [
             { value: 'series-x', label: 'Series X' },
+            {
+              value: 'ps5-pro',
+              label: 'PS5 Pro',
+              title:
+                lang === 'en'
+                  ? 'Series X base + PS5 Pro Ultra/High preset (+~1.05 GB VRAM, 12 GB+ recommended)'
+                  : 'Base Series X + preset PS5 Pro Ultra/High (+~1,05 GB VRAM, recomendado 12 GB+)',
+            },
             { value: 'series-s', label: 'Series S' },
           ])}
         </div>
@@ -2528,16 +2644,36 @@ function renderHome(s: AppState): string {
 
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">${esc(t(lang, 'home.fg'))}</div>
+          <div class="setting-label">
+            ${esc(t(lang, 'home.fg'))}
+            ${(() => {
+              const cap = fgCapInfo(s, lang)
+              if (!cap.max2x || !cap.reason) return ''
+              const clamped = fg === '3x' || fg === '4x'
+              return `<span class="pill ${clamped ? 'warn' : 'info'}">${esc(cap.reason)}</span>`
+            })()}
+          </div>
           <div class="setting-desc">${esc(t(lang, 'home.fgDesc'))}</div>
           ${renderInlineDepAlerts(s, missingDeps, 'fg', lang)}
         </div>
         <div class="setting-ctrl">
-          ${segButtons(
-            'setting-frame_generation',
-            fg,
-            FG_MODES.map((m) => ({ value: m, label: m === 'default' ? 'Auto' : m.toUpperCase() })),
-          )}
+          ${(() => {
+            const cap = fgCapInfo(s, lang)
+            const shownFg = cap.max2x && (fg === '3x' || fg === '4x') ? '2x' : fg
+            return segButtons(
+              'setting-frame_generation',
+              shownFg,
+              FG_MODES.map((m) => {
+                const blocked = cap.max2x && (m === '3x' || m === '4x')
+                return {
+                  value: m,
+                  label: m === 'default' ? 'Auto' : m.toUpperCase(),
+                  disabled: blocked,
+                  title: blocked ? (cap.reason ?? undefined) : undefined,
+                }
+              }),
+            )
+          })()}
           ${segButtons(
             'setting-frame_generator',
             fgGen,
@@ -2553,12 +2689,12 @@ function renderHome(s: AppState): string {
         <div class="setting-info">
           <div class="setting-label">
             ${esc(t(lang, 'home.fpsCap'))}
-            <span class="pill ${fpsCap === '60' ? 'ok' : 'warn'}">${lang === 'en' ? 'Cap' : 'Limite'}: ${fpsCap === 'default' ? '30' : esc(fpsCap)} FPS</span>
+            <span class="pill ${fpsCap === '60' || fpsCap === '90' || fpsCap === '120' ? 'ok' : 'warn'}">${lang === 'en' ? 'Cap' : 'Limite'}: ${fpsCap === 'default' ? '30' : esc(fpsCap)} FPS</span>
           </div>
           <div class="setting-desc">${
             lang === 'en'
-              ? '<strong>Console (30)</strong> keeps the default Xbox 30 FPS cap. Choose <strong>60</strong> for smooth PC play (live-synced with F10).'
-              : '<strong>Console (30)</strong> mantém a trava padrão do Xbox (30 FPS). Escolha <strong>60</strong> para jogar fluido no PC (sincroniza automaticamente com o menu F10).'
+              ? '<strong>Console (30)</strong> keeps the default Xbox 30 FPS cap. Choose <strong>60 / 90 / 120</strong> for high-refresh PC play (live-synced with F10).'
+              : '<strong>Console (30)</strong> mantém a trava padrão do Xbox (30 FPS). Escolha <strong>60 / 90 / 120</strong> para jogar com alto FPS no PC (sincroniza com o F10).'
           }</div>
         </div>
         <div class="setting-ctrl">
@@ -4245,10 +4381,18 @@ function renderSettingsTab(s: AppState): string {
       <div class="card">
         <div class="card-title"><span>${lang === 'en' ? 'Display, Resolution &amp; Console' : 'Tela, Resolução &amp; Console'}</span></div>
         <div class="setting-row${hitCls('console')}" data-setting-key="console">
-          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Console Profile' : 'Perfil de Console'} ${renderImpactBadges('console', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Series X delivers full quality; Series S reduces VRAM/CPU load.' : 'Series X entrega qualidade máxima; Series S economiza VRAM/CPU.'}</div></div>
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Console Profile' : 'Perfil de Console'} ${renderImpactBadges('console', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Series X delivers standard quality; PS5 Pro upgrades 48 RT/shadow/texture keys (+~1.05 GB VRAM); Series S reduces VRAM/CPU load.' : 'Series X entrega qualidade padrão; PS5 Pro eleva 48 ajustes de RT/sombras/texturas (+~1,05 GB VRAM); Series S economiza VRAM/CPU.'}</div></div>
           <div class="setting-ctrl">
-            ${segButtons('launch-console', cfg.launch.console, [
+            ${segButtons('launch-console', effectiveConsoleProfile(s), [
               { value: 'series-x', label: 'Xbox Series X' },
+              {
+                value: 'ps5-pro',
+                label: 'PS5 Pro',
+                title:
+                  lang === 'en'
+                    ? 'Series X base + PS5 Pro Ultra/High preset (+~1.05 GB VRAM, 12 GB+ recommended)'
+                    : 'Base Series X + preset PS5 Pro Ultra/High (+~1,05 GB VRAM, recomendado 12 GB+)',
+              },
               { value: 'series-s', label: 'Xbox Series S' },
             ])}
           </div>
@@ -4282,7 +4426,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row${hitCls('frame_rate')}" data-setting-key="frame_rate">
-          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Native FPS Cap' : 'Limite de FPS'} ${renderImpactBadges('frame_rate', false, lang)}</div><div class="setting-desc">${lang === 'en' ? '<strong>Console (30)</strong> matches Xbox pacing; <strong>60</strong> unlocks 60 FPS on PC.' : '<strong>Console (30)</strong> mantém a trava do Xbox; <strong>60</strong> destrava para 60 FPS no PC.'}</div></div>
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Native FPS Cap' : 'Limite de FPS'} ${renderImpactBadges('frame_rate', false, lang)}</div><div class="setting-desc">${lang === 'en' ? '<strong>Console (30)</strong> matches Xbox pacing; <strong>60 / 90 / 120</strong> unlock high-refresh PC play.' : '<strong>Console (30)</strong> mantém a trava do Xbox; <strong>60 / 90 / 120</strong> destravam alto FPS no PC.'}</div></div>
           <div class="setting-ctrl">
             ${segButtons(
               'setting-frame_rate',
@@ -4446,13 +4590,38 @@ function renderSettingsTab(s: AppState): string {
         `
         }
         <div class="setting-row${hitCls('frame_generation')}" data-setting-key="frame_generation">
-          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Frame Generation &amp; Generator' : 'Frame Generation &amp; Gerador'} ${renderImpactBadges('frame_generation', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'DLSS 2×–4× uses Streamline (+ MFG-Unlocker on RTX 20/30/40); FSR and XeSS work on any GPU.' : 'DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR e XeSS funcionam em qualquer GPU.'}</div>${renderInlineDepAlerts(s, upDeps, 'fg', lang)}</div>
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Frame Generation &amp; Generator' : 'Frame Generation &amp; Gerador'}
+              ${(() => {
+                const cap = fgCapInfo(s, lang)
+                if (!cap.max2x || !cap.reason) return ''
+                const clamped = fg === '3x' || fg === '4x'
+                return `<span class="pill ${clamped ? 'warn' : 'info'}">${esc(cap.reason)}</span>`
+              })()}
+              ${renderImpactBadges('frame_generation', false, lang)}
+            </div>
+            <div class="setting-desc">${lang === 'en' ? 'DLSS 2×–4× uses Streamline (+ MFG-Unlocker on RTX 20/30/40); FSR 3.1 supports up to 2× on any GPU; XeSS supports 2× on NVIDIA/AMD and up to 4× on Intel Arc.' : 'DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR 3.1 suporta até 2× em qualquer GPU; XeSS suporta 2× em NVIDIA/AMD e até 4× em Intel Arc.'}</div>
+            ${renderInlineDepAlerts(s, upDeps, 'fg', lang)}
+          </div>
           <div class="setting-ctrl">
-            ${segButtons(
-              'setting-frame_generation',
-              fg,
-              FG_MODES.map((m) => ({ value: m, label: m === 'default' ? 'Auto' : m.toUpperCase() })),
-            )}
+            ${(() => {
+              const cap = fgCapInfo(s, lang)
+              const shownFg = cap.max2x && (fg === '3x' || fg === '4x') ? '2x' : fg
+              return segButtons(
+                'setting-frame_generation',
+                shownFg,
+                FG_MODES.map((m) => {
+                  const blocked = cap.max2x && (m === '3x' || m === '4x')
+                  return {
+                    value: m,
+                    label: m === 'default' ? 'Auto' : m.toUpperCase(),
+                    disabled: blocked,
+                    title: blocked ? (cap.reason ?? undefined) : undefined,
+                  }
+                }),
+              )
+            })()}
             ${segButtons(
               'setting-frame_generator',
               fgGen,

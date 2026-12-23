@@ -179,6 +179,26 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Lock-free instantaneous bytes held in local card memory (`Place::Card`) for `pool`.
+#[inline]
+pub(crate) fn card_pool_bytes(pool: Pool) -> u64 {
+    BYTES[pool as usize][Place::Card as usize].load(Ordering::Relaxed)
+}
+
+/// Lock-free instantaneous bytes held in local card memory (`Place::Card`) across
+/// all tracked non-streamed layer pools plus free space inside `crate::heaps`.
+/// Used by `cardmem` to detect large world-load bursts between DXGI samples.
+#[inline]
+pub(crate) fn card_non_streamed_bytes() -> u64 {
+    let mut sum = 0u64;
+    for row in &BYTES {
+        sum = sum.saturating_add(row[Place::Card as usize].load(Ordering::Relaxed));
+    }
+    let heaps = HEAPS[Place::Card as usize].load(Ordering::Relaxed);
+    let in_heaps = IN_HEAPS[Place::Card as usize].load(Ordering::Relaxed);
+    sum.saturating_add(heaps.saturating_sub(in_heaps))
+}
+
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {

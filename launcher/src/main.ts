@@ -46,8 +46,11 @@ import { buildSpotlightCatalog, filterSpotlightItems, type SpotlightItem } from 
 import {
   classifyGpuComputeTier,
   computeRecommendedPresetPlan,
+  effectiveConsoleProfile,
   ENTRY_GPU_OPT_SETTINGS,
   essentialRuntimeIdsForGpu,
+  fgCapInfo,
+  PS5_PRO_SETTINGS,
   renderApp,
   renderSaveCardsHtml,
   renderSpotlightListHtml,
@@ -1011,11 +1014,72 @@ async function handleClick(el: HTMLElement): Promise<void> {
       return
     }
 
-    case 'launch-console':
-      state.config.launch.console = value
+    case 'launch-console': {
+      const lang = getLang(state)
+      const prevProfile = effectiveConsoleProfile(state)
+      const BACKUP_KEY = 'remono_ps5_pro_backup_v1'
+      if (value === 'ps5-pro') {
+        if (prevProfile !== 'ps5-pro') {
+          const backup: Record<string, string | null> = {}
+          for (const k of [...Object.keys(PS5_PRO_SETTINGS), 'ray_reconstruction', 'reflex']) {
+            backup[k] = state.settings[k] ?? null
+          }
+          try {
+            localStorage.setItem(BACKUP_KEY, JSON.stringify(backup))
+          } catch {
+            // Ignore storage quota errors
+          }
+        }
+        state.config.launch.console = 'series-x'
+        await persistConfigNow()
+        const hw = state.hardware
+        const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+        const nvidiaRt = Boolean((hw ? hw.supportsDlss && hw.supportsRt : false) && state.config.launch.rt !== 'off')
+        const patch: Record<string, string> = { ...PS5_PRO_SETTINGS }
+        if (nvidiaRt) {
+          patch.ray_reconstruction = 'on'
+          patch.reflex = vramGb >= 11.5 ? 'boost' : 'on'
+        }
+        await saveSettingsBatch(patch)
+        showToast(
+          lang === 'en'
+            ? 'PS5 Pro preset applied (Series X base + 48 Ultra/High keys · +~1.05 GB VRAM).'
+            : 'Perfil PS5 Pro aplicado (base Series X + 48 ajustes Ultra/High · +~1,05 GB VRAM).',
+        )
+        render()
+        return
+      }
+      state.config.launch.console = value === 'series-s' ? 'series-s' : 'series-x'
+      if (prevProfile === 'ps5-pro') {
+        let restore: Record<string, string> = Object.fromEntries(
+          Object.keys(PS5_PRO_SETTINGS).map((k) => [k, 'default']),
+        )
+        try {
+          const raw = localStorage.getItem(BACKUP_KEY)
+          if (raw) {
+            const parsed = JSON.parse(raw) as Record<string, string | null>
+            restore = Object.fromEntries(
+              Object.entries(parsed).map(([k, v]) => [k, v == null ? 'default' : v]),
+            )
+          }
+          localStorage.removeItem(BACKUP_KEY)
+        } catch {
+          // Fallback to default reset
+        }
+        await persistConfigNow()
+        await saveSettingsBatch(restore)
+        showToast(
+          lang === 'en'
+            ? `Switched to ${value === 'series-s' ? 'Xbox Series S' : 'Xbox Series X'} (restored pre-PS5 Pro settings).`
+            : `Alterado para ${value === 'series-s' ? 'Xbox Series S' : 'Xbox Series X'} (ajustes anteriores ao PS5 Pro restaurados).`,
+        )
+        render()
+        return
+      }
       scheduleSaveConfig()
       render()
       return
+    }
     case 'launch-preload':
       state.config.launch.preloadNoDepth = value
       scheduleSaveConfig()
@@ -1527,12 +1591,41 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'setting-neural_rendering_scale':
       await saveSetting('neural_rendering_scale', value)
       return
-    case 'setting-frame_generation':
+    case 'setting-frame_generation': {
+      const lang = getLang(state)
+      const cap = fgCapInfo(state, lang)
+      if (cap.max2x && (value === '3x' || value === '4x')) {
+        await saveSetting('frame_generation', '2x')
+        showToast(
+          lang === 'en'
+            ? `${cap.reason ?? 'Active generator maxes at 2×'} — clamped Frame Generation to 2×.`
+            : `${cap.reason ?? 'O gerador ativo limita a 2×'} — Frame Generation ajustado para 2×.`,
+        )
+        return
+      }
       await saveSetting('frame_generation', value)
       return
-    case 'setting-frame_generator':
+    }
+    case 'setting-frame_generator': {
+      const lang = getLang(state)
+      const previewState = {
+        ...state,
+        settings: { ...state.settings, frame_generator: value },
+      }
+      const cap = fgCapInfo(previewState, lang)
+      const curFg = (state.settings['frame_generation'] ?? 'default').toLowerCase()
+      if (cap.max2x && (curFg === '3x' || curFg === '4x')) {
+        await saveSettingsBatch({ frame_generator: value, frame_generation: '2x' })
+        showToast(
+          lang === 'en'
+            ? `${cap.reason ?? 'Max 2×'} — Frame Generation clamped to 2×.`
+            : `${cap.reason ?? 'Máx. 2×'} — Frame Generation ajustado para 2×.`,
+        )
+        return
+      }
       await saveSetting('frame_generator', value)
       return
+    }
     case 'setting-frame_rate':
       await saveSetting('frame_rate', value)
       return

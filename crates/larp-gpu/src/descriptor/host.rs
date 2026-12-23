@@ -1366,28 +1366,64 @@ impl HostHeap {
         true
     }
 
-    /// Only a published title slot made from an expired object view can
-    /// qualify. Dynamic slots, address-only records and registry holds have
-    /// independent lifetimes. The caller has drained the host queues.
-    pub(super) fn unmake_reset_views(&self, start: u64, step: u64, keys: &std::collections::HashSet<u64>) -> u32 {
+    /// Clears shader-visible title slots pinned to expired alias-pool object
+    /// views (`keys`) or to any host resource tagged with a superseded
+    /// alias-pool placement (`< retired_before`, covering late-dropped object
+    /// views and address-only buffer views). The caller has drained the host
+    /// queues.
+    pub(super) fn unmake_reset_views(
+        &self,
+        start: u64,
+        step: u64,
+        keys: &std::collections::HashSet<u64>,
+        retired_before: u64,
+    ) -> u32 {
         let mut cleared = 0;
-        for (i, ready) in self.made_ready.iter().enumerate() {
-            let key = ready.load(std::sync::atomic::Ordering::Acquire);
-            if key == 0 || !keys.contains(&key) {
-                continue;
+        if !keys.is_empty() {
+            for (i, ready) in self.made_ready.iter().enumerate() {
+                let key = ready.load(std::sync::atomic::Ordering::Acquire);
+                if key == 0 || !keys.contains(&key) {
+                    continue;
+                }
+                // A recording thread could have remade this slot after the
+                // fast check. The title handle here is only a registry key.
+                let index = i as u32;
+                let mut made = self.made.lock(index);
+                if made.get() == key
+                    && view_at(key as u32, (key >> 32) as u32).is_none()
+                    && crate::texevents::linger_over(start + step * u64::from(index))
+                    && self.keeps(index)
+                {
+                    self.clear_stale(&mut made, index, true);
+                    let _ = self.clear_shown_registry(index);
+                    cleared += 1;
+                }
             }
-            // A recording thread could have remade this slot after the
-            // fast check. The title handle here is only a registry key.
-            let index = i as u32;
-            let mut made = self.made.lock(index);
-            if made.get() == key
-                && view_at(key as u32, (key >> 32) as u32).is_none()
-                && crate::texevents::linger_over(start + step * u64::from(index))
-                && self.keeps(index)
-            {
-                self.clear_stale(&mut made, index, true);
-                let _ = self.clear_shown_registry(index);
-                cleared += 1;
+        }
+        if retired_before > 0 {
+            for (i, slot) in self.kept.iter().enumerate() {
+                let stale = slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(crate::poolheap::resource_placement)
+                    .is_some_and(|p| p < retired_before);
+                if !stale {
+                    continue;
+                }
+                let index = i as u32;
+                let mut made = self.made.lock(index);
+                let still_stale = slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(crate::poolheap::resource_placement)
+                    .is_some_and(|p| p < retired_before);
+                if still_stale && crate::texevents::linger_over(start + step * u64::from(index)) {
+                    self.clear_stale(&mut made, index, true);
+                    let _ = self.clear_shown_registry(index);
+                    cleared += 1;
+                }
             }
         }
         cleared

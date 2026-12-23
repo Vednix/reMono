@@ -48,6 +48,8 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
 /// Recheck both when bumping `libmimalloc-sys` (v2 has no
 /// `page_commit_on_demand`; its option list ends at 38).
 #[cfg(windows)]
+const MI_OPTION_ALLOW_LARGE_OS_PAGES: i32 = 6;
+#[cfg(windows)]
 const MI_OPTION_PURGE_DELAY: i32 = 15;
 #[cfg(windows)]
 const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
@@ -59,16 +61,24 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+/// Sets mimalloc's defaults (MiniXS commit tuning on <=16 GiB systems, plus
+/// 2 MiB OS large pages when `LARP_LARGE_PAGES` is active and
+/// `SeLockMemoryPrivilege` is granted). Defaults only: environment variables
+/// (`MIMALLOC_*`) still override.
 #[cfg(windows)]
-fn tune_allocator() {
+fn tune_allocator() -> bool {
+    let large_pages = larp_hle::modules::xmem::enable_large_pages_for_allocator();
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
-        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        if large_pages {
+            mi_option_set_default(MI_OPTION_ALLOW_LARGE_OS_PAGES, 1);
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, 2000);
+        } else {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        }
     }
+    large_pages
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
@@ -235,8 +245,12 @@ enum Console {
 
 fn main() -> Result<()> {
     #[cfg(windows)]
-    tune_allocator();
+    let alloc_large_pages = tune_allocator();
     larp_core::logging::init();
+    #[cfg(windows)]
+    if alloc_large_pages {
+        tracing::info!("allocator: mimalloc 2 MiB OS large pages enabled (LARP_LARGE_PAGES)");
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
