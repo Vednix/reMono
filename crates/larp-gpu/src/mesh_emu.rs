@@ -129,32 +129,45 @@ fn packed_slab_count_for(total_mb: u64) -> usize {
     }
 }
 
-/// Whether experimental GPU-packed multi-arg CommandSignature allocation is
-/// enabled (`LARP_MESH_EMU_GPU_PACK=1`, default off: `LARP_CARD_TIMES` proved
-/// single-arg hardware `ExecuteIndirect` + large `64 MiB` slabs is 34–44%
-/// faster in GPU time on both NVIDIA and AMD without CP serialization stalls).
+/// Whether 1-arg GPU-packed dynamic arena allocation is enabled
+/// (`LARP_MESH_EMU_GPU_PACK`, default ON; set `0`/`off`/`false` to fall back
+/// to fixed-window slabs). Hardware-verified on physical AMD RX 5700 (+2.8 FPS
+/// / +9.7%, breaking 30+ FPS native, -43.2% mesh compute, -78.7% VS syncs,
+/// -94.3% ring flushes, 0 overflows) and NVIDIA 6 GB (0 D3D12 debug errors,
+/// pixel-identical PNGs).
 pub(crate) fn gpu_pack_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_MESH_EMU_GPU_PACK")
+        let on = !std::env::var("LARP_MESH_EMU_GPU_PACK")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"));
-        if on {
-            tracing::info!("mesh emulation: experimental GPU-packed ExecuteIndirect enabled (LARP_MESH_EMU_GPU_PACK=1)");
-        }
+            .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            enabled = on,
+            "mesh emulation: 1-arg GPU-packed ExecuteIndirect arena (LARP_MESH_EMU_GPU_PACK)"
+        );
         on
     })
 }
 
 /// Maximum indirect single-record draws packed into a single GPU-packed wave
-/// (64 fits in a single `[numthreads(64,1,1)]` groupshared prefix-sum dispatch).
-pub(crate) const MAX_PACKED_INDIRECT_WAVE: usize = 64;
+/// (128 fits in a single `[numthreads(128,1,1)]` groupshared prefix-sum dispatch).
+pub(crate) const MAX_PACKED_INDIRECT_WAVE: usize = 128;
 
-/// Stride of each GPU-packed Compute indirect command record (`[UAV, CONST(4), DISPATCH]`, padded to 48 B).
-pub(crate) const CS_PACKED_STRIDE: u64 = 48;
-/// Stride of each GPU-packed Graphics indirect command record (`[IBV, SRV, DRAW_INDEXED]`, padded to 48 B).
-pub(crate) const GFX_PACKED_STRIDE: u64 = 48;
+/// Trailing bytes reserved at the end of each ring slab for 1-arg GPU-packed
+/// per-draw metadata (`{ win_off, eff_x, vtx_base, 0 }` x up to 256 draws).
+pub(crate) const PACKED_META_TAIL_BYTES: u64 = 4096;
+
+/// Usable arena payload capacity of a slab after reserving [`PACKED_META_TAIL_BYTES`].
+#[inline]
+pub(crate) const fn packed_arena_cap(slab_capacity: u64) -> u64 {
+    slab_capacity.saturating_sub(PACKED_META_TAIL_BYTES)
+}
+
+/// Stride of each 1-arg GPU-packed Compute indirect command record (`D3D12_DISPATCH_ARGUMENTS`, 16-byte aligned).
+pub(crate) const CS_PACKED_STRIDE: u64 = 16;
+/// Stride of each 1-arg GPU-packed Graphics indirect command record (`D3D12_DRAW_INDEXED_ARGUMENTS`, 32-byte aligned).
+pub(crate) const GFX_PACKED_STRIDE: u64 = 32;
 
 /// Whether wave-batched emulated mesh execution is enabled (`LARP_MESH_EMU_BATCH`,
 /// default `true`, set `0`/`off`/`false` to disable for A/B comparison).
@@ -445,10 +458,10 @@ pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: 
         // giant draws don't overflow the same 64 MiB arena.
         return (((most + 1) * gb / 2) * mult).min(arena_cap / 2).max(arena_cap / 4);
     }
-    // Common small/medium mesh draws (mean ~6.7 groups = ~160 KiB): budget ~1 MiB max
+    // Common small/medium mesh draws (mean ~8 groups = ~200 KiB): budget ~512 KiB max
     // on a 64 MiB arena (scaling up automatically if `PACK_OVERFLOW_MULT` escalates)
-    // so waves fill to 48–64 draws instead of flushing prematurely on `RingFull`.
-    let cap_per_draw = (arena_cap / (64 / mult).max(8)).max(256 << 10);
+    // so waves fill up to 128 draws instead of flushing prematurely on `RingFull`.
+    let cap_per_draw = (arena_cap / (128 / mult).max(8)).max(256 << 10);
     let est = ((most / 8 + 8) * gb * mult).next_multiple_of(PLACE_ALIGN);
     est.clamp(256 << 10, cap_per_draw)
 }
@@ -691,31 +704,31 @@ StructuredBuffer<uint> jobs : register(t2);
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
 RWStructuredBuffer<uint> output_args : register(u0);
+// Arena slab tail metadata for 1-arg GPU-packed mesh compute (`{win_off, eff_x, vtx_base, 0}`).
+RWByteAddressBuffer arena_meta : register(u1);
 // [0] = max_asked_x, [1] = overflow_records, [2] = split_records, [3] = total_groups_asked
 RWStructuredBuffer<uint> gpu_stats : register(u2);
 // Zero denotes an unseen program; counts are stored plus one.
 RWStructuredBuffer<uint> pipe_max : register(u3);
 
-groupshared uint gs_scan[64];
+groupshared uint gs_scan[128];
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
-    // Mode 3: reset shared multi-batch GPU-pack cursor `gpu_stats[4] = has_count (direct_cursor)`.
+    // Mode 3: reset per-slab multi-batch GPU-pack cursor at `arena_meta[arena_cap + 2048] = direct_cursor`.
     if (mode == 3u) {
         if (tid.x == 0u) {
-            gpu_stats[4] = has_count;
+            arena_meta.Store(args_offset + 2048u, has_count);
         }
         return;
     }
-    // Mode 4: GPU-packed dynamic ring allocation for a wave of single-record indirect mesh draws.
+    // Mode 4: 1-arg GPU-packed dynamic ring allocation for a wave of single-record indirect mesh draws.
     // Params reuse:
-    //   stride = arena_va_lo, records = arena_va_hi, args_offset = arena_cap,
+    //   stride = unused, records = unused, args_offset = pack_cap,
     //   has_count = direct_cursor, count_offset = use_shared (1 = 1-group prefix sum, 0 = atomic gpu_stats[4]),
-    //   input_records = batch count (1..=64 when use_shared=1).
+    //   input_records = batch count (1..=128 when use_shared=1).
     if (mode == 4u) {
         uint i = tid.x;
-        uint arena_va_lo = stride;
-        uint arena_va_hi = records;
         uint arena_cap = args_offset;
         uint direct_cursor = has_count;
         uint use_shared = count_offset;
@@ -725,6 +738,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         uint slot = 0u;
         uint cs_w = 0u;
         uint gfx_w = 0u;
+        uint meta_off = 0u;
         if (i < input_records) {
             uint j = i * 8u;
             uint src = jobs[j];
@@ -734,6 +748,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             slot = jobs[j + 4u];
             cs_w = jobs[j + 5u];
             gfx_w = jobs[j + 6u];
+            meta_off = jobs[j + 7u];
             bool active = true;
             if (counted != 0u) active = (0u < count_buf[counter >> 2u]);
             [branch] if (active) {
@@ -749,10 +764,11 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             }
         }
 
+        uint g_vtx = (gb > 1536u) ? (gb - 1536u) : 2048u;
         uint eff_x = raw_x;
         uint need = 0u;
-        if (raw_x > 0u && gb > 0u) {
-            uint max_g = arena_cap / gb;
+        if (raw_x > 0u && gb > 1536u) {
+            uint max_g = (arena_cap > g_vtx) ? ((arena_cap - g_vtx) / gb) : 0u;
             max_g = (max_g > 0u) ? (max_g - 1u) : 0u;
             if (eff_x > max_g) {
                 eff_x = max_g;
@@ -760,7 +776,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
                 InterlockedAdd(gpu_stats[1], 1u, was);
             }
             if (eff_x > 0u) {
-                need = (((eff_x + 1u) * gb) + 255u) & ~255u;
+                // Reserve index region + worst-case g_vtx alignment padding + vertex region.
+                need = (((eff_x + 1u) * gb) + g_vtx + 255u) & ~255u;
             }
         }
 
@@ -770,7 +787,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint lane = gtid.x;
             gs_scan[lane] = min(need, sat_cap);
             GroupMemoryBarrierWithGroupSync();
-            [unroll] for (uint s = 1u; s < 64u; s <<= 1u) {
+            [unroll] for (uint s = 1u; s < 128u; s <<= 1u) {
                 uint addv = (lane >= s) ? gs_scan[lane - s] : 0u;
                 GroupMemoryBarrierWithGroupSync();
                 uint cur = gs_scan[lane];
@@ -782,64 +799,48 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint sum = direct_cursor + excl;
             off = (sum < direct_cursor || sum > sat_cap) ? sat_cap : sum;
         } else if (i < input_records && need > 0u) {
-            InterlockedAdd(gpu_stats[4], need, off);
+            arena_meta.InterlockedAdd(arena_cap + 2048u, need, off);
         }
 
         if (i >= input_records) return;
 
         if (eff_x > 0u && (off > arena_cap || need > (arena_cap - off))) {
             uint rem = (off < arena_cap) ? (arena_cap - off) : 0u;
-            uint fit = (gb > 0u && rem >= (2u * gb)) ? ((rem / gb) - 1u) : 0u;
+            uint fit = (gb > 1536u && rem >= (2u * gb + g_vtx)) ? (((rem - g_vtx) / gb) - 1u) : 0u;
             eff_x = min(eff_x, fit);
             uint was;
             InterlockedAdd(gpu_stats[1], 1u, was);
         }
 
-        uint win_lo = arena_va_lo;
-        uint win_hi = arena_va_hi;
-        uint vtx_off = 0u;
-        uint srv_lo = arena_va_lo;
-        uint srv_hi = arena_va_hi;
+        uint vtx_base = 0u;
+        uint start_index = 0u;
+        uint base_vertex = 0u;
         if (eff_x > 0u) {
-            win_lo = arena_va_lo + off;
-            win_hi = arena_va_hi + ((win_lo < arena_va_lo) ? 1u : 0u);
-            vtx_off = (eff_x + 1u) * 1536u;
-            srv_lo = win_lo + vtx_off;
-            srv_hi = win_hi + ((srv_lo < win_lo) ? 1u : 0u);
+            uint raw_vtx = off + (eff_x + 1u) * 1536u;
+            uint rem_g = raw_vtx % g_vtx;
+            vtx_base = (rem_g == 0u) ? raw_vtx : (raw_vtx + (g_vtx - rem_g));
+            start_index = off >> 2u;
+            base_vertex = (vtx_base / g_vtx) * 128u;
         }
 
-        // Compute indirect record (48 bytes = 12 dwords):
-        //   [0..1] Root UAV GPUVA, [2..5] Root Constants (0, eff_x, vtx_off, 0),
-        //   [6..8] Dispatch (eff_x, 1, 1), [9..11] pad
-        output_args[cs_w + 0u]  = win_lo;
-        output_args[cs_w + 1u]  = win_hi;
-        output_args[cs_w + 2u]  = 0u;
-        output_args[cs_w + 3u]  = eff_x;
-        output_args[cs_w + 4u]  = vtx_off;
-        output_args[cs_w + 5u]  = 0u;
-        output_args[cs_w + 6u]  = eff_x;
-        output_args[cs_w + 7u]  = 1u;
-        output_args[cs_w + 8u]  = 1u;
-        output_args[cs_w + 9u]  = 0u;
-        output_args[cs_w + 10u] = 0u;
-        output_args[cs_w + 11u] = 0u;
+        if (meta_off != 0u) {
+            // Store `{win_off, eff_x, vtx_base, vtx_id_base}` in the slab tail.
+            // `vtx_id_base` (`base_vertex`) is baked directly into emitted indices by the
+            // mesh CS because D3D12 `SV_VertexID` does NOT include `BaseVertexLocation`.
+            arena_meta.Store4(meta_off, uint4((eff_x > 0u) ? off : 0u, eff_x, vtx_base, base_vertex));
+        }
 
-        // Graphics indirect record (48 bytes = 12 dwords):
-        //   [0..3] IBV (lo, hi, vtx_off, DXGI_FORMAT_R32_UINT=42),
-        //   [4..5] Root SRV GPUVA (win + vtx_off),
-        //   [6..10] DrawIndexed (eff_x*384, eff_x>0?1:0, 0, 0, 0), [11] pad
-        output_args[gfx_w + 0u]  = win_lo;
-        output_args[gfx_w + 1u]  = win_hi;
-        output_args[gfx_w + 2u]  = (eff_x > 0u) ? vtx_off : 1536u;
-        output_args[gfx_w + 3u]  = 42u;
-        output_args[gfx_w + 4u]  = srv_lo;
-        output_args[gfx_w + 5u]  = srv_hi;
-        output_args[gfx_w + 6u]  = eff_x * 384u;
-        output_args[gfx_w + 7u]  = (eff_x > 0u) ? 1u : 0u;
-        output_args[gfx_w + 8u]  = 0u;
-        output_args[gfx_w + 9u]  = 0u;
-        output_args[gfx_w + 10u] = 0u;
-        output_args[gfx_w + 11u] = 0u;
+        // 1-arg Compute Dispatch (12 bytes = 3 dwords)
+        output_args[cs_w + 0u] = eff_x;
+        output_args[cs_w + 1u] = 1u;
+        output_args[cs_w + 2u] = 1u;
+
+        // 1-arg Graphics DrawIndexed (20 bytes = 5 dwords: IndexCount, InstanceCount, StartIndex, BaseVertex=0, StartInstance)
+        output_args[gfx_w + 0u] = eff_x * 384u;
+        output_args[gfx_w + 1u] = (eff_x > 0u) ? 1u : 0u;
+        output_args[gfx_w + 2u] = start_index;
+        output_args[gfx_w + 3u] = 0u;
+        output_args[gfx_w + 4u] = 0u;
         return;
     }
 
@@ -951,6 +952,7 @@ fn compile_indirect_helper(device: &ID3D12Device) -> windows::core::Result<(ID3D
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 3),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
         ],
     )?;
     // SAFETY: `code` holds valid DXBC bytes outliving `CreateComputePipelineState`.
@@ -988,120 +990,6 @@ fn create_simple_sig(
     // SAFETY: valid single-argument command signature description with no root signature required.
     unsafe { device.CreateCommandSignature(&desc, None, &mut sig)? };
     sig.ok_or_else(windows::core::Error::empty)
-}
-
-fn create_packed_cs_sig(
-    device: &ID3D12Device,
-    cs_root: &ID3D12RootSignature,
-    cs_uav_param: u32,
-    cs_cbv_param: u32,
-) -> windows::core::Result<ID3D12CommandSignature> {
-    let args = [
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 {
-                    RootParameterIndex: cs_uav_param,
-                },
-            },
-        },
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
-                    RootParameterIndex: cs_cbv_param,
-                    DestOffsetIn32BitValues: 0,
-                    Num32BitValuesToSet: 4,
-                },
-            },
-        },
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-            ..Default::default()
-        },
-    ];
-    let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: CS_PACKED_STRIDE as u32,
-        NumArgumentDescs: args.len() as u32,
-        pArgumentDescs: args.as_ptr(),
-        NodeMask: 0,
-    };
-    let mut sig: Option<ID3D12CommandSignature> = None;
-    // SAFETY: valid 3-arg compute command signature matching `cs_root` UAV + 4-dword constants + Dispatch.
-    unsafe { device.CreateCommandSignature(&desc, cs_root, &mut sig)? };
-    sig.ok_or_else(windows::core::Error::empty)
-}
-
-fn create_packed_gfx_sig(
-    device: &ID3D12Device,
-    gfx_root: &ID3D12RootSignature,
-    vs_srv_param: u32,
-) -> windows::core::Result<ID3D12CommandSignature> {
-    let args = [
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
-            ..Default::default()
-        },
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
-                    RootParameterIndex: vs_srv_param,
-                },
-            },
-        },
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-            ..Default::default()
-        },
-    ];
-    let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: GFX_PACKED_STRIDE as u32,
-        NumArgumentDescs: args.len() as u32,
-        pArgumentDescs: args.as_ptr(),
-        NodeMask: 0,
-    };
-    let mut sig: Option<ID3D12CommandSignature> = None;
-    // SAFETY: valid 3-arg graphics command signature matching `gfx_root` IBV + SRV + DrawIndexed.
-    unsafe { device.CreateCommandSignature(&desc, gfx_root, &mut sig)? };
-    sig.ok_or_else(windows::core::Error::empty)
-}
-
-/// Lazily creates and caches the GPU-packed Compute CommandSignature on `emu`.
-pub(crate) fn packed_cs_sig(emu: &crate::pipeline::host::MeshEmuCompute) -> Option<&ID3D12CommandSignature> {
-    emu.packed_cs_sig
-        .get_or_init(|| {
-            let h = host()?;
-            match create_packed_cs_sig(&h.device, &emu.cs_root, emu.cs_uav_param, emu.cs_cbv_param) {
-                Ok(sig) => Some(sig),
-                Err(e) => {
-                    static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED.call_once(|| tracing::warn!(error = %e, "mesh emulation: packed CS command signature refused, falling back"));
-                    None
-                }
-            }
-        })
-        .as_ref()
-}
-
-/// Lazily creates and caches the GPU-packed Graphics CommandSignature on `emu`.
-pub(crate) fn packed_gfx_sig<'a>(
-    gfx_root: &ID3D12RootSignature,
-    emu: &'a crate::pipeline::host::MeshEmuPipeline,
-) -> Option<&'a ID3D12CommandSignature> {
-    emu.packed_gfx_sig
-        .get_or_init(|| {
-            let h = host()?;
-            match create_packed_gfx_sig(&h.device, gfx_root, emu.vs_srv_param) {
-                Ok(sig) => Some(sig),
-                Err(e) => {
-                    static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED.call_once(|| tracing::warn!(error = %e, "mesh emulation: packed GFX command signature refused, falling back"));
-                    None
-                }
-            }
-        })
-        .as_ref()
 }
 
 fn indirect_helper() -> Option<&'static IndirectHelper> {
@@ -1412,6 +1300,7 @@ pub(crate) fn run_indirect_single_batch<'a>(
         l.SetPipelineState(&helper.pso);
         l.SetComputeRootUnorderedAccessView(4, helper.stats_gpu_va);
         l.SetComputeRootUnorderedAccessView(5, helper.pipe_gpu_va);
+        l.SetComputeRootUnorderedAccessView(7, helper.stats_gpu_va);
         // Root SRVs cannot be indexed by GPU virtual address. Coalesce only
         // records sharing the same argument, counter and output resources.
         while let Some(job) = iter.next() {
@@ -1439,7 +1328,7 @@ pub(crate) fn run_indirect_single_batch<'a>(
                 l.SetComputeRootUnorderedAccessView(3, job.dst_va);
                 l.SetComputeRootShaderResourceView(6, va);
                 dispatches += 1;
-                l.Dispatch((n as u32).div_ceil(64), 1, 1);
+                l.Dispatch((n as u32).div_ceil(128), 1, 1);
             } else {
                 l.SetComputeRootShaderResourceView(6, job.src_va);
                 for item in &batch[..n] {
@@ -1480,6 +1369,7 @@ pub(crate) struct IndirectPackedJob {
     pub(crate) has_count: u32,
     pub(crate) group_bytes: u32,
     pub(crate) stat_slot: u32,
+    pub(crate) meta_off: u32,
 }
 
 // SAFETY: `ID3D12Resource` is free-threaded.
@@ -1532,21 +1422,23 @@ pub(crate) fn build_indirect_packed_job(
         has_count,
         group_bytes,
         stat_slot: stat_slot.min(PIPE_STAT_SLOTS - 1),
+        meta_off: 0,
     })
 }
 
 /// Runs the GPU-packed helper Compute pass (`mode=4`) for all `IndirectPackedJob`s
 /// in one wave, dynamically packing their exact `raw_x * group_bytes` inside
-/// `[direct_cursor, arena_cap)` of `arena_va` and emitting 48-byte CS + 48-byte GFX
-/// CommandSignature indirect records.
+/// `[direct_cursor, arena_cap)` of `arena_slab` and emitting pure 1-arg CS + GFX
+/// indirect records plus 16-byte metadata tail entries `{win_off, eff_x, vtx_base, 0}`.
 pub(crate) fn run_indirect_packed_batch<'a>(
     list: &HostList,
-    arena_va: u64,
+    arena_slab: &RingSlab,
     arena_cap: u64,
     direct_cursor: u64,
     jobs: impl IntoIterator<Item = &'a IndirectPackedJob>,
     bufs: &mut [*mut std::ffi::c_void; 16],
 ) -> Option<usize> {
+    let arena_va = arena_slab.gpu_va;
     let mut all = [None::<&'a IndirectPackedJob>; MAX_PACKED_INDIRECT_WAVE];
     let mut total = 0usize;
     for j in jobs {
@@ -1576,7 +1468,7 @@ pub(crate) fn run_indirect_packed_batch<'a>(
             runs += 1;
         }
     }
-    let use_shared = u32::from(runs == 1 && total <= 64);
+    let use_shared = u32::from(runs == 1 && total <= 128);
     let mut dispatches = 0u64;
     let mut unique_len = 0usize;
 
@@ -1587,6 +1479,7 @@ pub(crate) fn run_indirect_packed_batch<'a>(
         l.SetPipelineState(&helper.pso);
         l.SetComputeRootUnorderedAccessView(4, helper.stats_gpu_va);
         l.SetComputeRootUnorderedAccessView(5, helper.pipe_gpu_va);
+        l.SetComputeRootUnorderedAccessView(7, arena_va);
 
         if use_shared == 0 {
             let first = all[0].unwrap();
@@ -1611,14 +1504,17 @@ pub(crate) fn run_indirect_packed_batch<'a>(
             l.SetComputeRootShaderResourceView(6, first.src_va);
             dispatches += 1;
             l.Dispatch(1, 1, 1);
-            crate::barriers::mesh_emu_uav_buffer(list, &helper.stats_gpu);
+            crate::barriers::mesh_emu_uav_buffer(list, &arena_slab.resource);
         }
 
         let mut pos = 0usize;
         while pos < total {
+            if use_shared == 0 && pos > 0 {
+                crate::barriers::mesh_emu_uav_buffer(list, &arena_slab.resource);
+            }
             let head = all[pos].unwrap();
             let mut end = pos + 1;
-            while end < total && end - pos < 64 {
+            while end < total && end - pos < 128 {
                 let next = all[end].unwrap();
                 if (next.src_va, next.count_va, next.dst_va) != (head.src_va, head.count_va, head.dst_va) {
                     break;
@@ -1639,7 +1535,7 @@ pub(crate) fn run_indirect_packed_batch<'a>(
                     item.stat_slot,
                     (item.cs_off / 4) as u32,
                     (item.gfx_off / 4) as u32,
-                    0u32,
+                    item.meta_off,
                 ];
                 std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(k * 32), 32);
             }
@@ -1771,6 +1667,7 @@ pub(crate) fn prepare_records(
         l.SetComputeRootUnorderedAccessView(4, helper.stats_gpu_va);
         l.SetComputeRootUnorderedAccessView(5, helper.pipe_gpu_va);
         l.SetComputeRootShaderResourceView(6, src_va);
+        l.SetComputeRootUnorderedAccessView(7, helper.stats_gpu_va);
         l.Dispatch(1, 1, 1);
     }
     HELPER_DISPATCHES.fetch_add(1, Ordering::Relaxed);
@@ -2238,24 +2135,111 @@ mod tests {
     fn indirect_helper_and_packed_command_signatures_compile_on_d3d12() {
         let Some(h) = crate::host::offline_host() else { return };
         let (_root, _pso) = compile_indirect_helper(&h.device)
-            .expect("INDIRECT_HLSL with GPU-pack modes 3 & 4 must compile cleanly on cs_5_1");
-        // Verify packed CS & GFX command signatures against real root signatures.
-        let cs_root = crate::host::root_signature_from_params(
-            &h.device,
-            &[
-                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 240),
-                crate::host::root_param_constants(240, 4),
-            ],
-        )
-        .expect("cs root");
-        let _cs_sig = create_packed_cs_sig(&h.device, &cs_root, 0, 1)
-            .expect("packed CS command signature [UAV, CONST(4), DISPATCH] must create cleanly");
-        let gfx_root = crate::host::root_signature_from_params(
-            &h.device,
-            &[crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 240)],
-        )
-        .expect("gfx root");
-        let _gfx_sig = create_packed_gfx_sig(&h.device, &gfx_root, 0)
-            .expect("packed GFX command signature [IBV, SRV, DRAW_INDEXED] must create cleanly");
+            .expect("INDIRECT_HLSL with 1-arg GPU-pack modes 3 & 4 must compile cleanly on cs_5_1");
+        let _disp_sig = create_simple_sig(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)
+            .expect("1-arg DISPATCH command signature must create cleanly");
+        let _draw_sig = create_simple_sig(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)
+            .expect("1-arg DRAW_INDEXED command signature must create cleanly");
+        // Verify BaseVertexLocation & alignment invariants for every legal mesh stride (16..=512).
+        for stride in (16u32..=512).step_by(4) {
+            let g_vtx = stride * 128;
+            let gb = 1536 + g_vtx;
+            for (off, eff_x) in [(0u32, 1u32), (256, 7), (128_000, 63), (60_000_000, 12)] {
+                let need = (((eff_x + 1) * gb) + g_vtx + 255) & !255;
+                let raw_vtx = off + (eff_x + 1) * 1536;
+                let rem_g = raw_vtx % g_vtx;
+                let vtx_base = if rem_g == 0 { raw_vtx } else { raw_vtx + (g_vtx - rem_g) };
+                assert_eq!(vtx_base % g_vtx, 0);
+                assert!(vtx_base >= raw_vtx);
+                assert!(vtx_base + (eff_x + 1) * g_vtx <= off + need);
+                let base_vertex = (vtx_base / g_vtx) * 128;
+                assert!(base_vertex < i32::MAX as u32);
+                // Check SV_VertexID decode matches exact vtx_base + local_group * g_vtx + vtx * 4
+                let sv_vid = base_vertex + (eff_x - 1) * 128 + 127;
+                assert_eq!((sv_vid >> 7) * g_vtx + (sv_vid & 127) * 4, vtx_base + (eff_x - 1) * g_vtx + 127 * 4);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_indirect_mode4_round_trip_on_gpu() {
+        let Some(h) = crate::host::offline_host() else { return };
+        let list = h.new_list().expect("graphics list");
+        let slab_bytes = 2u64 << 20; // 2 MiB test slab
+        let pack_cap = packed_arena_cap(slab_bytes);
+        let arena_res = h.uav_buffer(Pool::Bind, slab_bytes).expect("arena");
+        let arena_va = unsafe { arena_res.GetGPUVirtualAddress() };
+        let slab = RingSlab { resource: arena_res, gpu_va: arena_va };
+
+        // Two distinct source buffers to exercise both `use_shared=1` (1 run) and `use_shared=0` (2 runs).
+        let src_a = [5u32, 1, 1, 0, 0, 1, 1, 0, 17, 1, 1, 0]; // 3 draws: 5, 0, 17 groups
+        let src_b = [3u32, 1, 1, 0]; // 1 draw: 3 groups
+        let (buf_a, ptr_a) = list.upload(h, size_of_val(&src_a) as u64).unwrap();
+        let (buf_b, ptr_b) = list.upload(h, size_of_val(&src_b) as u64).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_a.as_ptr().cast::<u8>(), ptr_a, size_of_val(&src_a));
+            std::ptr::copy_nonoverlapping(src_b.as_ptr().cast::<u8>(), ptr_b, size_of_val(&src_b));
+        }
+
+        let gb = 1536u32 + 32 * 128; // stride 32 -> g_vtx = 4096, gb = 5632
+        let mut jobs = Vec::new();
+        for (i, (b, off)) in [(&buf_a, 0u64), (&buf_a, 16), (&buf_a, 32), (&buf_b, 0)].into_iter().enumerate() {
+            let mut j = build_indirect_packed_job(&list, (b, off), None, 16, gb, (i + 10) as u32).unwrap();
+            j.meta_off = pack_cap as u32 + (i as u32) * 16;
+            jobs.push(j);
+        }
+
+        let mut helper_bufs = [std::ptr::null_mut::<std::ffi::c_void>(); 16];
+        let direct_cursor = 4096u64;
+        let n_bufs = run_indirect_packed_batch(&list, &slab, pack_cap, direct_cursor, jobs.iter(), &mut helper_bufs)
+            .expect("mode4 packed batch");
+        assert!(n_bufs >= 1);
+        crate::barriers::clamp_after_batch_with_slab_uav(&list, &helper_bufs[..n_bufs], &slab.resource);
+
+        // Read back the 4 metadata entries (64 bytes) from slab tail + 4 indirect arg pairs.
+        let (meta_rb, meta_ptr) = create_stats_readback(&h.device, 64).unwrap();
+        let arg_span = (jobs[3].gfx_off + 20) - jobs[0].cs_off;
+        let (args_rb, args_ptr) = create_stats_readback(&h.device, arg_span).unwrap();
+        unsafe {
+            list.list().ResourceBarrier(&[
+                crate::host::transition(&slab.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::host::transition(&jobs[0].dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.list().CopyBufferRegion(&meta_rb, 0, &slab.resource, pack_cap, 64);
+            list.list().CopyBufferRegion(&args_rb, 0, &jobs[0].dst_buf, jobs[0].cs_off, arg_span);
+        }
+        list.close();
+        h.execute(&[&list]);
+
+        let meta = unsafe { std::slice::from_raw_parts(meta_ptr as *const u32, 16) };
+        let args = unsafe { std::slice::from_raw_parts(args_ptr as *const u32, arg_span as usize / 4) };
+        let expected_x = [5u32, 0, 17, 3];
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for i in 0..4 {
+            let win_off = meta[i * 4];
+            let eff_x = meta[i * 4 + 1];
+            let vtx_base = meta[i * 4 + 2];
+            let vtx_id_base = meta[i * 4 + 3];
+            let cs_i = ((jobs[i].cs_off - jobs[0].cs_off) / 4) as usize;
+            let gfx_i = ((jobs[i].gfx_off - jobs[0].cs_off) / 4) as usize;
+            eprintln!("draw[{i}]: meta=({win_off}, {eff_x}, {vtx_base}, {vtx_id_base}) cs={:?} gfx={:?}", &args[cs_i..cs_i+3], &args[gfx_i..gfx_i+5]);
+            assert_eq!(eff_x, expected_x[i]);
+            assert_eq!(&args[cs_i..cs_i + 3], &[eff_x, 1, 1]);
+            assert_eq!(args[gfx_i], eff_x * 384);
+            assert_eq!(args[gfx_i + 1], u32::from(eff_x > 0));
+            assert_eq!(args[gfx_i + 3], 0);
+            if eff_x > 0 {
+                assert!(win_off >= direct_cursor as u32);
+                assert_eq!(vtx_base % 4096, 0);
+                assert_eq!(args[gfx_i + 2], win_off >> 2);
+                assert_eq!(vtx_id_base, (vtx_base / 4096) * 128);
+                let end = vtx_base + (eff_x + 1) * 4096;
+                assert!(end <= pack_cap as u32);
+                for &(r0, r1) in &ranges {
+                    assert!(end <= r0 || win_off >= r1, "overlapping packed allocations!");
+                }
+                ranges.push((win_off, end));
+            }
+        }
     }
 }

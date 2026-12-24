@@ -43,16 +43,13 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
-// Volumetric haze is raymarched at one-eighth screen resolution and temporally
-// reconstructed over four frames to quarter resolution (1 new texel of 4 per
-// frame, 3 from history clamped to +/-2 sigma of the surrounding 20 samples).
-// Around moving light beams (headlights at night), mixed bright/dark neighbors
-// widen the clamp so history-only texels retain stale dot trails. Tightening
-// the clamp to +/-1 sigma and halving history weight (1.0 -> 0.5) removes the
-// trailing dots without disturbing stationary volumetric fog.
-const fn one(len: usize, fnv: u64, at: usize, words: &'static [u32; 1]) -> Code {
-    Code { len, fnv, from: at, to: at + 4, words, every_host: true }
-}
+// Note: native Xbox Series X volumetric haze/cloud temporal reconstruction
+// (CS_ReconstructRaymarchClassifiedNoAlpha 982f3cccd5c04294 and
+// CS_ReconstructRaymarchClassifiedFull d9978c76c746d809) is kept unmodified
+// (+/-2 sigma clamp, 1.0 history weight for unsampled texels). A prior
+// override that tightened the clamp to +/-1 sigma and halved history weight
+// to 0.5 caused severe 8x8 pixelated popping blocks on volumetric clouds and
+// daytime fog (185x-377x higher single-frame cloud silhouette flicker).
 &[
     // Full-resolution reflections (temporal resolves and spatial filters) by zeldapkmn,
     // upstream #5225. Backported by MarkPorohnja in reMono #902.
@@ -1667,33 +1664,6 @@ const fn one(len: usize, fnv: u64, at: usize, words: &'static [u32; 1]) -> Code 
             0x041D_0506,
         ],
     },
-    // CS_ReconstructRaymarchClassifiedNoAlpha (982f3cccd5c04294).
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x25c4, &[0x065C_3680]), // v_add_f32 v46, 0, v27: 1 sigma below mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x25c8, &[0x563C_36F2]), // v_fmac_f32 v30, 1.0, v27: 1 sigma above mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x25dc, &[0x5650_34F2]), // v_fmac_f32 v40, 1.0, v26: 1 sigma above mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x25f8, &[0x0652_3880]), // v_add_f32 v41, 0, v28: 1 sigma below mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x25fc, &[0x564C_38F2]), // v_fmac_f32 v38, 1.0, v28: 1 sigma above mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x261c, &[0x0652_3480]), // v_add_f32 v41, 0, v26: 1 sigma below mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x269c, &[0x0638_2A80]), // v_add_f32 v28, 0, v21: 1 sigma below mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x26a4, &[0x564E_2AF2]), // v_fmac_f32 v39, 1.0, v21: 1 sigma above mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x26ac, &[0x063A_2880]), // v_add_f32 v29, 0, v20: 1 sigma below mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x26bc, &[0x5654_28F2]), // v_fmac_f32 v42, 1.0, v20: 1 sigma above mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x26c8, &[0x0644_2C80]), // v_add_f32 v34, 0, v22: 1 sigma below mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x26d4, &[0x5656_2CF2]), // v_fmac_f32 v43, 1.0, v22: 1 sigma above mean
-    one(16640, 0xf0be_87b0_bd37_d69e, 0x26f0, &[0x0002_34F0]), // 0.5 history weight for unsampled texels
-    // CS_ReconstructRaymarchClassifiedFull (d9978c76c746d809).
-    one(18368, 0xdff4_546b_752d_2394, 0x2a24, &[0x0692_4480]), // v_add_f32 v73, 0, v34: 1 sigma below mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2a28, &[0x568C_44F2]), // v_fmac_f32 v70, 1.0, v34: 1 sigma above mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2a54, &[0x0692_4680]), // v_add_f32 v73, 0, v35: 1 sigma below mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2a60, &[0x568E_46F2]), // v_fmac_f32 v71, 1.0, v35: 1 sigma above mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2a74, &[0x0692_3C80]), // v_add_f32 v73, 0, v30: 1 sigma below mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2a90, &[0x5690_3CF2]), // v_fmac_f32 v72, 1.0, v30: 1 sigma above mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2af4, &[0x0686_3880]), // v_add_f32 v67, 0, v28: 1 sigma below mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2b00, &[0x5696_38F2]), // v_fmac_f32 v75, 1.0, v28: 1 sigma above mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2b04, &[0x0646_3480]), // v_add_f32 v35, 0, v26: 1 sigma below mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2b1c, &[0x0684_3680]), // v_add_f32 v66, 0, v27: 1 sigma below mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2b20, &[0x5694_36F2]), // v_fmac_f32 v74, 1.0, v27: 1 sigma above mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2b24, &[0x568A_34F2]), // v_fmac_f32 v69, 1.0, v26: 1 sigma above mean
-    one(18368, 0xdff4_546b_752d_2394, 0x2b44, &[0x0002_3CF0]), // 0.5 history weight for unsampled texels
+
 ]
 }

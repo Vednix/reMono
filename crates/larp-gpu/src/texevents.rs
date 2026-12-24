@@ -1234,8 +1234,13 @@ fn read_late(late: &Late, by_drain: bool) {
     if filled_on() {
         filled_read(late, before);
     }
-    // (Bytes not there are counted in diagnostics builds only.)
-    if hash.is_some() || _missing > 0 {
+    // (Bytes not there are counted in diagnostics builds only: skip the
+    // registry mutex completely in release builds when `hash` is `None`.)
+    #[cfg(feature = "diagnostics")]
+    let need_registry = hash.is_some() || _missing > 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let need_registry = hash.is_some();
+    if need_registry {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
@@ -2096,9 +2101,10 @@ pub(crate) fn slot_written(handle: u64) {
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
-/// texture object lies at its address (counted).
-pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
+/// texture object lies at its address (counted in diagnostics builds only).
+pub(crate) fn left(_view: &View) {
+    #[cfg(feature = "diagnostics")]
+    if let View::Placed(false, resource, desc) = _view
         && resource[0] != BUFFER
     {
         match crate::resource::object_at(address(desc)) {

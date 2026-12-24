@@ -62,6 +62,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_USER_EVENT_SPIN",
     "LARP_OPT_KEEP_SCRATCH",
     "LARP_LARGE_PAGES",
+    "LARP_LARGE_IMAGE",
+    "LARP_THIN_TAIL_BOOST",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",

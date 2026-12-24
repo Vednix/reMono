@@ -25,7 +25,7 @@
 //! it falls back cleanly to v1 inlining (`gs:[0x58] + lea`) plus the thunk page.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use larp_pe::ImageInfo;
@@ -38,8 +38,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenThread,
@@ -48,7 +48,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const TLS64_START_ADDRESS_OF_RAW_DATA: usize = 0;
+const TLS64_END_ADDRESS_OF_RAW_DATA: usize = 8;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
+const TLS64_SIZE_OF_ZERO_FILL: usize = 32;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
@@ -58,12 +61,26 @@ const TEB_TLS_SLOTS_OFFSET: u32 = 0x1480;
 const TEB_TLS_SLOTS_COUNT: u32 = 64;
 const STATUS_PENDING: i32 = 0x0000_0103;
 
-/// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
+/// Max concurrent threads supported by the lock-free manual large-page static
+/// TLS slab (`16 * 64 = 1024` threads; retail game uses ~80-150 threads total).
+const MANUAL_TLS_WORDS: usize = 16;
+const MANUAL_TLS_SLOTS: usize = MANUAL_TLS_WORDS * 64;
+
+/// The TLS index the OS gave the title's image (`u32::MAX`: none yet or manual TLS).
 static TITLE_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
-/// TEB byte offset (`0x1480 + slot_val * 8`) holding `array[title_tls_index]` (`0` = disabled).
+/// TEB byte offset (`0x1480 + slot_val * 8`) holding the title's static TLS block (`0` = disabled).
 static FAST_VAL_OFF: AtomicU32 = AtomicU32::new(0);
 /// TEB byte offset (`0x1480 + slot_ptr * 8`) holding `&TEB.TlsSlots[slot_val]` (`0` = disabled).
 static FAST_PTR_OFF: AtomicU32 = AtomicU32::new(0);
+
+/// Manual large-page static TLS slab state (used when `LARP_LARGE_IMAGE` maps
+/// the main title executable without `LoadLibraryExW`).
+static MANUAL_TLS_SLAB: AtomicUsize = AtomicUsize::new(0);
+static MANUAL_TLS_STRIDE: AtomicUsize = AtomicUsize::new(0);
+static MANUAL_TLS_RAW_SRC: AtomicUsize = AtomicUsize::new(0);
+static MANUAL_TLS_RAW_LEN: AtomicUsize = AtomicUsize::new(0);
+static MANUAL_TLS_ZERO_LEN: AtomicUsize = AtomicUsize::new(0);
+static MANUAL_TLS_BITMAP: [AtomicU64; MANUAL_TLS_WORDS] = [const { AtomicU64::new(0) }; MANUAL_TLS_WORDS];
 
 #[repr(C)]
 struct ThreadBasicInformationData {
@@ -100,6 +117,107 @@ pub fn title_teb_tls_ptr_offset() -> Option<u32> {
     (off != 0).then_some(off)
 }
 
+/// True when the title's static TLS is configured (either via OS `TITLE_INDEX`
+/// or via manual `LARP_LARGE_IMAGE` TEB slots).
+pub fn has_title_tls() -> bool {
+    FAST_VAL_OFF.load(Ordering::Acquire) != 0 || TITLE_INDEX.load(Ordering::Acquire) != u32::MAX
+}
+
+/// Returns the calling thread's title static TLS block pointer, working across
+/// both `LARP_REMONO_INLINE_TLS` / `LARP_LARGE_IMAGE` TEB slots and the legacy
+/// `gs:[0x58][title_tls_index]` array path. Returns `0` if unavailable.
+#[inline]
+pub fn current_title_tls_block() -> usize {
+    let val_off = FAST_VAL_OFF.load(Ordering::Acquire);
+    if val_off != 0 {
+        let block: usize;
+        // SAFETY: reads our verified private Win32 TEB TLS slot on the current thread.
+        unsafe {
+            std::arch::asm!(
+                "mov {b}, gs:[{off}]",
+                b = out(reg) block,
+                off = in(reg) val_off as usize,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        return block;
+    }
+    let index = TITLE_INDEX.load(Ordering::Acquire);
+    if index == u32::MAX {
+        return 0;
+    }
+    let array: usize;
+    // SAFETY: reads TEB.ThreadLocalStoragePointer and indexes the title's OS TLS slot.
+    unsafe {
+        std::arch::asm!(
+            "mov {arr}, gs:[0x58]",
+            arr = out(reg) array,
+            options(nostack, readonly, preserves_flags),
+        );
+        if array == 0 {
+            return 0;
+        }
+        ((array + (index as usize) * 8) as *const usize).read()
+    }
+}
+
+/// Lock-free allocation of one initialized static TLS block from the manual
+/// large-page slab. Safe inside `.CRT$XLAV` (zero locks, zero heap allocs).
+fn alloc_manual_tls_slot() -> Option<usize> {
+    let slab = MANUAL_TLS_SLAB.load(Ordering::Acquire);
+    let stride = MANUAL_TLS_STRIDE.load(Ordering::Relaxed);
+    if slab == 0 || stride == 0 {
+        return None;
+    }
+    for (w, word) in MANUAL_TLS_BITMAP.iter().enumerate() {
+        let mut cur = word.load(Ordering::Relaxed);
+        while cur != u64::MAX {
+            let bit = (!cur).trailing_zeros() as usize;
+            let mask = 1u64 << bit;
+            match word.compare_exchange_weak(cur, cur | mask, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    let idx = w * 64 + bit;
+                    let dst = slab + idx * stride;
+                    let raw_src = MANUAL_TLS_RAW_SRC.load(Ordering::Relaxed);
+                    let raw_len = MANUAL_TLS_RAW_LEN.load(Ordering::Relaxed);
+                    let zero_len = MANUAL_TLS_ZERO_LEN.load(Ordering::Relaxed);
+                    // SAFETY: exclusive ownership of `[dst, dst + stride)` guaranteed by bitmap bit;
+                    // `raw_src..raw_src + raw_len` lies inside the permanently mapped title image.
+                    unsafe {
+                        if raw_len > 0 {
+                            std::ptr::copy_nonoverlapping(raw_src as *const u8, dst as *mut u8, raw_len);
+                        }
+                        if zero_len > 0 {
+                            std::ptr::write_bytes((dst + raw_len) as *mut u8, 0, zero_len);
+                        }
+                    }
+                    return Some(dst);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    None
+}
+
+/// Lock-free release of a manual TLS block back to the slab bitmap.
+fn free_manual_tls_slot(block: usize) {
+    let slab = MANUAL_TLS_SLAB.load(Ordering::Acquire);
+    let stride = MANUAL_TLS_STRIDE.load(Ordering::Relaxed);
+    if slab == 0 || stride == 0 || block < slab {
+        return;
+    }
+    let off = block - slab;
+    if off % stride != 0 {
+        return;
+    }
+    let idx = off / stride;
+    if idx >= MANUAL_TLS_SLOTS {
+        return;
+    }
+    MANUAL_TLS_BITMAP[idx / 64].fetch_and(!(1u64 << (idx % 64)), Ordering::Release);
+}
+
 /// `LARP_REMONO_INLINE_TLS` (default ON): eliminate out-of-line `call/ret`
 /// static TLS thunks using verified x64 TEB `TlsSlots` (falling back to
 /// inline `gs:[0x58] + lea` + thunk page if low TEB slots are unavailable).
@@ -117,9 +235,10 @@ fn opt_inline_tls() -> bool {
     }
 }
 
-/// Populates this thread's two dedicated TEB `TlsSlots` (`val` and `ptr`) from
-/// `gs:[0x58][title_tls_index]`. Lock-free and allocation-free so it is safe to
-/// invoke at the top of our `.CRT$XLAV` TLS callback on every `DLL_THREAD_ATTACH`.
+/// Populates this thread's two dedicated TEB `TlsSlots` (`val` and `ptr`), either
+/// from our lock-free manual 2 MiB TLS slab (`LARP_LARGE_IMAGE`) or from
+/// `gs:[0x58][title_tls_index]`. Lock-free, allocation-free, and idempotent so it
+/// is safe to invoke at the top of `.CRT$XLAV` on every `DLL_THREAD_ATTACH`.
 #[inline]
 pub(crate) fn init_this_thread() {
     let val_off = FAST_VAL_OFF.load(Ordering::Acquire);
@@ -127,8 +246,36 @@ pub(crate) fn init_this_thread() {
         return;
     }
     let ptr_off = FAST_PTR_OFF.load(Ordering::Relaxed);
+    if ptr_off == 0 {
+        return;
+    }
+    if MANUAL_TLS_SLAB.load(Ordering::Acquire) != 0 {
+        // SAFETY: reads this thread's own TEB (`gs:[0x30]`) and populates our
+        // two dedicated Win32 `TlsAlloc` slots once per thread.
+        unsafe {
+            let teb: usize;
+            std::arch::asm!(
+                "mov {teb}, gs:[0x30]",
+                teb = out(reg) teb,
+                options(nostack, readonly, preserves_flags),
+            );
+            if teb == 0 {
+                return;
+            }
+            let val_slot = (teb + val_off as usize) as *mut usize;
+            if val_slot.read() != 0 {
+                return;
+            }
+            if let Some(block) = alloc_manual_tls_slot() {
+                let ptr_slot = (teb + ptr_off as usize) as *mut usize;
+                val_slot.write(block);
+                ptr_slot.write(val_slot as usize);
+            }
+        }
+        return;
+    }
     let index = TITLE_INDEX.load(Ordering::Relaxed);
-    if ptr_off == 0 || index == u32::MAX {
+    if index == u32::MAX {
         return;
     }
     // SAFETY: reads this thread's own TEB (`gs:[0x30]` and `gs:[0x58]`) and
@@ -154,6 +301,40 @@ pub(crate) fn init_this_thread() {
         let ptr_slot = (teb + ptr_off as usize) as *mut usize;
         val_slot.write(block);
         ptr_slot.write(val_slot as usize);
+    }
+}
+
+/// Releases this thread's manual TLS slot on `DLL_THREAD_DETACH` (no-op when
+/// using OS-managed `LoadLibraryExW` static TLS).
+#[inline]
+pub(crate) fn fini_this_thread() {
+    if MANUAL_TLS_SLAB.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let val_off = FAST_VAL_OFF.load(Ordering::Acquire);
+    let ptr_off = FAST_PTR_OFF.load(Ordering::Relaxed);
+    if val_off == 0 || ptr_off == 0 {
+        return;
+    }
+    // SAFETY: reads and clears our own private TEB TLS slots on thread exit.
+    unsafe {
+        let teb: usize;
+        std::arch::asm!(
+            "mov {teb}, gs:[0x30]",
+            teb = out(reg) teb,
+            options(nostack, readonly, preserves_flags),
+        );
+        if teb == 0 {
+            return;
+        }
+        let val_slot = (teb + val_off as usize) as *mut usize;
+        let ptr_slot = (teb + ptr_off as usize) as *mut usize;
+        let block = val_slot.read();
+        if block != 0 {
+            val_slot.write(0);
+            ptr_slot.write(0);
+            free_manual_tls_slot(block);
+        }
     }
 }
 
@@ -318,6 +499,195 @@ fn init_existing_threads(index: u32, val_off: u32, ptr_off: u32) -> usize {
     inited
 }
 
+/// Initializes our manual static TLS slots on any threads that already existed
+/// before `redirect_manual()` ran. Allocates each candidate slot BEFORE
+/// suspending the peer thread so zero locks/allocs run while suspended.
+fn init_existing_threads_manual(val_off: u32, ptr_off: u32) -> usize {
+    let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    let mut tids = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap != INVALID_HANDLE_VALUE {
+            let mut entry = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
+                ..std::mem::zeroed()
+            };
+            let mut more = Thread32First(snap, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
+                    tids.push(entry.th32ThreadID);
+                }
+                more = Thread32Next(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+        }
+    }
+    let mut inited = 0usize;
+    let mut spare: Option<usize> = None;
+    for tid in tids {
+        let candidate = match spare.take().or_else(alloc_manual_tls_slot) {
+            Some(b) => b,
+            None => break,
+        };
+        let mut used = false;
+        unsafe {
+            let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, 0, tid);
+            if !h.is_null() {
+                if SuspendThread(h) != u32::MAX {
+                    let mut tbi: ThreadBasicInformationData = std::mem::zeroed();
+                    let status = NtQueryInformationThread(
+                        h,
+                        ThreadBasicInformation,
+                        (&raw mut tbi).cast(),
+                        size_of::<ThreadBasicInformationData>() as u32,
+                        std::ptr::null_mut(),
+                    );
+                    if status == 0 && tbi.exit_status == STATUS_PENDING && tbi.teb_base_address != 0 {
+                        let teb = tbi.teb_base_address;
+                        let val_slot = (teb + val_off as usize) as *mut usize;
+                        if val_slot.read_volatile() == 0 {
+                            let ptr_slot = (teb + ptr_off as usize) as *mut usize;
+                            val_slot.write_volatile(candidate);
+                            ptr_slot.write_volatile(val_slot as usize);
+                            used = true;
+                            inited += 1;
+                        }
+                    }
+                    ResumeThread(h);
+                }
+                CloseHandle(h);
+            }
+        }
+        if !used {
+            spare = Some(candidate);
+        }
+    }
+    if let Some(unused) = spare {
+        free_manual_tls_slot(unused);
+    }
+    inited
+}
+
+/// Sets up lock-free 2 MiB large-page static TLS for a manually-mapped title
+/// executable (`LARP_LARGE_IMAGE`) and rewrites 100% of `gs:[0x58]` loads in
+/// `.text` to read our two dedicated TEB `TlsSlots` with zero thunks.
+///
+/// # Safety
+/// `base` is a manually-mapped, relocated PE32+ image (`info`) not yet running.
+pub(crate) unsafe fn redirect_manual(base: usize, info: &ImageInfo) -> Result<usize> {
+    let Some(tls) = &info.tls else { return Ok(0) };
+    let dir = base + tls.directory_rva as usize;
+    // SAFETY: TLS directory lies inside the mapped, relocated image.
+    let (raw_start, raw_end, index_at, zero_fill) = unsafe {
+        let raw_start = ((dir + TLS64_START_ADDRESS_OF_RAW_DATA) as *const usize).read();
+        let raw_end = ((dir + TLS64_END_ADDRESS_OF_RAW_DATA) as *const usize).read();
+        let index_at = ((dir + TLS64_ADDRESS_OF_INDEX) as *const usize).read() as *mut u32;
+        let zero_fill = ((dir + TLS64_SIZE_OF_ZERO_FILL) as *const u32).read() as usize;
+        (raw_start, raw_end, index_at, zero_fill)
+    };
+    if raw_end < raw_start || index_at.is_null() {
+        bail!("invalid TLS directory in large-page image");
+    }
+    let raw_len = raw_end - raw_start;
+    let total_len = raw_len.saturating_add(zero_fill).max(64);
+    // Page-align each thread's static TLS block (eliminates false sharing across cores).
+    let stride = total_len.next_multiple_of(4096);
+    let slab_bytes = stride.checked_mul(MANUAL_TLS_SLOTS).ok_or_else(|| anyhow::anyhow!("TLS slab overflow"))?;
+
+    let Some((s_val, s_ptr, val_off, ptr_off)) = try_alloc_fast_teb_slots() else {
+        bail!("low TEB TlsSlots (< 64) unavailable for LARP_LARGE_IMAGE");
+    };
+
+    // Allocate the 1024-thread static TLS slab on 2 MiB large pages if possible, else normal pages.
+    let lp_min = unsafe { GetLargePageMinimum() };
+    let mut slab_large = false;
+    let slab_mem = if lp_min != 0 {
+        let lp_bytes = slab_bytes.next_multiple_of(lp_min);
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                lp_bytes,
+                MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                PAGE_READWRITE,
+            )
+        };
+        if !p.is_null() {
+            slab_large = true;
+            p
+        } else {
+            unsafe { VirtualAlloc(std::ptr::null(), slab_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+        }
+    } else {
+        unsafe { VirtualAlloc(std::ptr::null(), slab_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+    };
+    if slab_mem.is_null() {
+        unsafe {
+            TlsFree(s_ptr);
+            TlsFree(s_val);
+        }
+        bail!("VirtualAlloc for manual static TLS slab failed: {}", std::io::Error::last_os_error());
+    }
+
+    for w in &MANUAL_TLS_BITMAP {
+        w.store(0, Ordering::Relaxed);
+    }
+    MANUAL_TLS_RAW_SRC.store(raw_start, Ordering::Relaxed);
+    MANUAL_TLS_RAW_LEN.store(raw_len, Ordering::Relaxed);
+    MANUAL_TLS_ZERO_LEN.store(zero_fill, Ordering::Relaxed);
+    MANUAL_TLS_STRIDE.store(stride, Ordering::Relaxed);
+    MANUAL_TLS_SLAB.store(slab_mem as usize, Ordering::Release);
+    FAST_PTR_OFF.store(ptr_off, Ordering::Relaxed);
+    FAST_VAL_OFF.store(val_off, Ordering::Release);
+
+    init_this_thread();
+    let existing_inited = init_existing_threads_manual(val_off, ptr_off);
+
+    let mut patched = 0usize;
+    let mut collapsed = 0usize;
+    let mut direct_slot = 0usize;
+    for section in info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+    {
+        let start = base + section.rva as usize;
+        let len = section.virtual_size as usize;
+        let mut old = 0u32;
+        if !unsafe { crate::windows::protect_image(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } {
+            bail!("VirtualProtect(code) failed: {}", std::io::Error::last_os_error());
+        }
+        let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
+        let (p, col, dir_cnt) = patch_with_teb_slots(code, start, index_at as usize, val_off, ptr_off);
+        patched += p;
+        collapsed += col;
+        direct_slot += dir_cnt;
+        unsafe {
+            crate::windows::restore_image_protect(start as _, len, old);
+            FlushInstructionCache(GetCurrentProcess(), start as _, len);
+        }
+    }
+    // `_tls_index = 0` so `[r_base + _tls_index * 8]` reads `TEB.TlsSlots[slot_val]`.
+    unsafe { index_at.write(0) };
+
+    tracing::info!(
+        slot_val = s_val,
+        slot_ptr = s_ptr,
+        val_off = format_args!("{val_off:#x}"),
+        ptr_off = format_args!("{ptr_off:#x}"),
+        raw_len,
+        zero_fill,
+        stride,
+        slab_mib = slab_bytes >> 20,
+        slab_large,
+        existing_inited,
+        collapsed,
+        direct_slot,
+        total = patched,
+        "reMono (LARP_LARGE_IMAGE): manual static TLS slab active (100% TEB-inlined, zero thunks)"
+    );
+    Ok(patched)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -367,7 +737,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         let len = section.virtual_size as usize;
         let mut old = 0;
         // SAFETY: the section is part of the mapped image.
-        if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        if !unsafe { crate::windows::protect_image(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } {
             bail!(
                 "VirtualProtect(code) failed: {}",
                 std::io::Error::last_os_error()
@@ -394,7 +764,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
-            VirtualProtect(start as _, len, old, &mut old);
+            crate::windows::restore_image_protect(start as _, len, old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
     }

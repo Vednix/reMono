@@ -1801,12 +1801,7 @@ static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)>
 /// module's block: a write at a title offset there lands past its end, in
 /// whatever the heap put behind it.
 pub(crate) fn title_tls_block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    let index = larp_loader::title_tls_index().unwrap_or(0) as usize;
-    // SAFETY: the array has a slot for every TLS index of the process.
-    unsafe { ((array + index * 8) as *const usize).read() }
+    larp_loader::current_title_tls_block()
 }
 
 /// The camera of the frame the calling thread draws, from the title's
@@ -1815,22 +1810,14 @@ pub(crate) fn title_tls_block() -> usize {
 /// flags). For frame generation (`larp_gpu::dlssfg`), which checks it
 /// against the dispatch.
 fn camera() -> Option<larp_hle::dlssfg::Camera> {
-    let (v, base, tls_index) = VIEWPORTS.get()?;
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    if array == 0 {
+    let (v, base, _tls_index) = VIEWPORTS.get()?;
+    let block = larp_loader::current_title_tls_block();
+    if block == 0 {
         return None;
     }
-    // SAFETY: the thread's TLS array and, if the thread has one, the
-    // title's static block in it (the dispatch is recorded by a thread of
-    // the title's); the title's globals in its mapped image, the index
-    // bounded so that the record read is inside it.
+    // SAFETY: the thread's title static TLS block and globals in its mapped
+    // image, with `index` bounded so the record read is inside the table.
     unsafe {
-        let block = ((array + 8 * *tls_index as usize) as *const usize).read();
-        if block == 0 {
-            return None;
-        }
         let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
         let index = ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile();
         if !(0..16).contains(&index) {
@@ -1849,9 +1836,10 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     let Some(viewports) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
         return false;
     };
-    let Some(tls_index) = larp_loader::title_tls_index() else {
+    if !larp_loader::has_title_tls() {
         return false;
-    };
+    }
+    let tls_index = larp_loader::title_tls_index().unwrap_or(0);
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
     true

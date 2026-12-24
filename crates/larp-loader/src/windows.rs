@@ -5,19 +5,95 @@ use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
+use larp_pe::layout::{self, dir};
 use larp_pe::{ImageInfo, ImportSymbol};
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, HMODULE, SetLastError};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable,
+    RtlDeleteFunctionTable,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE,
+    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
     prepare,
 };
+
+/// Address range `[LARGE_IMAGE_BASE, LARGE_IMAGE_END)` of a main title image
+/// mapped onto 2 MiB OS large pages (`MEM_LARGE_PAGES` + `PAGE_EXECUTE_READWRITE`).
+/// `VirtualProtect` on 4 KiB sub-ranges of a `MEM_LARGE_PAGES` region fails with
+/// `ERROR_INVALID_PARAMETER`, so patching helpers skip `VirtualProtect` inside
+/// this range (the mapping is already RWX) while still flushing the icache.
+static LARGE_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static LARGE_IMAGE_END: AtomicUsize = AtomicUsize::new(0);
+static EXTERNAL_MODS_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Notes whether any external `.dll`/`.asi` mods were loaded so `LARP_LARGE_IMAGE=auto`
+/// stays on `LoadLibraryExW` when mods expect `EnumProcessModules` to see the title DLL.
+pub fn set_external_mods_loaded(loaded: bool) {
+    EXTERNAL_MODS_LOADED.store(loaded, Ordering::Release);
+}
+
+/// Returns `true` if `addr` lies inside a manually-mapped 2 MiB large-page title image.
+#[inline]
+pub fn is_large_image_addr(addr: usize) -> bool {
+    let base = LARGE_IMAGE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let end = LARGE_IMAGE_END.load(Ordering::Relaxed);
+    addr >= base && addr < end
+}
+
+/// Makes `[addr, addr + len)` writable/executable for patching. Skips
+/// `VirtualProtect` when `addr` lies in a 2 MiB large-page title image
+/// (already mapped `PAGE_EXECUTE_READWRITE`).
+///
+/// # Safety
+/// Caller guarantees `[addr, addr + len)` is a valid mapped image range.
+#[inline]
+pub(crate) unsafe fn protect_image(
+    addr: *const c_void,
+    len: usize,
+    new_protect: u32,
+    old: &mut u32,
+) -> bool {
+    if is_large_image_addr(addr as usize) {
+        *old = PAGE_EXECUTE_READWRITE;
+        return true;
+    }
+    // SAFETY: forwarded from caller.
+    unsafe { VirtualProtect(addr, len, new_protect, old) != 0 }
+}
+
+/// Restores protection previously changed by [`protect_image`].
+///
+/// # Safety
+/// Caller guarantees `[addr, addr + len)` matches the prior [`protect_image`] call.
+#[inline]
+pub(crate) unsafe fn restore_image_protect(addr: *const c_void, len: usize, old: u32) {
+    if is_large_image_addr(addr as usize) {
+        return;
+    }
+    let mut ignored = 0u32;
+    // SAFETY: forwarded from caller.
+    unsafe {
+        VirtualProtect(addr, len, old, &mut ignored);
+    }
+}
 
 /// A title image mapped into this process. A clone names the same mapping
 /// (no reference of its own): unload one copy only.
@@ -26,6 +102,8 @@ pub struct LoadedImage {
     module: HMODULE,
     path: PathBuf,
     info: ImageInfo,
+    large_pages: bool,
+    pdata_ptr: usize,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
@@ -49,46 +127,320 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
-/// Writes the prepared copy into `dir` and maps it with the Windows loader.
+/// Whether `LARP_LARGE_IMAGE` should map the main title executable onto 2 MiB
+/// OS large pages (opt-in: `1`/`on`/`true`/`yes`; default OFF to preserve
+/// `EnumProcessModules` compatibility for third-party `.dll`/`.asi` mods and
+/// stable steady-state mean FPS across Zen 3 L2-TLB workloads).
+fn large_image_wanted() -> bool {
+    matches!(
+        std::env::var("LARP_LARGE_IMAGE").ok().as_deref().map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// Ensures `SeLockMemoryPrivilege` is active on this process token.
+pub(crate) fn enable_lock_memory_privilege() -> bool {
+    // SAFETY: queries and adjusts only our own process token.
+    unsafe {
+        let process = GetCurrentProcess();
+        let mut token = std::ptr::null_mut();
+        let mut change: TOKEN_PRIVILEGES = std::mem::zeroed();
+        change.PrivilegeCount = 1;
+        change.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if LookupPrivilegeValueW(
+            std::ptr::null(),
+            windows_sys::w!("SeLockMemoryPrivilege"),
+            &mut change.Privileges[0].Luid,
+        ) == 0
+            || OpenProcessToken(process, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0
+        {
+            return false;
+        }
+        SetLastError(0);
+        let ok = AdjustTokenPrivileges(
+            token,
+            0,
+            &change,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let err = GetLastError();
+        CloseHandle(token);
+        ok != 0 && err == 0
+    }
+}
+
+/// Applies base relocations from `prepared.bytes` onto the mapped PE image at `base`.
+///
+/// # Safety
+/// `base..base + size_of_image` is writable memory holding the copied headers & sections.
+unsafe fn apply_pe_relocations(
+    base: usize,
+    size_of_image: usize,
+    preferred_base: u64,
+    bytes: &[u8],
+) -> Result<usize> {
+    let Some(dir_off) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
+        return Ok(0);
+    };
+    let reloc_rva = layout::read_u32(bytes, dir_off).unwrap_or(0) as usize;
+    let reloc_size = layout::read_u32(bytes, dir_off + 4).unwrap_or(0) as usize;
+    if reloc_rva == 0 || reloc_size == 0 {
+        return Ok(0);
+    }
+    if reloc_rva.saturating_add(reloc_size) > size_of_image {
+        bail!("BASERELOC directory outside mapped image");
+    }
+    let delta = (base as u64).wrapping_sub(preferred_base);
+    if delta == 0 {
+        return Ok(0);
+    }
+    let mut applied = 0usize;
+    let mut off = reloc_rva;
+    let end = reloc_rva + reloc_size;
+    while off + 8 <= end {
+        // SAFETY: bounds checked within `base..base + size_of_image`.
+        let page_rva = unsafe { ((base + off) as *const u32).read_unaligned() } as usize;
+        let block_size = unsafe { ((base + off + 4) as *const u32).read_unaligned() } as usize;
+        if block_size < 8 || off + block_size > end {
+            bail!("malformed relocation block at RVA {off:#x} (size {block_size})");
+        }
+        let mut e_off = off + 8;
+        while e_off + 2 <= off + block_size {
+            let entry = unsafe { ((base + e_off) as *const u16).read_unaligned() };
+            let kind = entry >> 12;
+            let disp = (entry & 0x0FFF) as usize;
+            match kind {
+                0 => {} // IMAGE_REL_BASED_ABSOLUTE (padding / cleared callback reloc)
+                10 => {
+                    // IMAGE_REL_BASED_DIR64
+                    let target = page_rva.checked_add(disp).context("DIR64 RVA overflow")?;
+                    if target.saturating_add(8) > size_of_image {
+                        bail!("DIR64 relocation target {target:#x} outside image");
+                    }
+                    let ptr = (base + target) as *mut u64;
+                    let val = unsafe { ptr.read_unaligned() };
+                    unsafe { ptr.write_unaligned(val.wrapping_add(delta)) };
+                    applied += 1;
+                }
+                3 => {
+                    // IMAGE_REL_BASED_HIGHLOW
+                    let target = page_rva.checked_add(disp).context("HIGHLOW RVA overflow")?;
+                    if target.saturating_add(4) > size_of_image {
+                        bail!("HIGHLOW relocation target {target:#x} outside image");
+                    }
+                    let ptr = (base + target) as *mut u32;
+                    let val = unsafe { ptr.read_unaligned() };
+                    unsafe { ptr.write_unaligned(val.wrapping_add(delta as u32)) };
+                    applied += 1;
+                }
+                other => {
+                    bail!("unsupported PE relocation type {other} at RVA {:#x}", page_rva + disp);
+                }
+            }
+            e_off += 2;
+        }
+        off += block_size;
+    }
+    Ok(applied)
+}
+
+/// Attempts to manually map a relocatable main title executable onto 2 MiB OS
+/// large pages (`MEM_LARGE_PAGES`) so `.text` (~95 MiB = 48 × 2 MiB pages) fits
+/// inside Zen 3's 64-entry L1 ITLB and `.rdata`/`.data` (~77 MiB = 39 pages)
+/// eliminates 4 KiB page-walk misses across all RAGE threads.
+/// Returns `Ok(None)` cleanly on any fallback condition.
+fn try_load_large_image(prepared: &PreparedImage, path: PathBuf) -> Option<LoadedImage> {
+    if prepared.info.is_dll() || !prepared.info.has_relocations || !large_image_wanted() {
+        return None;
+    }
+    // SAFETY: pure OS query.
+    let lp_min = unsafe { GetLargePageMinimum() };
+    if lp_min == 0 || !enable_lock_memory_privilege() {
+        tracing::info!(
+            lp_min,
+            "reMono (LARP_LARGE_IMAGE): SeLockMemoryPrivilege unavailable, using LoadLibraryExW"
+        );
+        return None;
+    }
+    let size_of_image = prepared.info.size_of_image as usize;
+    let alloc_size = size_of_image.checked_next_multiple_of(lp_min)?;
+    let opt = layout::optional_header_offset(&prepared.bytes)?;
+    let size_of_headers = layout::read_u32(&prepared.bytes, opt + 60)? as usize;
+    if size_of_headers == 0 || size_of_headers > prepared.bytes.len() || size_of_headers > size_of_image {
+        return None;
+    }
+
+    // SAFETY: `SeLockMemoryPrivilege` is active; allocates zeroed 2 MiB RWX large pages.
+    let mem = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            alloc_size,
+            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+            PAGE_EXECUTE_READWRITE,
+        )
+    };
+    if mem.is_null() {
+        let err = std::io::Error::last_os_error();
+        tracing::warn!(
+            alloc_mib = alloc_size >> 20,
+            error = %err,
+            "reMono (LARP_LARGE_IMAGE): 2 MiB VirtualAlloc failed, falling back to LoadLibraryExW"
+        );
+        return None;
+    }
+    let base = mem as usize;
+
+    let fail = |reason: &str, pdata_ptr: usize| -> Option<LoadedImage> {
+        tracing::warn!(reason, "reMono (LARP_LARGE_IMAGE): fallback to LoadLibraryExW");
+        unsafe {
+            if pdata_ptr != 0 {
+                RtlDeleteFunctionTable(pdata_ptr as *const IMAGE_RUNTIME_FUNCTION_ENTRY);
+            }
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+        LARGE_IMAGE_BASE.store(0, Ordering::Release);
+        LARGE_IMAGE_END.store(0, Ordering::Release);
+        None
+    };
+
+    // 1. Copy PE headers and every section into the zeroed 2 MiB allocation.
+    unsafe {
+        std::ptr::copy_nonoverlapping(prepared.bytes.as_ptr(), base as *mut u8, size_of_headers);
+        for s in &prepared.info.sections {
+            let max_va = if s.virtual_size == 0 { s.file_size } else { s.virtual_size };
+            let copy_len = (s.file_size as usize).min(max_va as usize);
+            if copy_len == 0 {
+                continue;
+            }
+            let src_off = s.file_offset as usize;
+            let dst_off = s.rva as usize;
+            if src_off.saturating_add(copy_len) > prepared.bytes.len()
+                || dst_off.saturating_add(copy_len) > size_of_image
+            {
+                return fail("section bounds outside image", 0);
+            }
+            std::ptr::copy_nonoverlapping(
+                prepared.bytes.as_ptr().add(src_off),
+                (base + dst_off) as *mut u8,
+                copy_len,
+            );
+        }
+    }
+
+    // 2. Apply base relocations (`IMAGE_REL_BASED_DIR64` / `HIGHLOW`).
+    let relocs = match unsafe {
+        apply_pe_relocations(base, size_of_image, prepared.info.image_base, &prepared.bytes)
+    } {
+        Ok(n) => n,
+        Err(e) => return fail(&format!("relocations failed: {e}"), 0),
+    };
+
+    // 3. Register `.pdata` unwind table so Windows SEH / C++ exceptions / stack walks work.
+    let mut pdata_ptr = 0usize;
+    let mut pdata_entries = 0u32;
+    if let Some(dir_off) = layout::data_directory_offset(&prepared.bytes, dir::EXCEPTION) {
+        let pdata_rva = layout::read_u32(&prepared.bytes, dir_off).unwrap_or(0) as usize;
+        let pdata_size = layout::read_u32(&prepared.bytes, dir_off + 4).unwrap_or(0) as usize;
+        if pdata_rva != 0 && pdata_size >= 12 && pdata_rva.saturating_add(pdata_size) <= size_of_image {
+            let ptr = (base + pdata_rva) as *const IMAGE_RUNTIME_FUNCTION_ENTRY;
+            let count = (pdata_size / 12) as u32;
+            // SAFETY: `.pdata` lies inside our permanently mapped image until `unload()`.
+            if !unsafe { RtlAddFunctionTable(ptr, count, base as u64) } {
+                return fail("RtlAddFunctionTable failed", 0);
+            }
+            pdata_ptr = ptr as usize;
+            pdata_entries = count;
+        }
+    }
+
+    // Publish large-image address range BEFORE TLS & instruction patching.
+    LARGE_IMAGE_END.store(base + alloc_size, Ordering::Relaxed);
+    LARGE_IMAGE_BASE.store(base, Ordering::Release);
+
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), mem, size_of_image);
+    }
+
+    let loaded = LoadedImage {
+        module: mem,
+        path,
+        info: prepared.info.clone(),
+        large_pages: true,
+        pdata_ptr,
+    };
+
+    // 4. Set up lock-free 2 MiB large-page static TLS + rewrite 100% of `gs:[0x58]` loads.
+    if let Err(e) = unsafe { crate::tls::redirect_manual(loaded.base(), &loaded.info) } {
+        return fail(&format!("manual static TLS failed: {e}"), pdata_ptr);
+    }
+
+    tracing::info!(
+        base = format_args!("{:#x}", base),
+        alloc_mib = alloc_size >> 20,
+        pages_2m = alloc_size / lp_min,
+        relocs,
+        pdata_entries,
+        "reMono (LARP_LARGE_IMAGE): mapped main title executable onto 2 MiB OS large pages"
+    );
+    Some(loaded)
+}
+
+/// Writes the prepared copy into `dir` and maps it with the Windows loader
+/// (or directly onto 2 MiB OS large pages when `LARP_LARGE_IMAGE` is active).
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     larp_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
-    write_if_changed(&path, &prepared.bytes)?;
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
-    // and no imports, so loading it runs no title code.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-    if module.is_null() {
-        bail!(
-            "LoadLibraryExW({}) failed: {}{}",
-            path.display(),
-            std::io::Error::last_os_error(),
-            if prepared.info.has_relocations {
-                ""
-            } else {
-                " (image has no relocations; its preferred base may be taken)"
-            }
-        );
-    }
-    let loaded = LoadedImage {
-        module,
-        path,
-        info: prepared.info.clone(),
+    let loaded = if let Some(large) = try_load_large_image(prepared, path.clone()) {
+        large
+    } else {
+        write_if_changed(&path, &prepared.bytes)?;
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
+        // and no imports, so loading it runs no title code.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if module.is_null() {
+            bail!(
+                "LoadLibraryExW({}) failed: {}{}",
+                path.display(),
+                std::io::Error::last_os_error(),
+                if prepared.info.has_relocations {
+                    ""
+                } else {
+                    " (image has no relocations; its preferred base may be taken)"
+                }
+            );
+        }
+        let loaded = LoadedImage {
+            module,
+            path,
+            info: prepared.info.clone(),
+            large_pages: false,
+            pdata_ptr: 0,
+        };
+        // A DLL indexes its TLS properly; only an exe assumes index 0.
+        if !loaded.info.is_dll() {
+            // SAFETY: just mapped, and no title code has run.
+            unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        }
+        loaded
     };
-    // A DLL indexes its TLS properly; only an exe assumes index 0.
-    if !loaded.info.is_dll() {
-        // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
-    }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
+        large_pages = loaded.large_pages,
         path = %loaded.path.display(),
         "image mapped"
     );
@@ -197,6 +549,16 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 impl LoadedImage {
     pub fn base(&self) -> usize {
         self.module as usize
+    }
+
+    /// The prepared file's basename (for crash & diagnostics labels).
+    pub(crate) fn file_name(&self) -> Option<&str> {
+        self.path.file_name()?.to_str()
+    }
+
+    /// True if this image was manually mapped onto 2 MiB OS large pages.
+    pub fn is_large_pages(&self) -> bool {
+        self.large_pages
     }
 
     /// Parsed from the original image (imports, entry point, TLS callbacks).
@@ -376,7 +738,7 @@ impl LoadedImage {
             let slot = (self.base() + rva as usize) as *mut u64;
             let mut old = 0;
             // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
+            if !unsafe { protect_image(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } {
                 bail!(
                     "VirtualProtect(IAT slot {rva:#x}) failed: {}",
                     std::io::Error::last_os_error()
@@ -384,9 +746,8 @@ impl LoadedImage {
             }
             // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
             unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
             // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+            unsafe { restore_image_protect(slot as *const c_void, 8, old) };
         }
         Ok(())
     }
@@ -518,7 +879,18 @@ impl LoadedImage {
     pub unsafe fn unload(self) {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
-        unsafe { FreeLibrary(self.module) };
+        unsafe {
+            if self.large_pages {
+                if self.pdata_ptr != 0 {
+                    RtlDeleteFunctionTable(self.pdata_ptr as *const IMAGE_RUNTIME_FUNCTION_ENTRY);
+                }
+                LARGE_IMAGE_BASE.store(0, Ordering::Release);
+                LARGE_IMAGE_END.store(0, Ordering::Release);
+                VirtualFree(self.module, 0, MEM_RELEASE);
+            } else {
+                FreeLibrary(self.module);
+            }
+        }
     }
 }
 
@@ -539,14 +911,55 @@ pub enum SlotError {
 
 unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
     let mut old = 0;
-    if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
+    if !unsafe { protect_image(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } {
         return Err(SlotError::Unwritable {
             rva,
             error: std::io::Error::last_os_error(),
         });
     }
     unsafe { slot.write_volatile(value) };
-    let mut ignored = 0;
-    unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+    unsafe { restore_image_protect(slot as *const c_void, 8, old) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_pe_relocations_patches_dir64_and_skips_absolute() {
+        const PREFERRED: u64 = 0x1_4000_0000;
+        const OPT: usize = 0x58;
+        let mut pe = vec![0u8; 0x3000];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x54..0x56].copy_from_slice(&0xF0u16.to_le_bytes());
+        pe[OPT..OPT + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        pe[OPT + 24..OPT + 32].copy_from_slice(&PREFERRED.to_le_bytes());
+        pe[OPT + 56..OPT + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+        pe[OPT + 108..OPT + 112].copy_from_slice(&16u32.to_le_bytes());
+        // BASERELOC directory at RVA 0x2000, size 16 bytes (header 8 + 4 entries)
+        let dir_at = OPT + 112 + 8 * dir::BASERELOC;
+        pe[dir_at..dir_at + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[dir_at + 4..dir_at + 8].copy_from_slice(&16u32.to_le_bytes());
+        // Target qwords at RVA 0x1010 (DIR64) and 0x1018 (ABSOLUTE = untouched)
+        pe[0x1010..0x1018].copy_from_slice(&(PREFERRED + 0x1234).to_le_bytes());
+        pe[0x1018..0x1020].copy_from_slice(&0u64.to_le_bytes());
+        // Reloc block: page 0x1000, size 16, entries [DIR64+0x10, ABSOLUTE+0x18, 0, 0]
+        pe[0x2000..0x2004].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[0x2004..0x2008].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x2008..0x200A].copy_from_slice(&0xA010u16.to_le_bytes());
+        pe[0x200A..0x200C].copy_from_slice(&0x0018u16.to_le_bytes());
+
+        let mut mapped = pe.clone();
+        let base = mapped.as_mut_ptr() as usize;
+        let count = unsafe { apply_pe_relocations(base, mapped.len(), PREFERRED, &pe) }.unwrap();
+        assert_eq!(count, 1);
+        let patched = u64::from_le_bytes(mapped[0x1010..0x1018].try_into().unwrap());
+        let untouched = u64::from_le_bytes(mapped[0x1018..0x1020].try_into().unwrap());
+        assert_eq!(patched, base as u64 + 0x1234);
+        assert_eq!(untouched, 0);
+    }
 }

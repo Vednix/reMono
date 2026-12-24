@@ -29,6 +29,92 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
+/// Resolves a named export directly from the mapped PE32+ export directory at
+/// `base`. Works even when `base` was manually mapped onto 2 MiB OS large pages
+/// (`LARP_LARGE_IMAGE`) outside the Windows PEB module list where `GetProcAddress`
+/// returns NULL.
+///
+/// # Safety
+/// `base` must point to a mapped PE32+ image kept alive for the call.
+pub unsafe fn pe_export(base: usize, name: &std::ffi::CStr) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    unsafe {
+        if (base as *const u16).read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let lfanew = ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        let nt = base.checked_add(lfanew)?;
+        if (nt as *const u32).read_unaligned() != 0x0000_4550 {
+            return None;
+        }
+        let opt = nt + 24;
+        if (opt as *const u16).read_unaligned() != 0x020B {
+            return None;
+        }
+        let size_of_image = ((opt + 56) as *const u32).read_unaligned() as usize;
+        let num_dirs = ((opt + 108) as *const u32).read_unaligned() as usize;
+        if num_dirs == 0 {
+            return None;
+        }
+        // DataDirectory[0] = Export Directory (RVA at +112, Size at +116)
+        let exp_rva = ((opt + 112) as *const u32).read_unaligned() as usize;
+        let exp_size = ((opt + 116) as *const u32).read_unaligned() as usize;
+        if exp_rva == 0 || exp_size < 40 || exp_rva.saturating_add(exp_size) > size_of_image {
+            return None;
+        }
+        let exp = base + exp_rva;
+        let num_funcs = ((exp + 20) as *const u32).read_unaligned() as usize;
+        let num_names = ((exp + 24) as *const u32).read_unaligned() as usize;
+        let funcs_rva = ((exp + 28) as *const u32).read_unaligned() as usize;
+        let names_rva = ((exp + 32) as *const u32).read_unaligned() as usize;
+        let ords_rva = ((exp + 36) as *const u32).read_unaligned() as usize;
+        if funcs_rva.saturating_add(num_funcs * 4) > size_of_image
+            || names_rva.saturating_add(num_names * 4) > size_of_image
+            || ords_rva.saturating_add(num_names * 2) > size_of_image
+        {
+            return None;
+        }
+        let want = name.to_bytes();
+        let names = (base + names_rva) as *const u32;
+        let ords = (base + ords_rva) as *const u16;
+        let funcs = (base + funcs_rva) as *const u32;
+        for i in 0..num_names {
+            let n_rva = names.add(i).read_unaligned() as usize;
+            if n_rva >= size_of_image {
+                continue;
+            }
+            let cstr = std::ffi::CStr::from_ptr((base + n_rva) as *const std::ffi::c_char);
+            if cstr.to_bytes() == want {
+                let ord = ords.add(i).read_unaligned() as usize;
+                if ord >= num_funcs {
+                    return None;
+                }
+                let f_rva = funcs.add(ord).read_unaligned() as usize;
+                // Skip forwarded exports (which lie inside the export directory range).
+                if f_rva == 0 || (f_rva >= exp_rva && f_rva < exp_rva + exp_size) {
+                    return None;
+                }
+                return Some(base + f_rva);
+            }
+        }
+        None
+    }
+}
+
+/// Returns `true` if `addr` is already committed with `PAGE_EXECUTE_READWRITE`
+/// (e.g. inside a 2 MiB `MEM_LARGE_PAGES` title image where `VirtualProtect` on
+/// 4 KiB sub-ranges returns `ERROR_INVALID_PARAMETER`).
+pub(crate) fn is_already_rwx(addr: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, VirtualQuery,
+    };
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(addr as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0 && mbi.State == MEM_COMMIT && (mbi.Protect & 0xff) == PAGE_EXECUTE_READWRITE
+}
+
 /// Original file of each title image we mapped, by base address.
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 

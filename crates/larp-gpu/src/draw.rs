@@ -7268,7 +7268,7 @@ impl State {
         &mut self,
         list: &HostList,
         p: &'static HostPipeline,
-        kind: PendingMeshKind,
+        mut kind: PendingMeshKind,
     ) -> bool {
         let Some(ring) = crate::mesh_emu::ring() else {
             return false;
@@ -7276,7 +7276,10 @@ impl State {
         let Some(emu) = p.mesh_emu.as_deref() else {
             return false;
         };
-        let cap = ring.slab_capacity;
+        let cap = crate::mesh_emu::packed_arena_cap(ring.slab_capacity);
+        if cap == 0 {
+            return false;
+        }
         let (direct_bytes, est_bytes, is_indirect) = match &kind {
             PendingMeshKind::Direct { groups } => {
                 let b = ((u64::from(*groups) + 1) * u64::from(emu.compute.group_bytes)).next_multiple_of(256);
@@ -7355,6 +7358,9 @@ impl State {
             return false;
         }
         if is_indirect {
+            if let PendingMeshKind::IndirectPacked { ref mut job } = kind {
+                job.meta_off = (cap as u32) + (self.pending_mesh_indirect_count as u32) * 16;
+            }
             self.pending_mesh_indirect_count += 1;
         } else {
             self.pending_mesh_direct_off += direct_bytes;
@@ -7582,13 +7588,20 @@ impl State {
         let mut disp_draw_sigs = None;
         let mut helper_bufs = [std::ptr::null_mut::<std::ffi::c_void>(); 16];
         let mut helper_len = 0usize;
+        let packed_slab = &ring.slabs[start_slab % ring.slabs.len()];
+        let packed_arena_va = packed_slab.gpu_va;
+        let packed_cap = crate::mesh_emu::packed_arena_cap(ring.slab_capacity);
         if has_indirect_packed {
+            if needs_vs_sync {
+                // Previous wave's VS/IA may still be reading `ring.slabs`; finish those reads
+                // BEFORE Phase A writes `arena_meta` into `packed_slab.resource`.
+                crate::barriers::mesh_emu_before_cs_batch(list, &ring.slabs);
+            }
             crate::cardzones::own(list, crate::mesh_emu::ZONE_HELPER);
-            let arena_va = ring.slabs[start_slab % ring.slabs.len()].gpu_va;
             helper_len = crate::mesh_emu::run_indirect_packed_batch(
                 list,
-                arena_va,
-                ring.slab_capacity,
+                packed_slab,
+                packed_cap,
                 packed_direct_off,
                 wave[..k].iter().filter_map(|d| match &d.kind {
                     PendingMeshKind::IndirectPacked { job } => Some(job),
@@ -7599,6 +7612,7 @@ impl State {
             .unwrap_or(0);
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            disp_draw_sigs = crate::mesh_emu::single_indirect_sigs();
         } else if has_indirect_single {
             crate::cardzones::own(list, crate::mesh_emu::ZONE_HELPER);
             helper_len = crate::mesh_emu::run_indirect_single_batch(
@@ -7618,7 +7632,13 @@ impl State {
         // Phase B: Mesh Compute pass into each draw's windows.
         crate::cardzones::own(list, crate::mesh_emu::ZONE_COMPUTE);
         crate::mesh_emu::note_wave_sync(needs_vs_sync);
-        if needs_vs_sync {
+        if has_indirect_packed {
+            crate::barriers::clamp_after_batch_with_slab_uav(
+                list,
+                &helper_bufs[..helper_len],
+                &packed_slab.resource,
+            );
+        } else if needs_vs_sync {
             crate::barriers::mesh_emu_wave_begin(list, &helper_bufs[..helper_len], &ring.slabs);
         } else if helper_len > 0 {
             crate::barriers::clamp_after_batch(list, &helper_bufs[..helper_len]);
@@ -7700,13 +7720,16 @@ impl State {
                     }
                 }
                 PendingMeshKind::IndirectPacked { job } => {
-                    if let Some(cs_sig) = crate::mesh_emu::packed_cs_sig(&emu.compute) {
+                    if let Some((disp_sig, _)) = disp_draw_sigs {
+                        // Pure 1-arg hardware ExecuteIndirect([DISPATCH]): root UAV stays
+                        // bound to the 64 MiB arena slab while `b240[3]` names the 16-byte
+                        // GPU-packed metadata tail entry `{win_off, eff_x, vtx_base, 0}`.
                         // SAFETY: open list; CS root signature, CS PSO, arena slab, and helper indirect buffer are live.
                         unsafe {
-                            l.ExecuteIndirect(cs_sig, 1, &job.dst_buf, job.cs_off, None, 0);
+                            self.sent.set(list, true, emu.compute.cs_uav_param, Arg::Uav, packed_arena_va);
+                            self.sent.constants(list, true, emu.compute.cs_cbv_param, &[0, 0, 0, job.meta_off]);
+                            l.ExecuteIndirect(disp_sig, 1, &job.dst_buf, job.cs_off, None, 0);
                         }
-                        self.sent.forget(true, emu.compute.cs_uav_param);
-                        self.sent.forget(true, emu.compute.cs_cbv_param);
                     }
                 }
             }
@@ -7718,6 +7741,7 @@ impl State {
         self.input_index = None;
         let topo_changed = self.ensure_triangle_list(list);
         let mut fx_idx = 0usize;
+        let mut arena_ibv_bound = false;
         for (draw_idx, d) in wave[..k].iter().enumerate() {
             while fx_idx < pending_fixed.len() && usize::from(pending_fixed[fx_idx].0) <= draw_idx {
                 match pending_fixed[fx_idx].1 {
@@ -7776,6 +7800,7 @@ impl State {
                         self.sent.set(list, false, emu.vs_srv_param, Arg::Srv, d.windows[0] + u64::from(vtx_off));
                         l.DrawIndexedInstanced(groups * 384, 1, 0, 0, 0);
                     }
+                    arena_ibv_bound = false;
                 }
                 PendingMeshKind::IndirectSingle { job, window_groups } => {
                     if let Some((_, draw_sig)) = disp_draw_sigs {
@@ -7794,15 +7819,28 @@ impl State {
                                 l.ExecuteIndirect(draw_sig, 1, &job.dst_buf, job.gfx_off + u64::from(w) * 20, None, 0);
                             }
                         }
+                        arena_ibv_bound = false;
                     }
                 }
                 PendingMeshKind::IndirectPacked { job } => {
-                    if let Some(gfx_sig) = crate::mesh_emu::packed_gfx_sig(&p.root, emu) {
+                    if let Some((_, draw_sig)) = disp_draw_sigs {
+                        // Pure 1-arg hardware ExecuteIndirect([DRAW_INDEXED]): bind the arena IBV
+                        // once per wave and arena SRV once per root signature; StartIndexLocation
+                        // and BaseVertexLocation address each draw's exact packed indices/vertices.
                         // SAFETY: open list; GFX root signature, GFX PSO, arena slab, and helper indirect buffer are live.
                         unsafe {
-                            l.ExecuteIndirect(gfx_sig, 1, &job.dst_buf, job.gfx_off, None, 0);
+                            if !arena_ibv_bound {
+                                let ibv = D3D12_INDEX_BUFFER_VIEW {
+                                    BufferLocation: packed_arena_va,
+                                    SizeInBytes: packed_cap as u32,
+                                    Format: DXGI_FORMAT_R32_UINT,
+                                };
+                                l.IASetIndexBuffer(Some(&ibv));
+                                arena_ibv_bound = true;
+                            }
+                            self.sent.set(list, false, emu.vs_srv_param, Arg::Srv, packed_arena_va);
+                            l.ExecuteIndirect(draw_sig, 1, &job.dst_buf, job.gfx_off, None, 0);
                         }
-                        self.sent.forget(false, emu.vs_srv_param);
                     }
                 }
             }
@@ -10552,13 +10590,13 @@ impl State {
             if crate::mesh_emu::batch_enabled()
                 && crate::mesh_emu::gpu_pack_enabled()
                 && !ring.slabs.is_empty()
+                && crate::mesh_emu::packed_arena_cap(ring.slab_capacity) > 0
                 && crate::mesh_emu::fits_single_packed_arena(
                     emu.compute.stat_slot,
                     emu.compute.group_bytes,
-                    ring.slab_capacity,
+                    crate::mesh_emu::packed_arena_cap(ring.slab_capacity),
                 )
-                && crate::mesh_emu::packed_cs_sig(&emu.compute).is_some()
-                && crate::mesh_emu::packed_gfx_sig(&p.root, emu).is_some()
+                && crate::mesh_emu::single_indirect_sigs().is_some()
             {
                 if let Some(job) = crate::mesh_emu::build_indirect_packed_job(
                     list,

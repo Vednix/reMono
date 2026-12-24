@@ -288,7 +288,9 @@ fn hooks() -> [usize; 2] {
                 let at = unsafe {
                     GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
                 }
-                .map_or(0, |f| f as usize);
+                .map(|f| f as usize)
+                .or_else(|| unsafe { crate::runtime::pe_export(base, c"__XMemAllocationHooks__") })
+                .unwrap_or(0);
                 tracing::debug!(found = at != 0, "xmem allocation hooks: looked up");
                 at
             }),

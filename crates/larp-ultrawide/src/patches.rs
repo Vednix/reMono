@@ -1146,9 +1146,11 @@ pub fn memory_patcher(o: Options) {
                     for (at, _, new) in &list {
                         let mut old = 0u32;
                         unsafe {
-                            VirtualProtect((base + at) as *mut c_void, new.len(), 0x40, &mut old);
+                            let changed = VirtualProtect((base + at) as *mut c_void, new.len(), 0x40, &mut old) != 0;
                             std::ptr::copy_nonoverlapping(new.as_ptr(), (base + at) as *mut u8, new.len());
-                            VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
+                            if changed {
+                                VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
+                            }
                         }
                     }
                     GATE.finish();

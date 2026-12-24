@@ -272,8 +272,22 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
     let zero = s.m.i32(0);
     let constants = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb, zero]);
     let first = s.m.extract(b, constants, 0);
-    let limit = s.m.extract(b, constants, 1);
-    let vtx_base = s.m.extract(b, constants, 2);
+    let limit_cb = s.m.extract(b, constants, 1);
+    let vtx_base_cb = s.m.extract(b, constants, 2);
+    // Optional GPU-packed arena metadata byte offset in `b240[3]`:
+    // - `0`: direct / fixed-window mode (`u240` points at window start, `b240[1..2]` hold `limit`/`vtx_base`).
+    // - `!= 0`: 1-arg GPU-packed mode (`u240` points at slab base, `u240[meta_off]` holds `{win_off, limit, vtx_base}`).
+    let meta_off = s.m.extract(b, constants, 3);
+    let is_packed = s.m.cmp(b, pred::NE, meta_off, zero);
+    let meta = load_vec(s, b, handle, meta_off, 4);
+    let p_win_off = s.m.extract(b, meta, 0);
+    let p_limit = s.m.extract(b, meta, 1);
+    let p_vtx_base = s.m.extract(b, meta, 2);
+    let p_vtx_id_base = s.m.extract(b, meta, 3);
+    let win_off = s.m.select(b, is_packed, p_win_off, zero);
+    let limit = s.m.select(b, is_packed, p_limit, limit_cb);
+    let vtx_base = s.m.select(b, is_packed, p_vtx_base, vtx_base_cb);
+    let vtx_id_base = s.m.select(b, is_packed, p_vtx_id_base, zero);
     // The raw group id addresses the current window; the title sees its
     // original group number even when a large dispatch is split.
     // `ACTIVE.output` is `None` here so `groupId.i32` is emitted directly without recursing.
@@ -287,11 +301,16 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
     // the trailing trash group at index `limit`, preventing VRAM corruption or TDR.
     let in_bounds = s.m.cmp(b, pred::IULT, id, limit);
     let safe_id = s.m.select(b, in_bounds, id, limit);
-    let idx_group = scale(s, b, safe_id, IDX_GROUP_BYTES);
+    let idx_group_rel = scale(s, b, safe_id, IDX_GROUP_BYTES);
+    let idx_group = s.m.bin(b, Bin::Add, win_off, idx_group_rel);
     let vtx_group_rel = scale(s, b, safe_id, stride * 128);
     let vtx_group = s.m.bin(b, Bin::Add, vtx_base, vtx_group_rel);
     let seven = s.m.i32(7);
-    let group_vtx_base = s.m.bin(b, Bin::Shl, safe_id, seven);
+    let local_vtx_base = s.m.bin(b, Bin::Shl, safe_id, seven);
+    // Bake `vtx_id_base` (`(vtx_base / g_vtx) * 128`, always a multiple of 128)
+    // directly into emitted indices because D3D12 `SV_VertexID` does NOT add
+    // `BaseVertexLocation` on `DrawIndexedInstanced`.
+    let group_vtx_base = s.m.bin(b, Bin::Add, vtx_id_base, local_vtx_base);
     let original = s.m.bin(b, Bin::Add, id, first);
     let lane = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
     let idx_off = scale(s, b, lane, 12);

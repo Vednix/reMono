@@ -1492,6 +1492,42 @@ pub(crate) fn clamp_after_batch(list: &HostList, resources: &[*mut std::ffi::c_v
     }
 }
 
+/// Single combined barrier after a GPU-packed helper pass when the active slab
+/// is already clean from previous VS reads: transitions `resources` to
+/// `INDIRECT_ARGUMENT` and orders the helper's metadata tail writes in `slab`
+/// before the mesh compute pass reads them (CS/UAV -> CS/UAV, zero VS/PS sync).
+pub(crate) fn clamp_after_batch_with_slab_uav(
+    list: &HostList,
+    resources: &[*mut std::ffi::c_void],
+    slab: &ID3D12Resource,
+) {
+    let none = Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX };
+    let mut batch = [none; 33];
+    let mut count = 0usize;
+    for &res in resources.iter().take(32) {
+        batch[count] = Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource: res,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if resources.len() > 32 {
+        clamp_after_batch(list, &resources[32..]);
+    }
+    batch[count] = Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        resource: slab.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    count += 1;
+    record_buffers(list, &batch[..count]);
+}
+
 pub(crate) fn mesh_emu_stats_copy_before(list: &HostList, stats: &ID3D12Resource) {
     let barrier = Buffer {
         sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],

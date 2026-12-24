@@ -44,8 +44,10 @@ use crate::detour::{DetourError, detour};
 pub const MAX_ADDED: usize = 16;
 
 /// Where the thread's TLS array holds the title's block (the index by 8),
-/// and the offsets in the block of the flag and the index bytes.
+/// optional direct TEB `TlsSlots` offset (`LARP_REMONO_INLINE_TLS` /
+/// `LARP_LARGE_IMAGE`), and the offsets in the block of the flag and index bytes.
 static TLS_SLOT: AtomicUsize = AtomicUsize::new(0);
+static TLS_TEB_VAL_OFF: AtomicUsize = AtomicUsize::new(0);
 static FLAG_AT: AtomicUsize = AtomicUsize::new(0);
 static INDEX_AT: AtomicUsize = AtomicUsize::new(0);
 /// The index byte of each added slot's thread, and how many there are.
@@ -79,6 +81,10 @@ struct Entry {
 
 /// The calling thread's block of the title's static TLS.
 fn block() -> usize {
+    let fast = crate::tls::current_title_tls_block();
+    if fast != 0 {
+        return fast;
+    }
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
@@ -177,9 +183,16 @@ macro_rules! run {
 macro_rules! recording_jump {
     () => {
         "
+        mov rax, [rip + {tls_teb_val_off}]
+        test rax, rax
+        jz 8f
+        mov rax, gs:[rax]
+        jmp 9f
+    8:
         mov rax, gs:[0x58]
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
+    9:
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
         je 2f
@@ -260,6 +273,7 @@ std::arch::global_asm!(
         "
     ),
     tls_slot = sym TLS_SLOT,
+    tls_teb_val_off = sym TLS_TEB_VAL_OFF,
     flag_at = sym FLAG_AT,
     begin = sym begin,
     pass = sym pass,
@@ -306,6 +320,7 @@ std::arch::global_asm!(
         "
     ),
     tls_slot = sym TLS_SLOT,
+    tls_teb_val_off = sym TLS_TEB_VAL_OFF,
     flag_at = sym FLAG_AT,
     end_dirty = sym end_dirty,
 );
@@ -385,6 +400,10 @@ pub unsafe fn detour_found(target: usize, end: usize, hook: usize, original: &At
 /// index, and the offsets of the flag and the index bytes in its block.
 pub fn replay_bytes(tls_index: u32, flag_at: usize, index_at: usize) {
     TLS_SLOT.store(tls_index as usize * 8, Ordering::Relaxed);
+    TLS_TEB_VAL_OFF.store(
+        crate::tls::title_teb_tls_val_offset().unwrap_or(0) as usize,
+        Ordering::Relaxed,
+    );
     FLAG_AT.store(flag_at, Ordering::Relaxed);
     INDEX_AT.store(index_at, Ordering::Relaxed);
 }

@@ -92,7 +92,7 @@ extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub unsafe fn install(base: usize, size: usize, active: bool) {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     if SLOT + 8 > size {
         return;
     }
@@ -108,12 +108,12 @@ pub unsafe fn install(base: usize, size: usize, active: bool) {
         BASE.store(base, Ordering::Relaxed);
         ACTIVE.store(active, Ordering::Relaxed);
         let mut old = 0;
-        if VirtualProtect(at as *const _, 8, PAGE_READWRITE, &mut old) == 0 {
+        if !crate::windows::protect_image(at as *const _, 8, PAGE_READWRITE, &mut old) {
             tracing::warn!("PS5 rumble curve: not installed, the table would not become writable");
             return;
         }
         *at = single as *const () as usize;
-        VirtualProtect(at as *const _, 8, old, &mut old);
+        crate::windows::restore_image_protect(at as *const _, 8, old);
     }
     if active {
         tracing::info!(

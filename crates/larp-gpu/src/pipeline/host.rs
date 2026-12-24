@@ -809,9 +809,6 @@ pub(crate) struct MeshEmuCompute {
     pub(crate) group_bytes: u32,
     /// The program's slot in the indirect helper's group counts.
     pub(crate) stat_slot: u32,
-    /// Cached D3D12 CommandSignature `[UAV, CONSTANT(4), DISPATCH]` for
-    /// GPU-packed dynamic indirect ring execution.
-    pub(crate) packed_cs_sig: OnceLock<Option<ID3D12CommandSignature>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `cs_stage` holds an immutable pointer
@@ -824,9 +821,6 @@ unsafe impl Sync for MeshEmuCompute {}
 pub(crate) struct MeshEmuPipeline {
     pub(crate) compute: Arc<MeshEmuCompute>,
     pub(crate) vs_srv_param: u32,
-    /// Cached D3D12 CommandSignature `[INDEX_BUFFER_VIEW, SRV, DRAW_INDEXED]`
-    /// for GPU-packed dynamic indirect ring execution.
-    pub(crate) packed_gfx_sig: OnceLock<Option<ID3D12CommandSignature>>,
 }
 
 pub(crate) struct HostPipeline {
@@ -1855,7 +1849,7 @@ impl HostPipeline {
                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                     ShaderRegister: u32::from(larp_shader::emit::mesh_emu::SLOT),
                     RegisterSpace: ROOT_CBV_SPACE,
-                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -1924,7 +1918,7 @@ impl HostPipeline {
                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                     ShaderRegister: u32::from(larp_shader::emit::mesh_emu::SLOT),
                     RegisterSpace: ROOT_CBV_SPACE,
-                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
@@ -2062,7 +2056,6 @@ impl HostPipeline {
                 cs_cbv_param,
                 group_bytes: emu.group_bytes,
                 stat_slot: crate::mesh_emu::stat_slot(&ms.hash),
-                packed_cs_sig: OnceLock::new(),
             });
             let mut slot = cs_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = slot.upgrade() {
@@ -2142,7 +2135,6 @@ impl HostPipeline {
             mesh_emu: Some(Box::new(MeshEmuPipeline {
                 compute,
                 vs_srv_param,
-                packed_gfx_sig: OnceLock::new(),
             })),
             pso,
             root: gfx_root,

@@ -950,6 +950,28 @@ impl Drop for OwnerGuard<'_> {
     }
 }
 
+fn opt_thin_tail_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_THIN_TAIL_BOOST").ok().as_deref().map(str::trim) {
+            Some(v)
+                if v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("no") =>
+            {
+                false
+            }
+            _ => true,
+        };
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_THIN_TAIL_BOOST): re-boost last required recording owner across claim races"
+        );
+        on
+    })
+}
+
 fn boost_owner(rec: &Recording) {
     if priority_mode() != PriorityMode::Demand {
         return;
@@ -1266,9 +1288,29 @@ impl Recording {
     /// required recording cannot yield at a chunk boundary. No further
     /// work can be stolen from this batch: wait on its completion predicate
     /// rather than waking every millisecond to take the ready lock again.
-    fn wait_for_required_close(&self, inner: std::sync::MutexGuard<'_, Inner>) {
+    fn wait_for_required_close(&self, mut inner: std::sync::MutexGuard<'_, Inner>, demand_boost: bool) {
+        let tail_boost = demand_boost && opt_thin_tail_boost();
+        if tail_boost {
+            // Re-check owner after locking `inner` so a worker that claimed this
+            // recording right after the pre-lock `boost_owner` sweep is promoted
+            // immediately instead of running at NORMAL priority for the whole tail.
+            boost_owner(self);
+        }
         self.waiters.fetch_add(1, AcqRel);
-        let _completed = self.moved.wait_while(inner, |_| !self.done()).unwrap_or_else(|e| e.into_inner());
+        if tail_boost {
+            while !self.done() {
+                let (guard, res) = self
+                    .moved
+                    .wait_timeout(inner, std::time::Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = guard;
+                if res.timed_out() && !self.done() {
+                    boost_owner(self);
+                }
+            }
+        } else {
+            let _completed = self.moved.wait_while(inner, |_| !self.done()).unwrap_or_else(|e| e.into_inner());
+        }
         self.waiters.fetch_sub(1, Release);
     }
 
@@ -1972,7 +2014,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !target.done() {
                 let start = profile.then(Instant::now);
                 let notified = if pending.len() == 1 && target.required.load(Acquire) {
-                    target.wait_for_required_close(inner);
+                    target.wait_for_required_close(inner, demand_boost);
                     true
                 } else {
                     target.wait_for_change(inner, true, Duration::from_millis(5))
@@ -3443,7 +3485,7 @@ mod scheduler_tests {
             scope.spawn(move || {
                 let inner = held(&rec.inner);
                 tx.send(()).unwrap();
-                rec.wait_for_required_close(inner);
+                rec.wait_for_required_close(inner, true);
             });
             rx.recv().unwrap();
             let inner = held(&r.inner);
@@ -3453,7 +3495,7 @@ mod scheduler_tests {
             drop(inner);
             r.moved.notify_all();
         });
-        r.wait_for_required_close(held(&r.inner));
+        r.wait_for_required_close(held(&r.inner), false);
         assert_eq!(r.waiters.load(Acquire), 0);
     }
 

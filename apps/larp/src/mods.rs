@@ -219,6 +219,7 @@ pub fn load_mods() {
         .collect();
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
+            larp_loader::set_external_mods_loaded(true);
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());

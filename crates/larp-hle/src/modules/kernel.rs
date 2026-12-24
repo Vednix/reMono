@@ -154,7 +154,24 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        if let Some(ov) = host_override(module, name) {
+            return ov;
+        }
+        let got = host::get_proc_address(module, name);
+        if !got.is_null() {
+            return got;
+        }
+        if !module.is_null()
+            && (name as usize) >= 0x1_0000
+            && runtime::image_path(module as usize).is_some()
+        {
+            // SAFETY: non-ordinal NUL-terminated export name on a mapped title image.
+            let cname = unsafe { CStr::from_ptr(name.cast()) };
+            if let Some(addr) = unsafe { runtime::pe_export(module as usize, cname) } {
+                return addr as *mut c_void;
+            }
+        }
+        return std::ptr::null_mut();
     };
     // Values below 0x10000 are ordinals; we export by name only. A miss
     // fails as the host's does, with the last error set.

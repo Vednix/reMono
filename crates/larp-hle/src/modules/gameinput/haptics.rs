@@ -567,18 +567,20 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     let mut old = 0;
     // SAFETY: the title's function head (checked above), made writable for the write and put back.
     unsafe {
-        if VirtualProtect(
+        let changed = VirtualProtect(
             at as *const _,
             patch.len(),
             PAGE_EXECUTE_READWRITE,
             &mut old,
-        ) == 0
-        {
+        ) != 0;
+        if !changed && !crate::runtime::is_already_rwx(at) {
             tracing::warn!("haptics: not hooked, the mixer's code would not become writable");
             return;
         }
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
-        VirtualProtect(at as *const _, patch.len(), old, &mut old);
+        if changed {
+            VirtualProtect(at as *const _, patch.len(), old, &mut old);
+        }
     }
     HOOKED.store(true, Ordering::Release);
     if setting == HapticsSetting::ForceOn || super::playstation::present() {

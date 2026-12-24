@@ -218,6 +218,25 @@ pub(crate) fn unmapped(base: usize) {
     images().retain(|m| m.image.base() != base);
 }
 
+/// Resolves `address` against mapped title images (used as fallback when an
+/// image is mapped manually onto 2 MiB large pages outside the Windows PEB
+/// module list).
+pub(crate) fn locate_image(address: usize) -> Option<String> {
+    let images = IMAGES.try_lock().ok()?;
+    for m in images.iter() {
+        let base = m.image.base();
+        let size = m.image.info().size_of_image as usize;
+        if address >= base && address < base.saturating_add(size) {
+            let name = m
+                .image
+                .file_name()
+                .unwrap_or("title.exe");
+            return Some(format!("{name}+{:#x}", address - base));
+        }
+    }
+    None
+}
+
 /// `DisableThreadLibraryCalls` for a title image; `None` if `base` is not
 /// one. Fails, as on Windows, for an image with static TLS.
 pub fn disable_thread_calls(base: usize) -> Option<bool> {
@@ -256,6 +275,9 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
         .map(|m| (m.image.clone(), !m.quiet))
         .collect();
     if notify.is_empty() {
+        if reason == DLL_THREAD_DETACH {
+            crate::tls::fini_this_thread();
+        }
         return;
     }
     // Rust's std sets its threads up after this callback and aborts the
@@ -280,6 +302,9 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     }
     if let Some(saved) = saved {
         saved.restore();
+    }
+    if reason == DLL_THREAD_DETACH {
+        crate::tls::fini_this_thread();
     }
 }
 

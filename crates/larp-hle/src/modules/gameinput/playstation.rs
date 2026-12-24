@@ -629,29 +629,31 @@ pub(super) fn install_hook() {
     }
     let mut old = 0;
     // SAFETY: the slot is inside the mapped image.
-    if unsafe {
+    let changed = unsafe {
         VirtualProtect(
             slot.cast(),
             std::mem::size_of::<usize>(),
             PAGE_READWRITE,
             &mut old,
-        )
-    } == 0
-    {
+        ) != 0
+    };
+    if !changed && !crate::runtime::is_already_rwx(slot as usize) {
         tracing::warn!("adaptive triggers: could not make the pad apply slot writable");
         return;
     }
-    // SAFETY: writable now, and the original is called before it is replaced.
+    // SAFETY: writable now (or already RWX in a 2 MiB large-page image).
     unsafe { std::ptr::write_volatile(slot, apply_hook as *const () as usize) };
-    // SAFETY: restore the page's protection.
-    unsafe {
-        VirtualProtect(
-            slot.cast(),
-            std::mem::size_of::<usize>(),
-            old,
-            &mut old,
-        )
-    };
+    if changed {
+        // SAFETY: restore the page's protection.
+        unsafe {
+            VirtualProtect(
+                slot.cast(),
+                std::mem::size_of::<usize>(),
+                old,
+                &mut old,
+            )
+        };
+    }
     ORIGINAL.store(original, Ordering::Release);
     if active {
         tracing::info!("adaptive triggers: forwarding the title's DualSense effects");

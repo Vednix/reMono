@@ -2958,6 +2958,10 @@ fn light_prof_now_us() -> u64 {
 
 #[inline]
 unsafe fn read_tls_base() -> usize {
+    let fast = larp_loader::current_title_tls_block();
+    if fast != 0 {
+        return fast;
+    }
     let idx = TITLE_TLS_INDEX.load(Ordering::Relaxed);
     let table: *const usize;
     unsafe {
@@ -4218,12 +4222,13 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
 
     LPT_THREADS.store(threads as u32, Ordering::Relaxed);
     LPT_BASE.store(base, Ordering::Release);
-    let tls_ok = match larp_loader::title_tls_index() {
-        Some(tls_idx) => {
+    let tls_ok = if larp_loader::has_title_tls() {
+        if let Some(tls_idx) = larp_loader::title_tls_index() {
             TITLE_TLS_INDEX.store(tls_idx as usize, Ordering::Release);
-            true
         }
-        None => false,
+        true
+    } else {
+        false
     };
     LIGHT_MARKER_TARGET.store(base + 0x0036_9A50, Ordering::Release);
     LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
@@ -4717,10 +4722,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     let added = &s.added[..threads - BUILT];
-    let Some(tls) = larp_loader::title_tls_index() else {
-        tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
+    if !larp_loader::has_title_tls() {
+        tracing::warn!("recording threads: the title's TLS is not known; the title keeps its {BUILT}");
         return;
-    };
+    }
+    let tls = larp_loader::title_tls_index().unwrap_or(0);
     let highest = *s.added.iter().max().unwrap_or(&0);
 
     // 1. The arrays.

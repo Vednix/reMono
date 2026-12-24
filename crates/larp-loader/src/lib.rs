@@ -57,12 +57,15 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::{title_teb_tls_ptr_offset, title_teb_tls_val_offset, title_tls_index};
+pub use tls::{
+    current_title_tls_block, has_title_tls, title_teb_tls_ptr_offset, title_teb_tls_val_offset,
+    title_tls_index,
+};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
-    load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, is_large_image_addr, load,
+    load_title_dll, load_title_dlls, set_external_mods_loaded,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

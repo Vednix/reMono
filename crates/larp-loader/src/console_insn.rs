@@ -824,11 +824,11 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     // given its protection back; the store is atomic, so a thread running
     // the code sees the old instruction or the jump.
     let replaced = unsafe {
-        let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
+        let writable = crate::windows::protect_image(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old);
         if writable {
             let cell = AtomicU64::from_ptr(word as *mut u64);
             let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
-            VirtualProtect(word as *const _, 8, old, &mut old);
+            crate::windows::restore_image_protect(word as *const _, 8, old);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
         }
         writable
@@ -1171,7 +1171,7 @@ pub(crate) unsafe fn patch_clzero_loops(
     let mut patched = 0;
     for (start, len, sites) in section_sites {
         let mut old = 0;
-        if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        if !unsafe { crate::windows::protect_image(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } {
             anyhow::bail!(
                 "VirtualProtect(clzero code) failed: {}",
                 std::io::Error::last_os_error()
@@ -1180,7 +1180,7 @@ pub(crate) unsafe fn patch_clzero_loops(
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
         let res = patch_zero_loop_sites(code, start, thunks, &sites);
         unsafe {
-            VirtualProtect(start as _, len, old, &mut old);
+            crate::windows::restore_image_protect(start as _, len, old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
         patched += res?;
