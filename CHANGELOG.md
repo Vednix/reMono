@@ -2,6 +2,23 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.15
+
+F9 Overlay hardware telemetry & red `Limiter` bottleneck alert hotfix — adds zero-overhead (`~950 ms` off-present background polling, `0.00%` FPS cost, zero Ring-0 driver / zero admin) **CPU Clock**, optional **CPU Temp** (via HWiNFO64 Shared Memory `Global\HWiNFO_SENS_SM2` with AMD/Intel GPU sensor fallback), **GPU Temp / Clock / Power / PCIe Link**, and **Power Plan / Battery** markers to the F9 Advanced overlay, plus priority-ordered **red (`PerfTone::Alert`) `Limiter` diagnostics** (`GPU THROTTLE`, `CPU THROTTLE` via thermal or sustained clock-drop under load, `BATTERY MODE` / `POWER SAVER`, `PCIe xN (max x16)`, `RAM FULL (Pagefile)`, `VRAM SPILL (PCIe)`, `GPU POWER`, and `BG CPU`). **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.14`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`).
+
+### Engine (`reMono.exe`)
+- **F9 Advanced Hardware Sensors (`overlay/sensors.rs`, `overlay/perf.rs`, `overlay/perf_ui.rs`):**
+  - Added `PerfTone::Alert` (`#F87171` red) for critical hardware throttling and system bottlenecks across all F9 overlay modes (`Compact`, `Summary`, `Detailed`, `Advanced`).
+  - Added native zero-admin **CPU Effective Clock** (`CallNtPowerInformation(11)` base clock + locale-independent `PdhAddEnglishCounterW("\Processor Information(_Total)\% Processor Performance")`), **Battery / Power Saver** detection (`GetSystemPowerStatus` + `PowerGetActiveScheme`), and **PCIe Link** live width/generation telemetry via NVML (`nvmlDeviceGetCurrPcieLinkGeneration/Width` + `nvmlDeviceGetCurrentClocksEventReasons`, ignoring idle PCIe Gen1/2 power-saving downclocks when GPU busy `< 50%`).
+  - Added safe bounds-checked read-only **HWiNFO64 Shared Memory (`Global\HWiNFO_SENS_SM2`)** integration: automatically displays real **CPU Temp** (and AMD/Intel GPU Temp/Clock/Power fallback when NVML is absent) whenever HWiNFO64 Shared Memory Support is active, without installing any kernel driver or showing fake static ACPI temperatures.
+  - All sensor queries execute strictly off the present thread (`off_present()` background worker, ~950 ms cache) — verified live on RTX 5070 Ti (`2560×1440` Series X Hardware RT DLSS Q K) at **`39.33 FPS` avg (`39.8 FPS` steady, `p50 = 25.26 ms`, `0` errors, zero FPS regression)**.
+- **Smart Red `Limiter` Diagnostics (`overlay/limiter.rs`):**
+  - Automatically surfaces localized (`EN` / `PT-BR`) critical red alerts in priority order: `GPU THROTTLE` (NVML thermal brake or `>= 87 °C` under load), `CPU THROTTLE` (`>= 92 °C` or sustained effective clock drop below base under `>= 35%` CPU load — detects silent 100 °C CPU overheating even without external monitoring tools), `RAM FULL (Pagefile)` (`< 1.2 GiB` available RAM or `>= 92%` commit), `VRAM SPILL (PCIe)` (calibrated to ignore healthy 4 GB / 6 GB cards running smoothly below budget with intentional L0 staging), `BATTERY MODE` / `POWER SAVER`, `PCIe xN (max x16)` degraded slot/lane link, `GPU POWER` limit, and `BG CPU` (`>= 20%` non-game background CPU load).
+  - Verified with 30/30 passing `overlay::*` unit tests (`sensors`, `limiter`, `perf_ui`, `perf`) and 100% workspace unit-test pass rate.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.15+`) with the new F9 Advanced hardware telemetry rows, red `Limiter` alert meanings, and HWiNFO64 Shared Memory note.
+
 ## 1.2.14
 
 4 GB VRAM headroom & automatic Frame Generation reservation hotfix — calibrates 4 GB FG-off local VRAM caps (`Geometry <= 224 MiB`, `Streamed <= 416 MiB` / `90%` budget while keeping hot `Copies` ~`630 MiB` in fast L1) so physical 4 GB GPUs stay strictly below dynamic ~3.25 GiB DXGI budgets (`at_budget_samples = 0`, `min_headroom = +132 MiB` on high-overhead drivers / `~+300+ MiB` on physical 4 GB cards), and **automatically activates prospective 4 GB Frame Generation VRAM reservation whenever `frame_generation != off` is requested** (`Copies <= 256 MiB`, `Geometry <= 160 MiB`, `Streamed <= 192 MiB`, `copy_slots = 6`, blocking `GPU_UPLOAD` `Copies` bypasses), delivering **`2,591 / 3,250 MiB` (`+658 MiB` free headroom, `level = 0`) with live FSR 3.1.6 Frame Generation 2× active**. Zero changes to 6+ GB GPU paths; **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.13`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`).

@@ -11,6 +11,7 @@ pub enum PerfTone {
     Accent,
     Ok,
     Warn,
+    Alert,
     Muted,
     Rgb([u8; 3]),
 }
@@ -22,6 +23,7 @@ impl PerfTone {
             PerfTone::Accent => [56, 189, 248],
             PerfTone::Ok => [52, 211, 153],
             PerfTone::Warn => [251, 191, 36],
+            PerfTone::Alert => [248, 113, 113],
             PerfTone::Muted => [148, 163, 184],
             PerfTone::Rgb(c) => c,
         }

@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.14+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.15+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -34,7 +34,8 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 ## 2. In-Game Shortcuts (`F9` / `F10`)
 
 - **`F9`**: Cycles the live performance HUD (`Off → Mini → Compact → Summary → Detailed → Advanced`).
-  - Check **Limiter** (`GPU`, `CPU`, `VRAM`, `Cap`), **VRAM Used / Budget**, **Shared VRAM**, **1% Low**, and **Frames > 50 ms**.
+  - Check **Limiter** (`Smooth`, `GPU`, `CPU`, `VRAM`, `FG / VSync Cap`, plus **red critical alerts** added in `v1.2.15`: `GPU THROTTLE`, `CPU THROTTLE`, `RAM FULL (Pagefile)`, `VRAM SPILL (PCIe)`, `BATTERY MODE` / `POWER SAVER`, `PCIe xN (max x16)`, `GPU POWER`, and `BG CPU`), **VRAM Used / Budget**, **Shared VRAM**, **1% Low**, and **Frames > 50 ms**.
+  - In **Advanced** mode (`v1.2.15+`), the `HARDWARE` section shows **CPU Clock** (real live MHz; turns red on sustained thermal/power throttling below base clock even without external tools), optional **CPU Temp** (automatically read when **HWiNFO64** is running with *Shared Memory Support* enabled — zero Ring-0 driver, no fake ACPI readings), **Power Plan** (when on Battery or Power Saver), **GPU Temp / Clock / Power / PCIe Link**, **Clock limit**, **PC RAM**, and **Commit Charge** — polled off the present thread (~1 Hz) at **0% FPS cost**.
 - **`F10`**: Opens the in-game Graphics & Controls menu (`Quick` and `Advanced` modes).
   - Changes marked **Live** apply immediately; changes marked **Restart** take effect on next launch.
   - On **4 GB GPUs (`v1.2.14+`)**, simply enabling **FSR Frame Generation (`2x`)** in Settings or `F10` (and restarting if toggling from Off) **automatically activates Low-VRAM FG headroom before world load** (`Copies <= 256 MiB`, `Geometry <= 160 MiB`, `Streamed <= 192 MiB`, 6 FG copy slots, 4K UI downsample), keeping total VRAM at **`~2.59 / 3.25 GiB` (`+658 MiB` free, `level = 0`)** without needing to separately flip `LARP_LOW_VRAM_FG`. You can still toggle **Low-VRAM Frame Generation Mode (4 GB)** (`Modo Frame Generation para 4 GB VRAM` · `LARP_LOW_VRAM_FG`) manually under **Settings → Upscaling** if you want to keep FG headroom reserved while switching FG live in-game.
@@ -80,7 +81,7 @@ When a user pastes the reMono diagnostic prompt and attaches their `reMono-logs-
    - Recommend **FSR** for Upscaling (faster than XeSS DP4a on GTX 10-series Pascal) and (optionally) **FSR 2×** for Frame Generation.
    - Confirm that Ray Tracing is automatically locked to **Off (SM 6.6 Non-RT)** — no manual shader tweaks needed.
 3. **CPU Bottleneck / Low 1% Low with GPU < 90% (`<= 6 cores` or `<= 8 threads`, or CPU Thermal/RAM Bottleneck):**
-   - Check CPU temperature & clocks if FPS is abnormally low on a 6C/8C CPU (thermal throttling at `95–100 °C`, Single-Channel RAM, or disabled XMP/DOCP/EXPO drastically cuts FPS on low-L3 CPUs like Ryzen 5 4500 / 5600G / 5700).
+   - Check the **`F9` Limiter** and **Advanced → `CPU Clock` / `CPU Temp` / `Power Plan` / `BG CPU`** (`v1.2.15+`) first: red `CPU THROTTLE`, `POWER SAVER`, `BG CPU`, or `PCIe` alerts pinpoint thermal throttling (`95–100 °C`), power-plan caps, background CPU hogs, or degraded PCIe lanes immediately. Single-Channel RAM or disabled XMP/DOCP/EXPO also drastically cuts FPS on low-L3 CPUs (e.g., Ryzen 5 4500 / 5600G / 5700).
    - Keep **Lazy Pipelines = `Off`** after compiling shaders (**Settings → Performance, HUD & Logs**).
    - Set **NVIDIA Reflex = `Off`** when Frame Generation is `Off` and GPU is VRAM-limited (keep `On` whenever DLSS FG is active).
    - Lower **Draw Distance** (`50–80%`) and **Traffic / Crowd Density** (`40–75%`) in **Settings → Main** (100% safe for story missions).

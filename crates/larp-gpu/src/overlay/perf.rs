@@ -962,9 +962,16 @@ mod sampler {
             .join(" ")
     }
 
-    /// The "Advanced" panel's own rows: processor, card, its sensors and the
-    /// PC's memory. Each is left out when its source is not there.
-    fn advanced_rows(rows: &mut Vec<PerfRow>, use_gb: bool, nvidia: bool, memory: Option<[[u64; 4]; 2]>, fg: Option<&str>) {
+    /// The "Advanced" panel's own rows: processor, live clocks/temps, card sensors,
+    /// PCIe link, power plan and PC memory. Each is left out when its source is absent.
+    fn advanced_rows(
+        rows: &mut Vec<PerfRow>,
+        use_gb: bool,
+        gpu_busy: Option<f32>,
+        cpu_pct: Option<(f32, f32, f32)>,
+        memory: Option<[[u64; 4]; 2]>,
+        fg: Option<&str>,
+    ) {
         use super::super::sensors;
         let pt = limiter::portuguese();
         let tr = |en: &'static str, br: &'static str| if pt { br } else { en };
@@ -987,6 +994,39 @@ mod sampler {
                 PerfTone::Muted,
             ));
         }
+        if off_present() {
+            let cl = sensors::cpu_live();
+            let cpu_throttling = cl.is_clock_throttling(cpu_pct.map(|v| v.0), cpu_pct.map(|v| v.1));
+            if let Some(eff) = cl.effective_mhz {
+                let value = match cl.base_mhz {
+                    Some(base) if cpu_throttling => format!("{eff} MHz (base {base})"),
+                    _ => format!("{eff} MHz"),
+                };
+                rows.push(row(
+                    "CPU Clock",
+                    value,
+                    if cpu_throttling { PerfTone::Alert } else { PerfTone::Accent },
+                ));
+            }
+            if let Some(temp) = cl.temp_c {
+                let tone = if temp >= 90 {
+                    PerfTone::Alert
+                } else if temp >= 82 {
+                    PerfTone::Warn
+                } else {
+                    PerfTone::Accent
+                };
+                rows.push(row("CPU Temp", format!("{temp} °C"), tone));
+            }
+            if cl.on_battery || cl.power_saver {
+                let lbl = if cl.on_battery {
+                    tr("Battery", "Bateria")
+                } else {
+                    tr("Power Saver", "Economia de energia")
+                };
+                rows.push(row(tr("Power Plan", "Plano energia"), lbl.to_owned(), PerfTone::Alert));
+            }
+        }
         if let Some(gpu) = sensors::gpu_identity() {
             let value = match &gpu.driver {
                 Some(driver) => format!("{}  {driver}", short_gpu_name(&gpu.name)),
@@ -999,9 +1039,16 @@ mod sampler {
         if submit.is_finite() && wait.is_finite() {
             rows.push(row(tr("Submit / GPU wait", "Envio / espera GPU"), format!("{submit:.1} / {wait:.1} ms"), PerfTone::Accent));
         }
-        if nvidia && off_present() && let Some(s) = sensors::gpu() {
+        if off_present() && let Some(s) = sensors::gpu() {
             if let Some(temp) = s.temp_c {
-                rows.push(row("GPU Temp", format!("{temp} °C"), if temp >= 83 { PerfTone::Warn } else { PerfTone::Accent }));
+                let tone = if temp >= 87 {
+                    PerfTone::Alert
+                } else if temp >= 82 {
+                    PerfTone::Warn
+                } else {
+                    PerfTone::Accent
+                };
+                rows.push(row("GPU Temp", format!("{temp} °C"), tone));
             }
             if let Some(core) = s.core_mhz {
                 let value = match s.memory_mhz {
@@ -1016,10 +1063,22 @@ mod sampler {
                     Some(limit) => format!("{power:.0} / {limit:.0} W"),
                     None => format!("{power:.0} W"),
                 };
-                rows.push(row(tr("GPU Power", "Potência GPU"), value, if near_limit { PerfTone::Warn } else { PerfTone::Accent }));
+                let tone = if s.is_severe_throttle() {
+                    PerfTone::Alert
+                } else if near_limit || s.is_power_throttling() {
+                    PerfTone::Warn
+                } else {
+                    PerfTone::Accent
+                };
+                rows.push(row(tr("GPU Power", "Potência GPU"), value, tone));
+            }
+            if let Some(pcie) = s.pcie_text(gpu_busy) {
+                let tone = if s.pcie_degraded(gpu_busy) { PerfTone::Alert } else { PerfTone::Accent };
+                rows.push(row("PCIe Link", pcie, tone));
             }
             if let Some(reason) = s.throttle_text() {
-                rows.push(row(tr("Clock limit", "Limite do clock"), reason.to_owned(), PerfTone::Warn));
+                let tone = if s.is_severe_throttle() { PerfTone::Alert } else { PerfTone::Warn };
+                rows.push(row(tr("Clock limit", "Limite do clock"), reason.to_owned(), tone));
             }
         }
         if let (Some(gpu), Some(g)) = (
@@ -1032,16 +1091,26 @@ mod sampler {
         }
         if let Some(m) = sensors::system_memory() {
             let used = m.total.saturating_sub(m.available);
-            rows.push(row(
-                tr("PC RAM", "RAM do PC"),
-                fmt_mem_pair(used, m.total, use_gb),
-                if used * 100 >= m.total * 92 { PerfTone::Warn } else { PerfTone::Accent },
-            ));
+            let ram_tone = if m.available < (1_200 << 20) {
+                PerfTone::Alert
+            } else if used * 100 >= m.total * 90 {
+                PerfTone::Warn
+            } else {
+                PerfTone::Accent
+            };
+            rows.push(row(tr("PC RAM", "RAM do PC"), fmt_mem_pair(used, m.total, use_gb), ram_tone));
             if m.commit_limit > 0 {
+                let commit_tone = if m.commit_used * 100 >= m.commit_limit * 92 {
+                    PerfTone::Alert
+                } else if m.commit_used * 100 >= m.commit_limit * 86 {
+                    PerfTone::Warn
+                } else {
+                    PerfTone::Muted
+                };
                 rows.push(row(
                     tr("Commit Charge", "Comprometida"),
                     fmt_mem_pair(m.commit_used, m.commit_limit, use_gb),
-                    if m.commit_used * 100 >= m.commit_limit * 90 { PerfTone::Warn } else { PerfTone::Muted },
+                    commit_tone,
                 ));
             }
         }
@@ -1596,6 +1665,13 @@ mod sampler {
             } else {
                 1
             };
+            let gpu_busy = busy.is_finite().then_some(busy);
+            let gpu_sens = if off_present() { super::super::sensors::gpu() } else { None };
+            let cpu_live = if off_present() { Some(super::super::sensors::cpu_live()) } else { None };
+            let sys_mem = if off_present() { super::super::sensors::system_memory() } else { None };
+            let commit_pct = sys_mem.and_then(|m| {
+                (m.commit_limit > 0).then(|| (m.commit_used as f64 * 100.0 / m.commit_limit as f64) as f32)
+            });
             let diagnosis = Self::limiter_row(limiter::Readings {
                 fps: native_fps.filter(|_| sum >= 900.0),
                 output_fps: shown.filter(|_| sum >= 900.0).map(|v| v as f32),
@@ -1603,12 +1679,28 @@ mod sampler {
                 vsync: crate::host::vsync_requested(),
                 cap: crate::frame::cap_fps(),
                 longest_ms: peak,
-                gpu: busy.is_finite().then_some(busy),
+                gpu: gpu_busy,
+                own_cpu: cpu.map(|v| v.0),
                 pc: cpu.map(|v| v.1),
                 busiest: cpu.map(|v| v.2),
                 vram: memory.map(|g| (g[0][1], g[0][0])),
                 shared_vram: memory.map(|g| g[1][1]),
                 compiling: making.min(u32::MAX as u64) as u32,
+                gpu_temp_c: gpu_sens.and_then(|s| s.temp_c),
+                gpu_power_w: gpu_sens.and_then(|s| s.power_w),
+                gpu_limit_w: gpu_sens.and_then(|s| s.limit_w),
+                gpu_thermal_throttle: gpu_sens.is_some_and(|s| s.is_thermal_throttling()),
+                gpu_power_throttle: gpu_sens.is_some_and(|s| s.is_power_throttling()),
+                pcie_degraded: gpu_sens.is_some_and(|s| s.pcie_degraded(gpu_busy)),
+                pcie_width: gpu_sens.and_then(|s| s.pcie_width),
+                pcie_max_width: gpu_sens.and_then(|s| s.pcie_max_width),
+                cpu_effective_mhz: cpu_live.and_then(|c| c.effective_mhz),
+                cpu_temp_c: cpu_live.and_then(|c| c.temp_c),
+                cpu_clock_throttle: cpu_live.is_some_and(|c| c.is_clock_throttling(cpu.map(|v| v.0), cpu.map(|v| v.1))),
+                on_battery: cpu_live.is_some_and(|c| c.on_battery),
+                power_saver: cpu_live.is_some_and(|c| c.power_saver),
+                ram_avail_bytes: sys_mem.map(|m| m.available),
+                commit_pct,
             });
 
             if compact {
@@ -1896,7 +1988,7 @@ mod sampler {
                 ));
             }
             if mode == Size::Advanced {
-                advanced_rows(&mut advanced, use_gb, gpu_vendor == Some(super::super::perf_ui::GpuVendor::Nvidia), memory, fg_pill.as_deref());
+                advanced_rows(&mut advanced, use_gb, gpu_busy, cpu, memory, fg_pill.as_deref());
                 if !self.minute.is_empty() && self.minute_ms > 0.0 {
                     let pt = limiter::portuguese();
                     let mut samples: Vec<_> = self.minute.iter().copied().collect();

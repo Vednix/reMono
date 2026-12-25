@@ -1,13 +1,26 @@
-//! What the F9 "Advanced" panel shows beyond the frame's own figures: the
-//! card's temperature, clocks and power (from NVIDIA's management library
-//! `nvml.dll`, which the driver installs; NVIDIA cards only, no driver of
-//! ours, no administrator), the processor's name and the PC's memory.
+//! What the F9 "Advanced" panel and smart "Limiter" read beyond the frame's
+//! own figures:
+//! - GPU temperature, clocks, power, throttle bits and PCIe link (from
+//!   NVIDIA's `nvml.dll`, or optional HWiNFO64 shared memory on AMD/Intel),
+//! - CPU effective boost clock and base clock (from Win32 `CallNtPowerInformation`
+//!   + locale-independent PDH `% Processor Performance`, zero admin, zero driver),
+//! - Optional CPU package temperature (from read-only `Global\HWiNFO_SENS_SM2`
+//!   shared memory when HWiNFO64 is running — zero Ring-0 driver),
+//! - System power/battery state (`GetSystemPowerStatus` + `PowerGetActiveScheme`),
+//! - Processor identity and PC RAM / Commit charge.
+//!
+//! All live sensor queries are cached (~950 ms) and invoked exclusively off
+//! the D3D12 present thread (`perf::off_present()`), adding zero frame-time cost.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows_sys::Win32::System::Memory::{
+    FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
+};
 
 /// The card, as the host picked it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +59,13 @@ pub(crate) fn gpu_identity() -> Option<&'static GpuIdentity> {
     IDENTITY.get()
 }
 
+/// NVML throttle reason bit masks.
+const NVML_SW_POWER: u64 = 0x4;
+const NVML_HW_SLOWDOWN: u64 = 0x8;
+const NVML_SW_THERMAL: u64 = 0x20;
+const NVML_HW_THERMAL: u64 = 0x40;
+const NVML_HW_POWER_BRAKE: u64 = 0x80;
+
 /// One reading of the card's sensors.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct GpuSensors {
@@ -56,25 +76,76 @@ pub(crate) struct GpuSensors {
     pub limit_w: Option<f32>,
     /// Why the card holds its clocks back (NVML's throttle bits), 0 for none.
     pub throttle: u64,
+    pub pcie_gen: Option<u32>,
+    pub pcie_max_gen: Option<u32>,
+    pub pcie_width: Option<u32>,
+    pub pcie_max_width: Option<u32>,
 }
 
 impl GpuSensors {
+    /// True when the GPU driver reports hardware or software thermal slowdown.
+    pub(crate) fn is_thermal_throttling(&self) -> bool {
+        self.throttle & (NVML_HW_THERMAL | NVML_SW_THERMAL) != 0
+    }
+
+    /// True when the GPU driver reports a hardware power brake or software power cap.
+    pub(crate) fn is_power_throttling(&self) -> bool {
+        self.throttle & (NVML_SW_POWER | NVML_HW_POWER_BRAKE) != 0
+    }
+
+    /// True when hardware thermal or power-brake protection is engaged.
+    pub(crate) fn is_severe_throttle(&self) -> bool {
+        self.throttle & (NVML_HW_THERMAL | NVML_SW_THERMAL | NVML_HW_POWER_BRAKE) != 0
+    }
+
     /// The throttle bits as the short text of the main reasons, `None` when
     /// the clocks are free.
     pub(crate) fn throttle_text(&self) -> Option<&'static str> {
-        const SW_POWER: u64 = 0x4;
-        const HW_SLOWDOWN: u64 = 0x8;
-        const SW_THERMAL: u64 = 0x20;
-        const HW_THERMAL: u64 = 0x40;
-        const HW_POWER_BRAKE: u64 = 0x80;
-        if self.throttle & (HW_THERMAL | SW_THERMAL) != 0 {
+        if self.is_thermal_throttling() {
             Some("Temperature")
-        } else if self.throttle & (SW_POWER | HW_POWER_BRAKE) != 0 {
+        } else if self.throttle & NVML_HW_POWER_BRAKE != 0 {
+            Some("Power brake")
+        } else if self.throttle & NVML_SW_POWER != 0 {
             Some("Power limit")
-        } else if self.throttle & HW_SLOWDOWN != 0 {
+        } else if self.throttle & NVML_HW_SLOWDOWN != 0 {
             Some("Hardware slowdown")
         } else {
             None
+        }
+    }
+
+    /// True when PCIe lane width is narrower than max (e.g., `x4`/`x1` on an
+    /// `x16` card — width never drops for idle power saving), OR when under
+    /// active load (`gpu_busy >= 50%`) the link is stuck at Gen1/Gen2 below max.
+    pub(crate) fn pcie_degraded(&self, gpu_busy: Option<f32>) -> bool {
+        let width_cut = match (self.pcie_width, self.pcie_max_width) {
+            (Some(w), Some(mw)) if w > 0 && mw > 0 && w < mw => true,
+            _ => false,
+        };
+        let gen_stuck = match (self.pcie_gen, self.pcie_max_gen) {
+            (Some(g), Some(mg)) if g > 0 && mg > 0 && g < mg && g <= 2 => {
+                gpu_busy.is_some_and(|b| b >= 50.0)
+            }
+            _ => false,
+        };
+        width_cut || gen_stuck
+    }
+
+    /// Concise formatted PCIe link string, e.g. `Gen4 x16` or `Gen3 x4 (max x16)`.
+    pub(crate) fn pcie_text(&self, gpu_busy: Option<f32>) -> Option<String> {
+        let (g, w) = (self.pcie_gen?, self.pcie_width?);
+        if g == 0 || w == 0 {
+            return None;
+        }
+        if self.pcie_degraded(gpu_busy) {
+            let max_s = match (self.pcie_max_gen, self.pcie_max_width) {
+                (_, Some(mw)) if mw > w => format!("max x{mw}"),
+                (Some(mg), _) if mg > g => format!("max Gen{mg}"),
+                _ => "degraded".to_owned(),
+            };
+            Some(format!("Gen{g} x{w} ({max_s})"))
+        } else {
+            Some(format!("Gen{g} x{w}"))
         }
     }
 }
@@ -91,6 +162,10 @@ struct Nvml {
     power: Single,
     limit: Single,
     throttle: Option<unsafe extern "C" fn(Device, *mut u64) -> Status>,
+    pcie_gen: Option<Single>,
+    pcie_max_gen: Option<Single>,
+    pcie_width: Option<Single>,
+    pcie_max_width: Option<Single>,
 }
 
 // SAFETY: the device handle is an opaque value the library owns and keeps
@@ -99,10 +174,15 @@ unsafe impl Send for Nvml {}
 // SAFETY: as above.
 unsafe impl Sync for Nvml {}
 
-fn load() -> Option<Nvml> {
-    let wide: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
-    // SAFETY: a null-terminated path; the system's own folder, not the title's.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+fn load_sys_dll(name: &str) -> *mut c_void {
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    // SAFETY: null-terminated DLL name loaded strictly from System32.
+    unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+fn load_nvml() -> Option<Nvml> {
+    let module = load_sys_dll("nvml.dll");
     if module.is_null() {
         return None;
     }
@@ -115,42 +195,53 @@ fn load() -> Option<Nvml> {
     macro_rules! required {
         ($name:literal) => {
             match export!($name) {
-                // SAFETY: the export has the signature NVML's header gives it,
-                // which the place this goes to declares.
+                // SAFETY: the export has the signature NVML's header gives it.
                 Some(export) => unsafe { std::mem::transmute(export) },
                 None => return None,
             }
         };
     }
+    macro_rules! opt_single {
+        ($name:literal) => {
+            export!($name).map(|f| unsafe { std::mem::transmute::<_, Single>(f) })
+        };
+    }
     let init: unsafe extern "C" fn() -> Status = required!("nvmlInit_v2");
     let count: unsafe extern "C" fn(*mut u32) -> Status = required!("nvmlDeviceGetCount_v2");
     let by_index: unsafe extern "C" fn(u32, *mut Device) -> Status = required!("nvmlDeviceGetHandleByIndex_v2");
-    // SAFETY: NVML's documented entry point, called as its header says.
+    // SAFETY: NVML's documented entry point.
     if unsafe { init() } != 0 {
         return None;
     }
-    // An index alone cannot identify the adapter on multi-card systems.
-    let mut devices = 0;
+    let mut devices = 0u32;
     // SAFETY: initialized NVML and a valid output pointer.
-    if unsafe { count(&mut devices) } != 0 || devices != 1 { return None; }
+    if unsafe { count(&mut devices) } != 0 || devices != 1 {
+        return None;
+    }
     let mut device: Device = std::ptr::null_mut();
-    // SAFETY: a place for one handle, as the header says.
+    // SAFETY: valid device pointer slot.
     if unsafe { by_index(0, &mut device) } != 0 || device.is_null() {
         return None;
     }
+    let throttle_fn = export!("nvmlDeviceGetCurrentClocksEventReasons")
+        .or_else(|| export!("nvmlDeviceGetCurrentClocksThrottleReasons"))
+        // SAFETY: `(device, *mut unsigned long long)`, as NVML's header says.
+        .map(|f| unsafe { std::mem::transmute::<_, unsafe extern "C" fn(Device, *mut u64) -> Status>(f) });
     Some(Nvml {
         device,
         temperature: required!("nvmlDeviceGetTemperature"),
         clock: required!("nvmlDeviceGetClockInfo"),
         power: required!("nvmlDeviceGetPowerUsage"),
         limit: required!("nvmlDeviceGetEnforcedPowerLimit"),
-        throttle: export!("nvmlDeviceGetCurrentClocksThrottleReasons")
-            // SAFETY: `(device, *mut unsigned long long)`, as the header says.
-            .map(|f| unsafe { std::mem::transmute::<_, unsafe extern "C" fn(Device, *mut u64) -> Status>(f) }),
+        throttle: throttle_fn,
+        pcie_gen: opt_single!("nvmlDeviceGetCurrPcieLinkGeneration"),
+        pcie_max_gen: opt_single!("nvmlDeviceGetMaxPcieLinkGeneration"),
+        pcie_width: opt_single!("nvmlDeviceGetCurrPcieLinkWidth"),
+        pcie_max_width: opt_single!("nvmlDeviceGetMaxPcieLinkWidth"),
     })
 }
 
-fn read(nvml: &Nvml) -> GpuSensors {
+fn read_nvml(nvml: &Nvml) -> GpuSensors {
     const TEMPERATURE_GPU: u32 = 0;
     const CLOCK_GRAPHICS: u32 = 0;
     const CLOCK_MEMORY: u32 = 2;
@@ -164,6 +255,7 @@ fn read(nvml: &Nvml) -> GpuSensors {
         // SAFETY: a live device and a place for one number.
         (unsafe { f(nvml.device, &mut out) } == 0).then_some(out)
     };
+    let opt_single = |f: Option<Single>| f.and_then(single);
     let throttle = nvml
         .throttle
         .and_then(|f| {
@@ -179,24 +271,448 @@ fn read(nvml: &Nvml) -> GpuSensors {
         power_w: single(nvml.power).map(|mw| mw as f32 / 1000.0),
         limit_w: single(nvml.limit).map(|mw| mw as f32 / 1000.0),
         throttle,
+        pcie_gen: opt_single(nvml.pcie_gen),
+        pcie_max_gen: opt_single(nvml.pcie_max_gen),
+        pcie_width: opt_single(nvml.pcie_width),
+        pcie_max_width: opt_single(nvml.pcie_max_width),
     }
 }
 
-static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
-static LAST: Mutex<Option<(Instant, Option<GpuSensors>)>> = Mutex::new(None);
+/// Optional read-only HWiNFO64 Shared Memory (`Global\HWiNFO_SENS_SM2`) readings.
+/// Zero Ring-0 driver required; returns empty when HWiNFO64 is not running.
+#[derive(Clone, Copy, Debug, Default)]
+struct HwInfoSample {
+    cpu_temp_c: Option<u32>,
+    gpu_temp_c: Option<u32>,
+    gpu_clock_mhz: Option<u32>,
+    gpu_power_w: Option<f32>,
+}
 
-/// The card's sensors, read at most about once a second. `None` when the
-/// library or a card it knows is missing.
+fn read_hwinfo_shared_mem() -> HwInfoSample {
+    const HWINFO_SIG: u32 = 0x5369_5748; // 'HWiS'
+    const HEADER_SIZE: usize = 44;
+    const MIN_ELEM_SIZE: usize = 292;
+    const TYPE_TEMP: u32 = 1;
+    const TYPE_POWER: u32 = 5;
+    const TYPE_CLOCK: u32 = 6;
+
+    let mut name: Vec<u16> = "Global\\HWiNFO_SENS_SM2".encode_utf16().collect();
+    name.push(0);
+    // SAFETY: read-only lookup of optional shared memory mapping.
+    let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return HwInfoSample::default();
+    }
+    // SAFETY: valid read-only mapping handle.
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
+    if view.Value.is_null() {
+        unsafe { CloseHandle(handle) };
+        return HwInfoSample::default();
+    }
+
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let region_size = unsafe {
+        if VirtualQuery(view.Value, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+            mbi.RegionSize
+        } else {
+            0
+        }
+    };
+
+    let mut out = HwInfoSample::default();
+    if region_size >= HEADER_SIZE {
+        // SAFETY: `region_size` bytes are mapped readable starting at `view.Value`.
+        let buf = unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), region_size) };
+        let u32_at = |off: usize| -> u32 {
+            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        };
+        let sig = u32_at(0);
+        let read_off = u32_at(32) as usize;
+        let read_sz = u32_at(36) as usize;
+        let read_cnt = (u32_at(40) as usize).min(4096);
+        let end = read_off.saturating_add(read_sz.saturating_mul(read_cnt));
+        if sig == HWINFO_SIG && read_sz >= MIN_ELEM_SIZE && end <= region_size {
+            let mut cpu_prio = 0u8;
+            let mut gpu_t_prio = 0u8;
+            let mut gpu_c_prio = 0u8;
+            let mut gpu_p_prio = 0u8;
+            for i in 0..read_cnt {
+                let base = read_off + i * read_sz;
+                let rtype = u32_at(base);
+                if !matches!(rtype, TYPE_TEMP | TYPE_POWER | TYPE_CLOCK) {
+                    continue;
+                }
+                let val = f64::from_le_bytes([
+                    buf[base + 284], buf[base + 285], buf[base + 286], buf[base + 287],
+                    buf[base + 288], buf[base + 289], buf[base + 290], buf[base + 291],
+                ]);
+                if !val.is_finite() {
+                    continue;
+                }
+                let raw_lbl = &buf[base + 12..base + 140];
+                let nul = raw_lbl.iter().position(|&b| b == 0).unwrap_or(raw_lbl.len());
+                let lbl = String::from_utf8_lossy(&raw_lbl[..nul]).to_ascii_lowercase();
+                match rtype {
+                    TYPE_TEMP if (15.0..=125.0).contains(&val) => {
+                        let cp = if lbl.contains("tctl/tdie") || lbl == "cpu package" {
+                            4
+                        } else if lbl.contains("cpu package") || lbl.contains("cpu die (average)") {
+                            3
+                        } else if lbl.contains("core max") || lbl.contains("ccd1 (tdie)") {
+                            2
+                        } else if lbl == "cpu" {
+                            1
+                        } else {
+                            0
+                        };
+                        if cp > cpu_prio {
+                            cpu_prio = cp;
+                            out.cpu_temp_c = Some(val.round() as u32);
+                        }
+                        let gp = if lbl == "gpu temperature" {
+                            3
+                        } else if lbl.contains("gpu temperature") && !lbl.contains("hot spot") && !lbl.contains("memory") {
+                            2
+                        } else if lbl.contains("gpu edge") {
+                            1
+                        } else {
+                            0
+                        };
+                        if gp > gpu_t_prio {
+                            gpu_t_prio = gp;
+                            out.gpu_temp_c = Some(val.round() as u32);
+                        }
+                    }
+                    TYPE_CLOCK if (100.0..=5000.0).contains(&val) => {
+                        let gc = if lbl == "gpu clock" {
+                            2
+                        } else if lbl.contains("gpu core clock") || lbl.contains("gpu clock") && !lbl.contains("mem") && !lbl.contains("effective") {
+                            1
+                        } else {
+                            0
+                        };
+                        if gc > gpu_c_prio {
+                            gpu_c_prio = gc;
+                            out.gpu_clock_mhz = Some(val.round() as u32);
+                        }
+                    }
+                    TYPE_POWER if (1.0..=1000.0).contains(&val) => {
+                        let gp = if lbl == "gpu power" || lbl == "gpu total board power" || lbl == "gpu ppt" {
+                            2
+                        } else if lbl.contains("gpu core power") || lbl.contains("gpu chip power") {
+                            1
+                        } else {
+                            0
+                        };
+                        if gp > gpu_p_prio {
+                            gpu_p_prio = gp;
+                            out.gpu_power_w = Some(val as f32);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(handle);
+    }
+    out
+}
+
+static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
+static LAST_GPU: Mutex<Option<(Instant, Option<GpuSensors>)>> = Mutex::new(None);
+static LAST_HWINFO: Mutex<Option<(Instant, HwInfoSample)>> = Mutex::new(None);
+
+fn hwinfo_cached() -> HwInfoSample {
+    let mut last = LAST_HWINFO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, sample)) = *last
+        && at.elapsed() < Duration::from_millis(950)
+    {
+        return sample;
+    }
+    let sample = read_hwinfo_shared_mem();
+    *last = Some((Instant::now(), sample));
+    sample
+}
+
+/// The card's sensors, read at most about once a second. Uses NVML on NVIDIA
+/// GPUs, falling back to optional HWiNFO64 shared memory on AMD/Intel GPUs.
 pub(crate) fn gpu() -> Option<GpuSensors> {
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST_GPU.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, sensors)) = *last
         && at.elapsed() < Duration::from_millis(950)
     {
         return sensors;
     }
-    let sensors = NVML.get_or_init(load).as_ref().map(read);
+    let sensors = match NVML.get_or_init(load_nvml).as_ref() {
+        Some(nvml) => Some(read_nvml(nvml)),
+        None => {
+            let hw = hwinfo_cached();
+            if hw.gpu_temp_c.is_some() || hw.gpu_clock_mhz.is_some() || hw.gpu_power_w.is_some() {
+                Some(GpuSensors {
+                    temp_c: hw.gpu_temp_c,
+                    core_mhz: hw.gpu_clock_mhz,
+                    power_w: hw.gpu_power_w,
+                    ..GpuSensors::default()
+                })
+            } else {
+                None
+            }
+        }
+    };
     *last = Some((Instant::now(), sensors));
     sensors
+}
+
+/// Live CPU clock, optional HWiNFO64 temperature, and Windows power state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CpuLiveSensors {
+    /// Nominal base frequency from `CallNtPowerInformation` (`MaxMhz`).
+    pub base_mhz: Option<u32>,
+    /// Live effective / boost frequency (`MaxMhz * % Processor Performance`, or `CurrentMhz`).
+    pub effective_mhz: Option<u32>,
+    /// Optional CPU package temperature from HWiNFO64 shared memory (no Ring-0 driver).
+    pub temp_c: Option<u32>,
+    /// True when running on battery power (`ACLineStatus == 0`).
+    pub on_battery: bool,
+    /// True when Windows Energy Saver or Power Saver scheme is active.
+    pub power_saver: bool,
+}
+
+impl CpuLiveSensors {
+    /// True when the CPU is under real load and its effective clock dropped
+    /// below 88% of base frequency (classic thermal or power throttling signature
+    /// — detects e.g. a 100 C Ryzen dropping from 3.7 GHz base to 2.1 GHz even
+    /// without a Ring-0 temperature driver!).
+    pub(crate) fn is_clock_throttling(&self, own_cpu_pct: Option<f32>, pc_cpu_pct: Option<f32>) -> bool {
+        let under_load = own_cpu_pct.is_some_and(|v| v >= 45.0) || pc_cpu_pct.is_some_and(|v| v >= 50.0);
+        if !under_load {
+            return false;
+        }
+        match (self.effective_mhz, self.base_mhz) {
+            (Some(eff), Some(base)) if base >= 1200 && eff > 0 => (eff as u64) * 100 < (base as u64) * 88,
+            _ => false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorPowerInfo {
+    number: u32,
+    max_mhz: u32,
+    current_mhz: u32,
+    mhz_limit: u32,
+    max_idle_state: u32,
+    current_idle_state: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+/// Windows built-in Power Saver scheme GUID: `a1841308-3541-4fab-bc81-f71556f20b4a`.
+const GUID_POWER_SAVER: Guid = Guid {
+    data1: 0xa184_1308,
+    data2: 0x3541,
+    data3: 0x4fab,
+    data4: [0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a],
+};
+
+struct PowrProf {
+    call_nt: unsafe extern "system" fn(u32, *const c_void, u32, *mut c_void, u32) -> i32,
+    get_active_scheme: Option<unsafe extern "system" fn(*const c_void, *mut *mut Guid) -> u32>,
+}
+
+unsafe impl Send for PowrProf {}
+unsafe impl Sync for PowrProf {}
+
+fn load_powrprof() -> Option<PowrProf> {
+    let m = load_sys_dll("powrprof.dll");
+    if m.is_null() {
+        return None;
+    }
+    let call_nt = unsafe { GetProcAddress(m, b"CallNtPowerInformation\0".as_ptr()) }?;
+    let get_active_scheme = unsafe { GetProcAddress(m, b"PowerGetActiveScheme\0".as_ptr()) }
+        .map(|f| unsafe { std::mem::transmute::<_, unsafe extern "system" fn(*const c_void, *mut *mut Guid) -> u32>(f) });
+    Some(PowrProf {
+        call_nt: unsafe { std::mem::transmute(call_nt) },
+        get_active_scheme,
+    })
+}
+
+fn read_cpu_power_info() -> (Option<u32>, Option<u32>, bool) {
+    static POWR: OnceLock<Option<PowrProf>> = OnceLock::new();
+    let Some(p) = POWR.get_or_init(load_powrprof).as_ref() else {
+        return (None, None, false);
+    };
+    let n = std::thread::available_parallelism().map_or(1, |v| v.get()).min(256);
+    let mut rows = vec![ProcessorPowerInfo::default(); n];
+    let bytes = (rows.len() * std::mem::size_of::<ProcessorPowerInfo>()) as u32;
+    // InformationLevel 11 = ProcessorInformation.
+    let ok = unsafe { (p.call_nt)(11, std::ptr::null(), 0, rows.as_mut_ptr().cast(), bytes) } == 0;
+    let (base_mhz, cur_mhz) = if ok {
+        let base = rows.iter().map(|r| r.max_mhz).max().filter(|&v| v > 0);
+        let cur = rows.iter().map(|r| r.current_mhz).max().filter(|&v| v > 0);
+        (base, cur)
+    } else {
+        (None, None)
+    };
+    let mut power_saver = false;
+    if let Some(get_scheme) = p.get_active_scheme {
+        let mut ptr: *mut Guid = std::ptr::null_mut();
+        if unsafe { get_scheme(std::ptr::null(), &mut ptr) } == 0 && !ptr.is_null() {
+            power_saver = unsafe { *ptr == GUID_POWER_SAVER };
+            unsafe { LocalFree(ptr.cast()) };
+        }
+    }
+    (base_mhz, cur_mhz, power_saver)
+}
+
+fn read_battery_flags() -> (bool, bool) {
+    type GetPowerFn = unsafe extern "system" fn(*mut SystemPowerStatus) -> i32;
+    static FN: OnceLock<Option<GetPowerFn>> = OnceLock::new();
+    let Some(&f) = FN
+        .get_or_init(|| {
+            let m = load_sys_dll("kernel32.dll");
+            if m.is_null() {
+                return None;
+            }
+            unsafe { GetProcAddress(m, b"GetSystemPowerStatus\0".as_ptr()) }
+                .map(|p| unsafe { std::mem::transmute::<_, GetPowerFn>(p) })
+        })
+        .as_ref()
+    else {
+        return (false, false);
+    };
+    let mut st = SystemPowerStatus::default();
+    if unsafe { f(&mut st) } == 0 {
+        return (false, false);
+    }
+    let on_battery = st.ac_line_status == 0;
+    let energy_saver = (st.system_status_flag & 1) != 0;
+    (on_battery, energy_saver)
+}
+
+#[repr(C)]
+struct PdhFmtCounterValue {
+    c_status: u32,
+    _pad: u32,
+    double_value: f64,
+}
+
+struct PdhCpuPerf {
+    query: *mut c_void,
+    counter: *mut c_void,
+    collect: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_fmt: unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut PdhFmtCounterValue) -> u32,
+}
+
+unsafe impl Send for PdhCpuPerf {}
+
+fn init_pdh_cpu_perf() -> Option<PdhCpuPerf> {
+    let m = load_sys_dll("pdh.dll");
+    if m.is_null() {
+        return None;
+    }
+    macro_rules! sym {
+        ($name:literal, $ty:ty) => {
+            unsafe { GetProcAddress(m, concat!($name, "\0").as_ptr()) }.map(|p| unsafe { std::mem::transmute::<_, $ty>(p) })?
+        };
+    }
+    let open = sym!("PdhOpenQueryW", unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> u32);
+    let add_en = sym!(
+        "PdhAddEnglishCounterW",
+        unsafe extern "system" fn(*mut c_void, *const u16, usize, *mut *mut c_void) -> u32
+    );
+    let collect = sym!("PdhCollectQueryData", unsafe extern "system" fn(*mut c_void) -> u32);
+    let get_fmt = sym!(
+        "PdhGetFormattedCounterValue",
+        unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut PdhFmtCounterValue) -> u32
+    );
+    let close = sym!("PdhCloseQuery", unsafe extern "system" fn(*mut c_void) -> u32);
+
+    let mut query: *mut c_void = std::ptr::null_mut();
+    if unsafe { open(std::ptr::null(), 0, &mut query) } != 0 || query.is_null() {
+        return None;
+    }
+    let mut path: Vec<u16> = "\\Processor Information(_Total)\\% Processor Performance".encode_utf16().collect();
+    path.push(0);
+    let mut counter: *mut c_void = std::ptr::null_mut();
+    if unsafe { add_en(query, path.as_ptr(), 0, &mut counter) } != 0 || counter.is_null() {
+        unsafe { close(query) };
+        return None;
+    }
+    // Prime the counter with its first sample so the next poll yields a valid delta.
+    let _ = unsafe { collect(query) };
+    Some(PdhCpuPerf { query, counter, collect, get_fmt })
+}
+
+fn sample_pdh_cpu_perf_pct() -> Option<f64> {
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    static PDH: OnceLock<Mutex<Option<PdhCpuPerf>>> = OnceLock::new();
+    let mut guard = PDH.get_or_init(|| Mutex::new(init_pdh_cpu_perf())).lock().unwrap_or_else(|e| e.into_inner());
+    let pdh = guard.as_mut()?;
+    if unsafe { (pdh.collect)(pdh.query) } != 0 {
+        return None;
+    }
+    let mut val = PdhFmtCounterValue { c_status: 0, _pad: 0, double_value: 0.0 };
+    if unsafe { (pdh.get_fmt)(pdh.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val) } != 0 {
+        return None;
+    }
+    if val.c_status == 0 && val.double_value.is_finite() && (5.0..=300.0).contains(&val.double_value) {
+        Some(val.double_value)
+    } else {
+        None
+    }
+}
+
+static LAST_CPU: Mutex<Option<(Instant, CpuLiveSensors)>> = Mutex::new(None);
+
+/// Live CPU effective clock, base clock, optional HWiNFO64 temperature, and
+/// battery/power-saver state, cached for ~950 ms.
+pub(crate) fn cpu_live() -> CpuLiveSensors {
+    let mut last = LAST_CPU.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, s)) = *last
+        && at.elapsed() < Duration::from_millis(950)
+    {
+        return s;
+    }
+    let (base_mhz, cur_mhz, scheme_saver) = read_cpu_power_info();
+    let (on_battery, energy_saver) = read_battery_flags();
+    let eff_mhz = match (base_mhz, sample_pdh_cpu_perf_pct()) {
+        (Some(base), Some(pct)) => Some(((base as f64) * (pct / 100.0)).round() as u32),
+        _ => cur_mhz,
+    };
+    let hw = hwinfo_cached();
+    let s = CpuLiveSensors {
+        base_mhz,
+        effective_mhz: eff_mhz,
+        temp_c: hw.cpu_temp_c,
+        on_battery,
+        power_saver: scheme_saver || energy_saver,
+    };
+    *last = Some((Instant::now(), s));
+    s
 }
 
 /// The processor's name (its brand string) and its cores and threads.
@@ -307,17 +823,56 @@ mod tests {
         let with = |throttle| GpuSensors { throttle, ..GpuSensors::default() };
         assert_eq!(with(0).throttle_text(), None);
         assert_eq!(with(0x4).throttle_text(), Some("Power limit"));
+        assert_eq!(with(0x80).throttle_text(), Some("Power brake"));
         assert_eq!(with(0x4 | 0x40).throttle_text(), Some("Temperature"));
         assert_eq!(with(0x1).throttle_text(), None);
+        assert!(with(0x40).is_thermal_throttling());
+        assert!(with(0x4).is_power_throttling());
     }
 
     #[test]
-    fn this_pc_reports_memory_and_a_processor() {
+    fn pcie_degradation_ignores_idle_gen_downclock_but_catches_narrow_lanes() {
+        let idle_gen2 = GpuSensors {
+            pcie_gen: Some(2),
+            pcie_max_gen: Some(4),
+            pcie_width: Some(16),
+            pcie_max_width: Some(16),
+            ..Default::default()
+        };
+        assert!(!idle_gen2.pcie_degraded(Some(10.0)));
+        assert!(idle_gen2.pcie_degraded(Some(80.0)));
+
+        let x4_slot = GpuSensors {
+            pcie_gen: Some(4),
+            pcie_max_gen: Some(4),
+            pcie_width: Some(4),
+            pcie_max_width: Some(16),
+            ..Default::default()
+        };
+        assert!(x4_slot.pcie_degraded(Some(5.0)));
+        assert_eq!(x4_slot.pcie_text(Some(5.0)).as_deref(), Some("Gen4 x4 (max x16)"));
+    }
+
+    #[test]
+    fn cpu_clock_throttling_catches_sustained_drop_under_load() {
+        let ok = CpuLiveSensors { base_mhz: Some(3700), effective_mhz: Some(4400), ..Default::default() };
+        assert!(!ok.is_clock_throttling(Some(70.0), Some(80.0)));
+
+        let throttled = CpuLiveSensors { base_mhz: Some(3700), effective_mhz: Some(2100), ..Default::default() };
+        assert!(!throttled.is_clock_throttling(Some(10.0), Some(15.0)));
+        assert!(throttled.is_clock_throttling(Some(55.0), Some(65.0)));
+    }
+
+    #[test]
+    fn this_pc_reports_memory_processor_and_live_clock() {
         let m = system_memory().expect("memory status");
         assert!(m.total > 0 && m.available <= m.total);
         if cfg!(target_arch = "x86_64") {
             let cpu = cpu().expect("brand string");
             assert!(!cpu.name.is_empty() && cpu.threads >= cpu.cores && cpu.cores > 0);
+            let live = cpu_live();
+            assert!(live.base_mhz.is_some_and(|f| f >= 1000));
+            assert!(live.effective_mhz.is_some_and(|f| f >= 500));
         }
     }
 }
