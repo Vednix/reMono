@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.15+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.16+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -38,14 +38,14 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
   - In **Advanced** mode (`v1.2.15+`), the `HARDWARE` section shows **CPU Clock** (real live MHz; turns red on sustained thermal/power throttling below base clock even without external tools), optional **CPU Temp** (automatically read when **HWiNFO64** is running with *Shared Memory Support* enabled — zero Ring-0 driver, no fake ACPI readings), **Power Plan** (when on Battery or Power Saver), **GPU Temp / Clock / Power / PCIe Link**, **Clock limit**, **PC RAM**, and **Commit Charge** — polled off the present thread (~1 Hz) at **0% FPS cost**.
 - **`F10`**: Opens the in-game Graphics & Controls menu (`Quick` and `Advanced` modes).
   - Changes marked **Live** apply immediately; changes marked **Restart** take effect on next launch.
-  - On **4 GB GPUs (`v1.2.14+`)**, simply enabling **FSR Frame Generation (`2x`)** in Settings or `F10` (and restarting if toggling from Off) **automatically activates Low-VRAM FG headroom before world load** (`Copies <= 256 MiB`, `Geometry <= 160 MiB`, `Streamed <= 192 MiB`, 6 FG copy slots, 4K UI downsample), keeping total VRAM at **`~2.59 / 3.25 GiB` (`+658 MiB` free, `level = 0`)** without needing to separately flip `LARP_LOW_VRAM_FG`. You can still toggle **Low-VRAM Frame Generation Mode (4 GB)** (`Modo Frame Generation para 4 GB VRAM` · `LARP_LOW_VRAM_FG`) manually under **Settings → Upscaling** if you want to keep FG headroom reserved while switching FG live in-game.
+  - On **4 GB GPUs (`v1.2.16+`)**, simply enabling **FSR Frame Generation (`2x`)** in Settings or `F10` (and restarting if toggling from Off) **automatically activates Low-VRAM FG headroom before world load** (`Copies <= 384 MiB`, `Geometry <= 192 MiB`, `Streamed <= 224 MiB`, 6 FG copy slots, 4K UI downsample — shown as an **`Auto-active (4 GB)`** badge in Settings → Upscaling), keeping total VRAM comfortably below the ~3.0–3.25 GiB DXGI ceiling (`+340–470 MiB` free, `over_budget = 0`) without needing to separately flip `LARP_LOW_VRAM_FG`. Turn **NVIDIA Reflex = `On`** on NVIDIA GPUs (enabled by default in `Auto-Hardware` since `v1.2.16`, `0 MiB` VRAM) to eliminate queued-frame mouse latency!
 
 ---
 
 ## 3. Recommended Hardware Tiers & Tuning Rules
 
 ### Hardware Feature Minimums (DirectX 12)
-- **Mesh Shaders (DX12 Tier 1 + SM 6.6) & GPU-Packed Emulation (`v1.2.10`–`v1.2.13`):** Native hardware Mesh Shaders are supported on **NVIDIA GTX 1650/1660 (Turing) / RTX 20–50**, **AMD RX 6000/7000/9000 (RDNA 2+)**, and **Intel Arc**. Older GPUs without hardware Mesh Shaders (**NVIDIA GTX 1000 Pascal**, **AMD RX 5000 RDNA 1**) are automatically supported via built-in single-argument GPU-packed DirectX 12 compute Mesh Shader emulation (`LARP_MESH_EMU`, 256-draw waves, `3 × 56 MiB = 168 MiB` ping-pong ring on 6 GB, `3 × 64 MiB = 192 MiB` on 8 GB, plus 3-heap tiled AliasPool on ResourceHeapTier 1 Pascal).
+- **Mesh Shaders (DX12 Tier 1 + SM 6.6) & GPU-Packed Emulation (`v1.2.10`–`v1.2.16`):** Native hardware Mesh Shaders are supported on **NVIDIA GTX 1650/1660 (Turing) / RTX 20–50**, **AMD RX 6000/7000/9000 (RDNA 2+)**, and **Intel Arc**. Older GPUs without hardware Mesh Shaders (**NVIDIA GTX 1000 Pascal**, **AMD RX 5000 RDNA 1**) are automatically supported via built-in single-argument GPU-packed DirectX 12 compute Mesh Shader emulation (`LARP_MESH_EMU`, 256-draw waves, `3 × 64 MiB = 192 MiB` ping-pong ring on 6 GB & 8 GB with gradual 30 s overflow decay, plus 3-heap tiled AliasPool on ResourceHeapTier 1 Pascal).
 - **Resizable BAR / SAM (BIOS):** Supported on **NVIDIA RTX 3000+**, **AMD RX 6000+**, and **Intel Arc** (critical on Intel Arc; optional on 8 GB GPUs; recommended on 12 GB+ GPUs). GTX 10/16, RTX 20, and RX 5000 do not support ReBAR.
 - **Frame Generation Limits:** FSR `3.1.6` Frame Generation physically caps at **`2x`** (`3x` / `4x` require DLSS Multi-Frame Generation on RTX 50-series or MFG-Unlocker).
 
@@ -54,12 +54,12 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 - **16 GB RAM:** Playable and stable. Keep **Shader Preload = `Essential` (`drawn`)** (or `Off`), close heavy browsers, and use **Series S** on GPUs under 12 GB.
 - **24–32 GB+ RAM:** Optimal. Use **Shader Preload = `Essential` (`drawn`)** on `<= 8 GB` VRAM GPUs, **`Auto`** on `>= 10 GB` VRAM + 24–32 GB RAM, or **`Full` (`all`)** on `>= 10 GB` VRAM + 32–64 GB RAM.
 
-### GPU & VRAM Tiers (`Auto-Hardware` v1.2.13)
+### GPU & VRAM Tiers (`Auto-Hardware` v1.2.16)
 | GPU Tier | Profile | Output Resolution | Upscaler & Mode | Textures | World (`Draw / Traffic / Crowd`) | RT | ReBAR Direct | Preload | Frame Gen |
 |---|---|---|---|---|---|---|---|---|---|
-| **4 GB Native Mesh** (e.g., GTX 1650 Turing) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` (`-1`) | **`50% / 40% / 40%`** (mission-safe) | Auto **Off** (SM 6.6 Non-RT) | **Off** | `Essential` | Off (30 FPS cap) or **FSR 2× + Low-VRAM FG** |
-| **4 GB Legacy Non-Mesh** (e.g., GTX 1050 Ti / RX 570 4GB) | **Series S** | `1280×720` | **FSR Performance** (`640×368` internal) | `2 levels down` (`-2`) | `70% / 50% / 50%` (mission-safe) | Auto **Off** (Mesh Emu) | **Off** | `Essential` | Off (30 FPS cap) or **FSR 2× + Low-VRAM FG** |
-| **6 GB Entry** (e.g., GTX 1060 6GB) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` (`-1`) | `80% / 65% / 65%` | Auto **Off** (`168 MiB` `3×56` Mesh Emu + Tier-1 AliasPool) | **Off** | `Essential` | Off (30 FPS cap) |
+| **4 GB Native Mesh** (e.g., GTX 1650 Turing) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` (`-1`) | **`50% / 40% / 40%`** (mission-safe) | Auto **Off** (SM 6.6 Non-RT) | **Off** | `Essential` | Off (30 FPS cap + **Reflex On**) or **FSR 2× (Auto Low-VRAM FG)** |
+| **4 GB Legacy Non-Mesh** (e.g., GTX 1050 Ti / RX 570 4GB) | **Series S** | `1280×720` | **FSR Performance** (`640×368` internal) | `2 levels down` (`-2`) | `70% / 50% / 50%` (mission-safe) | Auto **Off** (Mesh Emu) | **Off** | `Essential` | Off (30 FPS cap) or **FSR 2× (Auto Low-VRAM FG)** |
+| **6 GB Entry** (e.g., GTX 1060 6GB) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` (`-1`) | **`50% / 40% / 40%`** (mission-safe) | Auto **Off** (`192 MiB` `3×64` Mesh Emu + Tier-1 AliasPool) | **Off** | `Essential` (`Off` if 16 GB RAM pages) | Off (30 FPS cap + **Reflex On**) |
 | **8 GB Mid** (e.g., RX 5700, RTX 4060, RTX 5060, RX 6600) | **Series S** | `1920×1080` (or native if `< 1080p`) | **DLSS / FSR Quality** | `1 level down` (RT) / `Full` (Non-RT) | `100%` (or `85/70/70%` on 6C + RT) | **RT Console** (RTX/RDNA2+) or Auto **Off** (RX 5700) | **Off** (never force On under 12 GB) | `Essential` | Off or `2x` (check VRAM headroom) |
 | **10–12 GB VRAM** (e.g., RTX 3060 12GB, RTX 4070, RX 6700 XT) | **Series X** (12 GB) or **Series S** (10 GB) | `2560×1440` (or native) | **DLSS / FSR Quality** | `Full` | `100% / 100% / 100%` | **RT Console** (+ optional `Ray Recon` on RTX) | `Auto` (On >= 12 GB with BIOS ReBAR) | `Auto` | `2x` optional |
 | **16 GB+ VRAM** (e.g., RTX 4070 Ti Super, RTX 5070 Ti, RTX 5080, RX 7800 XT+) | **Series X** / **PS5 Pro** | Native (`1440p` / `4K`) | **DLSS / FSR Quality** | `Full` | `100% / 100% / 100%` | **RT Console** (Auto) or **RT + Ray Recon** (cleanest glossy floor reflections, `~-7%` FPS) | `Auto` (ensure BIOS ReBAR is On) | `Auto` / `Full` | `2x–4x` optional |
@@ -83,13 +83,13 @@ When a user pastes the reMono diagnostic prompt and attaches their `reMono-logs-
 3. **CPU Bottleneck / Low 1% Low with GPU < 90% (`<= 6 cores` or `<= 8 threads`, or CPU Thermal/RAM Bottleneck):**
    - Check the **`F9` Limiter** and **Advanced → `CPU Clock` / `CPU Temp` / `Power Plan` / `BG CPU`** (`v1.2.15+`) first: red `CPU THROTTLE`, `POWER SAVER`, `BG CPU`, or `PCIe` alerts pinpoint thermal throttling (`95–100 °C`), power-plan caps, background CPU hogs, or degraded PCIe lanes immediately. Single-Channel RAM or disabled XMP/DOCP/EXPO also drastically cuts FPS on low-L3 CPUs (e.g., Ryzen 5 4500 / 5600G / 5700).
    - Keep **Lazy Pipelines = `Off`** after compiling shaders (**Settings → Performance, HUD & Logs**).
-   - Set **NVIDIA Reflex = `Off`** when Frame Generation is `Off` and GPU is VRAM-limited (keep `On` whenever DLSS FG is active).
+   - Keep **NVIDIA Reflex = `On`** on NVIDIA GPUs (including GTX 10/16 via native NVAPI driver sleep — `0 MiB` VRAM cost, cuts 1–2 frames of mouse latency; leave `Off` on AMD/Intel).
    - Lower **Draw Distance** (`50–80%`) and **Traffic / Crowd Density** (`40–75%`) in **Settings → Main** (100% safe for story missions).
    - Ensure **Shaders & Updates** compiled at least the **Recommended** tier so gameplay does not stall compiling PSOs.
 4. **Hitches (`>= 50 ms` / `>= 100 ms`) & RAM Pressure:**
    - If RAM `<= 10 GB`: inform the user that **16 GB RAM is the minimum** for playable performance on Windows.
    - If RAM `<= 16 GB` or VRAM `<= 8 GB` and `Preload = Full/Max`: switch to **Settings → Performance, HUD & Logs → Shader Preload → `Essential` (`drawn`)**.
-   - If `MeshShaders=false`: verify built-in GPU-packed Mesh Shader emulation is active (`168 MiB` `3×56` ring on 6 GB, `192 MiB` `3×64` on 8 GB) and keep `Output Resolution` capped at `720p` (GTX 1060) or `1080p` (RX 5700).
+   - If `MeshShaders=false`: verify built-in GPU-packed Mesh Shader emulation is active (`192 MiB` `3×64` ring on 6 GB & 8 GB) and keep `Output Resolution` capped at `720p` (GTX 1060) or `1080p` (RX 5700).
    - If `BIOS ReBAR = Disabled` on an **Intel Arc** or `12 GB+` RTX 30+/RX 6000+ GPU: recommend enabling **Above 4G Decoding + Resizable BAR** in motherboard BIOS (do NOT recommend BIOS ReBAR on GTX 10/16, RTX 20, or RX 5000).
    - Keep **Process Priority = `Normal`** whenever Frame Generation is active.
 5. **Valid Exact Settings Values (`settings.ini`):**

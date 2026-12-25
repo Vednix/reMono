@@ -321,7 +321,7 @@ pub(super) fn describe(kind: Kind, r: &Readings, pt: bool) -> (String, PerfTone,
         Kind::RamPressure => (
             tr("RAM FULL (Pagefile)", "RAM CHEIA (Pagefile)").into(),
             PerfTone::Alert,
-            tr("Close browser/apps; paging to disk.", "Feche apps; paginando em disco."),
+            tr("RAM full (paging). Close apps or Preload=Off.", "RAM cheia (pagefile). Feche apps/Preload=Off."),
         ),
         Kind::VramSpill => (
             "VRAM SPILL (PCIe)".into(),

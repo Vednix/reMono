@@ -653,10 +653,10 @@ export function computeRecommendedPresetPlan(
     const texDisp = isLegacy4Gb
       ? en ? '2 levels down (-2)' : '2 níveis abaixo (-2)'
       : en ? '1 level down (-1)' : '1 nível abaixo (-1)'
-    const drawVal = isLegacy4Gb ? '70%' : is4Gb ? '50%' : '80%'
-    const trafficVal = isLegacy4Gb ? '50%' : is4Gb ? '40%' : '65%'
-    const crowdVal = isLegacy4Gb ? '50%' : is4Gb ? '40%' : '65%'
-    const densityDisp = isLegacy4Gb ? '70% / 50% / 50%' : is4Gb ? '50% / 40% / 40%' : '80% / 65% / 65%'
+    const drawVal = isLegacy4Gb ? '70%' : '50%'
+    const trafficVal = isLegacy4Gb ? '50%' : '40%'
+    const crowdVal = isLegacy4Gb ? '50%' : '40%'
+    const densityDisp = isLegacy4Gb ? '70% / 50% / 50%' : '50% / 40% / 40%'
     const entryLowVramFg = is4Gb && includeFg
     const entryFgRowValue = entryLowVramFg
       ? `2× (${fgGenDisp} · Low-VRAM FG)`
@@ -707,7 +707,7 @@ export function computeRecommendedPresetPlan(
         frame_rate: '30',
         frame_generation: fgMode,
         frame_generator: fgGen,
-        reflex: includeFg ? 'on' : 'off',
+        reflex: isNvidia ? 'on' : 'off',
         ray_reconstruction: 'off',
         neural_rendering: 'off',
         neural_rendering_scale: '100%',
@@ -846,7 +846,7 @@ export function computeRecommendedPresetPlan(
         frame_rate: '60',
         frame_generation: fgMode,
         frame_generator: fgGen,
-        reflex: includeFg ? 'on' : 'off',
+        reflex: isNvidia ? 'on' : 'off',
         ray_reconstruction: 'off',
         neural_rendering: 'off',
         neural_rendering_scale: '100%',
@@ -1671,7 +1671,7 @@ function estimateVramUsage(s: AppState): VramEstimate {
   const nrGb = nrOn ? 0.35 + 0.4 * nrScaleNum : 0
   const fg = (s.settings['frame_generation'] ?? 'default').toLowerCase()
   const fgMult = fg === '4x' ? 4 : fg === '3x' ? 3 : fg === '2x' ? 2 : 0
-  const lowVramFgActive = Boolean(cfg.launch.lowVramFg) && ultraTight && fgMult > 0
+  const lowVramFgActive = ultraTight && fgMult > 0
   const fgGb = fgMult > 0
     ? (0.28 + outPixelsM * 0.07 + (fgMult - 2) * 0.1) * (lowVramFgActive ? 0.65 : 1.0)
     : 0
@@ -4663,13 +4663,20 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-info">
             <div class="setting-label">
               ${lang === 'en' ? 'Low-VRAM Frame Generation Mode (4 GB)' : 'Modo Frame Generation para 4 GB VRAM'}
+              ${(() => {
+                const vram = hw?.vramBytes ?? 0
+                const is4GbAutoFg = vram > 0 && vram / 1073741824 < 5.5 && fg !== 'off' && fg !== 'default'
+                return is4GbAutoFg && !cfg.launch.lowVramFg
+                  ? `<span class="pill ok">${lang === 'en' ? 'Auto-active (4 GB)' : 'Ativo auto (4 GB)'}</span>`
+                  : ''
+              })()}
               <span class="pill ${cfg.launch.lowVramFg ? 'ok' : 'info'}">LARP_LOW_VRAM_FG</span>
               ${renderImpactBadges('low_vram_fg', false, lang)}
             </div>
             <div class="setting-desc">${
               lang === 'en'
-                ? 'Recommended for 4 GB GPUs when enabling FSR/XeSS Frame Generation: reserves VRAM headroom before world load, spills Title Memory Copies to L0 RAM earlier, downsamples 4K UI overlays, and caps FG copy slots to 6.'
-                : 'Recomendado para GPUs de 4 GB ao ligar FSR/XeSS Frame Generation: reserva folga de VRAM antes de carregar o mapa, move Title Memory Copies para RAM L0 mais cedo, reduz overlays 4K e limita os slots FG a 6.'
+                ? 'Automatically active on 4 GB GPUs whenever Frame Generation is enabled (reserves VRAM headroom before world load, downsamples 4K UI overlays, caps FG slots to 6). Turn this switch On only if you want VRAM pre-reserved while starting with FG Off.'
+                : 'Ativo automaticamente em GPUs de 4 GB sempre que o Frame Generation está ligado (reserva folga de VRAM antes de carregar o mapa, reduz overlays 4K e limita slots FG a 6). Ligue o botão apenas se quiser pré-reservar VRAM iniciando com FG desligado.'
             }</div>
           </div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.lowVramFg, 'lowVramFg')}</div>

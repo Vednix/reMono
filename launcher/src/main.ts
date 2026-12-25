@@ -1413,18 +1413,21 @@ async function handleClick(el: HTMLElement): Promise<void> {
         const upMode = isLegacy4Gb ? 'performance' : defaultUpMode
         const fps = isEntry ? '30' : '60'
         await persistConfigNow()
+        const gpuL = (hw?.gpu ?? '').toLowerCase()
+        const isNv = gpuL.includes('nvidia') || gpuL.includes('geforce') || gpuL.includes('rtx') || gpuL.includes('gtx')
         await saveSettingsBatch({
           upscaler,
           upscaler_mode: upMode,
           texture_detail: isLegacy4Gb ? '2 levels down' : isEntry ? '1 level down' : 'default',
-          draw_scale: isLegacy4Gb ? '70%' : is4Gb ? '50%' : isEntry ? '80%' : 'default',
-          traffic_density: isLegacy4Gb ? '50%' : is4Gb ? '40%' : isEntry ? '65%' : 'default',
-          crowd_density: isLegacy4Gb ? '50%' : is4Gb ? '40%' : isEntry ? '65%' : 'default',
+          draw_scale: isLegacy4Gb ? '70%' : isEntry ? '50%' : 'default',
+          traffic_density: isLegacy4Gb ? '50%' : isEntry ? '40%' : 'default',
+          crowd_density: isLegacy4Gb ? '50%' : isEntry ? '40%' : 'default',
           motion_blur: 'off',
           ...(isEntry ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
           water_reflection_ssr: 'off',
           frame_generator: supportsDlss ? 'dlss' : 'fsr',
           frame_rate: fps,
+          reflex: isNv ? 'on' : 'off',
           ray_reconstruction: 'off',
           neural_rendering: 'off',
           neural_rendering_scale: '100%',

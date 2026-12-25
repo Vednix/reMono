@@ -821,23 +821,25 @@ pub(crate) fn note_l0_placed(bytes: u64) {
 
 /// Maximum local VRAM (`L1`) allocated to `Pool::Copies` (Title Memory Copies)
 /// on 4 GB-class discrete GPUs when Frame Generation (`fg_active`) reserves
-/// extra swapchain/optical-flow VRAM headroom.
-const ULTRA_TIGHT_COPIES_CARD_CAP_FG: u64 = 256 << 20;
+/// extra swapchain/optical-flow VRAM headroom (`384 MiB` reclaims +128 MiB of
+/// hot skinning/instance buffers in fast L1 while keeping +300+ MiB free VRAM
+/// on real 4 GB cards).
+const ULTRA_TIGHT_COPIES_CARD_CAP_FG: u64 = 384 << 20;
 
 /// Maximum local VRAM (`L1`) held by D3D12MA streamed-texture heaps (`Pool::Streamed`)
-/// on 4 GB-class discrete GPUs: `416 MiB` with FG off (leaves ~250 MiB breathing room
-/// under dynamic 3.25 GiB DXGI budgets while keeping hot streets in fast L1), and
-/// `192 MiB` with FG on to preserve ~600+ MiB for FSR/XeSS Frame Generation.
+/// on 4 GB-class discrete GPUs: `416 MiB` with FG off (leaves ~200 MiB breathing room
+/// under dynamic ~3.25 GiB DXGI budgets while keeping hot streets in fast L1), and
+/// `224 MiB` with FG on to preserve +300+ MiB free headroom for FSR/XeSS Frame Generation.
 const ULTRA_TIGHT_STREAMED_CARD_CAP_NO_FG: u64 = 416 << 20;
-const ULTRA_TIGHT_STREAMED_CARD_CAP_FG: u64 = 192 << 20;
+const ULTRA_TIGHT_STREAMED_CARD_CAP_FG: u64 = 224 << 20;
 
 /// Maximum local VRAM (`L1`) held by streamed geometry tile heaps (`Pool::Geometry`)
 /// on 4 GB-class discrete GPUs: keeps hot active meshes in fast local VRAM (`224 MiB`
-/// with FG off — 2x more than v1.2.8/v1.2.10 — and `160 MiB` with FG on) while spilling
-/// distant overflow geometry to L0 so total VRAM stays strictly below the ~3.25 GiB
-/// dynamic DXGI budget of a physical 4 GB card.
+/// with FG off and `192 MiB` with FG on) while spilling distant overflow geometry
+/// to L0 so total VRAM stays strictly below the ~3.0–3.25 GiB dynamic DXGI budget
+/// of a physical 4 GB card.
 const ULTRA_TIGHT_GEOMETRY_CARD_CAP_NO_FG: u64 = 224 << 20;
-const ULTRA_TIGHT_GEOMETRY_CARD_CAP_FG: u64 = 160 << 20;
+const ULTRA_TIGHT_GEOMETRY_CARD_CAP_FG: u64 = 192 << 20;
 
 /// Pure threshold check for spilling streamed textures into PC RAM (`L0`).
 ///
@@ -1488,13 +1490,15 @@ mod tests {
         assert!(streamed_l0_spill_needed(at91, true, false));
         assert!(streamed_l0_spill_needed(at_target, true, false));
         assert!(streamed_l0_spill_needed(at80, true, true));
-        assert!(streamed_l0_spill_needed_with_pool(at50, 192 << 20, true, true));
+        assert!(!streamed_l0_spill_needed_with_pool(at50, 192 << 20, true, true));
+        assert!(streamed_l0_spill_needed_with_pool(at50, 224 << 20, true, true));
         assert!(!geometry_l0_spill_needed(at50, true, false));
         assert!(!geometry_l0_spill_needed_with_pool(at50, 192 << 20, true, false));
         assert!(geometry_l0_spill_needed_with_pool(at50, 224 << 20, true, false));
         assert!(geometry_l0_spill_needed(at_target, true, false));
         assert!(geometry_l0_spill_needed(at89, true, true));
-        assert!(geometry_l0_spill_needed_with_pool(at50, 160 << 20, true, true));
+        assert!(!geometry_l0_spill_needed_with_pool(at50, 160 << 20, true, true));
+        assert!(geometry_l0_spill_needed_with_pool(at50, 192 << 20, true, true));
         assert!(!texture_object_l0_spill_needed(at89, true, false));
         assert!(texture_object_l0_spill_needed(at_target, true, false));
         assert!(texture_object_l0_spill_needed(at89, true, true));
@@ -1502,7 +1506,8 @@ mod tests {
         assert!(!copies_l0_spill_needed_with_pool(at50, 16 << 20, 512 << 20, true, false));
         assert!(copies_l0_spill_needed(at_target, 16 << 20, true, false));
         assert!(copies_l0_spill_needed(at89, 16 << 20, true, true));
-        assert!(copies_l0_spill_needed_with_pool(at50, 16 << 20, 256 << 20, true, true));
+        assert!(!copies_l0_spill_needed_with_pool(at50, 16 << 20, 256 << 20, true, true));
+        assert!(copies_l0_spill_needed_with_pool(at50, 16 << 20, 384 << 20, true, true));
         // 8 GB cards still spill at `target()` and are unaffected by 4 GB caps.
         assert!(!streamed_l0_spill_needed_with_pool(low, 600 << 20, false, false));
         assert!(streamed_l0_spill_needed(Figures { used: low.target(), ..low }, false, false));

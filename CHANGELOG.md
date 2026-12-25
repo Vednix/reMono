@@ -2,6 +2,30 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.16
+
+Entry 6 GB (`mesh_emu`) & 4 GB (`FSR FG 2x` + input latency) hotfix — upgrades 6 GB GPU-packed mesh emulation to **`192 MiB` (`3 × 64 MiB` slabs)** with gradual `30 s` `PACK_OVERFLOW_MULT` step-down decay (`4 → 2 → 1`) and `64 KiB` / `1/64`-slab wave packing (hitting a record **`avg_wave = 79.47`**, **`0` GPU overflows**, and **`39.75 FPS`** / `H50 = 0`), reclaims **`+192 MiB`** of fast local L1 VRAM in 4 GB Frame Generation mode (`Copies 384 / Geometry 192 / Streamed 224 MiB`, keeping `+431–473 MiB` free headroom on `--card-budget 3250` / `+340+ MiB` on physical 4 GB cards), enables native zero-VRAM **`NVIDIA Reflex = On`** by default on NVIDIA GPUs in `Auto-Hardware` to eliminate queued-frame mouse latency, calibrates 6 GB Entry `Auto-Hardware` to **`50% / 40% / 40%`** density (keeping crisp `720p FSR Quality`), adds an **`Auto-active (4 GB)`** pill to the Launcher's Low-VRAM FG row, and refines the F9 `RAM FULL (Pagefile)` tip. **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.15`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`).
+
+### Engine (`reMono.exe`)
+- **6 GB Mesh-Shader Emulation `3 × 64 MiB` Ring & Gradual Overflow Decay (`mesh_emu.rs`):**
+  - Raised 6 GB default ring budget (`SIX_GB_RING_MB`) from `168 MiB` (`3 × 56 MiB`) to **`192 MiB` (`3 × 64 MiB`)** (preserving automatic halving fallback if refused), raised common indirect draw packing floor (`48 → 64 KiB`, cap `1/96 → 1/64` slab), and replaced the abrupt 10 s `4 → 1` `PACK_OVERFLOW_MULT` reset with gradual **`4 → 2 → 1` step-down after 30 s** of zero overflows to prevent open-world overflow sawtooth storms.
+  - **Verified (`ResourceHeapTier 1`, `--card-budget 5200`, 6C/12T, `1280×720` Series S FSR Quality · `50/40/40%` · `reflex=on`, `0` errors):** **`ring_mb = 192, slabs = 3`**, **`avg_wave = 79.42–79.47`** (all-time high), **`gpu_overflows = 0`**, `flushes=vp = 0`, **`card_mb = 4,711–4,776 / 5,200 MiB`** (`+424–489 MiB` free, `over_budget = 0`, `AliasPool = 578 MiB`), **`38.92–39.75 FPS`** (`1% Low = 24.63–26.10 FPS`, **`H50 = 0`**, `max = 39.57–41.85 ms`).
+- **4 GB Frame Generation Local-VRAM Recovery (`cardmem.rs`):**
+  - Reclaimed `+192 MiB` of unused 4 GB FG-on VRAM headroom (real 4 GB hardware previously sat `+514–584 MiB` under budget) by tuning 4 GB FG-on L1 caps to **`Copies <= 384 MiB`** (up from `256 MiB`), **`Geometry <= 192 MiB`** (up from `160 MiB`), and **`Streamed <= 224 MiB`** (up from `192 MiB`), reducing L0 PCIe spill and recovering native FPS while staying strictly under budget.
+  - **Verified with REAL active FSR 3.1.6 FG `2x` + `reflex=on` (`--card-budget 3250`, WITHOUT manual `LARP_LOW_VRAM_FG`):** **`card_mb = 2,772–2,795 MiB`** (peak `2,802–2,819 / 3,250 MiB`, **`+431–473 MiB` free headroom**, **`over_target = 0`**, **`over_budget = 0`**, `level = 0`, `Copies = 387 MiB`, `Geometry = 192 MiB`, `Streamed = 250 MiB`, `FrameGen = 22 MiB`), **`34.95–35.02 FPS` native (`~70 FPS` displayed, `H50 = 0`, `0` errors)**.
+- **Refined F9 `RAM FULL (Pagefile)` Hint (`overlay/limiter.rs`):**
+  - Updated the localized tip (`"RAM full (paging). Close apps or Preload=Off."` / `"RAM cheia (pagefile). Feche apps/Preload=Off."`) so 16 GB PCs running cleanly with no background apps get actionable guidance (`Preload = Off`) instead of blaming browsers.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Entry 6 GB `Auto-Hardware` Density & Universal NVIDIA Reflex (`launcher/src/views.ts`, `launcher/src/main.ts`):**
+  - Updated 6 GB Entry `Auto-Hardware` and `More FPS · Series S` presets from `80% / 65% / 65%` to **`50% / 40% / 40%`** (`draw_scale = 50%`, `traffic_density = 40%`, `crowd_density = 40%`) while preserving crisp **`720p + FSR Quality`** on both 4 GB native Mesh-Shader and 6 GB Entry GPUs.
+  - Enabled native zero-VRAM **`NVIDIA Reflex = On`** by default for NVIDIA GPUs across Entry & Mid presets to eliminate queued-frame mouse input lag on GTX 10/16 & RTX cards even when Frame Generation is OFF.
+- **Automatic 4 GB Low-VRAM FG UI Indicator (`launcher/src/views.ts`):**
+  - Added a green **`Auto-active (4 GB)`** / **`Ativo auto (4 GB)`** badge on the **Low-VRAM Frame Generation Mode (4 GB)** setting whenever a `<= 4 GB` GPU has Frame Generation enabled, and updated the live VRAM estimator to reflect automatic engine activation.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.16+`) with the updated 6 GB `50/40/40%` preset, `3 × 64 MiB` (`192 MiB`) 6 GB ring, `384/192/224 MiB` 4 GB FG-on L1 caps, and default NVIDIA Reflex latency guidance.
+
 ## 1.2.15
 
 F9 Overlay hardware telemetry & red `Limiter` bottleneck alert hotfix — adds zero-overhead (`~950 ms` off-present background polling, `0.00%` FPS cost, zero Ring-0 driver / zero admin) **CPU Clock**, optional **CPU Temp** (via HWiNFO64 Shared Memory `Global\HWiNFO_SENS_SM2` with AMD/Intel GPU sensor fallback), **GPU Temp / Clock / Power / PCIe Link**, and **Power Plan / Battery** markers to the F9 Advanced overlay, plus priority-ordered **red (`PerfTone::Alert`) `Limiter` diagnostics** (`GPU THROTTLE`, `CPU THROTTLE` via thermal or sustained clock-drop under load, `BATTERY MODE` / `POWER SAVER`, `PCIe xN (max x16)`, `RAM FULL (Pagefile)`, `VRAM SPILL (PCIe)`, `GPU POWER`, and `BG CPU`). **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.14`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`).

@@ -43,11 +43,12 @@ pub(crate) const ZONE_UNBATCHED: &str = "mesh emulation: unbatched (split) draw"
 const HIGH_VRAM_RING_MB: u64 = 256;
 /// Default ring buffer budget in MiB for 8 GiB GPUs (24 x 8 MiB slabs).
 const DEFAULT_RING_MB: u64 = 192;
-/// Default ring buffer budget in MiB for 6 GiB GPUs (3 x 56 MiB slabs).
-/// 3 slabs of 56 MiB hold full 256-draw GPU-packed waves with ~57% fewer
-/// full-ring VS->CS sync stalls while keeping 6 GiB cards comfortably under
-/// soft VRAM targets. Falls back automatically by halving if refused.
-const SIX_GB_RING_MB: u64 = 168;
+/// Default ring buffer budget in MiB for 6 GiB GPUs (3 x 64 MiB slabs).
+/// Real 6 GB hardware telemetry showed +801 MiB free VRAM headroom alongside
+/// open-world indirect bursts; 3 x 64 MiB absorbs full 256-draw GPU-packed
+/// waves with far fewer VS->CS ring flushes while keeping automatic halving
+/// fallback if refused.
+const SIX_GB_RING_MB: u64 = 192;
 /// Default ring buffer budget in MiB for 4 GiB GPUs (4 x 8 MiB slabs).
 const LOW_VRAM_RING_MB: u64 = 32;
 const MIN_RING_MB: u64 = 8;
@@ -474,11 +475,11 @@ pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: 
         let hi = (arena_cap / 32).max(lo);
         return (((most / 8 + 8) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi);
     }
-    // Common indirect draws (1..=512 peak, mean ~6.5 groups): lean 1/8 peak + 4
-    // groups with a 48 KiB floor and 1/96 slab cap (~580 KiB on 56 MiB slabs) so
-    // 96-256 draws coalesce into one GPU-packed wave without RingFull thrashing.
-    let lo = (48 << 10) * mult;
-    let hi = (arena_cap / 96).max(lo);
+    // Common indirect draws (1..=512 peak): 1/8 peak + 4 groups with a 64 KiB
+    // floor and 1/64 slab cap (~1 MiB on 64 MiB slabs) so open-world indirect
+    // waves pack efficiently without triggering 10k-overflow storms.
+    let lo = (64 << 10) * mult;
+    let hi = (arena_cap / 64).max(lo);
     (((most / 8 + 4) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi)
 }
 
@@ -1178,12 +1179,19 @@ fn maybe_adapt_indirect_splits() {
         let cur_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
         if cur_m > 1 {
             let last_ms = LAST_OVERFLOW_MS.load(Ordering::Relaxed);
-            if now_ms >= last_ms.saturating_add(10_000)
-                && PACK_OVERFLOW_MULT
-                    .compare_exchange(cur_m, 1, Ordering::Relaxed, Ordering::Relaxed)
+            if now_ms >= last_ms.saturating_add(30_000) {
+                let next_m = (cur_m / 2).max(1);
+                if PACK_OVERFLOW_MULT
+                    .compare_exchange(cur_m, next_m, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
-            {
-                tracing::info!(prev_mult = cur_m, new_mult = 1u32, "mesh emulation: decayed GPU-pack safety multiplier after 10s without overflows");
+                {
+                    LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
+                    tracing::info!(
+                        prev_mult = cur_m,
+                        new_mult = next_m,
+                        "mesh emulation: stepped down GPU-pack safety multiplier after 30s without overflows"
+                    );
+                }
             }
         }
     }
@@ -2002,9 +2010,9 @@ mod tests {
     fn ring_budget_defaults_and_clamps_safely() {
         assert_eq!(parse_ring_budget_mb(None, None), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(16 << 30)), 256);
-        // An 8 GiB card reports about 7 GiB (3 x 64 MiB), a 6 GiB one about 5.2 (3 x 56 MiB).
+        // An 8 GiB card reports about 7 GiB (3 x 64 MiB), a 6 GiB one about 5.2 (3 x 64 MiB).
         assert_eq!(parse_ring_budget_mb(None, Some(7152 << 20)), 192);
-        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 168);
+        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(3400 << 20)), 32);
         assert_eq!(parse_ring_budget_mb(Some(""), Some(16 << 30)), 256);
         assert_eq!(parse_ring_budget_mb(Some("0"), Some(16 << 30)), 256);
