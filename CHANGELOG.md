@@ -2,6 +2,19 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.14
+
+4 GB VRAM headroom & automatic Frame Generation reservation hotfix — calibrates 4 GB FG-off local VRAM caps (`Geometry <= 224 MiB`, `Streamed <= 416 MiB` / `90%` budget while keeping hot `Copies` ~`630 MiB` in fast L1) so physical 4 GB GPUs stay strictly below dynamic ~3.25 GiB DXGI budgets (`at_budget_samples = 0`, `min_headroom = +132 MiB` on high-overhead drivers / `~+300+ MiB` on physical 4 GB cards), and **automatically activates prospective 4 GB Frame Generation VRAM reservation whenever `frame_generation != off` is requested** (`Copies <= 256 MiB`, `Geometry <= 160 MiB`, `Streamed <= 192 MiB`, `copy_slots = 6`, blocking `GPU_UPLOAD` `Copies` bypasses), delivering **`2,591 / 3,250 MiB` (`+658 MiB` free headroom, `level = 0`) with live FSR 3.1.6 Frame Generation 2× active**. Zero changes to 6+ GB GPU paths; **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.13`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`).
+
+### Engine (`reMono.exe`)
+- **4 GB FG-Off Zero-Overflow Calibration (`cardmem.rs`):**
+  - Tightened 4 GB FG-off local VRAM caps to **`Geometry <= 224 MiB`** (down from `320 MiB`) and **`Streamed <= 416 MiB` / `90%` of DXGI budget** (down from `594 MiB` / `95%`), while keeping hot `Copies` (`~630 MiB`) in fast local L1 VRAM to preserve maximum GPU throughput.
+  - **Verified (`--card-budget 3250`, 6C/12T, `1280×720` Series S FSR Quality · `50/40/40%` · `texture_detail = -1`, FG OFF):** **`card_mb = 3,117 / 3,250 MiB`** (**`at_budget_samples = 0`**, **`min_headroom_mb = +132 MiB`**, `Geometry = 224 MiB`, `Streamed = 378 MiB`, `Copies = 630 MiB`, `no_room = 0`, `34.20 FPS`, `0` errors).
+- **Automatic Prospective 4 GB Frame Generation Headroom (`dlssfg.rs`, `cardmem.rs`, `shadow.rs`):**
+  - Added `dlssfg::requested()` (`ASKED != 0`) and wired it into `cardmem::fg_pressure_for` / `fg_pressure_active` and `dlssfg::copy_slots_limit()` so any 4 GB GPU (`< 5 GiB`) with `frame_generation != off` in settings automatically reserves full FG VRAM headroom (`Copies <= 256 MiB`, `Geometry <= 160 MiB`, `Streamed <= 192 MiB`, `6` FG copy slots, 4K UI downsample) **before world load**, even if the user didn't separately toggle `LARP_LOW_VRAM_FG=1`.
+  - Guarded `window_mapped_for` and `uploaded_copy` `GPU_UPLOAD` direct paths in `shadow.rs` so `Copies` strictly obeys `should_spill_copies_l0` on 4 GB cards.
+  - **Verified with REAL active FSR 3.1.6 Frame Generation `2x` (`--card-budget 3250`, `frame_generation = 2x`, `frame_generator = fsr`, WITHOUT `LARP_LOW_VRAM_FG=1`):** **`FSR 3.1.6 FG 2x active` (`generated_each = 1`, `card_memory_mb = 69`)**, **`card_mb = 2,591–2,600 / 3,250 MiB`** (**`+658 MiB` minimum free headroom**, **`over_target_samples = 0`**, **`at_budget_samples = 0`**, **`level = 0`**, **`no_room = 0`**, `Copies = 257 MiB`, `Streamed = 210 MiB`, `Geometry = 160 MiB`, `FrameGen = 22 MiB`, `34.42 FPS` native / `~68.8 FPS` displayed, `0` errors).
+
 ## 1.2.13
 
 Surgical 4 GB VRAM hotfix restoring target-gated `L0` overflow protection on physical 4 GB GPUs when Frame Generation is OFF while keeping hot `Copies`, `Textures`, `Streamed`, and up to `320 MiB` of active `Geometry` in fast local VRAM (`L1`), eliminating the `4.16–4.40 GiB` physical 4 GB overflow observed in `v1.2.12`, deepening `LARP_LOW_VRAM_FG=1` headroom to **`2,788 / 3,250 MiB` (`+461 MiB` free, `level = 0`)**, and calibrating the Launcher's 4 GB native Mesh-Shader auto-preset to **`720p FSR Quality · Textures -1 · 50/40/40%`**. Zero changes to 6+ GB GPU paths; **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.12`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`).

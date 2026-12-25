@@ -381,6 +381,12 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// True when the user's settings requested Frame Generation (`frame_generation != off`),
+/// even before the first present activates the swapchain/FG context.
+pub fn requested() -> bool {
+    ASKED.load(Relaxed) != 0
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
@@ -583,7 +589,7 @@ const COPY_SLOTS_LOW_VRAM: usize = 6;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 fn copy_slots_limit() -> usize {
-    if crate::cardmem::low_vram_fg_reserved() && crate::cardmem::ultra_tight_budget() {
+    if crate::cardmem::ultra_tight_budget() && crate::cardmem::fg_pressure_active() {
         COPY_SLOTS_LOW_VRAM
     } else {
         COPY_SLOTS

@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.13+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.14+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -37,7 +37,7 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
   - Check **Limiter** (`GPU`, `CPU`, `VRAM`, `Cap`), **VRAM Used / Budget**, **Shared VRAM**, **1% Low**, and **Frames > 50 ms**.
 - **`F10`**: Opens the in-game Graphics & Controls menu (`Quick` and `Advanced` modes).
   - Changes marked **Live** apply immediately; changes marked **Restart** take effect on next launch.
-  - On **4 GB GPUs**, enable **Low-VRAM Frame Generation Mode (4 GB)** (`Modo Frame Generation para 4 GB VRAM` · `LARP_LOW_VRAM_FG`) under **Settings → Upscaling** (or toggle FG 2× inside the **Auto-Hardware** modal) before launching. This reserves `~460 MiB` of extra VRAM headroom (`2.79 / 3.25 GiB`, `level = 0`), downsamples 4K UI overlays, and caps FG copy slots so **FSR Frame Generation (`2x`)** stays safely inside a 4 GB VRAM budget.
+  - On **4 GB GPUs (`v1.2.14+`)**, simply enabling **FSR Frame Generation (`2x`)** in Settings or `F10` (and restarting if toggling from Off) **automatically activates Low-VRAM FG headroom before world load** (`Copies <= 256 MiB`, `Geometry <= 160 MiB`, `Streamed <= 192 MiB`, 6 FG copy slots, 4K UI downsample), keeping total VRAM at **`~2.59 / 3.25 GiB` (`+658 MiB` free, `level = 0`)** without needing to separately flip `LARP_LOW_VRAM_FG`. You can still toggle **Low-VRAM Frame Generation Mode (4 GB)** (`Modo Frame Generation para 4 GB VRAM` · `LARP_LOW_VRAM_FG`) manually under **Settings → Upscaling** if you want to keep FG headroom reserved while switching FG live in-game.
 
 ---
 
@@ -74,7 +74,7 @@ When a user pastes the reMono diagnostic prompt and attaches their `reMono-logs-
    - Switch **Profile** to **Series S** (**Settings → Main → Console Profile**).
    - Lower **Texture Detail** to `1 level down` or `2 levels down` (**Settings → Main → Texture Detail**).
    - Lower **Output Resolution** or change **Upscaler Mode** from `Native/Quality` to `Balanced/Performance` (**Settings → Upscaling**).
-   - On **4 GB GPUs (`v1.2.13+`)**: with FG OFF, hot `Copies` and up to `320 MiB` of `Geometry` stay in fast local VRAM (`L1`) while overflow past `target()` spills cleanly to `L0` (`~3.15 GiB` local). When enabling FSR FG `2x`, verify **`Low-VRAM Frame Generation Mode (4 GB)` (`LARP_LOW_VRAM_FG`)** is ON (`~2.79 / 3.25 GiB`, `+461 MiB` headroom).
+   - On **4 GB GPUs (`v1.2.14+`)**: with FG OFF, hot `Copies` (`~630 MiB`), up to `224 MiB` of `Geometry`, and up to `416 MiB` (`< 90%` budget) of `Streamed` stay in fast local VRAM (`L1`) while overflow spills cleanly to `L0` (`~2.9–3.1 GiB` local, `at_budget = 0`). When `frame_generation != off` is requested (e.g. FSR `2x`), prospective Low-VRAM FG headroom activates **automatically** before world load (`~2.59 / 3.25 GiB`, `+658 MiB` free, `level = 0`).
 2. **Non-RT / GTX / Pre-DXR 1.1 GPUs (`RT=false` / `DLSS=false`):**
    - Never recommend `DLSS`, `DLSS Ray Reconstruction`, or `DLSS Frame Generation` on GTX 10/16 or AMD/Intel GPUs.
    - Recommend **FSR** for Upscaling (faster than XeSS DP4a on GTX 10-series Pascal) and (optionally) **FSR 2×** for Frame Generation.

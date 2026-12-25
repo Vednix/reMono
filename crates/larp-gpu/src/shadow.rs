@@ -439,6 +439,10 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    if crate::cardmem::ultra_tight_budget() && crate::cardmem::should_spill_copies_l0(size) {
+        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
+        return None;
+    }
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
@@ -2766,7 +2770,10 @@ impl Shadow {
         // maps, written in place at closes ([`objdirect`]); backs off cleanly
         // under high VRAM pressure (`cardmem::direct_upload_pressure_ok`) so
         // 6–8 GB cards do not spill active targets into shared system memory.
-        let direct = if crate::bufobj::direct_wanted() && crate::cardmem::direct_upload_pressure_ok(size) {
+        let direct = if crate::bufobj::direct_wanted()
+            && crate::cardmem::direct_upload_pressure_ok(size)
+            && !(crate::cardmem::ultra_tight_budget() && crate::cardmem::should_spill_copies_l0(size))
+        {
             crate::ownedslab::direct_shadow_buffer(size)
                 .map(|(buffer, map, placed)| (buffer, map, Some(placed)))
                 .or_else(|| {
