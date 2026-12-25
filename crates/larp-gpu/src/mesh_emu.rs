@@ -43,12 +43,11 @@ pub(crate) const ZONE_UNBATCHED: &str = "mesh emulation: unbatched (split) draw"
 const HIGH_VRAM_RING_MB: u64 = 256;
 /// Default ring buffer budget in MiB for 8 GiB GPUs (24 x 8 MiB slabs).
 const DEFAULT_RING_MB: u64 = 192;
-/// Default ring buffer budget in MiB for 6 GiB GPUs (3 x 48 MiB slabs).
-/// 3 slabs cuts full-ring VS->CS sync stalls by ~57% vs 2x64 MiB while only
-/// adding +16 MiB over 128 MiB so 6 GiB cards stay under soft VRAM targets.
-/// Falls back automatically by halving (144 -> 72 -> 36 -> 32) if a tight VRAM
-/// driver refuses 144 MiB.
-const SIX_GB_RING_MB: u64 = 144;
+/// Default ring buffer budget in MiB for 6 GiB GPUs (3 x 56 MiB slabs).
+/// 3 slabs of 56 MiB hold full 256-draw GPU-packed waves with ~57% fewer
+/// full-ring VS->CS sync stalls while keeping 6 GiB cards comfortably under
+/// soft VRAM targets. Falls back automatically by halving if refused.
+const SIX_GB_RING_MB: u64 = 168;
 /// Default ring buffer budget in MiB for 4 GiB GPUs (4 x 8 MiB slabs).
 const LOW_VRAM_RING_MB: u64 = 32;
 const MIN_RING_MB: u64 = 8;
@@ -156,12 +155,13 @@ pub(crate) fn gpu_pack_enabled() -> bool {
 }
 
 /// Maximum indirect single-record draws packed into a single GPU-packed wave
-/// (128 fits in a single `[numthreads(128,1,1)]` groupshared prefix-sum dispatch).
-pub(crate) const MAX_PACKED_INDIRECT_WAVE: usize = 128;
+/// (256 fits in a single `[numthreads(256,1,1)]` groupshared prefix-sum dispatch).
+pub(crate) const MAX_PACKED_INDIRECT_WAVE: usize = 256;
 
 /// Trailing bytes reserved at the end of each ring slab for 1-arg GPU-packed
-/// per-draw metadata (`{ win_off, eff_x, vtx_base, 0 }` x up to 256 draws).
-pub(crate) const PACKED_META_TAIL_BYTES: u64 = 4096;
+/// per-draw metadata (`{ win_off, eff_x, vtx_base, vtx_id_base }` x up to 256
+/// draws = 4096 B, followed by the multi-run atomic cursor at `+4096`).
+pub(crate) const PACKED_META_TAIL_BYTES: u64 = 8192;
 
 /// Usable arena payload capacity of a slab after reserving [`PACKED_META_TAIL_BYTES`].
 #[inline]
@@ -234,7 +234,7 @@ pub(crate) fn indirect_splits_for(window_groups: u32) -> u32 {
 }
 
 /// Most draws one wave holds (`State::flush_mesh_wave`).
-pub(crate) const MAX_WAVE_DRAWS: usize = 128;
+pub(crate) const MAX_WAVE_DRAWS: usize = 256;
 
 /// Byte alignment of a window placed inside a slab (root descriptor
 /// addresses).
@@ -450,25 +450,36 @@ fn room_for(slot: u32, seen: u32, group_bytes: u32) -> u32 {
 pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: u64) -> u64 {
     let seen = seen_groups(slot).max(rooms().kept[slot.min(PIPE_STAT_SLOTS - 1) as usize].load(Ordering::Relaxed));
     let gb = u64::from(group_bytes.max(256));
-    let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 2));
-    if seen <= 1 {
-        // Unseen or empty draw: budget ~12 groups (~256-440 KiB) so 64 pack cleanly.
-        return ((12 * gb * mult).next_multiple_of(PLACE_ALIGN))
-            .min(arena_cap / 48)
-            .max(128 << 10);
+    let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 4));
+    if seen == 1 {
+        // Observed only empty/culled (0 groups) so far: tiny estimate so waves pack up to 256.
+        return ((32 << 10) * mult).min((arena_cap / 128).max(PLACE_ALIGN));
+    }
+    if seen == 0 {
+        // Truly unseen program: conservative small budget (~6 groups).
+        return ((6 * gb * mult).next_multiple_of(PLACE_ALIGN))
+            .clamp(64 << 10, (arena_cap / 64).max(64 << 10));
     }
     let most = u64::from(seen - 1);
-    if most > 1536 {
-        // True landmark mega-draw (> ~30 MiB peak): reserve half an arena so two
-        // giant draws don't overflow the same 64 MiB arena.
-        return (((most + 1) * gb / 2) * mult).min(arena_cap / 2).max(arena_cap / 4);
+    if most > 1024 {
+        // Genuine mega-draws (>1024 groups, e.g. 1400-1700 groups): reserve enough slab
+        // room so multiple landmark draws split cleanly without GPU arena overflows.
+        let lo = (arena_cap / 12).max(256 << 10);
+        let hi = (arena_cap / 3).max(lo);
+        return (((most / 4 + 16) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi);
     }
-    // Common small/medium mesh draws (mean ~8 groups = ~200 KiB): budget ~512 KiB max
-    // on a 64 MiB arena (scaling up automatically if `PACK_OVERFLOW_MULT` escalates)
-    // so waves fill up to 128 draws instead of flushing prematurely on `RingFull`.
-    let cap_per_draw = (arena_cap / (128 / mult).max(8)).max(256 << 10);
-    let est = ((most / 8 + 8) * gb * mult).next_multiple_of(PLACE_ALIGN);
-    est.clamp(256 << 10, cap_per_draw)
+    if most > 512 {
+        // Large-peak shaders (513..=1024 groups): moderate slice capped at 1/32 slab.
+        let lo = (128 << 10) * mult;
+        let hi = (arena_cap / 32).max(lo);
+        return (((most / 8 + 8) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi);
+    }
+    // Common indirect draws (1..=512 peak, mean ~6.5 groups): lean 1/8 peak + 4
+    // groups with a 48 KiB floor and 1/96 slab cap (~580 KiB on 56 MiB slabs) so
+    // 96-256 draws coalesce into one GPU-packed wave without RingFull thrashing.
+    let lo = (48 << 10) * mult;
+    let hi = (arena_cap / 96).max(lo);
+    (((most / 8 + 4) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi)
 }
 
 /// Whether `slot`'s largest observed indirect group count fits in one GPU-packed
@@ -716,22 +727,22 @@ RWStructuredBuffer<uint> gpu_stats : register(u2);
 // Zero denotes an unseen program; counts are stored plus one.
 RWStructuredBuffer<uint> pipe_max : register(u3);
 
-groupshared uint gs_scan[128];
+groupshared uint gs_scan[256];
 
-[numthreads(128, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
-    // Mode 3: reset per-slab multi-batch GPU-pack cursor at `arena_meta[arena_cap + 2048] = direct_cursor`.
+    // Mode 3: reset per-slab multi-batch GPU-pack cursor at `arena_meta[arena_cap + 4096] = direct_cursor`.
     if (mode == 3u) {
         if (tid.x == 0u) {
-            arena_meta.Store(args_offset + 2048u, has_count);
+            arena_meta.Store(args_offset + 4096u, has_count);
         }
         return;
     }
     // Mode 4: 1-arg GPU-packed dynamic ring allocation for a wave of single-record indirect mesh draws.
     // Params reuse:
     //   stride = unused, records = unused, args_offset = pack_cap,
-    //   has_count = direct_cursor, count_offset = use_shared (1 = 1-group prefix sum, 0 = atomic gpu_stats[4]),
-    //   input_records = batch count (1..=128 when use_shared=1).
+    //   has_count = direct_cursor, count_offset = use_shared (1 = 1-group prefix sum, 0 = atomic cursor),
+    //   input_records = batch count (1..=256 when use_shared=1).
     if (mode == 4u) {
         uint i = tid.x;
         uint arena_cap = args_offset;
@@ -795,7 +806,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint lane = gtid.x;
             gs_scan[lane] = min(need, sat_cap);
             GroupMemoryBarrierWithGroupSync();
-            [unroll] for (uint s = 1u; s < 128u; s <<= 1u) {
+            [unroll] for (uint s = 1u; s < 256u; s <<= 1u) {
                 uint addv = (lane >= s) ? gs_scan[lane - s] : 0u;
                 GroupMemoryBarrierWithGroupSync();
                 uint cur = gs_scan[lane];
@@ -807,7 +818,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint sum = direct_cursor + excl;
             off = (sum < direct_cursor || sum > sat_cap) ? sat_cap : sum;
         } else if (i < input_records && need > 0u) {
-            arena_meta.InterlockedAdd(arena_cap + 2048u, need, off);
+            arena_meta.InterlockedAdd(arena_cap + 4096u, need, off);
         }
 
         if (i >= input_records) return;
@@ -1185,7 +1196,7 @@ fn maybe_adapt_indirect_splits() {
         LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
         if gpu_pack_enabled() {
             let prev_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
-            let next_m = (prev_m * 2).min(2);
+            let next_m = (prev_m * 2).min(4);
             if next_m > prev_m && PACK_OVERFLOW_MULT.compare_exchange(prev_m, next_m, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 tracing::info!(prev_mult = prev_m, new_mult = next_m, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
             }
@@ -1351,7 +1362,7 @@ pub(crate) fn run_indirect_single_batch<'a>(
                 l.SetComputeRootUnorderedAccessView(3, job.dst_va);
                 l.SetComputeRootShaderResourceView(6, va);
                 dispatches += 1;
-                l.Dispatch((n as u32).div_ceil(128), 1, 1);
+                l.Dispatch((n as u32).div_ceil(256), 1, 1);
             } else {
                 l.SetComputeRootShaderResourceView(6, job.src_va);
                 for item in &batch[..n] {
@@ -1480,8 +1491,19 @@ pub(crate) fn run_indirect_packed_batch<'a>(
     let arena_cap_u32 = arena_cap.min(u64::from(u32::MAX - 512)) as u32;
     let direct_u32 = direct_cursor.min(u64::from(arena_cap_u32)) as u32;
 
-    // Count contiguous `(src_va, count_va, dst_va)` runs. When all draws in the
-    // wave form 1 run (<= 64 draws, the ~98% common case), a single `[numthreads(64,1,1)]`
+    // Group jobs by `(src_va, count_va, dst_va)` before dispatching so
+    // interleaved indirect argument buffers collapse into minimal runs.
+    // Safe because every job writes its own disjoint `cs_off`, `gfx_off`,
+    // `meta_off`, and arena slice, while Phase C draws in original wave order.
+    if total > 1 {
+        all[..total].sort_unstable_by_key(|slot| {
+            let j = slot.unwrap();
+            (j.src_va, j.count_va, j.dst_va)
+        });
+    }
+
+    // Count distinct `(src_va, count_va, dst_va)` runs. When all draws in the
+    // wave share one resource triplet (<= 256 draws), a single `[numthreads(256,1,1)]`
     // dispatch computes an exact groupshared prefix sum with zero cursor reset.
     let mut runs = 1usize;
     for idx in 1..total {
@@ -1491,7 +1513,7 @@ pub(crate) fn run_indirect_packed_batch<'a>(
             runs += 1;
         }
     }
-    let use_shared = u32::from(runs == 1 && total <= 128);
+    let use_shared = u32::from(runs == 1 && total <= 256);
     let mut dispatches = 0u64;
     let mut unique_len = 0usize;
 
@@ -1533,13 +1555,13 @@ pub(crate) fn run_indirect_packed_batch<'a>(
         let mut pos = 0usize;
         while pos < total {
             // Note: all `mode=4` runs allocate atomically via `InterlockedAdd` on
-            // `arena_meta[arena_cap + 2048]` and write strictly disjoint `meta_off`
+            // `arena_meta[arena_cap + 4096]` and write strictly disjoint `meta_off`
             // and `output_args` slots; no inter-run UAV barrier is required between
             // `mode=4` dispatches (only the post-reset barrier above and the single
             // wave-end `mesh_emu_wave_begin` barrier emitted by the caller).
             let head = all[pos].unwrap();
             let mut end = pos + 1;
-            while end < total && end - pos < 128 {
+            while end < total && end - pos < 256 {
                 let next = all[end].unwrap();
                 if (next.src_va, next.count_va, next.dst_va) != (head.src_va, head.count_va, head.dst_va) {
                     break;
@@ -1980,9 +2002,9 @@ mod tests {
     fn ring_budget_defaults_and_clamps_safely() {
         assert_eq!(parse_ring_budget_mb(None, None), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(16 << 30)), 256);
-        // An 8 GiB card reports about 7 GiB (3 x 64 MiB), a 6 GiB one about 5.2 (3 x 48 MiB).
+        // An 8 GiB card reports about 7 GiB (3 x 64 MiB), a 6 GiB one about 5.2 (3 x 56 MiB).
         assert_eq!(parse_ring_budget_mb(None, Some(7152 << 20)), 192);
-        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 144);
+        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 168);
         assert_eq!(parse_ring_budget_mb(None, Some(3400 << 20)), 32);
         assert_eq!(parse_ring_budget_mb(Some(""), Some(16 << 30)), 256);
         assert_eq!(parse_ring_budget_mb(Some("0"), Some(16 << 30)), 256);
@@ -1991,6 +2013,7 @@ mod tests {
         assert_eq!(parse_ring_budget_mb(Some("99999"), None), 512);
         assert_eq!(slab_count_for(256), 4);
         assert_eq!(slab_count_for(192), 3);
+        assert_eq!(slab_count_for(168), 3);
         assert_eq!(slab_count_for(144), 3);
         assert_eq!(slab_count_for(128), 2);
         assert_eq!(slab_count_for(64), 2);
@@ -2198,9 +2221,10 @@ mod tests {
         let arena_va = unsafe { arena_res.GetGPUVirtualAddress() };
         let slab = RingSlab { resource: arena_res, gpu_va: arena_va };
 
-        // Two distinct source buffers to exercise both `use_shared=1` (1 run) and `use_shared=0` (2 runs).
+        // Interleaved source buffers `[A, B, A, B, A]` exercise run grouping (5 -> 2 runs)
+        // and verify disjoint arena packing & exact metadata/args for every slot.
         let src_a = [5u32, 1, 1, 0, 0, 1, 1, 0, 17, 1, 1, 0]; // 3 draws: 5, 0, 17 groups
-        let src_b = [3u32, 1, 1, 0]; // 1 draw: 3 groups
+        let src_b = [3u32, 1, 1, 0, 9, 1, 1, 0]; // 2 draws: 3, 9 groups
         let (buf_a, ptr_a) = list.upload(h, size_of_val(&src_a) as u64).unwrap();
         let (buf_b, ptr_b) = list.upload(h, size_of_val(&src_b) as u64).unwrap();
         unsafe {
@@ -2210,7 +2234,7 @@ mod tests {
 
         let gb = 1536u32 + 32 * 128; // stride 32 -> g_vtx = 4096, gb = 5632
         let mut jobs = Vec::new();
-        for (i, (b, off)) in [(&buf_a, 0u64), (&buf_a, 16), (&buf_a, 32), (&buf_b, 0)].into_iter().enumerate() {
+        for (i, (b, off)) in [(&buf_a, 0u64), (&buf_b, 0), (&buf_a, 16), (&buf_b, 16), (&buf_a, 32)].into_iter().enumerate() {
             let mut j = build_indirect_packed_job(&list, (b, off), None, 16, gb, (i + 10) as u32).unwrap();
             j.meta_off = pack_cap as u32 + (i as u32) * 16;
             jobs.push(j);
@@ -2223,26 +2247,26 @@ mod tests {
         assert!(n_bufs >= 1);
         crate::barriers::clamp_after_batch_with_slab_uav(&list, &helper_bufs[..n_bufs], &slab.resource);
 
-        // Read back the 4 metadata entries (64 bytes) from slab tail + 4 indirect arg pairs.
-        let (meta_rb, meta_ptr) = create_stats_readback(&h.device, 64).unwrap();
-        let arg_span = (jobs[3].gfx_off + 20) - jobs[0].cs_off;
+        // Read back the 5 metadata entries (80 bytes) from slab tail + 5 indirect arg pairs.
+        let (meta_rb, meta_ptr) = create_stats_readback(&h.device, 80).unwrap();
+        let arg_span = (jobs[4].gfx_off + 20) - jobs[0].cs_off;
         let (args_rb, args_ptr) = create_stats_readback(&h.device, arg_span).unwrap();
         unsafe {
             list.list().ResourceBarrier(&[
                 crate::host::transition(&slab.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 crate::host::transition(&jobs[0].dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
             ]);
-            list.list().CopyBufferRegion(&meta_rb, 0, &slab.resource, pack_cap, 64);
+            list.list().CopyBufferRegion(&meta_rb, 0, &slab.resource, pack_cap, 80);
             list.list().CopyBufferRegion(&args_rb, 0, &jobs[0].dst_buf, jobs[0].cs_off, arg_span);
         }
         list.close();
         h.execute(&[&list]);
 
-        let meta = unsafe { std::slice::from_raw_parts(meta_ptr as *const u32, 16) };
+        let meta = unsafe { std::slice::from_raw_parts(meta_ptr as *const u32, 20) };
         let args = unsafe { std::slice::from_raw_parts(args_ptr as *const u32, arg_span as usize / 4) };
-        let expected_x = [5u32, 0, 17, 3];
+        let expected_x = [5u32, 3, 0, 9, 17];
         let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for i in 0..4 {
+        for i in 0..5 {
             let win_off = meta[i * 4];
             let eff_x = meta[i * 4 + 1];
             let vtx_base = meta[i * 4 + 2];

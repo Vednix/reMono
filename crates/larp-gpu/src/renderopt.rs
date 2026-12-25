@@ -190,7 +190,11 @@ impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| {
+                !std::env::var("LARP_OPT_VIEW_MIRROR").is_ok_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+                })
+            })
             .then(|| Box::new(Self::allocate(words, slots)))
     }
 

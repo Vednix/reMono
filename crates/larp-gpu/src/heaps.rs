@@ -422,7 +422,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let spill_geom_l0 = kind == Kind::CardGeometryTiles
         && crate::cardmem::ultra_tight_budget()
         && !crate::host::is_uma()
-        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget * 40 / 100);
+        && crate::cardmem::should_spill_geometry_l0();
     let mut place = if spill_geom_l0 { crate::hostmem::Place::Pc } else { kind.place() };
     let make_desc = |props: D3D12_HEAP_PROPERTIES| D3D12_HEAP_DESC {
         SizeInBytes: size,

@@ -816,46 +816,73 @@ pub(crate) fn note_l0_placed(bytes: u64) {
 }
 
 /// Maximum local VRAM (`L1`) allocated to `Pool::Copies` (Title Memory Copies)
-/// on 4 GB-class discrete GPUs (`< 5 GiB` DXGI budget) before spilling further
-/// copies into PC RAM (`L0`). Prevents world-load bursts from pinning ~600+ MiB
-/// of copies in L1 and crushing streamed textures into WDDM paging (`11 FPS`).
-const ULTRA_TIGHT_COPIES_CARD_CAP_NO_FG: u64 = 192 << 20;
-const ULTRA_TIGHT_COPIES_CARD_CAP_FG: u64 = 96 << 20;
+/// on 4 GB-class discrete GPUs when Frame Generation (`fg_active`) reserves
+/// extra swapchain/optical-flow VRAM headroom.
+const ULTRA_TIGHT_COPIES_CARD_CAP_FG: u64 = 256 << 20;
+
+/// Maximum local VRAM (`L1`) held by D3D12MA streamed-texture heaps (`Pool::Streamed`)
+/// on 4 GB-class discrete GPUs when Frame Generation (`fg_active`) is enabled.
+const ULTRA_TIGHT_STREAMED_CARD_CAP_FG: u64 = 192 << 20;
 
 /// Pure threshold check for spilling streamed textures into PC RAM (`L0`).
-/// Keeps active textures in fast local VRAM until `target()` (or 80% / 70% with FG
-/// on 4 GB-class GPUs) instead of prematurely forcing PCIe reads at low VRAM use.
+///
+/// On 4 GB-class discrete GPUs with Frame Generation OFF (`ultra_tight && !fg_active`),
+/// explicit `D3D12_MEMORY_POOL_L0` placement is disabled: WDDM cannot promote an
+/// explicitly L0-pinned resource back into fast local VRAM, which caused inverted-LRU
+/// PCIe stalls (54.7 ms -> 11.6 ms GPU when using `DEFAULT` heaps). Instead, 4 GB
+/// FG-off relies on `DEFAULT` heaps + 16 MiB compact blocks + adaptive streaming
+/// pressure (`level 1..4`) so WDDM keeps hot close-up assets in fast L1 VRAM while
+/// paging only cold allocations. When Frame Generation is active (`fg_active`),
+/// strict L0 spill caps engage to prevent `DXGI_ERROR_DEVICE_REMOVED`.
+#[cfg(test)]
 pub(crate) fn streamed_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
+    streamed_l0_spill_needed_with_pool(f, 0, ultra_tight, fg_active)
+}
+
+pub(crate) fn streamed_l0_spill_needed_with_pool(
+    f: Figures,
+    streamed_card_heaps: u64,
+    ultra_tight: bool,
+    fg_active: bool,
+) -> bool {
     if f.budget == 0 {
         return false;
     }
-    if f.used >= f.target() {
-        return true;
-    }
     if ultra_tight {
-        let pct = if fg_active { 70u128 } else { 80u128 };
-        return u128::from(f.used) * 100 >= u128::from(f.budget) * pct;
+        if !fg_active {
+            return false;
+        }
+        return f.used >= f.target()
+            || streamed_card_heaps >= ULTRA_TIGHT_STREAMED_CARD_CAP_FG
+            || u128::from(f.used) * 100 >= u128::from(f.budget) * 75;
     }
-    false
+    f.used >= f.target()
 }
 
-/// Pure threshold check for spilling read-only texture objects into PC RAM (`L0`)
-/// on 4 GB-class GPUs once local VRAM approaches its ceiling (70% FG off / 55% FG on).
-pub(crate) fn texture_object_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
-    if f.budget == 0 || !ultra_tight {
+/// Pure threshold check for spilling active geometry tile heaps (`CardGeometryTiles`)
+/// into PC RAM (`L0`). Only active on 4 GB GPUs when Frame Generation (`fg_active`)
+/// requires hard VRAM headroom; with FG off, `DEFAULT` heaps keep active meshes in
+/// fast L1 VRAM under WDDM LRU management.
+pub(crate) fn geometry_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
+    if f.budget == 0 || !ultra_tight || !fg_active {
         return false;
     }
-    if f.used >= f.target() {
-        return true;
+    f.used >= f.target() || u128::from(f.used) * 100 >= u128::from(f.budget) * 88
+}
+
+/// Pure threshold check for spilling read-only texture objects into PC RAM (`L0`).
+/// Active on 4 GB GPUs only when Frame Generation (`fg_active`) is enabled.
+pub(crate) fn texture_object_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
+    if f.budget == 0 || !ultra_tight || !fg_active {
+        return false;
     }
-    let pct = if fg_active { 55u128 } else { 70u128 };
-    u128::from(f.used) * 100 >= u128::from(f.budget) * pct
+    f.used >= f.target() || u128::from(f.used) * 100 >= u128::from(f.budget) * 85
 }
 
 /// Pure threshold check for spilling hot Title Memory Copies into PC RAM (`L0`).
-/// On 4 GB-class discrete GPUs, caps `Pool::Copies` in local VRAM at 192 MiB
-/// (96 MiB with FG) and spills past 60% (45% with FG) of DXGI budget so a
-/// world-load burst cannot permanently pin 600+ MiB of copies in L1 VRAM.
+/// On 4 GB-class GPUs with FG off, returns `false` so hot skinning/instance buffers
+/// stay in `DEFAULT` VRAM (upstream `may_place` still guards cold overflow copies).
+/// With FG on (`fg_active`), caps L1 copies at `256 MiB` / `82%` to protect FG headroom.
 #[cfg(test)]
 pub(crate) fn copies_l0_spill_needed(f: Figures, size: u64, ultra_tight: bool, fg_active: bool) -> bool {
     copies_l0_spill_needed_with_pool(f, size, 0, ultra_tight, fg_active)
@@ -871,34 +898,53 @@ pub(crate) fn copies_l0_spill_needed_with_pool(
     if f.budget == 0 {
         return false;
     }
-    if f.used.saturating_add(size) >= f.target() {
-        return true;
-    }
     if ultra_tight {
-        let cap = if fg_active { ULTRA_TIGHT_COPIES_CARD_CAP_FG } else { ULTRA_TIGHT_COPIES_CARD_CAP_NO_FG };
-        if copies_card_bytes.saturating_add(size) > cap {
-            return true;
+        if !fg_active {
+            return false;
         }
-        let pct = if fg_active { 45u128 } else { 60u128 };
-        return u128::from(f.used.saturating_add(size)) * 100 >= u128::from(f.budget) * pct;
+        return f.used.saturating_add(size) >= f.target()
+            || copies_card_bytes.saturating_add(size) > ULTRA_TIGHT_COPIES_CARD_CAP_FG
+            || u128::from(f.used.saturating_add(size)) * 100 >= u128::from(f.budget) * 82;
     }
-    false
+    f.used.saturating_add(size) >= f.target()
 }
 
 /// Whether overflow streamed textures may spill to PC RAM (`L0`) instead of
-/// growing VRAM heaps past budget (`LARP_STREAM_L0_SPILL=0` disables; default on).
+/// growing VRAM heaps past budget (`LARP_STREAM_L0_SPILL=0` disables, `=1` forces
+/// even on 4 GB FG-off; default: active on 6+ GB at `target()` and 4 GB when FG is on).
 pub(crate) fn should_spill_streamed_l0() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_STREAM_L0_SPILL")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        std::env::var("LARP_STREAM_L0_SPILL").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(false),
+                "1" | "on" | "true" | "yes" => Some(true),
+                _ => None,
+            }
+        })
     });
-    if !on || crate::host::is_uma() {
+    if mode == Some(false) || crate::host::is_uma() {
         return false;
     }
     let Some(f) = live_figures() else { return false };
     let ultra = f.budget > 0 && f.budget < (5 << 30);
-    streamed_l0_spill_needed(f, ultra, fg_pressure_for(f.budget))
+    if mode == Some(true) {
+        return f.budget != 0 && f.used >= f.target();
+    }
+    let fg = fg_pressure_for(f.budget);
+    let streamed_heaps = if ultra && fg { crate::texheap::bytes().map_or(0, |[heaps, _]| heaps) } else { 0 };
+    streamed_l0_spill_needed_with_pool(f, streamed_heaps, ultra, fg)
+}
+
+/// Whether active geometry tile heaps on a 4 GB-class discrete GPU should spill
+/// to PC RAM (`L0`) because local VRAM is genuinely at its ceiling.
+pub(crate) fn should_spill_geometry_l0() -> bool {
+    if crate::host::is_uma() {
+        return false;
+    }
+    let Some(f) = live_figures() else { return false };
+    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    geometry_l0_spill_needed(f, ultra, fg_pressure_for(f.budget))
 }
 
 /// Whether read-only texture objects on a 4 GB-class discrete GPU should spill
@@ -967,12 +1013,6 @@ pub(crate) fn direct_upload_pressure_ok(bytes: u64) -> bool {
         });
     }
     ok
-}
-
-/// Percentage of effective DXGI budget above which 4 GB-class cards spill
-/// owned Title Memory Copies into PC RAM (`L0`).
-pub(crate) fn copies_spill_pct() -> u64 {
-    if fg_pressure_active() { 45 } else { 60 }
 }
 
 /// Percentage of effective card budget at which proactive cache/slab reclamation
@@ -1393,29 +1433,32 @@ mod tests {
         // 8 GB cards are unaffected by the ultra-tight FG extra margin.
         assert_eq!(Figures::target_for(budget, false), Figures::target_for(budget, true));
 
-        // 4 GB-class cards keep active textures and copies in local VRAM at low use,
-        // cap L1 Copies at 192 MiB (96 MiB FG), and spill cleanly before the DXGI cliff.
+        // 4 GB-class cards avoid permanent L0 PCIe pinning when FG is OFF so WDDM LRU
+        // keeps hot active assets in fast local VRAM; when FG is ON (`fg_active`),
+        // strict L0 spill caps protect swapchain/optical-flow headroom against OOM.
         let b4 = 3400 << 20;
-        let at40 = Figures { budget: b4, system: b4, used: 1360 << 20 };
         let at50 = Figures { budget: b4, system: b4, used: 1700 << 20 };
-        let at72 = Figures { budget: b4, system: b4, used: 2448 << 20 };
-        let at82 = Figures { budget: b4, system: b4, used: 2788 << 20 };
+        let at80 = Figures { budget: b4, system: b4, used: 2720 << 20 };
+        let at89 = Figures { budget: b4, system: b4, used: 3026 << 20 };
+        let at_target = Figures { budget: b4, system: b4, used: at50.target() };
         assert!(!streamed_l0_spill_needed(at50, true, false));
-        assert!(!streamed_l0_spill_needed(at72, true, false));
-        assert!(streamed_l0_spill_needed(at82, true, false));
-        assert!(streamed_l0_spill_needed(at72, true, true));
-        assert!(!texture_object_l0_spill_needed(at50, true, false));
-        assert!(texture_object_l0_spill_needed(at72, true, false));
-        assert!(!copies_l0_spill_needed(at40, 16 << 20, true, false));
-        assert!(copies_l0_spill_needed(at50, 16 << 20, true, true));
-        assert!(copies_l0_spill_needed(at72, 16 << 20, true, false));
-        // Even at low total VRAM (1360 MiB), capping L1 Copies at 192 MiB (96 MiB FG)
-        // prevents world-load bursts from pinning 600+ MiB of copies in L1 VRAM.
-        assert!(!copies_l0_spill_needed_with_pool(at40, 16 << 20, 128 << 20, true, false));
-        assert!(copies_l0_spill_needed_with_pool(at40, 16 << 20, 192 << 20, true, false));
-        assert!(copies_l0_spill_needed_with_pool(at40, 16 << 20, 96 << 20, true, true));
-        // 8 GB cards are unaffected by the 4 GB L1 Copies cap.
+        assert!(!streamed_l0_spill_needed(at_target, true, false));
+        assert!(!streamed_l0_spill_needed_with_pool(at50, 512 << 20, true, false));
+        assert!(streamed_l0_spill_needed(at80, true, true));
+        assert!(streamed_l0_spill_needed_with_pool(at50, 192 << 20, true, true));
+        assert!(!geometry_l0_spill_needed(at_target, true, false));
+        assert!(geometry_l0_spill_needed(at89, true, true));
+        assert!(!texture_object_l0_spill_needed(at_target, true, false));
+        assert!(texture_object_l0_spill_needed(at89, true, true));
+        assert!(!copies_l0_spill_needed(at_target, 16 << 20, true, false));
+        assert!(!copies_l0_spill_needed_with_pool(at50, 16 << 20, 512 << 20, true, false));
+        assert!(copies_l0_spill_needed(at89, 16 << 20, true, true));
+        assert!(copies_l0_spill_needed_with_pool(at50, 16 << 20, 256 << 20, true, true));
+        // 8 GB cards still spill at `target()` and are unaffected by 4 GB FG caps.
+        assert!(!streamed_l0_spill_needed_with_pool(low, 600 << 20, false, false));
+        assert!(streamed_l0_spill_needed(Figures { used: low.target(), ..low }, false, false));
         assert!(!copies_l0_spill_needed_with_pool(low, 16 << 20, 600 << 20, false, false));
+        assert!(copies_l0_spill_needed(Figures { used: low.target(), ..low }, 16 << 20, false, false));
     }
 
     #[test]

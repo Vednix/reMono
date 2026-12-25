@@ -2406,6 +2406,9 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Backoff frame watermark after a compaction pass makes zero progress due to
+/// `no_room`, preventing per-frame lock/scan thrashing on tight 4 GB cards.
+static COMPACT_BACKOFF_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the compaction runs ([`compact`]): on, unless
 /// `LARP_COMPACT_TEXTURES=0`.
@@ -2449,6 +2452,9 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
+    if !always && crate::frame::current() < COMPACT_BACKOFF_UNTIL.load(Relaxed) {
+        return;
+    }
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
@@ -2556,6 +2562,9 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         }
         moved += 1;
         bytes += size;
+    }
+    if moved == 0 && refused > 0 {
+        COMPACT_BACKOFF_UNTIL.store(frame.saturating_add(120), Relaxed);
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);

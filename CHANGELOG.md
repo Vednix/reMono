@@ -2,6 +2,37 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.12
+
+Multi-tier GPU, VRAM, and CPU optimization release — eliminates the inverted-LRU `L0` PCIe stall on **4 GB GPUs** (**`-77.8%` / `4.5×` faster GPU time** with Frame Generation off while preserving strict `< 3.25 GB` VRAM headroom when Frame Generation is active), upgrades **6 GB non-Mesh-Shader GPUs** to `3 × 56 MiB` (`168 MiB`) ping-pong arenas with 256-draw GPU-packed waves, run grouping, and deferred viewport/scissor batching (**`0` indirect overflows**, **`-40.8%` helper dispatches**, **`< 10 ms`** graphics queue), enables lock-free descriptor buffer/stride mirroring (`LARP_OPT_VIEW_MIRROR`) by default (**`+0.99 FPS` / `-1.91 ms` P99** in deterministic 60 s downtown flyovers and **`+2.46 FPS`** indoors on 8C/16T + RTX 5070 Ti), and fixes the Launcher's `PS5 Pro` Ray Tracing preset highlight and 4 GB native Mesh-Shader auto-preset. **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.11`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation or PSO rebuild required).
+
+### Engine (`reMono.exe`)
+- **4 GB VRAM Architecture Overhaul — Zero Inverted-LRU PCIe Stalls (`cardmem.rs`, `heaps.rs`, `host.rs`, `mips.rs`):**
+  - Eliminated premature explicit `D3D12_MEMORY_POOL_L0` pinning on 4 GB-class GPUs when Frame Generation is OFF (`Geometry`, `Copies`, `Textures`, and `Streamed` stay in `D3D12_HEAP_TYPE_DEFAULT` with compact 16 MiB texture blocks, 8 MiB geometry heaps, and adaptive streaming pressure so Windows WDDM keeps hot close-up assets in fast local VRAM instead of hard-pinning newly loaded streets over PCIe).
+  - Preserved strict `L0` headroom protection automatically whenever Frame Generation (`fg_active` / `LARP_LOW_VRAM_FG=1`) is enabled (`3,214 / 3,250 MiB`, `0` errors), and added a 120-frame compaction backoff in `mips.rs` when `moved == 0 && refused > 0` to eliminate per-frame `no_room` lock/scan churn on tight-VRAM GPUs.
+  - Fixed `pipeline/host.rs` `walks_listed` to skip `!translated.replaced` miss-stub shaders when RT is disabled, removing false-positive warning/bind overhead on non-RT GPUs.
+  - **Verified (`--card-budget 3250`, 6C/12T, Series S Non-RT):**
+    - **`1920×1080` TAAU (`draw_scale = 50%`, `texture_detail = -1`, FG OFF):** graphics queue **`54.72 → 12.15 ms (-77.8% / 4.50× faster GPU)`**, **`17.65 → 37.44 FPS (+112.1%)`**, `1% Low = 23.67 FPS`, **`H50 = 0`**, `max = 43.44 ms`.
+    - **`1280×720` FSR Quality (`draw_scale = 70%`, `texture_detail = -1`, FG OFF):** graphics queue **`11.49 ms`**, **`35.79 FPS`**, `1% Low = 23.58 FPS`, **`H50 = 0`**, `max = 44.94 ms`.
+    - **`1280×720` FSR Quality + `LARP_LOW_VRAM_FG=1`:** **`3,214 / 3,250 MiB`** VRAM (`< budget`), **`37.41 FPS`**, `0` errors.
+- **6 GB Mesh-Shader Emulation Waves, Run Grouping & Viewport Batching (`mesh_emu.rs`, `draw.rs`):**
+  - Expanded GPU-packed wave capacity from `128 → 256` draws (`INDIRECT_HLSL` `[numthreads(256,1,1)]`, `PACKED_META_TAIL_BYTES = 8192`), upgraded 6 GB rings from `3 × 48 MiB` (`144 MiB`) to **`3 × 56 MiB` (`168 MiB`)**, grouped interleaved indirect draws by `(src_va, count_va, dst_va)` inside `run_indirect_packed_batch`, and deferred `RSSetViewports` / `RSSetScissorRects` into `pending_mesh_fixed` so viewport changes no longer split mesh waves.
+  - Rebalanced `est_packed_indirect_bytes` to isolate genuine mega-draws (`> 1,024` groups) while keeping common draws lean (`48 KiB` floor, `1/96` slab cap) with automatic `PACK_OVERFLOW_MULT` safety escalation up to `4×` and 10 s decay.
+  - **Verified (`ResourceHeapTier 1`, 6 GB `--card-budget 5200`, 6C/12T, `1280×720` Series S FSR Quality, `0` D3D12 Debug Layer errors/warnings):** **`gpu_indirect_overflows = 0`** (down from 19,941 in real-world 6 GB logs / 12 local), **`helper_dispatches` `-40.8%`** (`29,200 → 17,277`), **`flushes=max` `-78.9%`** (`5,905 → 1,244`), **`flushes=vp = 0`**, `waves 16,075 → 15,028`, `avg_wave 69.46 → 72.61`, `ring_barriers 22,946 → 21,398`, **`graphics queue 10.27 → 9.99 ms`**, **`37.93 FPS`**, `1% Low = 24.03 FPS`, **`H50 = 0`**, `card_mb = 5,005 / 5,200 MiB` (`level = 0`, `-14 MiB` vs `v1.2.11`).
+- **Lock-Free Descriptor Mirror Default ON & Fresh 3-Scenario Steady-State PGO (`renderopt.rs`, `detile_gpu.rs`):**
+  - Promoted `LARP_OPT_VIEW_MIRROR` to **default ON** (opt-out via `LARP_OPT_VIEW_MIRROR=0`), skipping redundant write-combined stride updates and global `self.buffers` mutex locks on unchanged descriptor slots, backed by a fresh 3-scenario steady-state MSVC `x86-64-v3` Fat-LTO + PGO build (`40.16 MB` raw profile across indoor RT, downtown RT, and non-RT GPU-packed `mesh_emu`).
+  - Added optional diagnostic `LARP_GPU_DETILE_FRAME_MB` knob (default `0` = uncapped after A/B showed capping GPU detiles shifts work onto CPU workers).
+  - **Verified Head-to-Head PGO Benchmarks (`v1.2.11` → `v1.2.12`, RTX 5070 Ti + 8C/16T, `2560×1440` Series X Hardware RT DLSS Quality K, 100% density):**
+    - **60 s deterministic downtown flyover:** **`35.40 → 36.39 FPS (+0.99 FPS / +2.8%)`**, **`P50 28.02 → 27.40 ms`**, **`P95 34.42 → 32.83 ms (-1.59 ms)`**, **`P99 37.44 → 35.53 ms (-1.91 ms)`**, `0` slow mips, `0` unmet `ValueWait`.
+    - **Indoor safe-house:** **`37.70 → 40.16 FPS (+2.46 FPS / +6.5%)`**, **`P50 26.55 → 24.50 ms (-2.05 ms)`**, `GPU 72.7% → 74.5%` (steady-state `40.0–41.4 FPS`, `prep 5.0–5.2 ms`).
+    - **Downtown streets worst frame:** **`49.11 → 43.29 ms (-5.82 ms)`**, **`H50 = 0`**.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Fixed `PS5 Pro` Ray Tracing Preset Highlight (`launcher/src/views.ts`, `launcher/src/main.ts`):**
+  - Updated `detectRtPreset`, `renderRtPresetRow`, and `apply-rt-preset` so selecting the `PS5 Pro` console preset properly highlights **`RT Console (Padrão)`** / **`RT + Ray Recon`** instead of leaving all 4 Ray Tracing buttons unselected, while preserving `PS5 Pro` RT parameters when toggling between RT presets.
+- **Improved 4 GB Native Mesh-Shader Auto-Hardware Preset (`launcher/src/views.ts`, `launcher/src/main.ts`):**
+  - Upgraded 4 GB GPUs with native Mesh Shaders (e.g., Turing 4 GB) from blurry `720p FSR Performance (640×368) · Textures -2` to crisp **`720p FSR Quality (848×480) · Textures -1 · 70/65/65%`**, keeping ultra-compact `720p Performance · Textures -2` exclusively for legacy non-Mesh-Shader 4 GB cards.
+
 ## 1.2.11
 
 High-impact Mesh-Shader Emulation (`6 GB` GPUs), ReBAR direct-write (`post-cut`), and multi-core CPU throughput release — eliminates the `PACK_OVERFLOW_MULT` escalation spiral that collapsed batch sizes on 6 GB non-Mesh-Shader GPUs (upgrading 6 GB rings to `3 × 48 MiB` ping-pong slabs with automatic 10 s backoff decay and `-14.2%` faster `mesh compute`), narrows the `LARP_HEAP_DIRECT` post-cut window (`-70.5%` post-cut fallback volume, `-56.3%` `heap_tiles` submit cost), eliminates cross-core `LOCK XCHG` contention in `host()` and redundant `SFENCE` + double zero-fill overhead across `heapfeed`, `draw`, `safecopy`, and `list/thin`, caps `dstorage` `Urgent` priority boosts on `≤ 16T` CPUs (`0` hitches `≥ 100 ms` at `180 km/h`), and ships a fresh 3-scenario steady-state MSVC `x86-64-v3` Fat-LTO + PGO binary. **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.10`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation or PSO rebuild required).

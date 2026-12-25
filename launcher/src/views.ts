@@ -642,36 +642,43 @@ export function computeRecommendedPresetPlan(
 
   if (computeTier === 'entry') {
     const is4Gb = vramGb < 5.5
+    const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
     const res = '1280x720'
-    const entryUpMode = is4Gb ? 'performance' : 'quality'
-    const entryUpDisp = is4Gb ? 'Performance (50%)' : 'Quality (67%)'
+    const entryUpMode = isLegacy4Gb ? 'performance' : 'quality'
+    const entryUpDisp = isLegacy4Gb ? 'Performance (50%)' : 'Quality (67%)'
     const intHint = estimateInternalResText(res, upscalerDisp, entryUpMode, lang)
     const resDisp = `1280×720 (720p HD · ${intHint})`
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
-    const texVal = is4Gb ? '2 levels down' : '1 level down'
-    const texDisp = is4Gb
+    const texVal = isLegacy4Gb ? '2 levels down' : '1 level down'
+    const texDisp = isLegacy4Gb
       ? en ? '2 levels down (-2)' : '2 níveis abaixo (-2)'
       : en ? '1 level down (-1)' : '1 nível abaixo (-1)'
     const drawVal = is4Gb ? '70%' : '80%'
-    const trafficVal = is4Gb ? '50%' : '65%'
-    const crowdVal = is4Gb ? '50%' : '65%'
-    const densityDisp = is4Gb ? '70% / 50% / 50%' : '80% / 65% / 65%'
+    const trafficVal = isLegacy4Gb ? '50%' : '65%'
+    const crowdVal = isLegacy4Gb ? '50%' : '65%'
+    const densityDisp = isLegacy4Gb ? '70% / 50% / 50%' : is4Gb ? '70% / 65% / 65%' : '80% / 65% / 65%'
     const entryLowVramFg = is4Gb && includeFg
     const entryFgRowValue = entryLowVramFg
       ? `2× (${fgGenDisp} · Low-VRAM FG)`
       : fgRowValue
     return {
       tier: '4gb',
-      tierLabel: is4Gb
-        ? en ? 'Entry GPU (4 GB) · Ultra-Compact 720p Performance' : 'GPU de Entrada (4 GB) · Ultra-Compacto 720p Performance'
-        : en ? 'Entry / Legacy GPU · Balanced 720p (-1 Textures)' : 'GPU de Entrada / Legada · 720p Equilibrado (Texturas -1)',
-      tierNote: is4Gb
+      tierLabel: isLegacy4Gb
+        ? en ? 'Entry Legacy GPU (4 GB) · Ultra-Compact 720p Performance' : 'GPU Legada de Entrada (4 GB) · Ultra-Compacto 720p Performance'
+        : is4Gb
+          ? en ? 'Entry GPU (4 GB) · Crisp 720p Quality (-1 Textures)' : 'GPU de Entrada (4 GB) · 720p Quality Nítido (Texturas -1)'
+          : en ? 'Entry / Legacy GPU · Balanced 720p (-1 Textures)' : 'GPU de Entrada / Legada · 720p Equilibrado (Texturas -1)',
+      tierNote: isLegacy4Gb
         ? en
           ? '720p + Performance upscaling (640×368 internal) cuts GPU pixel load by 42% vs Quality, disables heavy Motion Blur/Water SSR, and automatically enables Low-VRAM FG headroom + 4K UI downsample if you opt into FG 2×.'
           : '720p + upscaling Performance (640×368 interno) reduz em 42% a carga de pixels na GPU frente ao Quality, desliga Motion Blur/Water SSR pesados e ativa automaticamente o Modo Low-VRAM FG + redução de overlays 4K caso você ligue o FG 2×.'
-        : en
-          ? '720p output + Quality upscaling (848×480 internal) with Textures -1, lighter traffic/draw, and Motion Blur/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs (even on 1080p–4K monitors).'
-          : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, densidade reduzida e Motion Blur/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas (mesmo em monitores 1080p–4K).',
+        : is4Gb
+          ? en
+            ? '720p + Quality upscaling (848×480 internal) with Textures -1 keeps active meshes and textures in fast local VRAM with compact 16 MiB pools, and automatically enables Low-VRAM FG headroom + 4K UI downsample if you opt into FG 2×.'
+            : '720p + upscaling Quality (848×480 interno) com Texturas -1 mantém geometria e texturas ativas em VRAM local rápida com blocos compactos de 16 MiB, e ativa automaticamente o Modo Low-VRAM FG caso você ligue o FG 2×.'
+          : en
+            ? '720p output + Quality upscaling (848×480 internal) with Textures -1, lighter traffic/draw, and Motion Blur/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs (even on 1080p–4K monitors).'
+            : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, densidade reduzida e Motion Blur/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas (mesmo em monitores 1080p–4K).',
       launch: {
         console: 'series-s',
         resolution: res,
@@ -1405,9 +1412,17 @@ function detectRtPreset(s: AppState): RtPreset {
   if (bvh === 'low' && rtd === 'low' && rtl === 'low' && gi === 'low' && rr !== 'on') {
     return 'light'
   }
-  const allDefault = [bvh, rtd, rtl, rtm, rtf, gi].every((v) => v === 'default')
-  if (allDefault && rr === 'on') return 'rr'
-  if (allDefault && rr !== 'on') return 'console'
+  const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
+  const matchesConsole = isPs5Pro
+    ? bvh === PS5_PRO_SETTINGS['bvh_quality'] &&
+      rtd === PS5_PRO_SETTINGS['rt_directional_shadows'] &&
+      rtl === 'default' &&
+      rtm === PS5_PRO_SETTINGS['rt_dynamic_shadows'] &&
+      rtf === PS5_PRO_SETTINGS['rt_lod_light_shadows'] &&
+      gi === PS5_PRO_SETTINGS['global_illumination_quality']
+    : [bvh, rtd, rtl, rtm, rtf, gi].every((v) => v === 'default')
+  if (matchesConsole && rr === 'on') return 'rr'
+  if (matchesConsole && rr !== 'on') return 'console'
   return 'custom'
 }
 
@@ -1907,6 +1922,7 @@ function renderRtPresetRow(s: AppState): string {
     `
   }
   const preset = detectRtPreset(s)
+  const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
   const rrOk = s.runtimes.find((r) => r.id === 'dlss-rr')?.status === 'Verified'
   const badgeCls = preset === 'off' ? 'warn' : preset === 'rr' && !rrOk ? 'warn' : 'ok'
   const badgeTxt =
@@ -1916,10 +1932,12 @@ function renderRtPresetRow(s: AppState): string {
         ? lang === 'en' ? 'RT Light · Experimental' : 'RT Leve · Experimental'
         : preset === 'rr'
           ? rrOk
-            ? 'RT ON · Ray Recon'
+            ? isPs5Pro ? 'RT ON · Ray Recon (PS5 Pro)' : 'RT ON · Ray Recon'
             : lang === 'en' ? 'RT ON · Missing nvngx_dlssd.dll' : 'RT ON · Falta nvngx_dlssd.dll'
           : preset === 'console'
-            ? lang === 'en' ? 'RT ON · Console Default' : 'RT ON · Padrão Console'
+            ? isPs5Pro
+              ? lang === 'en' ? 'RT ON · PS5 Pro Default' : 'RT ON · Padrão PS5 Pro'
+              : lang === 'en' ? 'RT ON · Console Default' : 'RT ON · Padrão Console'
             : lang === 'en' ? 'RT ON · Custom' : 'RT ON · Personalizado'
   const hint =
     preset === 'off'
@@ -2182,9 +2200,13 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
               : `VRAM limitada (${vramGb.toFixed(1)} GB) — Modo Ultra-Compacto (< 3 GB) ativo`
           }</h3>
           <p>${
-            lang === 'en'
-              ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono automatically spills excess geometry and textures to PC RAM (L0) to stay under 3.0 GB.${noRtNote} For best playability, use <strong>Series S · 720p · FSR Performance (640×368) · Textures -2 · 30 FPS</strong>.`
-              : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono move automaticamente o excesso de geometria e texturas para a RAM do PC (L0) para ficar abaixo de 3,0 GB.${noRtNote} Recomendamos <strong>Series S · 720p · FSR Performance (640×368) · Texturas -2 · 30 FPS</strong>.`
+            hw.supportsMeshShaders === false
+              ? lang === 'en'
+                ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono uses compact 16 MiB texture blocks and adaptive streaming pressure to stay smooth (and reserves extra headroom automatically if Frame Generation is enabled).${noRtNote} For best playability, use <strong>Series S · 720p · FSR Performance (640×368) · Textures -2 · 30 FPS</strong>.`
+                : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono usa blocos compactos de 16 MiB e controle adaptativo de streaming para manter fluidez (reservando folga extra automaticamente se o Frame Generation for ligado).${noRtNote} Recomendamos <strong>Series S · 720p · FSR Performance (640×368) · Texturas -2 · 30 FPS</strong>.`
+              : lang === 'en'
+                ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono keeps active geometry and textures in fast local VRAM with compact 16 MiB blocks (and reserves extra headroom automatically if Frame Generation is enabled).${noRtNote} For best balance of sharpness and FPS, use <strong>Series S · 720p · FSR Quality (848×480) · Textures -1 · 30 FPS</strong>.`
+                : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono mantém geometria e texturas ativas em VRAM local rápida com blocos compactos de 16 MiB (e reserva folga extra automaticamente se o Frame Generation for ligado).${noRtNote} Para melhor equilíbrio entre nitidez e FPS, recomendamos <strong>Series S · 720p · FSR Quality (848×480) · Texturas -1 · 30 FPS</strong>.`
           }</p>
         </div>
         <button type="button" class="btn sm primary" data-action="open-preset-preview">${
@@ -2449,22 +2471,27 @@ function renderHome(s: AppState): string {
       const computeTier = classifyGpuComputeTier(hw)
       const isEntry = computeTier === 'entry'
       const is4Gb = vramGb < 5.5
+      const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
       const recSummary =
-        is4Gb
+        isLegacy4Gb
           ? lang === 'en'
-            ? `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Textures -2 · 30 FPS (<3 GB VRAM).`
-            : `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Texturas -2 · 30 FPS (<3 GB VRAM).`
-          : isEntry
+            ? `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Textures -2 · 30 FPS (4 GB).`
+            : `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Texturas -2 · 30 FPS (4 GB).`
+          : is4Gb
             ? lang === 'en'
-              ? `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Textures -1 · 30 FPS.`
-              : `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Texturas -1 · 30 FPS.`
-            : vramGb < 11.5
+              ? `Series S · 720p · ${autoUp} Quality (848×480) · 70/65/65% · Textures -1 · 30 FPS (4 GB).`
+              : `Series S · 720p · ${autoUp} Quality (848×480) · 70/65/65% · Texturas -1 · 30 FPS (4 GB).`
+            : isEntry
               ? lang === 'en'
-                ? `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Auto Off).`
-                : `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Auto Off).`
-              : lang === 'en'
-                ? `Series X · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Auto RAM Preload.`
-                : `Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Preload automático.`
+                ? `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Textures -1 · 30 FPS.`
+                : `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Texturas -1 · 30 FPS.`
+              : vramGb < 11.5
+                ? lang === 'en'
+                  ? `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Auto Off).`
+                  : `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Auto Off).`
+                : lang === 'en'
+                  ? `Series X · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Auto RAM Preload.`
+                  : `Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Preload automático.`
       const maxSummary =
         lang === 'en'
           ? `Full Series X visuals · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS cap.`
@@ -2472,8 +2499,8 @@ function renderHome(s: AppState): string {
       const fpsResLabel = isEntry ? '720p HD' : dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'
       const fpsSummary =
         lang === 'en'
-          ? `Series S · ${fpsResLabel} · ${autoUp} ${is4Gb ? 'Performance · 30 FPS' : isEntry ? 'Quality · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
-          : `Series S · ${fpsResLabel} · ${autoUp} ${is4Gb ? 'Performance · 30 FPS' : isEntry ? 'Quality · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
+          ? `Series S · ${fpsResLabel} · ${autoUp} ${isLegacy4Gb ? 'Performance · 30 FPS' : isEntry ? 'Quality · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
+          : `Series S · ${fpsResLabel} · ${autoUp} ${isLegacy4Gb ? 'Performance · 30 FPS' : isEntry ? 'Quality · 30 FPS' : `${autoUpMode} · 60 FPS`}.`
       return `
     <div class="preset-grid">
       <button type="button" class="preset-card" data-action="open-preset-preview">

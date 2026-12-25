@@ -63,10 +63,29 @@ struct Scratch<T> {
 const SCRATCH_ARENAS_MAX: usize = 4;
 const SCRATCH_ARENAS_TIGHT: usize = 3;
 const SCRATCH_IDLE_MS: u64 = 10_000;
+/// Optional per-frame GPU detile burst budget (MiB) on the graphics queue
+/// (`LARP_GPU_DETILE_FRAME_MB`, default `0` = uncapped). A/B testing showed
+/// capping GPU detile on fast GPUs spills bursts onto CPU workers and worsens
+/// P99/1% Low on CPU-bound 8C/16T systems, so keep the cap opt-in for diagnostics.
+fn frame_budget_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_GPU_DETILE_FRAME_MB")
+            && let Ok(mb) = raw.trim().parse::<u64>()
+        {
+            let bytes = mb.saturating_mul(1 << 20);
+            tracing::info!(mb, "detile_gpu: per-frame GPU detile burst cap (LARP_GPU_DETILE_FRAME_MB)");
+            return bytes;
+        }
+        0
+    })
+}
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
     creating: bool,
+    frame_id: u64,
+    frame_bytes: u64,
 }
 
 impl<T> ScratchPool<T> {
@@ -74,6 +93,8 @@ impl<T> ScratchPool<T> {
         Self {
             arenas: Vec::new(),
             creating: false,
+            frame_id: u64::MAX,
+            frame_bytes: 0,
         }
     }
 }
@@ -107,15 +128,17 @@ fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(
+    output_buffer_in_capped(
         &SCRATCH,
         bytes,
         crate::frame::current(),
         current_arena_limit(),
+        frame_budget_bytes(),
         make,
     )
 }
 
+#[cfg(test)]
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
@@ -123,11 +146,31 @@ fn output_buffer_in<T: Clone>(
     limit: usize,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
+    output_buffer_in_capped(scratch, bytes, frame, limit, 0, make)
+}
+
+fn output_buffer_in_capped<T: Clone>(
+    scratch: &Mutex<ScratchPool<T>>,
+    bytes: u64,
+    frame: u64,
+    limit: usize,
+    frame_cap: u64,
+    make: impl FnOnce(u64) -> Option<T>,
+) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
     if len == 0 || len > SCRATCH_BYTES {
         return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.frame_id != frame {
+        pool.frame_id = frame;
+        pool.frame_bytes = 0;
+    }
+    // Enforce per-frame GPU detile burst cap (always allowing the first mip of
+    // a frame so a single 16 MiB 4K BC7 mip still detiles on GPU).
+    if frame_cap > 0 && pool.frame_bytes > 0 && pool.frame_bytes.saturating_add(len) > frame_cap {
+        return None;
+    }
     // 1. Pack into an already-active arena from the same frame so same-frame
     //    mips share one retire hold and minimize state transitions.
     for arena in &pool.arenas {
@@ -136,7 +179,9 @@ fn output_buffer_in<T: Clone>(
             if at + len <= SCRATCH_BYTES {
                 arena.used.store(at + len, Ordering::Relaxed);
                 arena.idle_since.store(0, Ordering::Relaxed);
-                return Some((arena.buffer.clone(), at, arena.clone()));
+                let out = (arena.buffer.clone(), at, arena.clone());
+                pool.frame_bytes = pool.frame_bytes.saturating_add(len);
+                return Some(out);
             }
         }
     }
@@ -148,7 +193,9 @@ fn output_buffer_in<T: Clone>(
             arena.used.store(len, Ordering::Relaxed);
             arena.frame.store(frame, Ordering::Relaxed);
             arena.idle_since.store(0, Ordering::Relaxed);
-            return Some((arena.buffer.clone(), 0, arena.clone()));
+            let out = (arena.buffer.clone(), 0, arena.clone());
+            pool.frame_bytes = pool.frame_bytes.saturating_add(len);
+            return Some(out);
         }
     }
     // 3. Grow up to the current VRAM-aware burst limit without holding the lock.
@@ -165,6 +212,9 @@ fn output_buffer_in<T: Clone>(
             idle_since: AtomicU64::new(0),
         });
         pool.arenas.push(arena.clone());
+        if pool.frame_id == frame {
+            pool.frame_bytes = pool.frame_bytes.saturating_add(len);
+        }
         return Some((arena.buffer.clone(), 0, arena));
     }
     // 4. Pool is at its limit (or another thread is growing it). Only share an
@@ -181,7 +231,9 @@ fn output_buffer_in<T: Clone>(
             arena.used.store(at + len, Ordering::Relaxed);
             arena.frame.store(frame, Ordering::Relaxed);
             arena.idle_since.store(0, Ordering::Relaxed);
-            return Some((arena.buffer.clone(), at, arena.clone()));
+            let out = (arena.buffer.clone(), at, arena.clone());
+            pool.frame_bytes = pool.frame_bytes.saturating_add(len);
+            return Some(out);
         }
     }
     None
@@ -327,7 +379,7 @@ pub(crate) fn prewarm() {
     if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
         return;
     }
-    drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));
+    drop(output_buffer_in_capped(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, 0, make_scratch));
 }
 
 /// The source upload and scratch output must live until the mip send finishes.
@@ -611,6 +663,22 @@ mod tests {
             None
         }).is_none());
         assert!(output_buffer_in(&pool, 512, 1, 2, Some).is_some());
+    }
+
+    #[test]
+    fn per_frame_detile_cap_spills_excess_and_resets_next_frame() {
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        let cap = 12 << 20;
+        // First 8 MiB mip fits within 12 MiB cap.
+        let a = output_buffer_in_capped(&pool, 8 << 20, 10, 4, cap, Some).unwrap();
+        // Second 4 MiB mip hits exactly 12 MiB and succeeds.
+        let b = output_buffer_in_capped(&pool, 4 << 20, 10, 4, cap, Some).unwrap();
+        // Third 1 MiB mip in the same frame exceeds cap -> falls back to CPU worker.
+        assert!(output_buffer_in_capped(&pool, 1 << 20, 10, 4, cap, Some).is_none());
+        // Next frame resets the budget and allows a single 16 MiB 4K mip as first op.
+        let c = output_buffer_in_capped(&pool, SCRATCH_BYTES, 11, 4, cap, Some).unwrap();
+        assert!(output_buffer_in_capped(&pool, 512, 11, 4, cap, Some).is_none());
+        drop((a, b, c));
     }
 
     fn layout(

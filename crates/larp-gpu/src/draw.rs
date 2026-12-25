@@ -567,12 +567,22 @@ pub(crate) struct State {
     pending_mesh_direct_off: u64,
     /// Conservative CPU byte budget estimate for wave splitting in GPU-packed mode.
     pending_mesh_est_bytes: u64,
-    /// Count of `IndirectPacked` draws queued in the current GPU-packed wave (capped at 64).
+    /// Count of `IndirectPacked` draws queued in the current GPU-packed wave (capped at 256).
     pending_mesh_indirect_count: usize,
     /// Deferred fixed-function graphics state changes (`blend`, `stencil`,
-    /// `depth_bounds`) recorded while `pending_mesh` is non-empty, replayed at
-    /// their exact draw index during Phase C so they never split a mesh wave.
+    /// `depth_bounds`, `viewports`, `scissors`) recorded while `pending_mesh`
+    /// is non-empty, replayed at their exact draw index during Phase C so they
+    /// never split a mesh wave.
     pending_mesh_fixed: Vec<(u16, PendingFixedOp)>,
+    /// Reusable backing slices for deferred `RSSetViewports` / `RSSetScissorRects`
+    /// recorded inside `pending_mesh_fixed`.
+    pending_mesh_vps: Vec<D3D12_VIEWPORT>,
+    pending_mesh_scs: Vec<RECT>,
+    /// Pre-wave viewport/scissor snapshots populated lazily if a viewport or
+    /// scissor changes mid-wave, so `flush_replay` replays pre-wave state before Draw 0.
+    pending_mesh_init_vps: Vec<D3D12_VIEWPORT>,
+    pending_mesh_init_scs: Vec<RECT>,
+    pending_mesh_init_vp_captured: bool,
     /// Snapshot of `(blend, stencil, depth_bounds)` when the current wave began,
     /// so `flush_replay` replays pre-wave fixed state before Draw 0.
     pending_mesh_init_fixed: (Option<[f32; 4]>, Option<u32>, Option<[f32; 2]>),
@@ -583,6 +593,8 @@ enum PendingFixedOp {
     Blend([f32; 4]),
     Stencil(u32),
     DepthBounds(f32, f32),
+    Viewports { start: u32, len: u16, shift: u8 },
+    Scissors { start: u32, len: u16, shift: u8 },
 }
 
 const RECORD_CACHE_SLOTS: usize = 256;
@@ -3434,6 +3446,11 @@ impl State {
             pending_mesh_est_bytes,
             pending_mesh_indirect_count,
             pending_mesh_fixed,
+            pending_mesh_vps,
+            pending_mesh_scs,
+            pending_mesh_init_vps,
+            pending_mesh_init_scs,
+            pending_mesh_init_vp_captured,
             pending_mesh_init_fixed,
         } = self;
         pending_mesh.clear();
@@ -3443,6 +3460,11 @@ impl State {
         *pending_mesh_est_bytes = 0;
         *pending_mesh_indirect_count = 0;
         pending_mesh_fixed.clear();
+        pending_mesh_vps.clear();
+        pending_mesh_scs.clear();
+        pending_mesh_init_vps.clear();
+        pending_mesh_init_scs.clear();
+        *pending_mesh_init_vp_captured = false;
         *pending_mesh_init_fixed = (None, None, None);
         record_cache.invalidate();
         sent.clear_recording();
@@ -4012,12 +4034,30 @@ impl State {
     /// on the host list lazily when `pending_replay` is set, or skipped when
     /// bit-identical to the currently bound values.
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        if !self.pending_replay && viewports_eq(&self.viewports, viewports) {
+        let same = viewports_eq(&self.viewports, viewports);
+        if !self.pending_replay && same {
             return;
         }
         if !self.pending_mesh.is_empty() {
-            crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::ViewportScissor);
-            self.flush_mesh_wave(list);
+            if !same {
+                if !self.pending_mesh_init_vp_captured {
+                    self.pending_mesh_init_vps.clear();
+                    self.pending_mesh_init_vps.extend_from_slice(&self.viewports);
+                    self.pending_mesh_init_scs.clear();
+                    self.pending_mesh_init_scs.extend_from_slice(&self.scissors);
+                    self.pending_mesh_init_vp_captured = true;
+                }
+                let start = self.pending_mesh_vps.len() as u32;
+                let len = viewports.len().min(usize::from(u16::MAX)) as u16;
+                self.pending_mesh_vps.extend_from_slice(&viewports[..usize::from(len)]);
+                self.pending_mesh_fixed.push((
+                    self.pending_mesh.len() as u16,
+                    PendingFixedOp::Viewports { start, len, shift: self.depth_scale_shift },
+                ));
+                self.viewports.clear();
+                self.viewports.extend_from_slice(viewports);
+            }
+            return;
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
@@ -4027,12 +4067,30 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if !self.pending_replay && rects_eq(&self.scissors, rects) {
+        let same = rects_eq(&self.scissors, rects);
+        if !self.pending_replay && same {
             return;
         }
         if !self.pending_mesh.is_empty() {
-            crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::ViewportScissor);
-            self.flush_mesh_wave(list);
+            if !same {
+                if !self.pending_mesh_init_vp_captured {
+                    self.pending_mesh_init_vps.clear();
+                    self.pending_mesh_init_vps.extend_from_slice(&self.viewports);
+                    self.pending_mesh_init_scs.clear();
+                    self.pending_mesh_init_scs.extend_from_slice(&self.scissors);
+                    self.pending_mesh_init_vp_captured = true;
+                }
+                let start = self.pending_mesh_scs.len() as u32;
+                let len = rects.len().min(usize::from(u16::MAX)) as u16;
+                self.pending_mesh_scs.extend_from_slice(&rects[..usize::from(len)]);
+                self.pending_mesh_fixed.push((
+                    self.pending_mesh.len() as u16,
+                    PendingFixedOp::Scissors { start, len, shift: self.depth_scale_shift },
+                ));
+                self.scissors.clear();
+                self.scissors.extend_from_slice(rects);
+            }
+            return;
         }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
@@ -7432,6 +7490,9 @@ impl State {
             self.pending_mesh_indirect_count = 0;
             self.pending_mesh_init_fixed = (self.blend, self.stencil, self.depth_bounds);
             self.pending_mesh_fixed.clear();
+            self.pending_mesh_vps.clear();
+            self.pending_mesh_scs.clear();
+            self.pending_mesh_init_vp_captured = false;
         }
         let arena_va = ring.slabs[self.pending_mesh_start_slab].gpu_va;
         let mut windows = [0u64; 16];
@@ -7538,6 +7599,9 @@ impl State {
             self.pending_mesh_indirect_count = 0;
             self.pending_mesh_init_fixed = (self.blend, self.stencil, self.depth_bounds);
             self.pending_mesh_fixed.clear();
+            self.pending_mesh_vps.clear();
+            self.pending_mesh_scs.clear();
+            self.pending_mesh_init_vp_captured = false;
         }
         let start_slab = self.pending_mesh_start_slab;
         let Some(cursor) = place(self.pending_mesh.last().map_or((0, 0), |d| d.cursor), &mut places) else {
@@ -7605,6 +7669,10 @@ impl State {
         list.set_mesh_emu_pending(false);
         let mut wave = std::mem::take(&mut self.pending_mesh);
         let mut pending_fixed = std::mem::take(&mut self.pending_mesh_fixed);
+        let mut pending_vps = std::mem::take(&mut self.pending_mesh_vps);
+        let mut pending_scs = std::mem::take(&mut self.pending_mesh_scs);
+        let init_vp_captured = self.pending_mesh_init_vp_captured;
+        self.pending_mesh_init_vp_captured = false;
         let init_fixed = self.pending_mesh_init_fixed;
         let is_packed_wave = self.pending_mesh_packed;
         let packed_direct_off = self.pending_mesh_direct_off;
@@ -7618,10 +7686,14 @@ impl State {
         let Some(ring) = crate::mesh_emu::ring() else {
             wave.clear();
             pending_fixed.clear();
+            pending_vps.clear();
+            pending_scs.clear();
             rec_ops.clear();
             rec_words.clear();
             self.pending_mesh = wave;
             self.pending_mesh_fixed = pending_fixed;
+            self.pending_mesh_vps = pending_vps;
+            self.pending_mesh_scs = pending_scs;
             self.sent.rec_ops = rec_ops;
             self.sent.rec_words = rec_words;
             return;
@@ -7644,7 +7716,15 @@ impl State {
         if self.pending_replay && !pending_fixed.is_empty() {
             let end_fixed = (self.blend, self.stencil, self.depth_bounds);
             (self.blend, self.stencil, self.depth_bounds) = init_fixed;
+            if init_vp_captured {
+                std::mem::swap(&mut self.viewports, &mut self.pending_mesh_init_vps);
+                std::mem::swap(&mut self.scissors, &mut self.pending_mesh_init_scs);
+            }
             self.flush_replay(list);
+            if init_vp_captured {
+                std::mem::swap(&mut self.viewports, &mut self.pending_mesh_init_vps);
+                std::mem::swap(&mut self.scissors, &mut self.pending_mesh_init_scs);
+            }
             (self.blend, self.stencil, self.depth_bounds) = end_fixed;
         } else {
             self.flush_replay(list);
@@ -7756,9 +7836,9 @@ impl State {
         // Each draw writes only its own windows, so the compute pass may run in
         // any order: grouped by program, it binds each one once. The draws below
         // keep the title's order.
-        let mut order = [0u8; crate::mesh_emu::MAX_WAVE_DRAWS];
+        let mut order = [0u16; crate::mesh_emu::MAX_WAVE_DRAWS];
         for (i, o) in order[..k].iter_mut().enumerate() {
-            *o = i as u8;
+            *o = i as u16;
         }
         if crate::mesh_emu::sort_compute() {
             order[..k].sort_by_key(|&i| {
@@ -7856,6 +7936,14 @@ impl State {
                     PendingFixedOp::Blend(f) => crate::draw::blend_factor(list, Some(&f)),
                     PendingFixedOp::Stencil(r) => crate::draw::stencil_ref(list, r),
                     PendingFixedOp::DepthBounds(min, max) => crate::draw::depth_bounds(list, min, max),
+                    PendingFixedOp::Viewports { start, len, shift } => {
+                        let s = start as usize;
+                        crate::draw::viewports_scaled(list, &pending_vps[s..s + usize::from(len)], shift);
+                    }
+                    PendingFixedOp::Scissors { start, len, shift } => {
+                        let s = start as usize;
+                        crate::draw::scissors_scaled(list, &pending_scs[s..s + usize::from(len)], shift);
+                    }
                 }
                 fx_idx += 1;
             }
@@ -7958,6 +8046,14 @@ impl State {
                 PendingFixedOp::Blend(f) => crate::draw::blend_factor(list, Some(&f)),
                 PendingFixedOp::Stencil(r) => crate::draw::stencil_ref(list, r),
                 PendingFixedOp::DepthBounds(min, max) => crate::draw::depth_bounds(list, min, max),
+                PendingFixedOp::Viewports { start, len, shift } => {
+                    let s = start as usize;
+                    crate::draw::viewports_scaled(list, &pending_vps[s..s + usize::from(len)], shift);
+                }
+                PendingFixedOp::Scissors { start, len, shift } => {
+                    let s = start as usize;
+                    crate::draw::scissors_scaled(list, &pending_scs[s..s + usize::from(len)], shift);
+                }
             }
         }
         if topo_changed {
@@ -7967,10 +8063,14 @@ impl State {
         crate::mesh_emu::note_wave(k);
         wave.clear();
         pending_fixed.clear();
+        pending_vps.clear();
+        pending_scs.clear();
         rec_ops.clear();
         rec_words.clear();
         self.pending_mesh = wave;
         self.pending_mesh_fixed = pending_fixed;
+        self.pending_mesh_vps = pending_vps;
+        self.pending_mesh_scs = pending_scs;
         self.sent.rec_ops = rec_ops;
         self.sent.rec_words = rec_words;
     }

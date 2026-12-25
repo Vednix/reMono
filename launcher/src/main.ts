@@ -1217,34 +1217,42 @@ async function handleClick(el: HTMLElement): Promise<void> {
       } else if (value === 'rr') {
         state.config.launch.rt = 'hardware'
         await persistConfigNow()
+        const isPs5Pro = effectiveConsoleProfile(state) === 'ps5-pro'
         await saveSettingsBatch({
           ray_reconstruction: 'on',
-          bvh_quality: 'default',
-          rt_directional_shadows: 'default',
+          bvh_quality: isPs5Pro ? PS5_PRO_SETTINGS['bvh_quality'] : 'default',
+          rt_directional_shadows: isPs5Pro ? PS5_PRO_SETTINGS['rt_directional_shadows'] : 'default',
           rt_local_shadows: 'default',
-          rt_dynamic_shadows: 'default',
-          rt_lod_light_shadows: 'default',
-          global_illumination_quality: 'default',
+          rt_dynamic_shadows: isPs5Pro ? PS5_PRO_SETTINGS['rt_dynamic_shadows'] : 'default',
+          rt_lod_light_shadows: isPs5Pro ? PS5_PRO_SETTINGS['rt_lod_light_shadows'] : 'default',
+          global_illumination_quality: isPs5Pro ? PS5_PRO_SETTINGS['global_illumination_quality'] : 'default',
         })
         const rrOk = state.runtimes.find((r) => r.id === 'dlss-rr')?.status === 'Verified'
         showToast(
           rrOk
-            ? 'Ray Tracing Console + DLSS Ray Reconstruction aplicado!'
+            ? isPs5Pro
+              ? 'Ray Tracing PS5 Pro + DLSS Ray Reconstruction aplicado!'
+              : 'Ray Tracing Console + DLSS Ray Reconstruction aplicado!'
             : 'Ray Tracing + Ray Reconstruction ativado (instale NVIDIA DLSS Ray Reconstruction em PC Setup → Runtimes).',
         )
       } else {
         state.config.launch.rt = 'hardware'
         await persistConfigNow()
+        const isPs5Pro = effectiveConsoleProfile(state) === 'ps5-pro'
         await saveSettingsBatch({
           ray_reconstruction: 'default',
-          bvh_quality: 'default',
-          rt_directional_shadows: 'default',
+          bvh_quality: isPs5Pro ? PS5_PRO_SETTINGS['bvh_quality'] : 'default',
+          rt_directional_shadows: isPs5Pro ? PS5_PRO_SETTINGS['rt_directional_shadows'] : 'default',
           rt_local_shadows: 'default',
-          rt_dynamic_shadows: 'default',
-          rt_lod_light_shadows: 'default',
-          global_illumination_quality: 'default',
+          rt_dynamic_shadows: isPs5Pro ? PS5_PRO_SETTINGS['rt_dynamic_shadows'] : 'default',
+          rt_lod_light_shadows: isPs5Pro ? PS5_PRO_SETTINGS['rt_lod_light_shadows'] : 'default',
+          global_illumination_quality: isPs5Pro ? PS5_PRO_SETTINGS['global_illumination_quality'] : 'default',
         })
-        showToast('Ray Tracing PADRÃO (Console · Recomendado) aplicado!')
+        showToast(
+          isPs5Pro
+            ? 'Ray Tracing PADRÃO (PS5 Pro) aplicado!'
+            : 'Ray Tracing PADRÃO (Console · Recomendado) aplicado!',
+        )
       }
       render()
       return
@@ -1383,6 +1391,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       } else if (value === 'series-s-fps') {
         const isEntry = classifyGpuComputeTier(hw) === 'entry'
         const is4Gb = vramGb < 5.5
+        const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
         state.config.launch.console = 'series-s'
         state.config.launch.resolution = isEntry
           ? '1280x720'
@@ -1401,16 +1410,16 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.dlssInt8 = 'off'
         state.config.launch.forceMeshEmulation = false
         state.config.launch.remonoOptOverrides = {}
-        const upMode = is4Gb ? 'performance' : defaultUpMode
+        const upMode = isLegacy4Gb ? 'performance' : defaultUpMode
         const fps = isEntry ? '30' : '60'
         await persistConfigNow()
         await saveSettingsBatch({
           upscaler,
           upscaler_mode: upMode,
-          texture_detail: is4Gb ? '2 levels down' : isEntry ? '1 level down' : 'default',
+          texture_detail: isLegacy4Gb ? '2 levels down' : isEntry ? '1 level down' : 'default',
           draw_scale: is4Gb ? '70%' : isEntry ? '80%' : 'default',
-          traffic_density: is4Gb ? '50%' : isEntry ? '65%' : 'default',
-          crowd_density: is4Gb ? '50%' : isEntry ? '65%' : 'default',
+          traffic_density: isLegacy4Gb ? '50%' : isEntry ? '65%' : 'default',
+          crowd_density: isLegacy4Gb ? '50%' : isEntry ? '65%' : 'default',
           motion_blur: 'off',
           ...(isEntry ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
           water_reflection_ssr: 'off',
