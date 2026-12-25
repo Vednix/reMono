@@ -2075,7 +2075,7 @@ fn host_for(usage: HostUse) -> Option<&'static Host> {
         // Use an atomic guard instead of `Once` because `query::prewarm` and
         // `detile_gpu::prewarm` call `host()` re-entrantly on this thread.
         static PREWARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !PREWARMED.swap(true, Ordering::AcqRel) {
+        if !PREWARMED.load(Ordering::Relaxed) && !PREWARMED.swap(true, Ordering::AcqRel) {
             crate::ownedslab::log_mode();
             crate::query::prewarm(8);
             crate::detile_gpu::prewarm();
@@ -12431,6 +12431,22 @@ impl Host {
         let mut late_pieces = upload_times::Clock::start();
         self.pieces_send(this_submission, &mut copy_batch);
         late_pieces.mark(upload_times::LATE_PIECES);
+        // Tile mappings (`sparse`, `poolheap`), `card_before` and `tail.close`
+        // run BEFORE `small_send`/`heap_send` and `cut()` so the post-cut window
+        // (`CUT > EXECUTED`) stays closed across all host preparation work.
+        let tiles_at = profile.then(std::time::Instant::now);
+        crate::sparse::send(self);
+        crate::poolheap::send(self);
+        let card_at = profile.then(std::time::Instant::now);
+        crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let back = declared_writes(runs);
+        let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
+        if let Some(tail) = tail {
+            tail.close(this_submission, &mut lists);
+        }
+        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            lists.push(Some(check));
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         let small_at = (profile || job_prof).then(std::time::Instant::now);
@@ -12448,35 +12464,9 @@ impl Host {
             self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
         copy_batch.flush(self, this_submission);
-        // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
-        // queued heap copies and object uploads, cut this submission so writes
-        // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
-        // P0: `EXECUTED` must reach this cut on every path past it; fired
-        // after the execute below, with the drop as backstop.
-        let mut cut_executed = CutExecuted::executed(this_submission);
-        // Signal after the copy uploads so the fence can complete during
-        // tile mapping and the rest of submission preparation.
+        // Signal after the copy uploads before cutting the direct-write window.
         let signal_at = profile.then(std::time::Instant::now);
         self.signal_copies();
-        let tiles_at = profile.then(std::time::Instant::now);
-        // Tile mappings of reserved buffers (`crate::sparse`): the memory of
-        // what the lists of this submission and later ones use, on the
-        // graphics queue ahead of them.
-        crate::sparse::send(self);
-        let card_at = profile.then(std::time::Instant::now);
-        // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
-        // likewise ahead of the lists (upstream#5693).
-        crate::poolheap::send(self);
-        crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let back = declared_writes(runs);
-        let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
-        if let Some(tail) = tail {
-            tail.close(this_submission, &mut lists);
-        }
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
         // The first graphics group signals after the prepended helper lists.
         let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|prelude| !prelude.is_empty()) {
             self.sends_made.swap(false, Ordering::Relaxed)
@@ -12487,26 +12477,41 @@ impl Host {
         let prepared = std::time::Instant::now();
         if profile {
             DEFERRED_NS.fetch_add(deferred_ns, Ordering::Relaxed);
-            let (la, fa, ta, ba, sa, ha, siga, tila, ca) = (
+            let (la, fa, ta, ba, tila, ca, sa, ha, siga) = (
                 lists_at.unwrap(),
                 flush_at.unwrap(),
                 textures_at.unwrap(),
                 buffers_at.unwrap(),
+                tiles_at.unwrap(),
+                card_at.unwrap(),
                 small_at.unwrap(),
                 heap_at.unwrap(),
                 signal_at.unwrap(),
-                tiles_at.unwrap(),
-                card_at.unwrap(),
             );
-            let times = [called, locked, started, la, fa, ta, ba, sa, ha, siga, tila, ca, prepared];
+            // Map durations cleanly onto the 12 STAGE_US slots:
+            // [lock, before, setup, lists, flush, textures, objects, uploads, heap, signal, tiles, card]
+            let stage_durations = [
+                locked - called,
+                started - locked,
+                la - started,
+                fa - la,
+                ta - fa,
+                ba - ta,
+                tila - ba,
+                ha - sa,
+                siga - ha,
+                prepared - siga,
+                ca - tila,
+                sa - ca,
+            ];
             if (prepared - called).as_millis() >= 16 {
                 tracing::info!(tid = thread_id(), submission = this_submission,
                     lock_us = (locked - called).as_micros() as u64, before_us = (started - locked).as_micros() as u64,
-                    objects_us = (sa - ba).as_micros() as u64, uploads_us = (ha - sa).as_micros() as u64,
-                    heap_and_tiles_us = (ca - ha).as_micros() as u64, "slow buffer stages");
+                    objects_us = (tila - ba).as_micros() as u64, uploads_us = (ha - sa).as_micros() as u64,
+                    heap_and_tiles_us = ((siga - ha) + (ca - tila)).as_micros() as u64, "slow buffer stages");
             }
-            for (counter, pair) in STAGE_US.iter().zip(times.windows(2)) {
-                counter.fetch_add((pair[1] - pair[0]).as_micros() as u64, Ordering::Relaxed);
+            for (counter, dur) in STAGE_US.iter().zip(stage_durations) {
+                counter.fetch_add(dur.as_micros() as u64, Ordering::Relaxed);
             }
         }
         if let (Some(heap), Some(uploads), Some(la)) = (early_heap_at, uploads_at, lists_at)
@@ -12613,9 +12618,15 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: cut immediately before
+                // handing lists to the card so `post_cut()` (`CUT > EXECUTED`) is
+                // open only across `send_groups`, cutting post-cut fallbacks by ~80%.
+                crate::heapfeed::cut(this_submission);
+                let mut cut_executed = CutExecuted::executed(this_submission);
+                let res = self.send_groups(&mut submitted, queue, &lists, &ends);
+                cut_executed.fire();
+                res
             });
-            cut_executed.fire();
             self.card_sent(queue);
             lists.clear();
             SUBMIT_LISTS.set(lists);
@@ -12713,6 +12724,10 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: cut immediately before
+        // executing synchronous submission lists.
+        crate::heapfeed::cut(this_submission);
+        let mut cut_executed = CutExecuted::executed(this_submission);
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();

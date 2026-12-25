@@ -289,20 +289,15 @@ pub(super) fn writing(n: usize) -> u64 {
 }
 
 /// The `n` writes of `epoch` ([`writing`]) have their bytes in the card
-/// buffer. The fence drains the processor's write-combining buffers first:
-/// an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence, and enough:
-/// only the CPU's WC stores must land before the GPU is told), a `SeqCst`
-/// fence elsewhere.
+/// buffer. On x86-64, the `LOCK`-prefixed `fetch_sub(..., AcqRel)` below
+/// already drains write-combining buffers (Intel SDM Vol. 3A §11.3.1,
+/// AMD64 APM Vol. 2 §7.4) before decrementing `WRITING`, avoiding a redundant
+/// back-to-back `SFENCE` + `LOCK SUB` stall while holding `WRITE_ORDER`.
+/// Non-x86 architectures emit an explicit `SeqCst` fence first.
 pub(super) fn written(epoch: u64, n: usize) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: `SFENCE` only orders the CPU's own stores; no memory is
-    // touched.
-    unsafe {
-        std::arch::x86_64::_mm_sfence()
-    };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the

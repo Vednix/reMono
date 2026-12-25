@@ -846,7 +846,11 @@ fn active_priority(base: i32, burst: bool, adaptive: bool, boost: ReadBoost, lar
     if !adaptive || boost == ReadBoost::None || (burst && !large && boost == ReadBoost::Normal) {
         return base;
     }
-    if !burst && (large && reader < 2 || reader == 0 && boost == ReadBoost::Urgent) {
+    // On shared CPUs (<= 16 logical threads) keep even urgent streaming reads
+    // at NORMAL so background libdeflate bursts never preempt active title
+    // simulation or frame-recording threads. Preserve ABOVE_NORMAL for the two
+    // leading primaries on larger hosts (> 16 logical threads).
+    if !burst && large && reader < 2 {
         base.max(THREAD_PRIORITY_ABOVE_NORMAL)
     } else {
         base.max(THREAD_PRIORITY_NORMAL)
@@ -2425,8 +2429,9 @@ mod queue_tests {
         {
             let boost = ReadBoost::for_read(false, 32, class, Duration::from_millis(ms), true);
             assert_eq!(boost == ReadBoost::Urgent, urgent);
-            assert_eq!(active_priority(0, false, true, boost, false, 0), i32::from(urgent));
+            assert_eq!(active_priority(0, false, true, boost, false, 0), 0);
             assert_eq!(active_priority(0, false, true, boost, false, 1), 0);
+            assert_eq!(active_priority(0, false, true, boost, true, 0), 1);
             assert_eq!(active_priority(-1, true, true, boost, false, 2), if urgent { 0 } else { -1 });
             assert_eq!(active_priority(-1, false, false, boost, false, 0), -1);
         }

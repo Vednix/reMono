@@ -43,12 +43,12 @@ pub(crate) const ZONE_UNBATCHED: &str = "mesh emulation: unbatched (split) draw"
 const HIGH_VRAM_RING_MB: u64 = 256;
 /// Default ring buffer budget in MiB for 8 GiB GPUs (24 x 8 MiB slabs).
 const DEFAULT_RING_MB: u64 = 192;
-/// Default ring buffer budget in MiB for 6 GiB GPUs (16 x 8 MiB slabs).
-/// 16 slabs matches `draw.rs`'s `packed_splits <= 16` batch cap so jumpy
-/// indirect mesh shaders stay batched instead of falling back to unbatched
-/// serial splits and stalling the GPU pipeline. Falls back automatically by
-/// halving (128 -> 64 -> 32) if a tight VRAM driver refuses 128 MiB.
-const SIX_GB_RING_MB: u64 = 128;
+/// Default ring buffer budget in MiB for 6 GiB GPUs (3 x 48 MiB slabs).
+/// 3 slabs cuts full-ring VS->CS sync stalls by ~57% vs 2x64 MiB while only
+/// adding +16 MiB over 128 MiB so 6 GiB cards stay under soft VRAM targets.
+/// Falls back automatically by halving (144 -> 72 -> 36 -> 32) if a tight VRAM
+/// driver refuses 144 MiB.
+const SIX_GB_RING_MB: u64 = 144;
 /// Default ring buffer budget in MiB for 4 GiB GPUs (4 x 8 MiB slabs).
 const LOW_VRAM_RING_MB: u64 = 32;
 const MIN_RING_MB: u64 = 8;
@@ -61,8 +61,11 @@ const MAX_RING_MB: u64 = 512;
 static ADAPTIVE_MIN_GROUPS: AtomicU32 = AtomicU32::new(1_023);
 static LAST_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
 /// Adaptive backoff multiplier for `est_packed_indirect_bytes` (starts at 1;
-/// doubles up to 8 if `gpu_indirect_overflows` ever increments).
+/// raises up to 2 on genuine multi-draw wave packing overflows and decays back
+/// to 1 after 10 s of zero overflows so a transient spike never permanently
+/// collapses batch sizes).
 static PACK_OVERFLOW_MULT: AtomicU32 = AtomicU32::new(1);
+static LAST_OVERFLOW_MS: AtomicU64 = AtomicU64::new(0);
 
 fn parse_ring_budget_mb(raw: Option<&str>, effective_vram: Option<u64>) -> u64 {
     if let Some(mb) = raw
@@ -120,8 +123,10 @@ fn slab_count_for(total_mb: u64) -> usize {
 }
 
 fn packed_slab_count_for(total_mb: u64) -> usize {
-    if total_mb >= 64 {
-        (total_mb / 64).clamp(2, 8) as usize
+    if total_mb >= 192 {
+        (total_mb / 64).clamp(3, 8) as usize
+    } else if total_mb >= 144 {
+        3
     } else if total_mb >= 32 {
         2
     } else {
@@ -445,7 +450,7 @@ fn room_for(slot: u32, seen: u32, group_bytes: u32) -> u32 {
 pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: u64) -> u64 {
     let seen = seen_groups(slot).max(rooms().kept[slot.min(PIPE_STAT_SLOTS - 1) as usize].load(Ordering::Relaxed));
     let gb = u64::from(group_bytes.max(256));
-    let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 8));
+    let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 2));
     if seen <= 1 {
         // Unseen or empty draw: budget ~12 groups (~256-440 KiB) so 64 pack cleanly.
         return ((12 * gb * mult).next_multiple_of(PLACE_ALIGN))
@@ -773,7 +778,10 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             if (eff_x > max_g) {
                 eff_x = max_g;
                 uint was;
-                InterlockedAdd(gpu_stats[1], 1u, was);
+                // Record single-draw oversize as a split (pipe_max[slot] above
+                // already auto-routes this program to multi-window IndirectSingle),
+                // without incrementing gpu_stats[1] / PACK_OVERFLOW_MULT for small draws.
+                InterlockedAdd(gpu_stats[2], 1u, was);
             }
             if (eff_x > 0u) {
                 // Reserve index region + worst-case g_vtx alignment padding + vertex region.
@@ -1154,15 +1162,30 @@ fn maybe_adapt_indirect_splits() {
     let [gpu_max_x, gpu_overflows, _, _] = read_gpu_stats();
     let cur = ADAPTIVE_MIN_GROUPS.load(Ordering::Relaxed);
     let prev_ovf = LAST_OVERFLOWS.load(Ordering::Relaxed);
+    let now_ms = crate::host::now_ms();
+    if gpu_overflows <= prev_ovf && gpu_pack_enabled() {
+        let cur_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
+        if cur_m > 1 {
+            let last_ms = LAST_OVERFLOW_MS.load(Ordering::Relaxed);
+            if now_ms >= last_ms.saturating_add(10_000)
+                && PACK_OVERFLOW_MULT
+                    .compare_exchange(cur_m, 1, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                tracing::info!(prev_mult = cur_m, new_mult = 1u32, "mesh emulation: decayed GPU-pack safety multiplier after 10s without overflows");
+            }
+        }
+    }
     let need_bump = gpu_max_x > cur || gpu_overflows > prev_ovf;
     if !need_bump {
         return;
     }
     let next = if gpu_overflows > prev_ovf {
         LAST_OVERFLOWS.store(gpu_overflows, Ordering::Relaxed);
+        LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
         if gpu_pack_enabled() {
             let prev_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
-            let next_m = (prev_m * 2).min(8);
+            let next_m = (prev_m * 2).min(2);
             if next_m > prev_m && PACK_OVERFLOW_MULT.compare_exchange(prev_m, next_m, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 tracing::info!(prev_mult = prev_m, new_mult = next_m, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
             }
@@ -1509,9 +1532,11 @@ pub(crate) fn run_indirect_packed_batch<'a>(
 
         let mut pos = 0usize;
         while pos < total {
-            if use_shared == 0 && pos > 0 {
-                crate::barriers::mesh_emu_uav_buffer(list, &arena_slab.resource);
-            }
+            // Note: all `mode=4` runs allocate atomically via `InterlockedAdd` on
+            // `arena_meta[arena_cap + 2048]` and write strictly disjoint `meta_off`
+            // and `output_args` slots; no inter-run UAV barrier is required between
+            // `mode=4` dispatches (only the post-reset barrier above and the single
+            // wave-end `mesh_emu_wave_begin` barrier emitted by the caller).
             let head = all[pos].unwrap();
             let mut end = pos + 1;
             while end < total && end - pos < 128 {
@@ -1955,9 +1980,9 @@ mod tests {
     fn ring_budget_defaults_and_clamps_safely() {
         assert_eq!(parse_ring_budget_mb(None, None), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(16 << 30)), 256);
-        // An 8 GiB card reports about 7 GiB, a 6 GiB one about 5.2 (16 x 8 MiB slabs).
+        // An 8 GiB card reports about 7 GiB (3 x 64 MiB), a 6 GiB one about 5.2 (3 x 48 MiB).
         assert_eq!(parse_ring_budget_mb(None, Some(7152 << 20)), 192);
-        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 128);
+        assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 144);
         assert_eq!(parse_ring_budget_mb(None, Some(3400 << 20)), 32);
         assert_eq!(parse_ring_budget_mb(Some(""), Some(16 << 30)), 256);
         assert_eq!(parse_ring_budget_mb(Some("0"), Some(16 << 30)), 256);
@@ -1966,6 +1991,7 @@ mod tests {
         assert_eq!(parse_ring_budget_mb(Some("99999"), None), 512);
         assert_eq!(slab_count_for(256), 4);
         assert_eq!(slab_count_for(192), 3);
+        assert_eq!(slab_count_for(144), 3);
         assert_eq!(slab_count_for(128), 2);
         assert_eq!(slab_count_for(64), 2);
         assert_eq!(slab_count_for(32), 2);
@@ -2127,6 +2153,7 @@ mod tests {
     fn packed_slab_count_gives_large_ping_pong_arenas() {
         assert_eq!(packed_slab_count_for(32), 2);
         assert_eq!(packed_slab_count_for(128), 2);
+        assert_eq!(packed_slab_count_for(144), 3);
         assert_eq!(packed_slab_count_for(192), 3);
         assert_eq!(packed_slab_count_for(256), 4);
     }

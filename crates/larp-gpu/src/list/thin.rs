@@ -351,19 +351,33 @@ impl Front {
             return;
         }
         self.has_work |= !is_pure_state_op(op);
+        let blob_words: usize = blobs.iter().map(|b| b.len().div_ceil(8)).sum();
+        let total = 1 + args.len() + blob_words;
         let at = self.words.len();
-        self.words.push(0);
-        self.words.extend_from_slice(args);
-        for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+        self.words.reserve(total);
+        // SAFETY: `reserve(total)` guarantees room for `1 + args.len() + blob_words` u64s;
+        // every word is initialized before `set_len`.
+        unsafe {
+            let mut dst = self.words.as_mut_ptr().add(at);
+            dst.write(op | ((total - 1) as u64) << 16);
+            dst = dst.add(1);
+            if !args.is_empty() {
+                std::ptr::copy_nonoverlapping(args.as_ptr(), dst, args.len());
+                dst = dst.add(args.len());
+            }
+            for blob in blobs {
+                let words = blob.len().div_ceil(8);
+                if words > 0 {
+                    // Only zero the last word if trailing padding bytes exist.
+                    if !blob.len().is_multiple_of(8) {
+                        dst.add(words - 1).write(0);
+                    }
+                    std::ptr::copy_nonoverlapping(blob.as_ptr(), dst.cast::<u8>(), blob.len());
+                    dst = dst.add(words);
+                }
+            }
+            self.words.set_len(at + total);
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
         if self.words.len() >= chunk() {
             self.hand_over();
         }
