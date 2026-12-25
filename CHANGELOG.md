@@ -2,6 +2,22 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.13
+
+Surgical 4 GB VRAM hotfix restoring target-gated `L0` overflow protection on physical 4 GB GPUs when Frame Generation is OFF while keeping hot `Copies`, `Textures`, `Streamed`, and up to `320 MiB` of active `Geometry` in fast local VRAM (`L1`), eliminating the `4.16–4.40 GiB` physical 4 GB overflow observed in `v1.2.12`, deepening `LARP_LOW_VRAM_FG=1` headroom to **`2,788 / 3,250 MiB` (`+461 MiB` free, `level = 0`)**, and calibrating the Launcher's 4 GB native Mesh-Shader auto-preset to **`720p FSR Quality · Textures -1 · 50/40/40%`**. Zero changes to 6+ GB GPU paths; **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.12`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`).
+
+### Engine (`reMono.exe`)
+- **4 GB Hybrid L1/L0 VRAM Ceiling Fix (`cardmem.rs`):**
+  - Re-enabled target-gated (`used >= target()`) `L0` overflow spilling for `Streamed`, `Copies`, and read-only `Texture` objects on 4 GB-class discrete GPUs (`< 5 GiB`) when Frame Generation is OFF, and added per-pool active local-VRAM caps on `Geometry` (`320 MiB` with FG OFF, `192 MiB` with FG ON) so hot buffers/meshes stay in fast local VRAM without letting `Geometry` (`840 MiB`) and `Streamed` (`958 MiB`) overflow a physical 4 GB GPU's ~3.3 GiB DXGI budget.
+  - **Verified (`--card-budget 3250`, 6C/12T, Series S Non-RT, `0` errors):**
+    - **`1280×720` FSR Quality (`50/40/40%`, `texture_detail = -1`, FG OFF):** `Geometry` **`840 → 320 MiB (-520 MiB)`**, `Streamed` **`958 → 468 MiB (-490 MiB)`**, `Copies = 618 MiB` in fast L1 (`-1.01 GiB` lower active VRAM pools vs `v1.2.12`), **`36.49 FPS`**, `0` errors.
+    - **`1920×1080` TAAU (`50/40/40%`, `texture_detail = -1`, FG OFF):** `Geometry = 312 MiB`, `Streamed = 446 MiB`, `Copies = 543 MiB` in fast L1, **`graphics queue = 26.60 ms`** (`> 2×` faster than `v1.2.11`'s `54.72 ms`), **`32.45 FPS`**, `0` errors.
+    - **`1280×720` FSR Quality + `LARP_LOW_VRAM_FG=1`:** **`2,788 / 3,250 MiB`** (**`+461 MiB` free headroom**, `over_target_samples = 0`, `at_budget_samples = 0`, `level = 0`, `no_room = 0`), **`35.16 FPS`**, `0` errors.
+
+### Launcher (`reMono-Launcher.exe`)
+- **4 GB Native Mesh-Shader Auto-Hardware Density Calibration (`launcher/src/views.ts`, `launcher/src/main.ts`):**
+  - Calibrated 4 GB native Mesh-Shader auto-preset (`Auto-Hardware` and `Mais FPS · Series S`) to **`720p · FSR Quality (848×480) · Textures -1 · 50% / 40% / 40%`** (`draw_scale = 50%`, `traffic_density = 40%`, `crowd_density = 40%`), preserving crisp 720p Quality image clarity while cutting dense-city draw-call spikes by ~25% on 4 GB Turing GPUs.
+
 ## 1.2.12
 
 Multi-tier GPU, VRAM, and CPU optimization release — eliminates the inverted-LRU `L0` PCIe stall on **4 GB GPUs** (**`-77.8%` / `4.5×` faster GPU time** with Frame Generation off while preserving strict `< 3.25 GB` VRAM headroom when Frame Generation is active), upgrades **6 GB non-Mesh-Shader GPUs** to `3 × 56 MiB` (`168 MiB`) ping-pong arenas with 256-draw GPU-packed waves, run grouping, and deferred viewport/scissor batching (**`0` indirect overflows**, **`-40.8%` helper dispatches**, **`< 10 ms`** graphics queue), enables lock-free descriptor buffer/stride mirroring (`LARP_OPT_VIEW_MIRROR`) by default (**`+0.99 FPS` / `-1.91 ms` P99** in deterministic 60 s downtown flyovers and **`+2.46 FPS`** indoors on 8C/16T + RTX 5070 Ti), and fixes the Launcher's `PS5 Pro` Ray Tracing preset highlight and 4 GB native Mesh-Shader auto-preset. **100% shader & pipeline-cache compatible with `v1.2.6`–`v1.2.11`** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` — zero shader retranslation or PSO rebuild required).

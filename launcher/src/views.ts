@@ -653,10 +653,10 @@ export function computeRecommendedPresetPlan(
     const texDisp = isLegacy4Gb
       ? en ? '2 levels down (-2)' : '2 níveis abaixo (-2)'
       : en ? '1 level down (-1)' : '1 nível abaixo (-1)'
-    const drawVal = is4Gb ? '70%' : '80%'
-    const trafficVal = isLegacy4Gb ? '50%' : '65%'
-    const crowdVal = isLegacy4Gb ? '50%' : '65%'
-    const densityDisp = isLegacy4Gb ? '70% / 50% / 50%' : is4Gb ? '70% / 65% / 65%' : '80% / 65% / 65%'
+    const drawVal = isLegacy4Gb ? '70%' : is4Gb ? '50%' : '80%'
+    const trafficVal = isLegacy4Gb ? '50%' : is4Gb ? '40%' : '65%'
+    const crowdVal = isLegacy4Gb ? '50%' : is4Gb ? '40%' : '65%'
+    const densityDisp = isLegacy4Gb ? '70% / 50% / 50%' : is4Gb ? '50% / 40% / 40%' : '80% / 65% / 65%'
     const entryLowVramFg = is4Gb && includeFg
     const entryFgRowValue = entryLowVramFg
       ? `2× (${fgGenDisp} · Low-VRAM FG)`
@@ -2479,8 +2479,8 @@ function renderHome(s: AppState): string {
             : `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Texturas -2 · 30 FPS (4 GB).`
           : is4Gb
             ? lang === 'en'
-              ? `Series S · 720p · ${autoUp} Quality (848×480) · 70/65/65% · Textures -1 · 30 FPS (4 GB).`
-              : `Series S · 720p · ${autoUp} Quality (848×480) · 70/65/65% · Texturas -1 · 30 FPS (4 GB).`
+              ? `Series S · 720p · ${autoUp} Quality (848×480) · 50/40/40% · Textures -1 · 30 FPS (4 GB).`
+              : `Series S · 720p · ${autoUp} Quality (848×480) · 50/40/40% · Texturas -1 · 30 FPS (4 GB).`
             : isEntry
               ? lang === 'en'
                 ? `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Textures -1 · 30 FPS.`
