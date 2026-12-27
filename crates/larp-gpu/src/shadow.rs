@@ -165,6 +165,13 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Byte offset inside `buffer` where this copy's bytes begin (`0` for
+    /// standalone/placed buffers, `1536`-byte aligned offset for `directslab`).
+    base_offset: u64,
+    /// Allocated slice length inside `buffer` when sub-allocated (`0` otherwise).
+    slice_len: u64,
+    /// Sub-allocated `4 MiB` slab lease (`crate::directslab`), when packed.
+    direct_lease: Option<Arc<crate::directslab::DirectLease>>,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
     pub(crate) place: crate::cardmem::placeline::Mark,
@@ -2083,7 +2090,8 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            let accounted = if self.slice_len != 0 { self.slice_len } else { self.len.next_multiple_of(1 << 16) };
+            UPLOADED_LIVE[1].fetch_sub(accounted, Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -2238,6 +2246,53 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Non-blocking proactive eviction of idle non-owned loose windows for `cardmem::trim`.
+pub(crate) fn trim_idle_windows_goal(idle_ms: u64, idle_frames: u64, goal: u64, most: usize) -> (u64, u64) {
+    if goal == 0 || most == 0 {
+        return (0, 0);
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let Ok(mut map) = LOOSE.try_lock() else { return (0, 0) };
+        if map.is_empty() {
+            return (0, 0);
+        }
+        let mut candidates: Vec<((u64, u64), u64, u64)> = map
+            .iter()
+            .filter_map(|(&key, s)| {
+                let used = s.used.load(Ordering::Relaxed);
+                (!s.owned
+                    && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(used, idle_ms, idle_frames)
+                    && crate::host::references(&s.buffer) == 1)
+                    .then_some((key, used, s.len))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)));
+        let mut picked = Vec::new();
+        let mut bytes = 0u64;
+        for (key, _, len) in candidates {
+            if picked.len() >= most || bytes >= goal {
+                break;
+            }
+            if let Some(shadow) = map.remove(&key) {
+                bytes = bytes.saturating_add(len);
+                picked.push(shadow);
+            }
+        }
+        picked
+    };
+    let mut objs = 0u64;
+    let mut bytes = 0u64;
+    for shadow in gone {
+        objs += 1;
+        bytes = bytes.saturating_add(shadow.len);
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::host::retire(shadow);
+    }
+    (objs, bytes)
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
@@ -2285,9 +2340,24 @@ impl Shadow {
         (self.start, self.len)
     }
 
-    /// The offset of a title address in the copy, if it lies in it.
+    /// Byte offset inside `self.buffer` where this copy's bytes begin.
+    #[inline]
+    pub(crate) fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
+    /// Cloned `directslab` lease keeping a sub-allocated slice alive in a descriptor slot.
+    #[inline]
+    pub(crate) fn direct_lease(&self) -> Option<Arc<crate::directslab::DirectLease>> {
+        self.direct_lease.clone()
+    }
+
+    /// The offset of a title address in the host buffer, if it lies in the copy.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address
+            .checked_sub(self.start)
+            .filter(|&at| at < self.len)
+            .map(|at| self.base_offset + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2295,12 +2365,15 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
-    /// Bytes from a title address to the end of the host buffer: a copy in
-    /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// Bytes from a title address to the end of the host buffer (or its sub-allocated slice).
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.slice_len != 0 {
+            self.slice_len
+        } else if self.owned {
+            self.len.next_multiple_of(1 << 16)
+        } else {
+            self.len
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2352,9 +2425,9 @@ impl Shadow {
         self.window
     }
 
-    /// Offset of a title address from the buffer's start.
+    /// Offset of a title address inside the host buffer (`self.buffer`).
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        self.base_offset + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2466,7 +2539,12 @@ impl Shadow {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
-            (d.Width, d.Flags)
+            let width = if self.slice_len != 0 {
+                (self.base_offset + self.slice_len).min(d.Width)
+            } else {
+                d.Width
+            };
+            (width, d.Flags)
         })
     }
 
@@ -2509,6 +2587,9 @@ impl Shadow {
             object_direct: None,
             readback: None,
             held: Default::default(),
+            base_offset: 0,
+            slice_len: 0,
+            direct_lease: None,
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
@@ -2766,14 +2847,43 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
-        // maps, written in place at closes ([`objdirect`]); backs off cleanly
-        // under high VRAM pressure (`cardmem::direct_upload_pressure_ok`) so
-        // 6–8 GB cards do not spill active targets into shared system memory.
-        let direct = if crate::bufobj::direct_wanted()
-            && crate::cardmem::direct_upload_pressure_ok(size)
-            && !(crate::cardmem::ultra_tight_budget() && crate::cardmem::should_spill_copies_l0(size))
-        {
+        let packed_len = len.next_multiple_of(crate::directslab::ALIGN);
+        let want_direct = crate::bufobj::direct_wanted()
+            && crate::cardmem::direct_upload_pressure_ok(if len <= crate::directslab::MAX_SLICE { packed_len } else { size })
+            && !(crate::cardmem::ultra_tight_budget() && crate::cardmem::should_spill_copies_l0(packed_len));
+
+        // 1. Sub-allocate small (<= 48 KiB) buffer objects into 1536-byte aligned
+        //    4 MiB slabs (eliminating 300–470+ MiB of 64 KiB padding in Pool::Copies).
+        if len > 0 && len <= crate::directslab::MAX_SLICE {
+            let sliced = if want_direct {
+                crate::directslab::alloc_direct(len).or_else(|| {
+                    (!crate::cardmem::should_spill_copies_l0(packed_len))
+                        .then(|| crate::directslab::alloc_default(len))
+                        .flatten()
+                })
+            } else if !crate::cardmem::should_spill_copies_l0(packed_len) {
+                crate::directslab::alloc_default(len)
+            } else {
+                None
+            };
+            if let Some(slice) = sliced {
+                let object_direct = (!slice.map.is_null()).then(|| Box::new(objdirect::Direct::new(slice.map)));
+                let mut shadow = Shadow::new(slice.buffer, std::ptr::null_mut(), slice.gpu, start, len);
+                *shadow.watched.get_mut() = NOT_WATCHED;
+                shadow.owned = true;
+                shadow.uploaded = Some(object);
+                shadow.object_direct = object_direct;
+                shadow.base_offset = slice.base_offset;
+                shadow.slice_len = slice.alloc_len;
+                shadow.direct_lease = Some(slice.lease);
+                UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+                UPLOADED_LIVE[1].fetch_add(slice.alloc_len, Ordering::Relaxed);
+                return Some(shadow);
+            }
+        }
+
+        // 2. Fallback for > 48 KiB objects, L0 spill, or capped direct slabs.
+        let direct = if want_direct {
             crate::ownedslab::direct_shadow_buffer(size)
                 .map(|(buffer, map, placed)| (buffer, map, Some(placed)))
                 .or_else(|| {
@@ -2787,10 +2897,6 @@ impl Shadow {
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map, slab)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), slab),
             None => {
-                // Spill hot buffer-object copies to PC shared memory (`L0`) only when
-                // local VRAM actually nears its ceiling (85% FG off / 50% FG on for 4 GB
-                // cards; `target()` on 6+ GB cards), avoiding PCIe bottlenecks while
-                // fast local VRAM headroom remains.
                 let spill_shared = crate::cardmem::should_spill_copies_l0(size);
                 match crate::ownedslab::shadow_buffer(size, spill_shared) {
                     Some((buffer, placed)) => (buffer, None, Some(placed)),

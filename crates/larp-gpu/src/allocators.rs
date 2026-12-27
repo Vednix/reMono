@@ -114,11 +114,17 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// About fifteen seconds for an allocator reset every frame at 40 FPS.
+/// About fifteen seconds for an allocator reset every frame at 40 FPS on Wine.
 const RETIRE_AFTER_WINE: u32 = 600;
+/// Periodic allocator retirement on native Windows so GPU drivers release peak
+/// command-buffer commit retained from heavy loading frames (still capped to
+/// at most one retirement per frame via [`claim_retirement`]).
+const RETIRE_AFTER_NATIVE: u32 = 256;
 
 fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
-    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+    asked
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(if wine { RETIRE_AFTER_WINE } else { RETIRE_AFTER_NATIVE })
 }
 
 /// A zero limit disables retirement.

@@ -2333,6 +2333,24 @@ pub(crate) fn trim_all_kept() {
     });
 }
 
+/// Non-blocking proactive kept-mip eviction for `cardmem::trim`: tries the
+/// `MIPS` lock and drops up to `goal` bytes / `most` oldest kept mip textures.
+pub(crate) fn trim_kept_goal(goal: u64, most: usize) -> (u64, u64) {
+    if goal == 0 || most == 0 {
+        return (0, 0);
+    }
+    let Ok(mut guard) = MIPS.try_lock() else { return (0, 0) };
+    let Some(m) = guard.as_mut() else { return (0, 0) };
+    let frame = crate::frame::current();
+    let (mut objs, mut bytes) = (0u64, 0u64);
+    while (objs as usize) < most && bytes < goal {
+        let Some(dropped) = m.store.drop_oldest(frame) else { break };
+        objs += 1;
+        bytes = bytes.saturating_add(dropped);
+    }
+    (objs, bytes)
+}
+
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
 /// upstream #3035): avoids acquiring the global `MIPS` mutex on every split
 /// submission within the same frame. Check the pools at most once a frame,

@@ -496,8 +496,29 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_62EB), REFLECTION_LIGHTING_RVA);
         assert_eq!(target_of(SITE_LIGHT_63B4), 0x052D_22E0);
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
+        assert_eq!(target_of(SITE_MIRROR_WEIGHTS), MIRROR_UPLOAD.rva);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_6D), 0x0036_9A50);
+    }
+
+    #[test]
+    fn deferred_mirror_constants_and_capture_bounds() {
+        let flags = deferred_mirror_flags(0x1234_5678);
+        assert_eq!(flags.0, [0x1234_5678, 0, 0, 0]);
+        let blend = deferred_mirror_blend([1.0, 2.0, 3.0, 4.0, 6.0], 0.016, || 0.2, |x| x.exp());
+        assert_eq!(blend.0[0..5], [1.0, 2.0, 3.0, 4.0, 6.0]);
+        assert!((blend.0[8] - (-0.016f32 / 0.2).exp()).abs() < 1e-6);
+        assert!((blend.0[9] - (0.016f32 / -0.1).exp()).abs() < 1e-6);
+
+        let payload = [0xA5u8; MIRROR_BYTES];
+        assert!(MirrorWeights::capture(0, 7, 8, &payload).is_none());
+        assert!(MirrorWeights::capture(2, 7, 8, &payload).is_none());
+        assert!(MirrorWeights::capture(1, 7, 0, &payload).is_none());
+        assert!(MirrorWeights::capture(1, 7, 8, &[0u8; 16]).is_none());
+        let cap = MirrorWeights::capture(4, 7, 8, &payload).expect("Part A2 captures valid slot");
+        assert_eq!(cap.epoch, 7);
+        assert_eq!(cap.id, 8);
+        assert_eq!(cap.bytes, payload);
     }
 
     struct Credits {
@@ -1573,6 +1594,41 @@ const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva:
 const SITE_LIGHT_62EB: CallSitePatch = CallSitePatch { name: "light_at_62eb", rva: 0x015B_62EB, expected: [0xE8, 0x30, 0x40, 0xFE, 0x01] };
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
+const SITE_MIRROR_WEIGHTS: CallSitePatch = CallSitePatch {
+    name: "light_mirror_weights",
+    rva: 0x025E_852E,
+    expected: [0xE8, 0x2D, 0x4F, 0x85, 0x02],
+};
+
+const MIRROR_UPLOAD: ByteCheck = ByteCheck {
+    name: "mirror constants upload",
+    rva: 0x04E3_D460,
+    expected: &[0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x54, 0xA4, 0x1F, 0xFB],
+};
+const MIRROR_NOTIFY: ByteCheck = ByteCheck {
+    name: "mirror constants notify",
+    rva: 0x04DA_8E20,
+    expected: &[0x0F, 0xB7, 0xD2, 0x41, 0xB1, 0x01, 0xC1, 0xEA, 0x02, 0xE9, 0xE2, 0xDC, 0x25, 0xFB],
+};
+const MIRROR_CHECKS: [ByteCheck; 4] = [
+    MIRROR_UPLOAD,
+    MIRROR_NOTIFY,
+    ByteCheck {
+        name: "mirror constants args",
+        rva: 0x025E_851B,
+        expected: &[
+            0x4C, 0x8D, 0x44, 0x24, 0x20, 0x41, 0xB9, 0x30, 0x00, 0x00, 0x00, 0x89, 0xF2, 0xC1, 0xEB, 0x02, 0x48, 0x89, 0xF9,
+        ],
+    },
+    ByteCheck {
+        name: "mirror constants notify and clear",
+        rva: 0x025E_8533,
+        expected: &[
+            0x48, 0x89, 0xF9, 0x89, 0xF2, 0x49, 0x89, 0xC0, 0xE8, 0xE0, 0x08, 0x7C, 0x02, 0x66, 0xC7, 0x84, 0x5F, 0xC0, 0x70,
+            0x00, 0x00, 0x00, 0x00,
+        ],
+    },
+];
 
 const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 2] = [
     ByteCheck { name: "lighting body", rva: 0x015B_4AB0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
@@ -3620,8 +3676,150 @@ extern "C" fn on_light_at_63b4() -> usize {
     }
     if role == 3 {
         light_wait_part_c();
+        if part_c_mirrors_ready() {
+            let base = LPT_BASE.load(Ordering::Relaxed);
+            // SAFETY: Part C's prologue set this worker's TLS and `gctx` up.
+            unsafe {
+                let gctx = *((read_tls_base() + 0x12A8) as *const usize);
+                if gctx != 0 {
+                    rebind_deferred_mirror_cbvs(base, gctx, mirror_weights_of_frame());
+                }
+            }
+        }
     }
     0
+}
+
+/// Whether Part A / A2 has produced this frame's deferred mirror state (past
+/// marker `0x47`, finished, or unsplit) for the epoch Part C belongs to.
+fn part_c_mirrors_ready() -> bool {
+    PAST_46_FAST.load(Ordering::Acquire) && SPLIT_EPOCH.load(Ordering::Acquire) == TLS_LIGHT_EPOCH.with(Cell::get)
+}
+
+#[repr(C, align(16))]
+struct DeferredMirrorConstants<T>(T);
+
+fn deferred_mirror_flags(value: u32) -> DeferredMirrorConstants<[u32; 4]> {
+    DeferredMirrorConstants([value, 0, 0, 0])
+}
+
+fn deferred_mirror_blend(
+    [s0, s1, s2, s3, s6]: [f32; 5],
+    dt: f32,
+    mut get_tau: impl FnMut() -> f32,
+    expf: impl Fn(f32) -> f32,
+) -> DeferredMirrorConstants<[f32; 12]> {
+    let s4 = expf(-dt / get_tau());
+    let s5 = expf(dt / (get_tau() * -0.5));
+    DeferredMirrorConstants([s0, s1, s2, s3, s6, 0.0, 0.0, 0.0, s4, s5, 0.0, 0.0])
+}
+
+const MIRROR_BYTES: usize = 48;
+type UploadConstants = extern "system" fn(usize, u32, *const u8, usize) -> usize;
+type NotifyConstants = extern "system" fn(usize, u32, usize);
+
+/// Exact 48-byte deferred mirror filter constants uploaded by Part A / A2 on
+/// its worker context (`0x25e852e`) so Part B and Part C bind identical mirror
+/// CBV state on their own contexts instead of leaving mirrors dark/black.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MirrorWeights {
+    epoch: u64,
+    id: u32,
+    bytes: [u8; MIRROR_BYTES],
+}
+
+static MIRROR_WEIGHTS: Mutex<Option<MirrorWeights>> = Mutex::new(None);
+
+impl MirrorWeights {
+    fn capture(role: u8, epoch: u64, id: u32, data: &[u8]) -> Option<Self> {
+        if !matches!(role, 1 | 4) || id == 0 || (id >> 2) >= (0x70C0 - 0x5540) / 8 {
+            return None;
+        }
+        Some(Self { epoch, id, bytes: data.try_into().ok()? })
+    }
+
+    /// # Safety
+    /// `gctx` is this worker's live context and both function pointers match
+    /// the byte-verified title upload/notify helpers.
+    unsafe fn bind(&self, gctx: usize, upload: UploadConstants, notify: NotifyConstants) {
+        // SAFETY: guaranteed by caller; slot bounded by `capture`.
+        unsafe { bind_constants(gctx, self.id, &self.bytes, upload, notify) };
+    }
+}
+
+/// Uploads `data` to `gctx`'s global constant slot `id` and clears the slot's
+/// dirty word, matching the title's sequence at `0x25e851b..0x25e854a`.
+///
+/// # Safety
+/// As [`MirrorWeights::bind`].
+unsafe fn bind_constants(gctx: usize, id: u32, data: &[u8], upload: UploadConstants, notify: NotifyConstants) {
+    let at = upload(gctx, id, data.as_ptr(), data.len());
+    notify(gctx, id, at);
+    // SAFETY: per-slot dirty flag inside the live `gctx`.
+    unsafe { ((gctx + 0x70C0 + (id >> 2) as usize * 2) as *mut u16).write(0) };
+}
+
+/// Replaces `0x25e852e: call 0x4e3d460`, capturing Part A / A2's 48-byte mirror
+/// constants for this frame's split epoch so Part B and Part C can rebind them.
+extern "system" fn light_mirror_weights(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
+    let role = TLS_LIGHT_ROLE.with(Cell::get);
+    if role != 0 && len == MIRROR_BYTES && !src.is_null() {
+        // SAFETY: caller's 48-byte stack buffer, verified by `MIRROR_CHECKS`.
+        let data = unsafe { std::slice::from_raw_parts(src, len) };
+        if let Some(weights) = MirrorWeights::capture(role, TLS_LIGHT_EPOCH.with(Cell::get), id, data) {
+            *MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(weights);
+        }
+    }
+    // SAFETY: byte-verified target of `SITE_MIRROR_WEIGHTS`.
+    let upload: UploadConstants = unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + MIRROR_UPLOAD.rva) };
+    upload(ctx, id, src, len)
+}
+
+fn mirror_weights_of_frame() -> Option<MirrorWeights> {
+    let epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+    let held = *MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+    held.filter(|w| w.epoch == epoch)
+}
+
+unsafe fn rebind_deferred_mirror_state(base: usize, exact: Option<MirrorWeights>) {
+    unsafe {
+        let gctx = *((read_tls_base() + 0x12A8) as *const usize);
+        if gctx == 0 {
+            return;
+        }
+        let bind_uav: extern "system" fn(usize, u8) = std::mem::transmute(base + 0x0202_E7D0);
+        bind_uav(gctx, 0);
+        rebind_deferred_mirror_cbvs(base, gctx, exact);
+    }
+}
+
+unsafe fn rebind_deferred_mirror_cbvs(base: usize, gctx: usize, exact: Option<MirrorWeights>) {
+    unsafe {
+        let upload: UploadConstants = std::mem::transmute(base + MIRROR_UPLOAD.rva);
+        let notify: NotifyConstants = std::mem::transmute(base + MIRROR_NOTIFY.rva);
+
+        let id0 = *((base + 0x0765_8A00) as *const u16);
+        if id0 != 0 {
+            let flags = deferred_mirror_flags(*((base + 0x0765_8974) as *const u32));
+            let data = std::slice::from_raw_parts(flags.0.as_ptr().cast::<u8>(), size_of_val(&flags));
+            bind_constants(gctx, u32::from(id0), data, upload, notify);
+        }
+
+        if let Some(exact) = exact {
+            exact.bind(gctx, upload, notify);
+        }
+        let id2 = *((base + 0x0765_8A02) as *const u16);
+        if id2 != 0 && exact.is_none_or(|exact| exact.id != u32::from(id2)) {
+            let get_weights: extern "system" fn() -> *const f32 = std::mem::transmute(base + 0x025E_85C0);
+            let get_tau: extern "system" fn() -> f32 = std::mem::transmute(base + 0x025E_6980);
+            let title_expf: extern "system" fn(f32) -> f32 = std::mem::transmute(base + 0x05F4_0780);
+            let weights = get_weights().cast::<[f32; 5]>();
+            let dt = *((base + 0x0A94_3794) as *const f32);
+            let blend = deferred_mirror_blend(*weights, dt, || get_tau(), |x| title_expf(x));
+            let data = std::slice::from_raw_parts(blend.0.as_ptr().cast::<u8>(), size_of_val(&blend));
+            bind_constants(gctx, u32::from(id2), data, upload, notify);
+        }
+    }
 }
 
 /// Replaces `0x15b58ae: call 0x369a50` (`Marker 0x47`). Part A / A2 signals `PAST_46`.
@@ -3647,15 +3845,38 @@ extern "system" fn light_at_48(ctx: usize, marker_id: u32) -> u64 {
 }
 
 /// Replaces `0x15b6207: call 0x3298510` (`49b`). Part B waits for `PAST_46`
-/// before `0x25eed00` could touch ping-pong history `0x076b9000`.
+/// before `0x25eed00` could touch ping-pong history `0x076b9000`, and binds
+/// Part A / A2's deferred mirror constants before and after `49b` so mirrors
+/// on Part B's worker context render with valid lighting state.
 extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    if TLS_LIGHT_ROLE.with(Cell::get) == 2 {
+    let part_b = TLS_LIGHT_ROLE.with(Cell::get) == 2;
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let mut exact = None;
+    if part_b {
         light_wait_past_46();
+        exact = mirror_weights_of_frame();
+        if let Some(weights) = exact {
+            // SAFETY: Part B's subrender worker has live TLS and `gctx`.
+            unsafe {
+                let gctx = *((read_tls_base() + 0x12A8) as *const usize);
+                if gctx != 0 {
+                    weights.bind(
+                        gctx,
+                        std::mem::transmute(base + MIRROR_UPLOAD.rva),
+                        std::mem::transmute(base + MIRROR_NOTIFY.rva),
+                    );
+                }
+            }
+        }
     }
     // SAFETY: `base + 0x0329_8510` is the byte-verified `49b` target.
-    let f: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0329_8510) };
-    f(a, b, c, d)
+    let f: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x0329_8510) };
+    let result = f(a, b, c, d);
+    if part_b {
+        // SAFETY: Part B's worker context is live after `49b`.
+        unsafe { rebind_deferred_mirror_state(base, exact) };
+    }
+    result
 }
 
 const REFLECTION_LIGHTING_RVA: usize = 0x0359_A320;
@@ -4332,6 +4553,15 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
             match two_way {
                 Ok(()) => {
                     SPLIT_INSTALLED.store(true, Ordering::Release);
+                    let mirror_ok = match verify_byte_checks(base, &MIRROR_CHECKS)
+                        .and_then(|()| install_sites(base, &[(SITE_MIRROR_WEIGHTS, call(light_mirror_weights as *const () as usize))]))
+                    {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!("lighting split: mirror constants capture not placed ({e}); using recomputed fallback");
+                            false
+                        }
+                    };
                     let mut three_way_ok = false;
                     let mut four_way_ok = false;
                     if lighting_split_3way_enabled() {
@@ -4365,7 +4595,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         }
                     }
                     tracing::info!(
-                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
+                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} mirror_cbv={mirror_ok} sync={:?}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
                         lighting_3way_sync(),
                     );
                 }

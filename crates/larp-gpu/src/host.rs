@@ -347,7 +347,7 @@ fn keep_small_for(
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list): Small, zeros: Vec<(ID3D12Resource, u64)>) {
+fn keep_copy(number: u64, (lease, list): Small, zeros: Vec<(ID3D12Resource, u64, u64)>) {
     if !zeros.is_empty() {
         retire(zeros);
     }
@@ -453,7 +453,7 @@ mod copy_stream;
 /// buffers have disjoint destinations so they share a single open copy list
 /// and one `ExecuteCommandLists` per phase instead of three separate sends.
 struct CopyBatch<L = Small> {
-    zeros: Vec<(ID3D12Resource, u64)>,
+    zeros: Vec<(ID3D12Resource, u64, u64)>,
     open: Option<L>,
     counts: [u64; 2 * COPY_CLASSES],
     needs_tiles_wait: bool,
@@ -895,6 +895,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
+    crate::directslab::reclaim();
     trim_idle_bind_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -8725,7 +8726,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.copy.base_offset(),
                     len: send.len,
                 })
                 .collect();
@@ -8783,7 +8784,7 @@ impl Host {
                 }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.copy.base_offset(), &send.upload, send.offset, send.len);
                 }
                 if !ahead {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
@@ -9106,9 +9107,9 @@ impl Host {
         let (_, list) = batch.open.get_or_insert_with(|| {
             self.copy_list().unwrap_or_else(|| fail(format_args!("no list for copy slab clears")))
         });
-        for (dst, len) in &zeros {
+        for (dst, offset, len) in &zeros {
             // SAFETY: permanent zero source; keep_copy retains all destinations through completion.
-            unsafe { list.CopyBufferRegion(dst, 0, source, 0, *len) };
+            unsafe { list.CopyBufferRegion(dst, *offset, source, 0, *len) };
         }
         batch.zeros = zeros;
         // Subsequent overlapping uploads must run in a later ExecuteCommandLists.
@@ -17058,6 +17059,7 @@ impl Host {
             // new swap-chain back buffers so 6–8 GB cards avoid paging on resize.
             crate::mips::trim_all_kept();
             crate::ownedslab::sweep_now();
+            crate::directslab::reclaim();
             crate::heaps::trim_idle_card_spare_now();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {

@@ -986,6 +986,9 @@ fn install_info_and_restart(
         }
     }
 
+    // Keep runtime `shader-replace/` free of stray `.hlsl`/`.md`/`.bak` files after extraction.
+    let _ = crate::pcsetup::clean_stray_shader_sources(&install_dir.join("shader-replace"));
+
     // When rolling back from 1.2.2+ to <= 1.2.1 on RT-capable GPUs, remove leftover
     // `shader-replace/no-rt/` so older launchers don't see a foreign shader hash mismatch.
     if should_prune_no_rt_on_rollback(&info.latest_version) && crate::hardware::detect().supports_rt {

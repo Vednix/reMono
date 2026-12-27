@@ -596,7 +596,61 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
         .find(|p| p.is_dir())
 }
 
-/// Audits `dir` for foreign shader-pack files (e.g. third-party or third-party packs
+/// True only when `dir` is a developer checkout's `shaders/replace` source folder
+/// (never a runtime `shader-replace/` install folder that happens to contain a stray `.hlsl`).
+pub fn is_dev_source_tree(dir: &Path) -> bool {
+    let ends_with_shaders_replace = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("replace"))
+        && dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("shaders"));
+    ends_with_shaders_replace
+        && dir
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|repo| repo.join("Cargo.toml").is_file())
+}
+
+/// Companion source/doc/backup extensions that must never sit in a runtime
+/// `shader-replace/` folder (only compiled `.dxil` / `.views` / `.interface` belong there).
+pub fn is_stray_shader_companion(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".hlsl", ".hlsli", ".md", ".txt", ".bak", ".pdb", ".orig", ".tmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Removes stray `.hlsl`/`.hlsli`/`.md`/`.txt`/`.bak`/`.pdb`/`.orig`/`.tmp`
+/// files from a runtime `shader-replace/` folder (no-op on dev `shaders/replace`).
+/// Returns the number of stray files removed.
+pub fn clean_stray_shader_sources(dir: &Path) -> usize {
+    if !dir.is_dir() || is_dev_source_tree(dir) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_stray_shader_companion(name) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Audits `dir` for foreign shader-pack files (e.g. third-party packs
 /// mixed into reMono's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
@@ -608,8 +662,8 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .collect();
-    // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
-    if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
+    // Only treat the repo's own `shaders/replace` checkout as a source tree.
+    if is_dev_source_tree(dir) {
         audit.is_source_tree = true;
         audit.remono_files = files.len();
         return audit;
@@ -645,6 +699,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "Missing shader-replace folder next to reMono.exe. Extract the full reMono release archive (including shader-replace) into one folder.",
         );
     };
+    let cleaned = clean_stray_shader_sources(&dir);
     let audit = audit_shader_replace(&dir);
     if !audit.foreign_files.is_empty() {
         let n = audit.foreign_files.len();
@@ -654,7 +709,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else if audit.foreign_dxil > 0 {
             format!(
-                "Found {n} unrecognized file(s) in shader-replace ({} foreign .dxil). Mixing shader packs from other forks causes missing pipelines and a black 3D world.",
+                "Found {n} unrecognized file(s) in shader-replace ({} foreign .dxil). Mixing shader packs from other builds causes missing pipelines and a black 3D world.",
                 audit.foreign_dxil
             )
         } else {
@@ -677,11 +732,16 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "The shader-replace folder has no reMono shader files. Re-extract shader-replace from reMono-win64.zip.",
         );
     }
+    let clean_note = if cleaned > 0 {
+        format!(" (auto-cleaned {cleaned} stray source/doc file(s))")
+    } else {
+        String::new()
+    };
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} reMono shader files, no foreign shader packs).", audit.remono_files),
+        format!("Clean ({} reMono shader files, no foreign shader packs){clean_note}.", audit.remono_files),
     )
 }
 
@@ -696,7 +756,6 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
 
 fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list.iter().filter(|(exe, _)| procs.iter().any(|p| p == exe)).map(|(_, n)| *n).collect();
@@ -728,13 +787,579 @@ fn check_controllers(procs: &[String]) -> Check {
 }
 
 fn check_overlays(procs: &[String]) -> Option<Check> {
-    let found = running(OVERLAYS, procs);
-    (!found.is_empty()).then(|| {
-        Check::new(
+    let has_rtss = procs.iter().any(|p| p == "rtss.exe");
+    let has_ab = procs.iter().any(|p| p == "msiafterburner.exe");
+    if has_rtss {
+        let names = if has_ab {
+            "RivaTuner Statistics Server (RTSS) + MSI Afterburner"
+        } else {
+            "RivaTuner Statistics Server (RTSS)"
+        };
+        Some(Check::new(
             "overlays",
             "Overlays",
             Status::Warn,
-            format!("{} running: its overlay can crash Frame Generation or cost frames. Close it if you have problems.", found.join(", ")),
+            format!(
+                "{names} running: RTSS overlay hooks can crash Frame Generation or cost frames. Close RTSS (or set its Application Detection Level to None for reMono.exe); MSI Afterburner alone is safe and feeds live CPU temperature to reMono's F9 HUD."
+            ),
+        ))
+    } else if has_ab {
+        Some(Check::new(
+            "overlays",
+            "Overlays & Sensors",
+            Status::Info,
+            "MSI Afterburner running (without RTSS): safe for Frame Generation and automatically provides live CPU temperature to reMono's F9 Advanced HUD.",
+        ))
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended hardware & OS performance checks (Large Pages, RAM Dual-Channel/XMP,
+// Storage NVMe/SSD/HDD/USB, Power Plan, VBS/HVCI) — 100% read-only / zero UAC.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn has_lock_memory_privilege() -> Option<bool> {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE, LUID},
+            Security::{
+                GetTokenInformation, LookupPrivilegeValueW, SE_LOCK_MEMORY_NAME, TOKEN_PRIVILEGES,
+                TOKEN_QUERY, TokenPrivileges,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut target = LUID::default();
+        if LookupPrivilegeValueW(None, SE_LOCK_MEMORY_NAME, &mut target).is_err() {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenPrivileges, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenPrivileges,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok || buf.len() < std::mem::size_of::<u32>() {
+            return None;
+        }
+        let tp = &*(buf.as_ptr().cast::<TOKEN_PRIVILEGES>());
+        let count = tp.PrivilegeCount as usize;
+        let entries = std::slice::from_raw_parts(tp.Privileges.as_ptr(), count);
+        let found = entries.iter().any(|p| p.Luid.LowPart == target.LowPart && p.Luid.HighPart == target.HighPart);
+        Some(found)
+    }
+}
+
+#[cfg(not(windows))]
+fn has_lock_memory_privilege() -> Option<bool> {
+    None
+}
+
+fn parse_whoami_sid(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').map(|c| c.trim().trim_matches('"')).collect();
+        if let Some(sid) = cols.last().copied().filter(|s| s.starts_with("S-1-")) {
+            return Some(sid.to_owned());
+        }
+    }
+    None
+}
+
+fn check_large_pages() -> Check {
+    let title = "Windows Large Pages (2 MiB)";
+    match has_lock_memory_privilege() {
+        Some(true) => Check::new(
+            "largepages",
+            title,
+            Status::Ok,
+            "Enabled (SeLockMemoryPrivilege granted). Reduces CPU TLB misses and unlocks 2 MiB page-table backing for reMono's allocator (+FPS and smoother 1% lows).",
+        ),
+        Some(false) => Check::new(
+            "largepages",
+            title,
+            Status::Warn,
+            "Not granted to your Windows account (SeLockMemoryPrivilege). Enabling 2 MiB Large Pages lowers TLB miss overhead in CPU-limited scenes (one UAC prompt + Windows restart/sign-out).",
+        )
+        .fix("Enable Large Pages", true, true),
+        None => Check::new("largepages", title, Status::Info, "Could not query token privileges."),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DimmInfo {
+    size_mb: u64,
+    speed_mt: u16,
+    configured_mt: u16,
+    mem_type: u8,
+    device_locator: String,
+    bank_locator: String,
+}
+
+impl DimmInfo {
+    fn type_name(&self) -> &'static str {
+        match self.mem_type {
+            24 => "DDR3",
+            26 => "DDR4",
+            34 => "DDR5",
+            29 | 30 => "LPDDR4",
+            35 => "LPDDR5",
+            _ => "RAM",
+        }
+    }
+
+    fn effective_mt(&self) -> u16 {
+        if self.configured_mt > 0 && self.configured_mt != 0xFFFF {
+            self.configured_mt
+        } else if self.speed_mt > 0 && self.speed_mt != 0xFFFF {
+            self.speed_mt
+        } else {
+            0
+        }
+    }
+}
+
+fn smbios_string(strings: &[u8], idx: u8) -> String {
+    if idx == 0 {
+        return String::new();
+    }
+    strings
+        .split(|&b| b == 0)
+        .nth(usize::from(idx - 1))
+        .map(|s| String::from_utf8_lossy(s).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Pure SMBIOS Type 17 (Memory Device) parser over raw `RSMB` firmware table bytes.
+fn parse_smbios_type17(raw: &[u8]) -> Vec<DimmInfo> {
+    if raw.len() < 8 {
+        return Vec::new();
+    }
+    let table_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let table = raw.get(8..8 + table_len).unwrap_or(&raw[8..]);
+    let mut dimms = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= table.len() {
+        let kind = table[i];
+        let len = table[i + 1] as usize;
+        if len < 4 || i + len > table.len() {
+            break;
+        }
+        let body = &table[i..i + len];
+        let str_start = i + len;
+        let mut str_end = str_start;
+        while str_end + 1 < table.len() {
+            if table[str_end] == 0 && table[str_end + 1] == 0 {
+                break;
+            }
+            str_end += 1;
+        }
+        let strings = &table[str_start..str_end.min(table.len())];
+        i = (str_end + 2).min(table.len());
+
+        if kind == 127 {
+            break;
+        }
+        if kind != 17 || body.len() < 0x17 {
+            continue;
+        }
+        let raw_size = u16::from_le_bytes([body[0x0C], body[0x0D]]);
+        let size_mb = if raw_size == 0 || raw_size == 0xFFFF {
+            0
+        } else if raw_size == 0x7FFF && body.len() >= 0x20 {
+            u64::from(u32::from_le_bytes([body[0x1C], body[0x1D], body[0x1E], body[0x1F]]) & 0x7FFF_FFFF)
+        } else if (raw_size & 0x8000) != 0 {
+            u64::from(raw_size & 0x7FFF) / 1024
+        } else {
+            u64::from(raw_size)
+        };
+        if size_mb == 0 {
+            continue;
+        }
+        let mem_type = body[0x12];
+        let speed_mt = u16::from_le_bytes([body[0x15], body[0x16]]);
+        let configured_mt = if body.len() >= 0x22 {
+            u16::from_le_bytes([body[0x20], body[0x21]])
+        } else {
+            0
+        };
+        let device_locator = smbios_string(strings, body[0x10]);
+        let bank_locator = smbios_string(strings, body[0x11]);
+        dimms.push(DimmInfo {
+            size_mb,
+            speed_mt,
+            configured_mt,
+            mem_type,
+            device_locator,
+            bank_locator,
+        });
+    }
+    dimms
+}
+
+#[cfg(windows)]
+fn read_smbios_dimms() -> Vec<DimmInfo> {
+    use windows::Win32::System::SystemInformation::{FIRMWARE_TABLE_PROVIDER, GetSystemFirmwareTable};
+    const RSMB: FIRMWARE_TABLE_PROVIDER = FIRMWARE_TABLE_PROVIDER(0x5253_4D42);
+    unsafe {
+        let len = GetSystemFirmwareTable(RSMB, 0, None) as usize;
+        if len < 8 || len > 4 * 1024 * 1024 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; len];
+        let got = GetSystemFirmwareTable(RSMB, 0, Some(&mut buf)) as usize;
+        if got < 8 {
+            return Vec::new();
+        }
+        parse_smbios_type17(&buf[..got])
+    }
+}
+
+#[cfg(not(windows))]
+fn read_smbios_dimms() -> Vec<DimmInfo> {
+    Vec::new()
+}
+
+fn channel_key(d: &DimmInfo) -> String {
+    let raw = format!("{} {}", d.bank_locator, d.device_locator).to_ascii_uppercase();
+    for pat in ["CHANNEL A", "CHANNEL B", "CHANNEL C", "CHANNEL D", "CH A", "CH B", "CH0", "CH1", "DIMM_A", "DIMM_B", "BANK 0", "BANK 2"] {
+        if raw.contains(pat) {
+            return pat.to_owned();
+        }
+    }
+    if !d.bank_locator.is_empty() {
+        return d.bank_locator.to_ascii_uppercase();
+    }
+    d.device_locator.to_ascii_uppercase()
+}
+
+fn evaluate_ram_dimms(dimms: &[DimmInfo]) -> Option<Check> {
+    if dimms.is_empty() {
+        return None;
+    }
+    let title = "RAM channels & speed (XMP/DOCP/EXPO)";
+    let count = dimms.len();
+    let kind = dimms[0].type_name();
+    let per_stick_gb = dimms[0].size_mb / 1024;
+    let uniform = dimms.iter().all(|d| d.size_mb == dimms[0].size_mb);
+    let total_gb: u64 = dimms.iter().map(|d| d.size_mb).sum::<u64>() / 1024;
+    let eff_mt = dimms.iter().map(DimmInfo::effective_mt).filter(|&m| m > 0).min().unwrap_or(0);
+    let rated_mt = dimms
+        .iter()
+        .map(|d| d.speed_mt)
+        .filter(|&m| m > 0 && m != 0xFFFF)
+        .max()
+        .unwrap_or(0);
+
+    let layout = if uniform && per_stick_gb > 0 {
+        format!("{count}x{per_stick_gb} GB {kind}")
+    } else {
+        format!("{count} sticks ({total_gb} GB {kind})")
+    };
+    let speed_str = if eff_mt > 0 { format!(" @ {eff_mt} MT/s") } else { String::new() };
+
+    let mut channels: std::collections::HashSet<String> = dimms.iter().map(channel_key).collect();
+    channels.retain(|c| !c.is_empty());
+    let single_channel = count == 1 || (count == 2 && channels.len() == 1);
+
+    let xmp_likely_off = match dimms[0].mem_type {
+        26 => (eff_mt > 0 && rated_mt > eff_mt && eff_mt <= 2666) || (eff_mt > 0 && eff_mt <= 2133),
+        34 => eff_mt > 0 && rated_mt > eff_mt && eff_mt <= 4800,
+        _ => eff_mt > 0 && rated_mt > eff_mt && rated_mt - eff_mt >= 400,
+    };
+
+    if single_channel {
+        let hint = if count == 1 {
+            "Single-channel memory cuts memory bandwidth in half and severely bottlenecks CPU-bound FPS and 1% lows. Installing a second matched stick in Dual Channel is one of the highest-impact upgrades."
+        } else {
+            "Both sticks appear in the same memory channel (Single Channel). Check your motherboard manual (usually slots A2 + B2) to enable Dual Channel."
+        };
+        return Some(Check::new("ramconfig", title, Status::Warn, format!("{layout}{speed_str} — {hint}")));
+    }
+    if xmp_likely_off {
+        let rated_note = if rated_mt > eff_mt {
+            format!(" (modules rated {rated_mt} MT/s)")
+        } else {
+            " (JEDEC base clock)".to_owned()
+        };
+        return Some(Check::new(
+            "ramconfig",
+            title,
+            Status::Warn,
+            format!(
+                "Dual Channel ({layout}{speed_str}{rated_note}). Enable XMP / DOCP / EXPO in your motherboard BIOS for higher CPU throughput and smoother 1% lows."
+            ),
+        ));
+    }
+    Some(Check::new(
+        "ramconfig",
+        title,
+        Status::Ok,
+        format!("Dual Channel active: {layout}{speed_str}."),
+    ))
+}
+
+fn check_ram_config() -> Option<Check> {
+    let dimms = read_smbios_dimms();
+    evaluate_ram_dimms(&dimms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveMedia {
+    Nvme,
+    SataSsd,
+    Usb,
+    Hdd,
+    OtherSsd,
+}
+
+impl DriveMedia {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Nvme => "NVMe SSD",
+            Self::SataSsd => "SATA SSD",
+            Self::Usb => "External USB drive",
+            Self::Hdd => "Mechanical HDD",
+            Self::OtherSsd => "SSD",
+        }
+    }
+}
+
+#[cfg(windows)]
+fn probe_drive_media(path: &Path) -> Option<(String, DriveMedia)> {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+            System::{
+                IO::DeviceIoControl,
+                Ioctl::{
+                    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY,
+                    PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+                    StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+                },
+            },
+        },
+        core::PCWSTR,
+    };
+    const BUS_TYPE_USB: i32 = 7;
+    const BUS_TYPE_SATA: i32 = 11;
+    const BUS_TYPE_NVME: i32 = 17;
+    let comp = path.components().next()?.as_os_str().to_string_lossy();
+    let letter = comp.trim_end_matches('\\');
+    if letter.len() != 2 || !letter.ends_with(':') {
+        return None;
+    }
+    let vol: Vec<u16> = format!(r"\\.\{letter}").encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(vol.as_ptr()),
+            0, // zero access: metadata-only query requires NO administrator rights
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut q = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut dev_buf = [0u8; 512];
+        let mut returned = 0u32;
+        let bus = if DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&q as *const STORAGE_PROPERTY_QUERY).cast()),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(dev_buf.as_mut_ptr().cast()),
+            dev_buf.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .is_ok()
+            && (returned as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>()
+        {
+            Some((&*(dev_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>())).BusType.0)
+        } else {
+            None
+        };
+
+        q.PropertyId = StorageDeviceSeekPenaltyProperty;
+        let mut sp = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut sp_ret = 0u32;
+        let seek_penalty = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&q as *const STORAGE_PROPERTY_QUERY).cast()),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some((&mut sp as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR).cast()),
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut sp_ret),
+            None,
+        )
+        .is_ok()
+            && sp.IncursSeekPenalty;
+        let _ = CloseHandle(handle);
+
+        let media = if bus == Some(BUS_TYPE_USB) {
+            DriveMedia::Usb
+        } else if seek_penalty {
+            DriveMedia::Hdd
+        } else if bus == Some(BUS_TYPE_NVME) {
+            DriveMedia::Nvme
+        } else if bus == Some(BUS_TYPE_SATA) {
+            DriveMedia::SataSsd
+        } else {
+            DriveMedia::OtherSsd
+        };
+        Some((letter.to_ascii_uppercase(), media))
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_drive_media(_path: &Path) -> Option<(String, DriveMedia)> {
+    None
+}
+
+fn check_storage(game_dir: &Path, cache_dir: &Path) -> Option<Check> {
+    let title = "Game & cache storage";
+    let mut probed: Vec<(String, &'static str, DriveMedia)> = Vec::new();
+    if !game_dir.as_os_str().is_empty()
+        && let Some((drv, media)) = probe_drive_media(game_dir)
+    {
+        probed.push((drv, "Game", media));
+    }
+    if !cache_dir.as_os_str().is_empty()
+        && let Some((drv, media)) = probe_drive_media(cache_dir)
+    {
+        if !probed.iter().any(|(d, _, _)| d == &drv) {
+            probed.push((drv, "Cache", media));
+        }
+    }
+    if probed.is_empty() {
+        return None;
+    }
+    let summary: String = probed
+        .iter()
+        .map(|(drv, role, m)| format!("{role} ({drv} {})", m.label()))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if probed.iter().any(|(_, _, m)| *m == DriveMedia::Hdd) {
+        Some(Check::new(
+            "storage",
+            title,
+            Status::Bad,
+            format!(
+                "{summary}. Running from a mechanical HDD causes severe world-streaming hitches and very slow shader loading. Move to an NVMe or SATA SSD."
+            ),
+        ))
+    } else if probed.iter().any(|(_, _, m)| *m == DriveMedia::Usb) {
+        Some(Check::new(
+            "storage",
+            title,
+            Status::Warn,
+            format!(
+                "{summary}. External USB storage adds latency and limits DirectStorage streaming bandwidth compared to an internal NVMe/SATA SSD."
+            ),
+        ))
+    } else {
+        Some(Check::new(
+            "storage",
+            title,
+            Status::Ok,
+            format!("{summary} — optimal for asset streaming and shader cache I/O."),
+        ))
+    }
+}
+
+const POWER_SAVER_GUID: u128 = 0xa1841308_3541_4fab_bc81_f71556f20b4a;
+const BALANCED_GUID: u128 = 0x381b4222_f694_41f0_9685_ff5bb260df2e;
+const HIGH_PERF_GUID: u128 = 0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c;
+const ULTIMATE_PERF_GUID: u128 = 0xe9a42b02_d5df_448d_aa00_03f14749eb61;
+
+#[cfg(windows)]
+fn active_power_plan_u128() -> Option<u128> {
+    use windows::Win32::{
+        Foundation::{HLOCAL, LocalFree},
+        System::Power::PowerGetActiveScheme,
+    };
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut ptr).is_err() || ptr.is_null() {
+            return None;
+        }
+        let guid = (*ptr).to_u128();
+        let _ = LocalFree(Some(HLOCAL(ptr.cast())));
+        Some(guid)
+    }
+}
+
+#[cfg(not(windows))]
+fn active_power_plan_u128() -> Option<u128> {
+    None
+}
+
+fn check_power_plan() -> Option<Check> {
+    let guid = active_power_plan_u128()?;
+    let title = "Windows power plan";
+    Some(match guid {
+        POWER_SAVER_GUID => Check::new(
+            "powerplan",
+            title,
+            Status::Warn,
+            "Power Saver is active: caps CPU boost clocks and significantly reduces FPS and 1% lows.",
+        )
+        .fix("Switch to Balanced", false, false),
+        BALANCED_GUID => Check::new(
+            "powerplan",
+            title,
+            Status::Ok,
+            "Balanced (recommended on modern AMD Ryzen and Intel CPUs for full boost clocks and proper core parking).",
+        ),
+        HIGH_PERF_GUID => Check::new("powerplan", title, Status::Ok, "High Performance active."),
+        ULTIMATE_PERF_GUID => Check::new("powerplan", title, Status::Ok, "Ultimate Performance active."),
+        _ => Check::new("powerplan", title, Status::Ok, "Custom Windows power plan active."),
+    })
+}
+
+fn check_vbs() -> Option<Check> {
+    const HVCI_KEY: &str =
+        r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
+    let enabled = reg_value(HVCI_KEY, "Enabled").and_then(|d| dword(&d));
+    (enabled == Some(1)).then(|| {
+        Check::new(
+            "vbs",
+            "Memory Integrity (VBS / HVCI)",
+            Status::Info,
+            "Active (Windows security feature). On CPU-limited PCs, VBS/HVCI adds ~3–5% virtualization overhead; leave on if you prefer maximum OS security.",
         )
     })
 }
@@ -759,6 +1384,8 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
         if facts.ram_gb < 15.0 {
             status = Status::Warn;
             notes.push(format!("{:.0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.", facts.ram_gb));
+        } else if facts.ram_gb <= 18.0 {
+            notes.push(format!("{:.0} GB RAM (keep Windows pagefile System Managed and close heavy browsers; reMono keeps world Preload off automatically to protect commit headroom).", facts.ram_gb));
         } else {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
         }
@@ -784,6 +1411,11 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
+    checks.push(check_large_pages());
+    checks.extend(check_ram_config());
+    checks.extend(check_storage(&config.paths.game_dir, &config.paths.cache_dir));
+    checks.extend(check_power_plan());
+    checks.extend(check_vbs());
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.push(check_defender_exclusion(root, &config.paths.game_dir));
     checks.extend(check_gpu_preference(&facts, exe));
@@ -849,6 +1481,50 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 bail!("Windows refused the GPU preference.");
             }
             Ok("reMono.exe now runs on the High performance GPU.".into())
+        }
+        "largepages" => {
+            let who = run("whoami.exe", &["/user", "/fo", "csv", "/nh"])
+                .context("Could not query current Windows user SID via whoami.exe.")?;
+            let sid = parse_whoami_sid(&who)
+                .context("Could not parse current user SID from whoami.exe output.")?;
+            let script = format!(
+                "$ErrorActionPreference='Stop'; \
+                 $inf = Join-Path $env:TEMP ('remono_lp_' + [guid]::NewGuid().ToString('N') + '.inf'); \
+                 $sdb = Join-Path $env:TEMP ('remono_lp_' + [guid]::NewGuid().ToString('N') + '.sdb'); \
+                 try {{ \
+                   secedit /export /cfg $inf /areas USER_RIGHTS | Out-Null; \
+                   $txt = Get-Content -Raw $inf; \
+                   $tok = '*{sid}'; \
+                   if ($txt -match '(?m)^SeLockMemoryPrivilege\\s*=') {{ \
+                     if ($txt -notmatch [regex]::Escape($tok)) {{ \
+                       $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=\\s*.*)$', ('$1,' + $tok)); \
+                     }} \
+                   }} else {{ \
+                     $txt = $txt + \"`r`nSeLockMemoryPrivilege = $tok`r`n\"; \
+                   }}; \
+                   Set-Content -Path $inf -Value $txt -Encoding Unicode; \
+                   secedit /configure /db $sdb /cfg $inf /areas USER_RIGHTS | Out-Null; \
+                 }} finally {{ \
+                   Remove-Item $inf,$sdb -Force -ErrorAction SilentlyContinue; \
+                 }}"
+            );
+            elevated_powershell(&script)?;
+            Ok("2 MiB Large Pages (SeLockMemoryPrivilege) granted to your Windows account. Sign out or restart Windows for it to take effect.".into())
+        }
+        "powerplan" => {
+            #[cfg(windows)]
+            {
+                use windows::{Win32::System::Power::PowerSetActiveScheme, core::GUID};
+                let balanced = GUID::from_u128(BALANCED_GUID);
+                // SAFETY: valid built-in Balanced power scheme GUID.
+                let res = unsafe { PowerSetActiveScheme(None, Some(&balanced)) };
+                if res.is_err() {
+                    bail!("Windows refused switching the power plan to Balanced.");
+                }
+                Ok("Switched Windows power plan to Balanced.".into())
+            }
+            #[cfg(not(windows))]
+            bail!("Power plan switching is only supported on Windows.")
         }
         "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)
@@ -1164,5 +1840,118 @@ mod tests {
         f.supports_mesh_shaders = false;
         let notice = check_mesh_shaders(&f).unwrap();
         assert_eq!(notice.status, Status::Info);
+    }
+
+    #[test]
+    fn smbios_type17_parser_detects_dual_channel_single_channel_and_xmp() {
+        // Construct a synthetic RSMB buffer with two Type 17 structures (SMBIOS 2.7+ layout).
+        let make_t17 = |size_mb: u32, mem_type: u8, speed: u16, cfg: u16, dev: &str, bank: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 0x22];
+            b[0] = 17;
+            b[1] = 0x22;
+            if size_mb >= 0x7FFF {
+                b[0x0C..0x0E].copy_from_slice(&0x7FFFu16.to_le_bytes());
+                b[0x1C..0x20].copy_from_slice(&size_mb.to_le_bytes());
+            } else {
+                b[0x0C..0x0E].copy_from_slice(&(size_mb as u16).to_le_bytes());
+            }
+            b[0x10] = 1; // device_locator = string #1
+            b[0x11] = 2; // bank_locator = string #2
+            b[0x12] = mem_type;
+            b[0x15..0x17].copy_from_slice(&speed.to_le_bytes());
+            b[0x20..0x22].copy_from_slice(&cfg.to_le_bytes());
+            b.extend_from_slice(dev.as_bytes());
+            b.push(0);
+            b.extend_from_slice(bank.as_bytes());
+            b.push(0);
+            b.push(0);
+            b
+        };
+        let wrap = |table: Vec<u8>| -> Vec<u8> {
+            let mut out = vec![0u8; 8];
+            out[4..8].copy_from_slice(&(table.len() as u32).to_le_bytes());
+            out.extend_from_slice(&table);
+            out
+        };
+
+        // 2x32 GB DDR4-3200 Dual Channel -> OK
+        let mut t = make_t17(32768, 26, 3200, 3200, "DIMM 1", "P0 CHANNEL A");
+        t.extend(make_t17(32768, 26, 3200, 3200, "DIMM 1", "P0 CHANNEL B"));
+        let dimms = parse_smbios_type17(&wrap(t));
+        assert_eq!(dimms.len(), 2);
+        let ok = evaluate_ram_dimms(&dimms).unwrap();
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.detail.contains("2x32 GB DDR4 @ 3200 MT/s"), "{}", ok.detail);
+
+        // 2x8 GB DDR4 rated 3200 running at 2133 -> Warn (XMP off)
+        let mut t2 = make_t17(8192, 26, 3200, 2133, "DIMM A2", "CHANNEL A");
+        t2.extend(make_t17(8192, 26, 3200, 2133, "DIMM B2", "CHANNEL B"));
+        let xmp = evaluate_ram_dimms(&parse_smbios_type17(&wrap(t2))).unwrap();
+        assert_eq!(xmp.status, Status::Warn);
+        assert!(xmp.detail.contains("XMP"), "{}", xmp.detail);
+
+        // 1x16 GB DDR4 -> Warn (Single Channel)
+        let t1 = make_t17(16384, 26, 3200, 3200, "DIMM A2", "CHANNEL A");
+        let sc = evaluate_ram_dimms(&parse_smbios_type17(&wrap(t1))).unwrap();
+        assert_eq!(sc.status, Status::Warn);
+        assert!(sc.detail.contains("Single-channel"), "{}", sc.detail);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_host_pc_checks_read_cleanly_without_admin() {
+        let lp = check_large_pages();
+        let ram = check_ram_config();
+        let storage = check_storage(Path::new("C:\\"), Path::new("D:\\"));
+        let pwr = check_power_plan();
+        eprintln!("LIVE_PC_CHECK largepages={:?} | {}", lp.status, lp.detail);
+        if let Some(c) = &ram {
+            eprintln!("LIVE_PC_CHECK ramconfig={:?} | {}", c.status, c.detail);
+        }
+        if let Some(c) = &storage {
+            eprintln!("LIVE_PC_CHECK storage={:?} | {}", c.status, c.detail);
+        }
+        if let Some(c) = &pwr {
+            eprintln!("LIVE_PC_CHECK powerplan={:?} | {}", c.status, c.detail);
+        }
+        assert!(storage.is_some());
+        assert!(pwr.is_some());
+    }
+
+    #[test]
+    fn stray_shader_sources_are_cleaned_in_runtime_folder_but_never_in_dev_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("shader-replace");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join(SHIPPED_SHADERS[0]), b"dxil").unwrap();
+        fs::write(runtime.join("stray.compute.hlsl"), b"// stray").unwrap();
+        fs::write(runtime.join("README.md"), b"doc").unwrap();
+        assert!(!is_dev_source_tree(&runtime));
+        assert_eq!(clean_stray_shader_sources(&runtime), 2);
+        assert!(runtime.join(SHIPPED_SHADERS[0]).is_file());
+        assert!(!runtime.join("stray.compute.hlsl").exists());
+
+        // Simulated repo checkout (`Cargo.toml` + `shaders/replace/*.hlsl`) is preserved untouched.
+        fs::write(temp.path().join("Cargo.toml"), b"[workspace]\n").unwrap();
+        let dev = temp.path().join("shaders").join("replace");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("keep.compute.hlsl"), b"// src").unwrap();
+        assert!(is_dev_source_tree(&dev));
+        assert_eq!(clean_stray_shader_sources(&dev), 0);
+        assert!(dev.join("keep.compute.hlsl").is_file());
+    }
+
+    #[test]
+    fn whoami_sid_and_overlay_checks_behave_accurately() {
+        let csv = "\"PC\\User\",\"S-1-5-21-1234567890-123456789-1234567890-1001\"\r\n";
+        assert_eq!(
+            parse_whoami_sid(csv).as_deref(),
+            Some("S-1-5-21-1234567890-123456789-1234567890-1001")
+        );
+        let ab_only = check_overlays(&["msiafterburner.exe".to_owned()]).unwrap();
+        assert_eq!(ab_only.status, Status::Info);
+        let with_rtss = check_overlays(&["msiafterburner.exe".to_owned(), "rtss.exe".to_owned()]).unwrap();
+        assert_eq!(with_rtss.status, Status::Warn);
+        assert!(check_overlays(&["explorer.exe".to_owned()]).is_none());
     }
 }

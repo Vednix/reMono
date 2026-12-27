@@ -55,7 +55,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: Vec<Mutex<Option<KeptResource>>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
     next: Mutex<DynamicSlots>,
@@ -1347,7 +1347,10 @@ impl HostHeap {
         }
         let mut made = self.made.lock(index);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
+            k.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|kept| kept.resource.as_raw() == texture.as_raw())
         });
         if !shows {
             return false;
@@ -1406,7 +1409,7 @@ impl HostHeap {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .and_then(crate::poolheap::resource_placement)
+                    .and_then(|k| crate::poolheap::resource_placement(&k.resource))
                     .is_some_and(|p| p < retired_before);
                 if !stale {
                     continue;
@@ -1417,7 +1420,7 @@ impl HostHeap {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .and_then(crate::poolheap::resource_placement)
+                    .and_then(|k| crate::poolheap::resource_placement(&k.resource))
                     .is_some_and(|p| p < retired_before);
                 if still_stale && crate::texevents::linger_over(start + step * u64::from(index)) {
                     self.clear_stale(&mut made, index, true);
@@ -1688,21 +1691,21 @@ impl HostHeap {
     /// Makes slot `index` (a single slot of a list) from `view`, falling back
     /// to a neutral texture or a matching null view. Returns the resource for
     /// the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<KeptResource> {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         let kept = make(view, self.cpu(index));
-        let stand_in = if kept.is_none() { neutral_for(view, self.cpu(index)) } else { None };
+        let stand_in = if kept.is_none() { neutral_for(view, self.cpu(index)).map(KeptResource::only) } else { None };
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
         #[cfg(feature = "diagnostics")]
-        if let Some(Some(resource)) = &kept {
-            crate::host::shown_after_let_go(resource, index, "held by a list");
+        if let Some(Some(kept_res)) = &kept {
+            crate::host::shown_after_let_go(&kept_res.resource, index, "held by a list");
         }
         kept.flatten().or(stand_in)
     }
@@ -1731,25 +1734,24 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        if let Some(old) = self.replace_kept(index, resource) {
+        if let Some(old) = self.replace_kept(index, resource.map(KeptResource::only)) {
             crate::host::retire(old);
         }
     }
 
     /// Install the new hold before publishing the slot. A running submission
     /// may still read the displaced resource, so the caller must retire it.
-    fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+    fn replace_kept(&self, index: u32, resource: Option<KeptResource>) -> Option<KeptResource> {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
-            crate::host::shown_after_let_go(resource, index, "kept by the slot");
+            crate::host::shown_after_let_go(&resource.resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
             let has = resource.is_some();
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // A mip range can change without replacing the resource. The
-            // existing reference already protects every reader of this slot.
+            // A mip range can change without replacing the resource or slice lease.
             if let (Some(old), Some(new)) = (&*kept, &resource)
-                && old == new
+                && old.same_hold(new)
             {
                 self.mark_kept_dynamic(index, true);
                 return None;
@@ -1773,11 +1775,11 @@ impl HostHeap {
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+            if kept.as_ref().is_some_and(|k| k.lease.is_none() && k.resource.as_raw() == resource.as_raw()) {
                 self.mark_kept_dynamic(index, true);
                 return;
             }
-            let old = kept.replace(resource.clone());
+            let old = kept.replace(KeptResource::only(resource.clone()));
             drop(kept);
             self.mark_kept_dynamic(index, true);
             // As in `keep`.
@@ -2091,7 +2093,7 @@ impl HostHeap {
                     let kept = self
                         .kept
                         .get(index as usize)
-                        .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                        .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.resource.clone()));
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
@@ -2099,7 +2101,10 @@ impl HostHeap {
                             let mut n = 0;
                             for (i, k) in self.kept.iter().enumerate() {
                                 if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
+                                    && k.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .as_ref()
+                                        .is_some_and(|k| k.resource.as_raw() == texture.as_raw())
                                 {
                                     n += 1;
                                     if first.len() < 8 {
@@ -2251,7 +2256,7 @@ impl HostHeap {
                 // (`crate::rt`, programs that pick it from the heap), its
                 // shift the mark those programs trace only a slot with.
                 crate::rt::show(handle, title, self.cpu(index))
-                    .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
+                    .map(|k| (Some(KeptResource::only(k)), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
@@ -2302,7 +2307,7 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
-            let displaced = self.replace_kept(index, kept.flatten().or(stand_in));
+            let displaced = self.replace_kept(index, kept.flatten().or_else(|| stand_in.map(KeptResource::only)));
             let published_key = made.get();
             if published_key != 0 && published_key != REMADE_AWAY {
                 self.made_ready[index as usize].store(published_key, std::sync::atomic::Ordering::Release);
@@ -2343,7 +2348,7 @@ impl HostHeap {
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        Some(windows::core::Interface::as_raw(&shown.resource) == windows::core::Interface::as_raw(buffer))
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -2394,7 +2399,12 @@ impl HostHeap {
         let kept = self
             .kept
             .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
+            .and_then(|k| {
+                k.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|r| windows::core::Interface::as_raw(&r.resource) as usize)
+            })
             .unwrap_or(0);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);
@@ -2434,7 +2444,10 @@ impl HostHeap {
             );
         }
         let made = if index < self.count { self.made.lock(index).get() } else { 0 };
-        let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let kept = self
+            .kept
+            .get(index as usize)
+            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.resource.clone()));
         let mut text = String::new();
         match &kept {
             None => text.push_str("NULL (holds no resource: reads zeros)"),
@@ -2684,7 +2697,38 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 }
 
 /// The host resource a slot made by [`make`] views, if any.
-pub(super) type Kept = Option<ID3D12Resource>;
+/// Resource held by a descriptor slot, optionally retaining a `directslab`
+/// slice lease so the underlying `1536`-byte range stays pinned until the slot
+/// is overwritten or released.
+#[derive(Clone)]
+pub(crate) struct KeptResource {
+    pub(crate) resource: ID3D12Resource,
+    pub(crate) lease: Option<std::sync::Arc<crate::directslab::DirectLease>>,
+}
+
+impl KeptResource {
+    pub(crate) fn only(resource: ID3D12Resource) -> Self {
+        Self { resource, lease: None }
+    }
+
+    pub(crate) fn with_lease(
+        resource: ID3D12Resource,
+        lease: Option<std::sync::Arc<crate::directslab::DirectLease>>,
+    ) -> Self {
+        Self { resource, lease }
+    }
+
+    fn same_hold(&self, other: &Self) -> bool {
+        self.resource == other.resource
+            && match (&self.lease, &other.lease) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+pub(super) type Kept = Option<KeptResource>;
 
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
@@ -3026,7 +3070,10 @@ fn buffer_srv(
         return None;
     };
     let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    let kept = on_grid.unwrap_or_else(|| shadow.buffer.clone());
+    let kept = match on_grid {
+        Some(grid) => KeptResource::only(grid),
+        None => KeptResource::with_lease(shadow.buffer.clone(), shadow.direct_lease()),
+    };
     Some((Some(kept), shift, Some((shadow, address, len))))
 }
 
@@ -3332,7 +3379,7 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    let kept = shadow.buffer.clone();
+    let kept = KeptResource::with_lease(shadow.buffer.clone(), shadow.direct_lease());
     Some((Some(kept), shift, Some((shadow, address, len))))
 }
 
@@ -3661,7 +3708,7 @@ fn make_inner(
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
-            Some((Some(shadow.buffer.clone()), 0, None))
+            Some((Some(KeptResource::with_lease(shadow.buffer.clone(), shadow.direct_lease())), 0, None))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -3714,7 +3761,7 @@ fn make_inner(
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
-                Some((Some(texture.clone()), 0, None))
+                Some((Some(KeptResource::only(texture.clone())), 0, None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -3785,7 +3832,7 @@ fn make_inner(
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            Some((Some(texture.clone()), 0, None))
+            Some((Some(KeptResource::only(texture.clone())), 0, None))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -4047,7 +4094,7 @@ fn make_event_found(
         return None;
     }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    Some((Some(texture.clone()), hosted))
+    Some((Some(KeptResource::only(texture.clone())), hosted))
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

@@ -94,7 +94,10 @@ struct Bootstrap {
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let base_for_prune = state.base.clone();
-    std::thread::spawn(move || process::prune_old_logs(&base_for_prune));
+    std::thread::spawn(move || {
+        process::prune_old_logs(&base_for_prune);
+        let _ = pcsetup::clean_stray_shader_sources(&base_for_prune.join("shader-replace"));
+    });
     let pre = state
         .prewarmed
         .lock()

@@ -258,7 +258,7 @@ pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
-    resource: Option<ID3D12Resource>,
+    resource: Option<super::host::KeptResource>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -389,7 +389,7 @@ unsafe impl Sync for FrameSet {}
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
-    resources: Vec<ID3D12Resource>,
+    resources: Vec<super::host::KeptResource>,
     /// Contiguous `(start, end, slot)` entries for cache-friendly scanning in
     /// [`changed`] without chasing `Arc<Framed>` pointers.
     ranges: Vec<(u64, u64, u32)>,
@@ -428,7 +428,7 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
+    fn add(&self, heap: &Heap, framed: Framed, resource: Option<super::host::KeptResource>) -> (Arc<Framed>, u32) {
         use windows::core::Interface;
         let slot = framed.slot;
         let range = framed.range;
@@ -450,7 +450,14 @@ impl FrameSet {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
         if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
+            && !inner.resources.iter().any(|r| {
+                r.resource.as_raw() == resource.resource.as_raw()
+                    && match (&r.lease, &resource.lease) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        _ => false,
+                    }
+            })
         {
             inner.resources.push(resource);
         }
@@ -999,7 +1006,7 @@ impl Drop for Kept {
         {
             // Staged::drop publishes the slot to other threads and retires the resource.
             // Replace the descriptor while we still own both.
-            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), &resource.resource);
             super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
         }
     }
@@ -2100,7 +2107,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
-    let shows = resource.as_ref().map(windows::core::Interface::as_raw);
+    let shows = resource.as_ref().map(|k| windows::core::Interface::as_raw(&k.resource));
     let texture = if buffer || null { None } else { super::host::texture_use(&view) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
@@ -2999,7 +3006,7 @@ mod tests {
                 LAST_NULL_UAV.take(),
                 Some((at, D3D12_UAV_DIMENSION_TEXTURE2D))
             );
-            Arc::get_mut(&mut kept).unwrap().staged.resource = Some(resource);
+            Arc::get_mut(&mut kept).unwrap().staged.resource = Some(crate::descriptor::host::KeptResource::only(resource));
             write_shift(Some(shifts), index, 12);
 
             let mut live = Live::default();

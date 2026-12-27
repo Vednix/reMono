@@ -1,11 +1,13 @@
 //! What the F9 "Advanced" panel and smart "Limiter" read beyond the frame's
 //! own figures:
 //! - GPU temperature, clocks, power, throttle bits and PCIe link (from
-//!   NVIDIA's `nvml.dll`, or optional HWiNFO64 shared memory on AMD/Intel),
+//!   NVIDIA's `nvml.dll`, or optional HWiNFO64 / MSI Afterburner shared memory
+//!   on AMD/Intel GPUs),
 //! - CPU effective boost clock and base clock (from Win32 `CallNtPowerInformation`
 //!   + locale-independent PDH `% Processor Performance`, zero admin, zero driver),
-//! - Optional CPU package temperature (from read-only `Global\HWiNFO_SENS_SM2`
-//!   shared memory when HWiNFO64 is running — zero Ring-0 driver),
+//! - Optional CPU package temperature (from read-only shared memory when
+//!   HWiNFO64 `Global\HWiNFO_SENS_SM2`, MSI Afterburner `MAHMSharedMemory`, or
+//!   Core Temp `CoreTempMappingObject` is running — zero Ring-0 driver),
 //! - System power/battery state (`GetSystemPowerStatus` + `PowerGetActiveScheme`),
 //! - Processor identity and PC RAM / Commit charge.
 //!
@@ -14,7 +16,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -278,36 +280,61 @@ fn read_nvml(nvml: &Nvml) -> GpuSensors {
     }
 }
 
-/// Optional read-only HWiNFO64 Shared Memory (`Global\HWiNFO_SENS_SM2`) readings.
-/// Zero Ring-0 driver required; returns empty when HWiNFO64 is not running.
-#[derive(Clone, Copy, Debug, Default)]
-struct HwInfoSample {
+/// Optional read-only external sensor readings from HWiNFO64, MSI Afterburner,
+/// or Core Temp shared memory. Zero Ring-0 driver required; returns empty when
+/// none of those monitoring tools is running.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ExtSensorSample {
     cpu_temp_c: Option<u32>,
     gpu_temp_c: Option<u32>,
     gpu_clock_mhz: Option<u32>,
+    gpu_mem_mhz: Option<u32>,
     gpu_power_w: Option<f32>,
 }
 
-fn read_hwinfo_shared_mem() -> HwInfoSample {
-    const HWINFO_SIG: u32 = 0x5369_5748; // 'HWiS'
-    const HEADER_SIZE: usize = 44;
-    const MIN_ELEM_SIZE: usize = 292;
-    const TYPE_TEMP: u32 = 1;
-    const TYPE_POWER: u32 = 5;
-    const TYPE_CLOCK: u32 = 6;
+impl ExtSensorSample {
+    fn merge_missing(&mut self, other: Self) {
+        if self.cpu_temp_c.is_none() {
+            self.cpu_temp_c = other.cpu_temp_c;
+        }
+        if self.gpu_temp_c.is_none() {
+            self.gpu_temp_c = other.gpu_temp_c;
+        }
+        if self.gpu_clock_mhz.is_none() {
+            self.gpu_clock_mhz = other.gpu_clock_mhz;
+        }
+        if self.gpu_mem_mhz.is_none() {
+            self.gpu_mem_mhz = other.gpu_mem_mhz;
+        }
+        if self.gpu_power_w.is_none() {
+            self.gpu_power_w = other.gpu_power_w;
+        }
+    }
 
-    let mut name: Vec<u16> = "Global\\HWiNFO_SENS_SM2".encode_utf16().collect();
+    fn has_all(&self) -> bool {
+        self.cpu_temp_c.is_some()
+            && self.gpu_temp_c.is_some()
+            && self.gpu_clock_mhz.is_some()
+            && self.gpu_power_w.is_some()
+    }
+}
+
+fn read_shared_mem_with<F>(mapping_name: &str, parse: F) -> ExtSensorSample
+where
+    F: FnOnce(&[u8]) -> ExtSensorSample,
+{
+    let mut name: Vec<u16> = mapping_name.encode_utf16().collect();
     name.push(0);
     // SAFETY: read-only lookup of optional shared memory mapping.
     let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
     if handle.is_null() {
-        return HwInfoSample::default();
+        return ExtSensorSample::default();
     }
     // SAFETY: valid read-only mapping handle.
     let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
     if view.Value.is_null() {
         unsafe { CloseHandle(handle) };
-        return HwInfoSample::default();
+        return ExtSensorSample::default();
     }
 
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -319,101 +346,13 @@ fn read_hwinfo_shared_mem() -> HwInfoSample {
         }
     };
 
-    let mut out = HwInfoSample::default();
-    if region_size >= HEADER_SIZE {
+    let out = if region_size > 0 {
         // SAFETY: `region_size` bytes are mapped readable starting at `view.Value`.
         let buf = unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), region_size) };
-        let u32_at = |off: usize| -> u32 {
-            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-        };
-        let sig = u32_at(0);
-        let read_off = u32_at(32) as usize;
-        let read_sz = u32_at(36) as usize;
-        let read_cnt = (u32_at(40) as usize).min(4096);
-        let end = read_off.saturating_add(read_sz.saturating_mul(read_cnt));
-        if sig == HWINFO_SIG && read_sz >= MIN_ELEM_SIZE && end <= region_size {
-            let mut cpu_prio = 0u8;
-            let mut gpu_t_prio = 0u8;
-            let mut gpu_c_prio = 0u8;
-            let mut gpu_p_prio = 0u8;
-            for i in 0..read_cnt {
-                let base = read_off + i * read_sz;
-                let rtype = u32_at(base);
-                if !matches!(rtype, TYPE_TEMP | TYPE_POWER | TYPE_CLOCK) {
-                    continue;
-                }
-                let val = f64::from_le_bytes([
-                    buf[base + 284], buf[base + 285], buf[base + 286], buf[base + 287],
-                    buf[base + 288], buf[base + 289], buf[base + 290], buf[base + 291],
-                ]);
-                if !val.is_finite() {
-                    continue;
-                }
-                let raw_lbl = &buf[base + 12..base + 140];
-                let nul = raw_lbl.iter().position(|&b| b == 0).unwrap_or(raw_lbl.len());
-                let lbl = String::from_utf8_lossy(&raw_lbl[..nul]).to_ascii_lowercase();
-                match rtype {
-                    TYPE_TEMP if (15.0..=125.0).contains(&val) => {
-                        let cp = if lbl.contains("tctl/tdie") || lbl == "cpu package" {
-                            4
-                        } else if lbl.contains("cpu package") || lbl.contains("cpu die (average)") {
-                            3
-                        } else if lbl.contains("core max") || lbl.contains("ccd1 (tdie)") {
-                            2
-                        } else if lbl == "cpu" {
-                            1
-                        } else {
-                            0
-                        };
-                        if cp > cpu_prio {
-                            cpu_prio = cp;
-                            out.cpu_temp_c = Some(val.round() as u32);
-                        }
-                        let gp = if lbl == "gpu temperature" {
-                            3
-                        } else if lbl.contains("gpu temperature") && !lbl.contains("hot spot") && !lbl.contains("memory") {
-                            2
-                        } else if lbl.contains("gpu edge") {
-                            1
-                        } else {
-                            0
-                        };
-                        if gp > gpu_t_prio {
-                            gpu_t_prio = gp;
-                            out.gpu_temp_c = Some(val.round() as u32);
-                        }
-                    }
-                    TYPE_CLOCK if (100.0..=5000.0).contains(&val) => {
-                        let gc = if lbl == "gpu clock" {
-                            2
-                        } else if lbl.contains("gpu core clock") || lbl.contains("gpu clock") && !lbl.contains("mem") && !lbl.contains("effective") {
-                            1
-                        } else {
-                            0
-                        };
-                        if gc > gpu_c_prio {
-                            gpu_c_prio = gc;
-                            out.gpu_clock_mhz = Some(val.round() as u32);
-                        }
-                    }
-                    TYPE_POWER if (1.0..=1000.0).contains(&val) => {
-                        let gp = if lbl == "gpu power" || lbl == "gpu total board power" || lbl == "gpu ppt" {
-                            2
-                        } else if lbl.contains("gpu core power") || lbl.contains("gpu chip power") {
-                            1
-                        } else {
-                            0
-                        };
-                        if gp > gpu_p_prio {
-                            gpu_p_prio = gp;
-                            out.gpu_power_w = Some(val as f32);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+        parse(buf)
+    } else {
+        ExtSensorSample::default()
+    };
 
     unsafe {
         UnmapViewOfFile(view);
@@ -422,24 +361,293 @@ fn read_hwinfo_shared_mem() -> HwInfoSample {
     out
 }
 
+fn parse_hwinfo_shared_mem(buf: &[u8]) -> ExtSensorSample {
+    const HWINFO_SIG: u32 = 0x5369_5748; // 'HWiS'
+    const HEADER_SIZE: usize = 44;
+    const MIN_ELEM_SIZE: usize = 292;
+    const TYPE_TEMP: u32 = 1;
+    const TYPE_POWER: u32 = 5;
+    const TYPE_CLOCK: u32 = 6;
+
+    let mut out = ExtSensorSample::default();
+    if buf.len() < HEADER_SIZE {
+        return out;
+    }
+    let u32_at = |off: usize| -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let sig = u32_at(0);
+    let read_off = u32_at(32) as usize;
+    let read_sz = u32_at(36) as usize;
+    let read_cnt = (u32_at(40) as usize).min(4096);
+    let end = read_off.saturating_add(read_sz.saturating_mul(read_cnt));
+    if sig != HWINFO_SIG || read_sz < MIN_ELEM_SIZE || end > buf.len() {
+        return out;
+    }
+    let mut cpu_prio = 0u8;
+    let mut gpu_t_prio = 0u8;
+    let mut gpu_c_prio = 0u8;
+    let mut gpu_p_prio = 0u8;
+    for i in 0..read_cnt {
+        let base = read_off + i * read_sz;
+        let rtype = u32_at(base);
+        if !matches!(rtype, TYPE_TEMP | TYPE_POWER | TYPE_CLOCK) {
+            continue;
+        }
+        let val = f64::from_le_bytes([
+            buf[base + 284], buf[base + 285], buf[base + 286], buf[base + 287],
+            buf[base + 288], buf[base + 289], buf[base + 290], buf[base + 291],
+        ]);
+        if !val.is_finite() {
+            continue;
+        }
+        let raw_lbl = &buf[base + 12..base + 140];
+        let nul = raw_lbl.iter().position(|&b| b == 0).unwrap_or(raw_lbl.len());
+        let lbl = String::from_utf8_lossy(&raw_lbl[..nul]).to_ascii_lowercase();
+        match rtype {
+            TYPE_TEMP if (15.0..=125.0).contains(&val) => {
+                let cp = if lbl.contains("tctl/tdie") || lbl == "cpu package" {
+                    4
+                } else if lbl.contains("cpu package") || lbl.contains("cpu die (average)") {
+                    3
+                } else if lbl.contains("core max") || lbl.contains("ccd1 (tdie)") {
+                    2
+                } else if lbl == "cpu" {
+                    1
+                } else {
+                    0
+                };
+                if cp > cpu_prio {
+                    cpu_prio = cp;
+                    out.cpu_temp_c = Some(val.round() as u32);
+                }
+                let gp = if lbl == "gpu temperature" {
+                    3
+                } else if lbl.contains("gpu temperature") && !lbl.contains("hot spot") && !lbl.contains("memory") {
+                    2
+                } else if lbl.contains("gpu edge") {
+                    1
+                } else {
+                    0
+                };
+                if gp > gpu_t_prio {
+                    gpu_t_prio = gp;
+                    out.gpu_temp_c = Some(val.round() as u32);
+                }
+            }
+            TYPE_CLOCK if (100.0..=5000.0).contains(&val) => {
+                let gc = if lbl == "gpu clock" {
+                    2
+                } else if lbl.contains("gpu core clock") || lbl.contains("gpu clock") && !lbl.contains("mem") && !lbl.contains("effective") {
+                    1
+                } else {
+                    0
+                };
+                if gc > gpu_c_prio {
+                    gpu_c_prio = gc;
+                    out.gpu_clock_mhz = Some(val.round() as u32);
+                }
+            }
+            TYPE_POWER if (1.0..=1000.0).contains(&val) => {
+                let gp = if lbl == "gpu power" || lbl == "gpu total board power" || lbl == "gpu ppt" {
+                    2
+                } else if lbl.contains("gpu core power") || lbl.contains("gpu chip power") {
+                    1
+                } else {
+                    0
+                };
+                if gp > gpu_p_prio {
+                    gpu_p_prio = gp;
+                    out.gpu_power_w = Some(val as f32);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses MSI Afterburner `MAHMSharedMemory` (`MAHM_SHARED_MEMORY_HEADER` v2+).
+/// Zero driver / zero admin; ignores dead (`0xDEAD`) or stale (>30 s) mappings.
+fn parse_afterburner_shared_mem(buf: &[u8], now_secs: Option<u64>) -> ExtSensorSample {
+    const MAHM_SIG: u32 = 0x4D41_484D; // 'MAHM'
+    const MIN_HEADER: usize = 32;
+    const MIN_ENTRY: usize = 1324; // 5 * 260 char arrays + 3*f32 + 3*u32
+    const SRC_GPU_TEMP: u32 = 0x0000_0000;
+    const SRC_GPU_CORE_CLK: u32 = 0x0000_0020;
+    const SRC_GPU_MEM_CLK: u32 = 0x0000_0022;
+    const SRC_GPU_POWER_W: u32 = 0x0000_0061;
+    const SRC_CPU_TEMP: u32 = 0x0000_0080;
+
+    let mut out = ExtSensorSample::default();
+    if buf.len() < MIN_HEADER {
+        return out;
+    }
+    let u32_at = |off: usize| -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let f32_at = |off: usize| -> f32 {
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let sig = u32_at(0);
+    let ver = u32_at(4);
+    let hdr_sz = u32_at(8) as usize;
+    let num_entries = (u32_at(12) as usize).min(1024);
+    let entry_sz = u32_at(16) as usize;
+    let ts = u32_at(20) as u64;
+    if sig != MAHM_SIG || ver < 0x0002_0000 || hdr_sz < MIN_HEADER || entry_sz < MIN_ENTRY {
+        return out;
+    }
+    if let Some(now) = now_secs
+        && ts > 0
+        && now.abs_diff(ts) > 30
+    {
+        return out;
+    }
+    let end = hdr_sz.saturating_add(entry_sz.saturating_mul(num_entries));
+    if end > buf.len() {
+        return out;
+    }
+
+    let cstr = |slice: &[u8]| -> String {
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..nul]).trim().to_ascii_lowercase()
+    };
+
+    let mut cpu_agg: Option<u32> = None;
+    let mut cpu_core_max: Option<u32> = None;
+    for i in 0..num_entries {
+        let base = hdr_sz + i * entry_sz;
+        let val = f32_at(base + 1300);
+        if !val.is_finite() || val == f32::MAX {
+            continue;
+        }
+        let gpu_idx = u32_at(base + 1316);
+        let src_id = u32_at(base + 1320);
+        let name = cstr(&buf[base..base + 260]);
+        let units = cstr(&buf[base + 260..base + 520]);
+
+        match src_id {
+            SRC_CPU_TEMP if (15.0..=125.0).contains(&val) => {
+                let c = val.round() as u32;
+                if gpu_idx == u32::MAX || name == "cpu temperature" {
+                    cpu_agg = Some(c);
+                } else {
+                    cpu_core_max = Some(cpu_core_max.map_or(c, |m| m.max(c)));
+                }
+            }
+            SRC_GPU_TEMP if gpu_idx == 0 && (15.0..=125.0).contains(&val) && out.gpu_temp_c.is_none() => {
+                out.gpu_temp_c = Some(val.round() as u32);
+            }
+            SRC_GPU_CORE_CLK if gpu_idx == 0 && (100.0..=5000.0).contains(&val) && out.gpu_clock_mhz.is_none() => {
+                out.gpu_clock_mhz = Some(val.round() as u32);
+            }
+            SRC_GPU_MEM_CLK if gpu_idx == 0 && (100.0..=30000.0).contains(&val) && out.gpu_mem_mhz.is_none() => {
+                out.gpu_mem_mhz = Some(val.round() as u32);
+            }
+            SRC_GPU_POWER_W if gpu_idx == 0 && units == "w" && (1.0..=1000.0).contains(&val) && out.gpu_power_w.is_none() => {
+                out.gpu_power_w = Some(val);
+            }
+            _ => {}
+        }
+    }
+    out.cpu_temp_c = cpu_agg.or(cpu_core_max);
+    out
+}
+
+/// Parses Core Temp `CoreTempMappingObject` (`CORE_TEMP_SHARED_DATA`).
+/// Handles Celsius, Fahrenheit (`ucFahrenheit`), and Delta-to-TjMax (`ucDeltaToTjMax`).
+fn parse_coretemp_shared_mem(buf: &[u8]) -> ExtSensorSample {
+    const MIN_SIZE: usize = 2686;
+    const OFF_TJMAX: usize = 1024;
+    const OFF_CORE_CNT: usize = 1536;
+    const OFF_CPU_CNT: usize = 1540;
+    const OFF_FTEMP: usize = 1544;
+    const OFF_FAHRENHEIT: usize = 2684;
+    const OFF_DELTA: usize = 2685;
+
+    let mut out = ExtSensorSample::default();
+    if buf.len() < MIN_SIZE {
+        return out;
+    }
+    let u32_at = |off: usize| -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let f32_at = |off: usize| -> f32 {
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let core_cnt = u32_at(OFF_CORE_CNT) as usize;
+    let cpu_cnt = (u32_at(OFF_CPU_CNT) as usize).max(1);
+    let total = core_cnt.saturating_mul(cpu_cnt).min(256);
+    if total == 0 {
+        return out;
+    }
+    let is_f = buf[OFF_FAHRENHEIT] != 0;
+    let is_delta = buf[OFF_DELTA] != 0;
+    let mut hottest: Option<f32> = None;
+    for i in 0..total {
+        let raw = f32_at(OFF_FTEMP + i * 4);
+        if !raw.is_finite() || raw == 0.0 {
+            continue;
+        }
+        let mut temp = if is_delta {
+            let cpu_idx = (i / core_cnt.max(1)).min(127);
+            let tj = u32_at(OFF_TJMAX + cpu_idx * 4) as f32;
+            if !(50.0..=130.0).contains(&tj) {
+                continue;
+            }
+            tj - raw
+        } else {
+            raw
+        };
+        if is_f {
+            temp = (temp - 32.0) * (5.0 / 9.0);
+        }
+        if (15.0..=125.0).contains(&temp) {
+            hottest = Some(hottest.map_or(temp, |m| m.max(temp)));
+        }
+    }
+    out.cpu_temp_c = hottest.map(|t| t.round() as u32);
+    out
+}
+
+fn read_external_sensors() -> ExtSensorSample {
+    let mut out = read_shared_mem_with("Global\\HWiNFO_SENS_SM2", parse_hwinfo_shared_mem);
+    if !out.has_all() {
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
+        let ab = read_shared_mem_with("MAHMSharedMemory", |b| parse_afterburner_shared_mem(b, now_secs));
+        out.merge_missing(ab);
+    }
+    if out.cpu_temp_c.is_none() {
+        let ct = read_shared_mem_with("CoreTempMappingObject", parse_coretemp_shared_mem);
+        out.merge_missing(ct);
+    }
+    if out.cpu_temp_c.is_none() {
+        let ct = read_shared_mem_with("Global\\CoreTempMappingObject", parse_coretemp_shared_mem);
+        out.merge_missing(ct);
+    }
+    out
+}
+
 static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
 static LAST_GPU: Mutex<Option<(Instant, Option<GpuSensors>)>> = Mutex::new(None);
-static LAST_HWINFO: Mutex<Option<(Instant, HwInfoSample)>> = Mutex::new(None);
+static LAST_EXT: Mutex<Option<(Instant, ExtSensorSample)>> = Mutex::new(None);
 
-fn hwinfo_cached() -> HwInfoSample {
-    let mut last = LAST_HWINFO.lock().unwrap_or_else(|e| e.into_inner());
+fn ext_sensors_cached() -> ExtSensorSample {
+    let mut last = LAST_EXT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, sample)) = *last
         && at.elapsed() < Duration::from_millis(950)
     {
         return sample;
     }
-    let sample = read_hwinfo_shared_mem();
+    let sample = read_external_sensors();
     *last = Some((Instant::now(), sample));
     sample
 }
 
 /// The card's sensors, read at most about once a second. Uses NVML on NVIDIA
-/// GPUs, falling back to optional HWiNFO64 shared memory on AMD/Intel GPUs.
+/// GPUs, falling back to optional HWiNFO64 / MSI Afterburner shared memory on
+/// AMD/Intel GPUs.
 pub(crate) fn gpu() -> Option<GpuSensors> {
     let mut last = LAST_GPU.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, sensors)) = *last
@@ -450,12 +658,17 @@ pub(crate) fn gpu() -> Option<GpuSensors> {
     let sensors = match NVML.get_or_init(load_nvml).as_ref() {
         Some(nvml) => Some(read_nvml(nvml)),
         None => {
-            let hw = hwinfo_cached();
-            if hw.gpu_temp_c.is_some() || hw.gpu_clock_mhz.is_some() || hw.gpu_power_w.is_some() {
+            let ext = ext_sensors_cached();
+            if ext.gpu_temp_c.is_some()
+                || ext.gpu_clock_mhz.is_some()
+                || ext.gpu_mem_mhz.is_some()
+                || ext.gpu_power_w.is_some()
+            {
                 Some(GpuSensors {
-                    temp_c: hw.gpu_temp_c,
-                    core_mhz: hw.gpu_clock_mhz,
-                    power_w: hw.gpu_power_w,
+                    temp_c: ext.gpu_temp_c,
+                    core_mhz: ext.gpu_clock_mhz,
+                    memory_mhz: ext.gpu_mem_mhz,
+                    power_w: ext.gpu_power_w,
                     ..GpuSensors::default()
                 })
             } else {
@@ -703,11 +916,11 @@ pub(crate) fn cpu_live() -> CpuLiveSensors {
         (Some(base), Some(pct)) => Some(((base as f64) * (pct / 100.0)).round() as u32),
         _ => cur_mhz,
     };
-    let hw = hwinfo_cached();
+    let ext = ext_sensors_cached();
     let s = CpuLiveSensors {
         base_mhz,
         effective_mhz: eff_mhz,
-        temp_c: hw.cpu_temp_c,
+        temp_c: ext.cpu_temp_c,
         on_battery,
         power_saver: scheme_saver || energy_saver,
     };
@@ -874,5 +1087,66 @@ mod tests {
             assert!(live.base_mhz.is_some_and(|f| f >= 1000));
             assert!(live.effective_mhz.is_some_and(|f| f >= 500));
         }
+    }
+
+    #[test]
+    fn afterburner_parser_reads_cpu_and_gpu_sensors_and_rejects_stale_or_dead() {
+        let mut buf = vec![0u8; 32 + 5 * 1324];
+        let write_u32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let write_f32 = |b: &mut [u8], off: usize, v: f32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let write_entry = |b: &mut [u8], idx: usize, name: &str, units: &str, val: f32, gpu: u32, src_id: u32| {
+            let base = 32 + idx * 1324;
+            b[base..base + name.len()].copy_from_slice(name.as_bytes());
+            b[base + 260..base + 260 + units.len()].copy_from_slice(units.as_bytes());
+            write_f32(b, base + 1300, val);
+            write_u32(b, base + 1316, gpu);
+            write_u32(b, base + 1320, src_id);
+        };
+        write_u32(&mut buf, 0, 0x4D41_484D); // 'MAHM'
+        write_u32(&mut buf, 4, 0x0002_0000);
+        write_u32(&mut buf, 8, 32);
+        write_u32(&mut buf, 12, 5);
+        write_u32(&mut buf, 16, 1324);
+        write_u32(&mut buf, 20, 1_700_000_000);
+        write_entry(&mut buf, 0, "GPU temperature", "C", 64.6, 0, 0x0000_0000);
+        write_entry(&mut buf, 1, "Core clock", "MHz", 2685.0, 0, 0x0000_0020);
+        write_entry(&mut buf, 2, "Memory clock", "MHz", 14001.0, 0, 0x0000_0022);
+        write_entry(&mut buf, 3, "Power", "W", 198.5, 0, 0x0000_0061);
+        write_entry(&mut buf, 4, "CPU temperature", "C", 68.4, u32::MAX, 0x0000_0080);
+
+        let ok = parse_afterburner_shared_mem(&buf, Some(1_700_000_005));
+        assert_eq!(ok.cpu_temp_c, Some(68));
+        assert_eq!(ok.gpu_temp_c, Some(65));
+        assert_eq!(ok.gpu_clock_mhz, Some(2685));
+        assert_eq!(ok.gpu_mem_mhz, Some(14001));
+        assert_eq!(ok.gpu_power_w, Some(198.5));
+
+        // Stale (>30 s old) mapping is ignored cleanly.
+        assert_eq!(parse_afterburner_shared_mem(&buf, Some(1_700_000_090)), ExtSensorSample::default());
+
+        // Dead signature (0xDEAD) written by Afterburner on shutdown is ignored.
+        write_u32(&mut buf, 0, 0x0000_DEAD);
+        assert_eq!(parse_afterburner_shared_mem(&buf, Some(1_700_000_005)), ExtSensorSample::default());
+    }
+
+    #[test]
+    fn coretemp_parser_handles_celsius_fahrenheit_and_delta_tjmax() {
+        let make = |temps: &[f32], tjmax: u32, fahrenheit: u8, delta: u8| {
+            let mut buf = vec![0u8; 2688];
+            buf[1024..1028].copy_from_slice(&tjmax.to_le_bytes());
+            buf[1536..1540].copy_from_slice(&(temps.len() as u32).to_le_bytes());
+            buf[1540..1544].copy_from_slice(&1u32.to_le_bytes());
+            for (i, &t) in temps.iter().enumerate() {
+                buf[1544 + i * 4..1548 + i * 4].copy_from_slice(&t.to_le_bytes());
+            }
+            buf[2684] = fahrenheit;
+            buf[2685] = delta;
+            buf
+        };
+        assert_eq!(parse_coretemp_shared_mem(&make(&[58.0, 64.7, 61.2], 95, 0, 0)).cpu_temp_c, Some(65));
+        // 158 F == 70 C
+        assert_eq!(parse_coretemp_shared_mem(&make(&[140.0, 158.0], 95, 1, 0)).cpu_temp_c, Some(70));
+        // Delta 28 below TjMax 95 == 67 C
+        assert_eq!(parse_coretemp_shared_mem(&make(&[35.0, 28.0], 95, 0, 1)).cpu_temp_c, Some(67));
     }
 }

@@ -431,9 +431,25 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+/// Non-binary source, header, documentation, or editor companion files that may
+/// sit beside `.dxil` replacements without constituting broken shader binaries.
+fn is_ignored_companion(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("hlsl")
+            || ext.eq_ignore_ascii_case("hlsli")
+            || ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("txt")
+            || ext.eq_ignore_ascii_case("bak")
+            || ext.eq_ignore_ascii_case("pdb")
+            || ext.eq_ignore_ascii_case("orig")
+            || ext.eq_ignore_ascii_case("tmp")
+    })
+}
+
 fn read(dir: &Path) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    let mut ignored = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -443,6 +459,10 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        if is_ignored_companion(&path) {
+            ignored += 1;
+            continue;
+        }
         if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
             tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
             continue;
@@ -514,6 +534,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        ignored,
         refused,
         "shader replacements: folder read"
     );
@@ -1237,5 +1258,27 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn ignored_source_and_doc_files_are_not_refused() {
+        let dir = std::env::temp_dir().join(format!("larp-shader-ignore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("0000caed66eea3b1.compute.hlsl"), b"// source").unwrap();
+        std::fs::write(dir.join("common.hlsli"), b"// header").unwrap();
+        std::fs::write(dir.join("README.md"), b"# notes").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"notes").unwrap();
+
+        let before = super::REFUSED.load(super::Relaxed);
+        let loaded = super::read(&dir).unwrap();
+        assert!(loaded.files.is_empty());
+        assert_eq!(super::REFUSED.load(super::Relaxed), before, "companion .hlsl/.hlsli/.md/.txt files must not be refused");
+
+        // Genuinely broken .dxil files must still be refused and counted.
+        std::fs::write(dir.join("0000caed66eea3b1.compute.dxil"), b"not-dxil").unwrap();
+        let _ = super::read(&dir).unwrap();
+        assert_eq!(super::REFUSED.load(super::Relaxed), before + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

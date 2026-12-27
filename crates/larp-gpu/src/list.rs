@@ -3104,7 +3104,7 @@ mod thin;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
-pub(crate) fn thin_on() -> bool {
+pub fn thin_on() -> bool {
     thin::on()
 }
 

@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.16+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.17+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -27,7 +27,7 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 | **Benchmarks (`Benchmarks & Diagnósticos`)** | Local Advisor + AI Export | Automatic offline hardware diagnosis + **Copy Prompt for ChatGPT** + **Export Logs (.zip)** |
 | **Benchmarks (`Benchmarks & Diagnósticos`)** | PresentMon & Reference 4K | Timed 65s PresentMon ETW capture on any profile, Reference 4K comparison preset (with automatic backup/restore), and **Play with Diagnostics** |
 | **Shaders & Updates** | Compilation & Updater | Quick / Recommended / Complete shader preparation (Windows Taskbar progress), 1-click shader refresh, Stable / Beta channel, and 1-click **Switch / Rollback Version** |
-| **PC Setup** | Health & Runtimes | System readiness checks + 1-click installer for DLSS, DLSS-D (Ray Reconstruction), Streamline FG, XeSS, FSR, PresentMon |
+| **PC Setup** | Health & Runtimes | System readiness checks (**Large Pages** with 1-click SID-safe grant, SMBIOS **Dual-Channel & XMP/DOCP/EXPO RAM**, **NVMe/SSD/HDD/USB Storage**, 1-click **Power Plan**, **VBS/HVCI**, automatic `shader-replace/` hygiene, overlay check) + 1-click installer for DLSS, DLSS-D (Ray Reconstruction), Streamline FG, XeSS, FSR, PresentMon |
 
 ---
 
@@ -35,7 +35,7 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 
 - **`F9`**: Cycles the live performance HUD (`Off → Mini → Compact → Summary → Detailed → Advanced`).
   - Check **Limiter** (`Smooth`, `GPU`, `CPU`, `VRAM`, `FG / VSync Cap`, plus **red critical alerts** added in `v1.2.15`: `GPU THROTTLE`, `CPU THROTTLE`, `RAM FULL (Pagefile)`, `VRAM SPILL (PCIe)`, `BATTERY MODE` / `POWER SAVER`, `PCIe xN (max x16)`, `GPU POWER`, and `BG CPU`), **VRAM Used / Budget**, **Shared VRAM**, **1% Low**, and **Frames > 50 ms**.
-  - In **Advanced** mode (`v1.2.15+`), the `HARDWARE` section shows **CPU Clock** (real live MHz; turns red on sustained thermal/power throttling below base clock even without external tools), optional **CPU Temp** (automatically read when **HWiNFO64** is running with *Shared Memory Support* enabled — zero Ring-0 driver, no fake ACPI readings), **Power Plan** (when on Battery or Power Saver), **GPU Temp / Clock / Power / PCIe Link**, **Clock limit**, **PC RAM**, and **Commit Charge** — polled off the present thread (~1 Hz) at **0% FPS cost**.
+  - In **Advanced** mode (`v1.2.17+`), the `HARDWARE` section shows **CPU Clock** (real live MHz; turns red on sustained thermal/power throttling below base clock even without external tools), live **CPU Temp** (automatically read via zero-driver Shared Memory chain **`HWiNFO64 → MSI Afterburner (MAHMSharedMemory) → Core Temp`** — zero Ring-0 driver, no fake ACPI readings), **Power Plan** (when on Battery or Power Saver), **GPU Temp / Clock / Power / PCIe Link**, **Clock limit**, **PC RAM**, and **Commit Charge** — polled off the present thread (~1 Hz) at **0% FPS cost**.
 - **`F10`**: Opens the in-game Graphics & Controls menu (`Quick` and `Advanced` modes).
   - Changes marked **Live** apply immediately; changes marked **Restart** take effect on next launch.
   - On **4 GB GPUs (`v1.2.16+`)**, simply enabling **FSR Frame Generation (`2x`)** in Settings or `F10` (and restarting if toggling from Off) **automatically activates Low-VRAM FG headroom before world load** (`Copies <= 384 MiB`, `Geometry <= 192 MiB`, `Streamed <= 224 MiB`, 6 FG copy slots, 4K UI downsample — shown as an **`Auto-active (4 GB)`** badge in Settings → Upscaling), keeping total VRAM comfortably below the ~3.0–3.25 GiB DXGI ceiling (`+340–470 MiB` free, `over_budget = 0`) without needing to separately flip `LARP_LOW_VRAM_FG`. Turn **NVIDIA Reflex = `On`** on NVIDIA GPUs (enabled by default in `Auto-Hardware` since `v1.2.16`, `0 MiB` VRAM) to eliminate queued-frame mouse latency!
@@ -51,10 +51,15 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 
 ### System RAM Requirements
 - **8 GB RAM:** **Not playable.** Windows 11 + the engine require ~11–12 GB minimum; 8 GB causes severe disk paging stalls and crashes. Upgrade to **16 GB+** RAM.
-- **16 GB RAM:** Playable and stable. Keep **Shader Preload = `Essential` (`drawn`)** (or `Off`), close heavy browsers, and use **Series S** on GPUs under 12 GB.
-- **24–32 GB+ RAM:** Optimal. Use **Shader Preload = `Essential` (`drawn`)** on `<= 8 GB` VRAM GPUs, **`Auto`** on `>= 10 GB` VRAM + 24–32 GB RAM, or **`Full` (`all`)** on `>= 10 GB` VRAM + 32–64 GB RAM.
+- **16 GB RAM:** Playable and stable (`v1.2.17+` automatically uses a `10 ms` `mimalloc` purge delay on `<= 20 GiB` systems without Large Pages to keep peak commit lean). Keep **Shader Preload = `Essential` (`drawn`)** (or `Off` if paging), close heavy browsers, and use **Series S** on GPUs under 12 GB.
+- **24–32 GB+ RAM:** Optimal. Grant **Large Pages (`SeLockMemoryPrivilege`)** in **PC Setup** (1-click, takes effect after next sign-in/reboot) for extra CPU TLB efficiency. Use **Shader Preload = `Essential` (`drawn`)** on `<= 8 GB` VRAM GPUs, **`Auto`** on `>= 10 GB` VRAM + 24–32 GB RAM, or **`Full` (`all`)** on `>= 10 GB` VRAM + 32–64 GB RAM.
 
-### GPU & VRAM Tiers (`Auto-Hardware` v1.2.16)
+### Built-In `v1.2.17` Automatic Engine Enhancements (Always On, Zero Tuning Needed)
+- **VRAM Efficiency:** `1536`-byte sub-allocated `4 MiB` copy slabs (`LARP_DIRECT_SLAB`, ReBAR CPU-mapped + non-ReBAR GPU-zeroed `DEFAULT` slabs) and the proactive age-tiered `remono-vram-trim` worker (`LARP_VRAM_TRIM`, zero work below 70% VRAM) cut `Title Memory Copies` by `~150 MiB` and total VRAM by up to `~570 MiB` across 4 GB, 6 GB, 8 GB, and 16 GB GPUs.
+- **Visual Quality:** Fixed interior **bathroom mirror reflections** (`mirror_cbv=true`), preserved **underwater glass** (`LARP_WATER_GLASS`), upgraded indoor **specular disocclusion GI** (`34fb51b8a0312e82.compute.dxil`) to smooth sunlit wooden floors even with Ray Reconstruction OFF, and added **plane-aware Toksvig roughness broadening** (`LARP_RR_TOKSVIG`) when Ray Reconstruction is ON.
+- **CPU Throughput:** Native AVX2+FMA / AVX-512 **software occlusion rasterization** (`LARP_OCCLUSION_RECOMP`), 44 `CAS → LOCK ADD/XADD` patches, lock-free per-thread PSO L1 cache, 64-way sharded table locks, fast Padé `tanf`, AVX2 sparse scanning, and paced 256-reset command-allocator retirement.
+
+### GPU & VRAM Tiers (`Auto-Hardware` v1.2.17)
 | GPU Tier | Profile | Output Resolution | Upscaler & Mode | Textures | World (`Draw / Traffic / Crowd`) | RT | ReBAR Direct | Preload | Frame Gen |
 |---|---|---|---|---|---|---|---|---|---|
 | **4 GB Native Mesh** (e.g., GTX 1650 Turing) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` (`-1`) | **`50% / 40% / 40%`** (mission-safe) | Auto **Off** (SM 6.6 Non-RT) | **Off** | `Essential` | Off (30 FPS cap + **Reflex On**) or **FSR 2× (Auto Low-VRAM FG)** |

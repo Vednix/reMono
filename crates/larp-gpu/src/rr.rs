@@ -76,7 +76,7 @@ pub fn asked() -> bool {
         2 => true,
         _ => {
             static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| env_flag("LARP_RR").or_else(|| env_flag("prior fork_RR")).unwrap_or(false))
+            *ENV.get_or_init(|| env_flag("LARP_RR").unwrap_or(false))
         }
     }
 }
@@ -455,17 +455,78 @@ pub(crate) struct Guides {
     _held: Vec<crate::resource::Held>,
 }
 
+/// Transient G-buffer absences happen routinely on cutscenes/menus/transitions;
+/// rate-limit their log summaries so multi-hour sessions stay clean.
+const TRANSIENT_FALLBACK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn is_transient_fallback(why: &str) -> bool {
+    why.contains("not yet seen")
+        || why.contains("not bound in the last")
+        || why.contains("texture released")
+        || why.contains("G-buffer size ")
+}
+
+#[derive(Default)]
+struct FallbackLogState {
+    last_warn: String,
+    transient: std::collections::HashMap<String, (std::time::Instant, u64)>,
+}
+
+impl FallbackLogState {
+    /// Returns `Some((is_warn, suppressed_since_last))` when this fallback should log.
+    fn should_log(&mut self, why: &str, now: std::time::Instant) -> Option<(bool, u64)> {
+        if is_transient_fallback(why) {
+            if let Some((last_at, suppressed)) = self.transient.get_mut(why) {
+                if now.duration_since(*last_at) >= TRANSIENT_FALLBACK_INTERVAL {
+                    let count = *suppressed;
+                    *last_at = now;
+                    *suppressed = 0;
+                    return Some((false, count));
+                }
+                *suppressed += 1;
+                return None;
+            }
+            if self.transient.len() >= 16 {
+                self.transient.clear();
+            }
+            self.transient.insert(why.to_owned(), (now, 0));
+            return Some((false, 0));
+        }
+        if self.last_warn != why {
+            why.clone_into(&mut self.last_warn);
+            Some((true, 0))
+        } else {
+            None
+        }
+    }
+}
+
 fn fallback(why: &str) -> Option<Guides> {
     FELL_BACK.fetch_add(1, Relaxed);
-    static LAST: Mutex<String> = Mutex::new(String::new());
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != why {
-        tracing::warn!(
-            used = USED.load(Relaxed),
-            fell_back = FELL_BACK.load(Relaxed),
-            "Ray Reconstruction: {why}; DLSS SR upscales this frame"
-        );
-        why.clone_into(&mut last);
+    static LOG: Mutex<Option<FallbackLogState>> = Mutex::new(None);
+    let mut guard = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(FallbackLogState::default);
+    if let Some((is_warn, suppressed)) = state.should_log(why, std::time::Instant::now()) {
+        if is_warn {
+            tracing::warn!(
+                used = USED.load(Relaxed),
+                fell_back = FELL_BACK.load(Relaxed),
+                "Ray Reconstruction: {why}; DLSS SR upscales this frame"
+            );
+        } else if suppressed > 0 {
+            tracing::info!(
+                used = USED.load(Relaxed),
+                fell_back = FELL_BACK.load(Relaxed),
+                suppressed,
+                "Ray Reconstruction: {why}; DLSS SR upscales transient frames"
+            );
+        } else {
+            tracing::info!(
+                used = USED.load(Relaxed),
+                fell_back = FELL_BACK.load(Relaxed),
+                "Ray Reconstruction: {why}; DLSS SR upscales transient frames (rate-limited)"
+            );
+        }
     }
     None
 }
@@ -499,6 +560,9 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    depth: Option<&ID3D12Resource>,
+    planes: [f32; 2],
+    depth_inverted: bool,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -583,7 +647,18 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref(),
+            color,
+            depth,
+            planes,
+            depth_inverted,
+            view,
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -738,5 +813,28 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn fallback_rate_limiter_suppresses_repeated_transient_cutscene_warnings() {
+        use std::time::{Duration, Instant};
+
+        let mut state = FallbackLogState::default();
+        let t0 = Instant::now();
+        let a = "G-buffer 29/28/28/28/34/28 not yet seen";
+        let b = "G-buffer 29/28/28/28/34/28 not bound in the last 4 frames";
+
+        // First sighting of each transient reason logs once at info level (is_warn = false).
+        assert_eq!(state.should_log(a, t0), Some((false, 0)));
+        assert_eq!(state.should_log(b, t0 + Duration::from_secs(1)), Some((false, 0)));
+        // Alternating between them during cutscenes within 5 min stays silent.
+        assert_eq!(state.should_log(a, t0 + Duration::from_secs(10)), None);
+        assert_eq!(state.should_log(b, t0 + Duration::from_secs(20)), None);
+        assert_eq!(state.should_log(a, t0 + Duration::from_secs(30)), None);
+        // After 5 min, emits one summary with suppressed count = 2.
+        assert_eq!(state.should_log(a, t0 + Duration::from_secs(301)), Some((false, 2)));
+        // Non-transient config errors still warn immediately.
+        assert_eq!(state.should_log("colour input is not HDR", t0), Some((true, 0)));
+        assert_eq!(state.should_log("colour input is not HDR", t0 + Duration::from_secs(5)), None);
     }
 }

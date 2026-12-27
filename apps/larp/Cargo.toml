@@ -29,6 +29,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
+iced-x86.workspace = true
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

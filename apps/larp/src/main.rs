@@ -13,11 +13,15 @@ mod inspect;
 mod mips;
 mod mods;
 mod native_jobs;
+mod occlusion_recomp;
 mod pieces;
 mod run;
+mod script_rate;
 mod shader;
 mod subrender;
+mod title_opt;
 mod translate;
+mod water_glass;
 mod weather;
 
 use std::path::PathBuf;
@@ -61,20 +65,59 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (MiniXS commit tuning on <=16 GiB systems, plus
-/// 2 MiB OS large pages when `LARP_LARGE_PAGES` is active and
-/// `SeLockMemoryPrivilege` is granted). Defaults only: environment variables
+/// Total installed physical RAM in bytes (0 if query fails).
+#[cfg(windows)]
+fn total_physical_ram_bytes() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: initialized MEMORYSTATUSEX with exact struct byte size.
+    if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 { st.ull_total_phys } else { 0 }
+}
+
+/// Sets mimalloc's defaults (aggressive 10 ms purge on <=20 GiB RAM systems
+/// without Large Pages to prevent pagefile thrash on 16 GB PCs, 200 ms purge on
+/// >20 GiB systems, plus 2 MiB OS large pages when `LARP_LARGE_PAGES` is active
+/// and `SeLockMemoryPrivilege` is granted). Defaults only: environment variables
 /// (`MIMALLOC_*`) still override.
 #[cfg(windows)]
 fn tune_allocator() -> bool {
+    const LOW_RAM_LIMIT: u64 = 20 << 30;
     let large_pages = larp_hle::modules::xmem::enable_large_pages_for_allocator();
+    let total_ram = total_physical_ram_bytes();
+    let low_ram = total_ram != 0 && total_ram <= LOW_RAM_LIMIT;
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
         if large_pages {
             mi_option_set_default(MI_OPTION_ALLOW_LARGE_OS_PAGES, 1);
             mi_option_set_default(MI_OPTION_PURGE_DELAY, 2000);
         } else {
-            mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+            let purge_ms = if low_ram { 10 } else { 200 };
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, purge_ms);
             mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
         }
     }

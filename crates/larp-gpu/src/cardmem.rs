@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+pub(crate) mod trim;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -493,6 +494,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    trim::start();
     let card = figures();
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
@@ -507,6 +509,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     let shortage = shortage(refused, delta.space, budget, next_budget);
     if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        if level > 0 {
+            trim::wake();
+        }
         tracing::info!(
             level,
             pool_mb = used >> 20,
@@ -750,6 +755,28 @@ pub(crate) fn asked_budget() -> u64 {
     ASKED.load(Relaxed)
 }
 
+/// Last cached DXGI figures without ever blocking or initializing D3D12
+/// (used by the background `remono-vram-trim` thread).
+pub(crate) fn cached_figures() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
+}
+
+/// Last cached effective card budget in bytes without ever creating a D3D12
+/// host device (safe in unit tests and lock-light hot paths), falling back to
+/// `--card-budget` when no DXGI sample has been taken yet.
+pub(crate) fn cached_budget() -> Option<u64> {
+    let cached = LOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .figures
+        .map(|f| f.budget)
+        .filter(|&b| b > 0);
+    cached.or_else(|| {
+        let asked = ASKED.load(Relaxed);
+        (asked > 0).then_some(asked)
+    })
+}
+
 /// Effective card budget in bytes (lowest of DXGI budget and `--card-budget`),
 /// falling back to `--card-budget` before the first DXGI query.
 pub(crate) fn effective_budget() -> Option<u64> {
@@ -791,6 +818,7 @@ pub(crate) fn fg_pressure_for(budget: u64) -> bool {
 /// is actively running, or on a 4 GB card whenever `frame_generation != off` was
 /// requested or the user opted into `LARP_LOW_VRAM_FG=1`.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn fg_pressure_active() -> bool {
     crate::dlssfg::generated_each() > 0
         || (ultra_tight_budget() && (low_vram_fg_reserved() || crate::dlssfg::requested()))
@@ -1133,11 +1161,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(moved_bytes)
         )
     });
+    let trim_info = trim::summary_line();
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{trim_info}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },

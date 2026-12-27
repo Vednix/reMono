@@ -585,15 +585,66 @@ fn wants_inputs() -> bool {
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
+/// Mid-VRAM (`<= 8 GB`) cap prevents a single hitch from ballooning `FrameGen` to ~212 MiB.
+const COPY_SLOTS_MID_VRAM: usize = 8;
 const COPY_SLOTS_LOW_VRAM: usize = 6;
+/// Steady-state slot count kept after transient scene-transition hitch bursts subside.
+const COPY_SLOTS_STEADY: usize = 4;
+const COPY_SLOTS_SHRINK_AFTER: Duration = Duration::from_secs(60);
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+static COPIES_PEAK_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn copy_slots_limit_for(budget: Option<u64>, fg_pressure: bool) -> usize {
+    const UNDER_5_GIB: u64 = 5 << 30;
+    const UNDER_9_5_GIB: u64 = (9 << 30) + (512 << 20);
+    match budget.filter(|&b| b > 0) {
+        Some(b) if b < UNDER_5_GIB && fg_pressure => COPY_SLOTS_LOW_VRAM,
+        Some(b) if b < UNDER_9_5_GIB => COPY_SLOTS_MID_VRAM,
+        _ => COPY_SLOTS,
+    }
+}
 
 fn copy_slots_limit() -> usize {
-    if crate::cardmem::ultra_tight_budget() && crate::cardmem::fg_pressure_active() {
-        COPY_SLOTS_LOW_VRAM
-    } else {
-        COPY_SLOTS
+    let budget = crate::cardmem::cached_budget();
+    copy_slots_limit_for(budget, crate::cardmem::fg_pressure_for(budget.unwrap_or(0)))
+}
+
+/// Drops idle input-copy pairs (`strong_count == 1`) above `steady` once high
+/// in-flight demand has been absent for `after`, returning dropped handles so
+/// callers can release D3D12 resources outside the pool mutex.
+fn shrink_idle_copies_inner<T>(
+    pool: &mut Vec<Arc<T>>,
+    peak_at: &mut Option<Instant>,
+    now: Instant,
+    steady: usize,
+    after: Duration,
+) -> Vec<Arc<T>> {
+    if pool.len() <= steady {
+        *peak_at = None;
+        return Vec::new();
     }
+    let in_flight = pool.iter().filter(|c| Arc::strong_count(c) > 1).count();
+    if in_flight > steady {
+        *peak_at = Some(now);
+        return Vec::new();
+    }
+    let Some(last_peak) = *peak_at else {
+        *peak_at = Some(now);
+        return Vec::new();
+    };
+    if now.duration_since(last_peak) < after {
+        return Vec::new();
+    }
+    let mut reclaimed = Vec::new();
+    let mut i = pool.len();
+    while pool.len() > steady && i > 0 {
+        i -= 1;
+        if Arc::strong_count(&pool[i]) == 1 {
+            reclaimed.push(pool.swap_remove(i));
+        }
+    }
+    *peak_at = (pool.len() > steady).then_some(now);
+    reclaimed
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -703,11 +754,35 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
+    let mut reclaimed = Vec::new();
+    let mut kept_after_shrink = 0usize;
     let mut pool = held(&COPIES);
-    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
-        CopySlot::Replace(index) => Some(index),
-        CopySlot::New => None,
+    if pool.len() > COPY_SLOTS_STEADY {
+        let mut peak = held(&COPIES_PEAK_AT);
+        reclaimed = shrink_idle_copies_inner(&mut pool, &mut peak, Instant::now(), COPY_SLOTS_STEADY, COPY_SLOTS_SHRINK_AFTER);
+        kept_after_shrink = pool.len();
+    }
+    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for) {
+        Some(CopySlot::Reuse(index)) => {
+            let chosen = pool[index].clone();
+            drop(pool);
+            if !reclaimed.is_empty() {
+                tracing::info!(
+                    reclaimed = reclaimed.len(),
+                    kept = kept_after_shrink,
+                    "frame generation: reclaimed idle input-copy slots after calm period"
+                );
+                drop(reclaimed);
+            }
+            return Some(chosen);
+        }
+        Some(CopySlot::Replace(index)) => Some(index),
+        Some(CopySlot::New) => None,
+        None => {
+            drop(pool);
+            drop(reclaimed);
+            return None;
+        }
     };
     let made = Arc::new(InputCopies {
         depth: texture(&made_for[0], INPUT_REST)?,
@@ -724,6 +799,18 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         pool[index] = made.clone();
     } else {
         pool.push(made.clone());
+        if pool.len() > COPY_SLOTS_STEADY {
+            *held(&COPIES_PEAK_AT) = Some(Instant::now());
+        }
+    }
+    drop(pool);
+    if !reclaimed.is_empty() {
+        tracing::info!(
+            reclaimed = reclaimed.len(),
+            kept = kept_after_shrink,
+            "frame generation: reclaimed idle input-copy slots after calm period"
+        );
+        drop(reclaimed);
     }
     Some(made)
 }
@@ -2419,5 +2506,45 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn copy_slots_limit_scales_by_vram_tier() {
+        use super::{COPY_SLOTS_LOW_VRAM, COPY_SLOTS_MID_VRAM, copy_slots_limit_for};
+        assert_eq!(copy_slots_limit_for(Some(3_250 << 20), true), COPY_SLOTS_LOW_VRAM);
+        assert_eq!(copy_slots_limit_for(Some(3_250 << 20), false), COPY_SLOTS_MID_VRAM);
+        assert_eq!(copy_slots_limit_for(Some(7_200 << 20), true), COPY_SLOTS_MID_VRAM);
+        assert_eq!(copy_slots_limit_for(Some(14_900 << 20), true), COPY_SLOTS);
+        assert_eq!(copy_slots_limit_for(None, true), COPY_SLOTS);
+    }
+
+    #[test]
+    fn idle_excess_copy_slots_reclaim_after_calm_without_touching_in_flight() {
+        use super::{COPY_SLOTS_SHRINK_AFTER, COPY_SLOTS_STEADY, shrink_idle_copies_inner};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut pool: Vec<_> = (0..10usize).map(Arc::new).collect();
+        let mut peak = Some(t0);
+
+        // Hold 5 slots in flight (> steady): must not shrink and refreshes peak timestamp.
+        let held_five: Vec<_> = pool[..5].to_vec();
+        let r = shrink_idle_copies_inner(&mut pool, &mut peak, t0 + Duration::from_secs(90), COPY_SLOTS_STEADY, COPY_SLOTS_SHRINK_AFTER);
+        assert!(r.is_empty());
+        assert_eq!(pool.len(), 10);
+
+        // Drop back to 2 in flight; still within 60 s calm window -> no shrink yet.
+        let _held_two: Vec<_> = held_five[..2].to_vec();
+        drop(held_five);
+        let r = shrink_idle_copies_inner(&mut pool, &mut peak, t0 + Duration::from_secs(120), COPY_SLOTS_STEADY, COPY_SLOTS_SHRINK_AFTER);
+        assert!(r.is_empty());
+        assert_eq!(pool.len(), 10);
+
+        // After 60 s calm, reclaims the 6 excess idle slots down to 4 without touching the 2 in-flight slots.
+        let r = shrink_idle_copies_inner(&mut pool, &mut peak, t0 + Duration::from_secs(160), COPY_SLOTS_STEADY, COPY_SLOTS_SHRINK_AFTER);
+        assert_eq!(r.len(), 6);
+        assert_eq!(pool.len(), COPY_SLOTS_STEADY);
+        assert!(r.iter().all(|arc| Arc::strong_count(arc) == 1));
+        assert_eq!(pool.iter().filter(|arc| Arc::strong_count(arc) > 1).count(), 2);
     }
 }

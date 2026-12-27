@@ -622,7 +622,7 @@ pub(crate) fn ready(
             match c {
                 Some(c) => {
                     let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
+                    let at = c.shadow.base_offset() + c.section.map_or(0, |s| s.0);
                     heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
                 }
                 None => heap.null_raw_uav_at(run.base + 1 + n as u32),

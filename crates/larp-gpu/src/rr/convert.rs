@@ -58,7 +58,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -70,6 +70,10 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     uint flags;
+    float near_plane;
+    float far_plane;
+    float toksvig_strength;
+    uint _pad0;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -77,6 +81,7 @@ Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float> depth_in : register(t6);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -92,6 +97,85 @@ float3 oct24(float3 gba) {
     n.x -= n.x >= 0.0 ? t : -t;
     n.y -= n.y >= 0.0 ? t : -t;
     return n;
+}
+
+float3 decode_normal(float4 normal_texel) {
+#if OCT24
+    float3 n = oct24(normal_texel.gba);
+#else
+    float3 n = normal_texel.rgb;
+#endif
+    float length_squared = dot(n, n);
+    return length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+}
+
+float decode_roughness(int2 p) {
+    float r = saturate(rough_in.Load(int3(p, 0))[ROUGH_CHANNEL]);
+#if GLOSS
+    r = 1.0 - r;
+#endif
+    return r;
+}
+
+float linear_depth(float d) {
+    float rz = (flags & 8u) != 0u ? d : 1.0 - d;
+    if (!(rz > 1e-6) || !isfinite(rz)) {
+        return 0.0;
+    }
+    return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
+}
+
+float3 eye_ray(int2 p) {
+    float2 ndc = float2(((float)p.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)p.y + 0.5) / height * 2.0);
+    return ndc.x / scale_x * right + ndc.y / scale_y * up - back;
+}
+
+// Plane-aware Toksvig normal-variance roughness broadening: suppresses
+// sub-pixel micro-normal specular shimmer on glossy floors, roads, and paint
+// under Ray Reconstruction while fading out above roughness 0.45..0.65.
+void toksvig(int2 p, float z, inout float3 n, inout float roughness) {
+    static const int2 around[8] = {
+        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+        int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+    };
+    float3 ray = eye_ray(p);
+    float3 centre = z * ray;
+    float tolerance = max(0.025, 0.015 * z);
+    float3 delta_n = 0.0;
+    float total = 2.0;
+    [unroll] for (uint i = 0u; i < 8u; ++i) {
+        int2 q = p + around[i];
+        if (q.x < 0 || q.y < 0 || q.x >= (int)width || q.y >= (int)height) {
+            continue;
+        }
+        float other_z = linear_depth(depth_in.Load(int3(q, 0)));
+        float4 other_t = normals_in.Load(int3(q, 0));
+        if (!(other_z > 0.0) || !all(isfinite(other_t)) || !any(other_t)) {
+            continue;
+        }
+        float3 other = other_z * eye_ray(q);
+        float on_plane = saturate(1.0 - abs(dot(n, other - centre)) / tolerance);
+        float3 other_n = decode_normal(other_t);
+        float other_r = decode_roughness(q);
+        float facing = saturate((dot(n, other_n) - 0.72) / 0.28);
+        float material = saturate((0.25 - abs(other_r - roughness)) / 0.18);
+        float weight = on_plane * facing * material * (i < 4u ? 1.0 : 0.70710678);
+        delta_n += weight * (other_n - n);
+        total += weight;
+    }
+    if (!any(delta_n != 0.0)) {
+        return;
+    }
+    float3 mean = n + delta_n / total;
+    float len = length(mean);
+    float3 axis = mean / max(len, 1e-4);
+    float variance = saturate((1.0 - len) / max(len, 0.25));
+    float broadened = sqrt(saturate(roughness * roughness + 0.15 * max(variance - 0.01, 0.0)));
+    float grazing = saturate((0.85 - abs(dot(axis, normalize(ray)))) / 0.55);
+    float amount = toksvig_strength * saturate((0.65 - roughness) / 0.20)
+        * max(0.96 * grazing, 0.85 * saturate(14.0 * variance));
+    n = normalize(lerp(n, axis, amount));
+    roughness = lerp(roughness, max(roughness, broadened), amount);
 }
 
 float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
@@ -142,30 +226,26 @@ void main(uint3 id : SV_DispatchThreadID) {
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-#if OCT24
-    float3 n = oct24(normal_texel.gba);
-#else
-    float3 n = normal_texel.rgb;
-#endif
-    float length_squared = dot(n, n);
-    n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
-#if GLOSS
-    roughness = 1.0 - roughness;
-#endif
+    float3 n = decode_normal(normal_texel);
+    float roughness = decode_roughness(int2(id.xy));
 #if SPECULAR == 2
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
-        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        float3 ray = normalize(eye_ray(int2(id.xy)));
         n_dot_v = dot(n, -ray);
     }
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
 #endif
+    if ((flags & 4u) != 0u && roughness < 0.65) {
+        float z = linear_depth(depth_in.Load(int3(id.xy, 0)));
+        if (z > 0.0) {
+            toksvig(int2(id.xy), z, n, roughness);
+        }
+    }
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);
     normals_out[id.xy] = float4(n, roughness);
@@ -230,8 +310,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// The views of one conversion: the seven inputs' (`t0..t6`) and the five outputs' (`u0..u4`).
+const VIEWS: u32 = 12;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -476,6 +556,46 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))
 }
 
+fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => {
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        }
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => {
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        }
+        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
+        _ => None,
+    }
+}
+
+fn parse_toksvig_strength(raw: Option<&str>) -> f32 {
+    let Some(s) = raw.map(str::trim) else { return 1.0 };
+    if s.is_empty() || s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") {
+        return 1.0;
+    }
+    if s.eq_ignore_ascii_case("0") || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+        return 0.0;
+    }
+    match s.parse::<f32>() {
+        Ok(v) if v.is_finite() => v.clamp(0.0, 1.0),
+        _ => 1.0,
+    }
+}
+
+fn toksvig_strength() -> f32 {
+    static STRENGTH: OnceLock<f32> = OnceLock::new();
+    *STRENGTH.get_or_init(|| {
+        let strength = parse_toksvig_strength(std::env::var("LARP_RR_TOKSVIG").ok().as_deref());
+        tracing::info!(
+            strength,
+            "Ray Reconstruction: plane-aware Toksvig normal-variance roughness filter (LARP_RR_TOKSVIG)"
+        );
+        strength
+    })
+}
+
 /// Writes the conversion's views into slot `slot` of `heap`, a null view
 /// for an output not made this frame (the shader's writes to it go
 /// nowhere); the slot's start for the root table.
@@ -486,6 +606,7 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    depth: Option<(&ID3D12Resource, DXGI_FORMAT)>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -507,13 +628,18 @@ fn make_views(
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        let (depth_res, depth_fmt) = match depth {
+            Some((res, fmt)) => (Some(res), fmt),
+            None => (None, DXGI_FORMAT_R32_FLOAT),
+        };
+        device.CreateShaderResourceView(depth_res, Some(&srv(depth_fmt)), at(6));
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
+            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(7 + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
@@ -522,10 +648,46 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(
+    render: [u32; 2],
+    view: Option<super::View>,
+    hit: bool,
+    reactive: bool,
+    depth_bound: bool,
+    planes: [f32; 2],
+    depth_inverted: bool,
+    toksvig: f32,
+) -> [u32; 20] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
+    let near = planes[0].min(planes[1]);
+    let far = planes[0].max(planes[1]);
+    let toksvig_on = depth_bound && camera.is_some() && near > 0.0 && far > near && far.is_finite() && toksvig > 0.0;
+    let flags = u32::from(hit)
+        | (u32::from(reactive) << 1)
+        | (u32::from(toksvig_on) << 2)
+        | (u32::from(depth_inverted) << 3);
+    let mut words = [
+        render[0],
+        render[1],
+        NOV.to_bits(),
+        u32::from(camera.is_some()),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        flags,
+        near.to_bits(),
+        far.to_bits(),
+        toksvig.to_bits(),
+        0,
+    ];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
@@ -540,6 +702,7 @@ fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
@@ -547,6 +710,9 @@ pub(super) fn record(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    depth: Option<&ID3D12Resource>,
+    planes: [f32; 2],
+    depth_inverted: bool,
     view: Option<super::View>,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
@@ -557,8 +723,15 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let depth_view = depth.and_then(|res| {
+        // SAFETY: live D3D12 depth texture.
+        let desc = unsafe { res.GetDesc() };
+        (desc.Width >= u64::from(render[0]) && desc.Height >= render[1])
+            .then(|| depth_srv_format(desc.Format).map(|fmt| (res, fmt)))
+            .flatten()
+    });
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, depth_view, &present);
+    let words = constants(render, view, hit.is_some(), color.is_some(), depth_view.is_some(), planes, depth_inverted, toksvig_strength());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -572,7 +745,7 @@ pub(super) fn record(
         list.list().SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list().SetComputeRootSignature(&made.root);
         list.list().SetPipelineState(&made.pso);
-        list.list().SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list().SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
         list.list().SetComputeRootDescriptorTable(1, table);
         list.list().Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
@@ -651,18 +824,35 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_twelve_views_a_slot() {
+        assert_eq!(VIEWS, 12);
+        assert_eq!(ring_descriptors(RING_SLOTS), 12 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 24 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 12 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 12 * 32);
+    }
+
+    #[test]
+    fn depth_srv_format_maps_depth_and_typeless_buffers_safely() {
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D32_FLOAT), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(
+            depth_srv_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D24_UNORM_S8_UINT), Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
+        assert_eq!(parse_toksvig_strength(None), 1.0);
+        assert_eq!(parse_toksvig_strength(Some("0")), 0.0);
+        assert_eq!(parse_toksvig_strength(Some("off")), 0.0);
+        assert_eq!(parse_toksvig_strength(Some("0.5")), 0.5);
+        assert_eq!(parse_toksvig_strength(Some("2.5")), 1.0);
     }
 
     #[test]
@@ -730,8 +920,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, None, [0.1, 1000.0], true, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, [0.1, 1000.0], true, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

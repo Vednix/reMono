@@ -1286,10 +1286,68 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[repr(align(64))]
+struct AlignedGlobalShard(std::sync::Mutex<()>);
+
+/// 64 cache-line-aligned per-block bind locks (`LARP_LOCK_SHARD`, default ON).
+/// Retail builds have 62 global blocks, giving a strict 1:1 block-to-shard mapping
+/// with zero cross-block contention across all 8 parallel recording threads.
+static GLOBAL_TABLE_SHARDS: [AlignedGlobalShard; 64] =
+    [const { AlignedGlobalShard(std::sync::Mutex::new(())) }; 64];
+
+fn global_lock_shard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_LOCK_SHARD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
+        if on {
+            tracing::info!("global tables: 64-way sharded bind lock enabled (LARP_LOCK_SHARD=1)");
+        }
+        on
+    })
+}
+
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
+    /// This thread is inside a bind that holds the fallback global lock (a block's setter
     /// may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bitmask of sharded global-table locks currently held by this thread (re-entrancy guard).
+    static HELD_GLOBAL_SHARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+struct ShardMaskGuard {
+    bit: u64,
+}
+
+impl Drop for ShardMaskGuard {
+    fn drop(&mut self) {
+        let _ = HELD_GLOBAL_SHARDS.try_with(|m| m.set(m.get() & !self.bit));
+    }
+}
+
+struct InsideGuard {
+    entered: bool,
+}
+
+impl Drop for InsideGuard {
+    fn drop(&mut self) {
+        if self.entered {
+            GLOBAL_TABLE_INSIDE.set(false);
+        }
+    }
+}
+
+#[inline]
+fn global_block_written(index: usize) -> bool {
+    let ok = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if ok {
+        std::sync::atomic::fence(Ordering::Acquire);
+    }
+    ok
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1313,36 +1371,75 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let sharded = global_lock_shard_enabled() && !larp_hle::thin_on();
+    let block_count = GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed);
+    if !sharded || block_count > 64 || index >= 64 {
+        if global_block_written(index) || GLOBAL_TABLE_INSIDE.get() {
+            return original(context, block);
+        }
+        let held = match GLOBAL_TABLE_LOCK.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if waited.is_power_of_two() {
+                    tracing::debug!(
+                        "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                         first binds",
+                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                    );
+                }
+                GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
+        // are kept from the draws being translated until it ends. Under the lock
+        // above: one rewrite at a time takes the tables' locks.
+        let drained = larp_hle::thin_drain();
+        let _inside = InsideGuard { entered: true };
+        GLOBAL_TABLE_INSIDE.set(true);
+        let result = original(context, block);
+        drop(_inside);
+        drop(drained);
+        drop(held);
+        return result;
+    }
+
+    if global_block_written(index) {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    let shard = index & 63;
+    let bit = 1u64 << shard;
+    let held_mask = HELD_GLOBAL_SHARDS.get();
+    if held_mask & bit != 0 {
+        return original(context, block);
+    }
+    let lock = &GLOBAL_TABLE_SHARDS[shard].0;
+    let held = match lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
+                    "global tables: a frame's first bind found another thread in block {index} {waited} times so far, \
+                     of {} first binds",
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            lock.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    if global_block_written(index) {
+        drop(held);
+        return original(context, block);
+    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
-    // are kept from the draws being translated until it ends. Under the lock
-    // above: one rewrite at a time takes the tables' locks.
-    let drained = larp_hle::thin_drain();
-    GLOBAL_TABLE_INSIDE.set(true);
+    HELD_GLOBAL_SHARDS.set(held_mask | bit);
+    let _mask_guard = ShardMaskGuard { bit };
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(drained);
+    drop(_mask_guard);
     drop(held);
     result
 }

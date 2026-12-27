@@ -100,10 +100,25 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
     },
     {
       id: 'nav-setup-pc',
-      title: en ? 'PC Setup · Hardware & BIOS ReBAR Check' : 'PC Setup · Diagnóstico do PC & BIOS ReBAR',
-      subtitle: en ? 'Check BIOS Resizable BAR, Game Mode, Hardware Scheduling, power plan & driver health' : 'Verificar Resizable BAR na BIOS, Modo de Jogo, HAGS, plano de energia e driver',
+      title: en ? 'PC Setup · Hardware, Large Pages, RAM XMP/Dual-Channel & ReBAR' : 'PC Setup · Diagnóstico do PC, Large Pages, RAM XMP/Dual-Channel & ReBAR',
+      subtitle: en
+        ? 'Check 2 MiB Large Pages, Dual-Channel & XMP/EXPO RAM, NVMe/SSD storage, BIOS ReBAR, HAGS, Power Plan & VBS'
+        : 'Verificar Large Pages 2 MiB, RAM Dual-Channel/XMP/EXPO, SSD/NVMe, ReBAR na BIOS, HAGS, plano de energia e VBS',
       category: 'PC Setup',
-      keywords: 'pc setup diagnostico rebar bios hags game mode energia driver gpu',
+      keywords: 'pc setup diagnostico rebar bios hags large pages selockmemoryprivilege ram dual channel single channel xmp docp expo ssd nvme hdd usb power plan energia vbs hvci driver gpu',
+      tags: ['Large Pages', 'XMP/Dual Channel', 'ReBAR', 'NVMe/SSD'],
+      tab: 'setup',
+      setupSub: 'pc',
+    },
+    {
+      id: 'nav-setup-f9-sensors',
+      title: en ? 'F9 Overlay · Live CPU Temperature & Sensors (Afterburner / Core Temp / HWiNFO64)' : 'Overlay F9 · Temperatura da CPU & Sensores ao Vivo (Afterburner / Core Temp / HWiNFO64)',
+      subtitle: en
+        ? 'Zero-driver shared-memory telemetry: automatically reads CPU temp/clock from HWiNFO64, MSI Afterburner, or Core Temp'
+        : 'Telemetria zero-driver por memória compartilhada: lê temperatura/clock da CPU direto do HWiNFO64, MSI Afterburner ou Core Temp',
+      category: 'PC Setup',
+      keywords: 'f9 overlay hud cpu temp temperatura sensores msi afterburner core temp hwinfo64 clock throttling',
+      tags: ['F9 HUD', 'Afterburner', 'Core Temp', 'HWiNFO64'],
       tab: 'setup',
       setupSub: 'pc',
     },

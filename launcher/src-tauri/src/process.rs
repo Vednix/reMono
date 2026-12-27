@@ -103,6 +103,12 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
         return;
     };
+    let cleaned = crate::pcsetup::clean_stray_shader_sources(&dir);
+    if cleaned > 0 {
+        output.note(&format!(
+            "Auto-cleaned {cleaned} stray source/doc file(s) from shader-replace (only compiled .dxil files belong there)."
+        ));
+    }
     let audit = crate::pcsetup::audit_shader_replace(&dir);
     if audit.foreign_files.is_empty() {
         return;

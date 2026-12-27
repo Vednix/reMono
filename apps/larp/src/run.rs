@@ -336,6 +336,10 @@ pub fn run(
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     crate::hooks::remono_re_patches(&hash, image.base());
+    crate::script_rate::install(&hash, image.base());
+    crate::water_glass::install(&hash, image.base());
+    crate::occlusion_recomp::install(&hash, image.base());
+    crate::title_opt::install(&hash, image.base(), image.info());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

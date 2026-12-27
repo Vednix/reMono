@@ -461,7 +461,7 @@ impl<H: Send + Sync> SlotTag<H> {
 }
 
 static ZERO_SOURCE: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-static PENDING_ZEROS: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+static PENDING_ZEROS: Mutex<Vec<(ID3D12Resource, u64, u64)>> = Mutex::new(Vec::new());
 static ZEROS_WAITING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn zero_source() -> Option<&'static ID3D12Resource> {
@@ -470,19 +470,25 @@ pub(crate) fn zero_source() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
-fn queue_zero<T: Clone>(pending: &Mutex<Vec<(T, u64)>>, waiting: &AtomicBool, needs_zero: bool, dst: &T, size: u64) {
+fn queue_zero<T: Clone>(pending: &Mutex<Vec<(T, u64, u64)>>, waiting: &AtomicBool, needs_zero: bool, dst: &T, size: u64) {
     if needs_zero {
         let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
-        queue.push((dst.clone(), size));
+        queue.push((dst.clone(), 0, size));
         waiting.store(true, Release);
     }
+}
+
+pub(crate) fn queue_zero_at(dst: &ID3D12Resource, offset: u64, size: u64) {
+    let mut queue = PENDING_ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push((dst.clone(), offset, size));
+    ZEROS_WAITING.store(true, Release);
 }
 
 pub(crate) fn zeros_waiting() -> bool {
     ZEROS_WAITING.load(Acquire)
 }
 
-pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64)> {
+pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64, u64)> {
     let mut queue = PENDING_ZEROS.lock().unwrap_or_else(|e| e.into_inner());
     ZEROS_WAITING.store(false, Release);
     std::mem::take(&mut *queue)
@@ -825,7 +831,7 @@ mod tests {
         assert_eq!((reused.heap_id, reused.offset), (id, 0));
         queue_zero(&pending, &waiting, reused.needs_zero, &reused.offset, reused.bytes);
         assert!(waiting.load(Acquire));
-        assert_eq!(*pending.lock().unwrap(), [(0, ALIGN)]);
+        assert_eq!(*pending.lock().unwrap(), [(0, 0, ALIGN)]);
         let split = slot(slabs, PoolKind::Owned, ALIGN);
         assert_eq!((split.heap_id, split.offset, split.needs_zero), (id, ALIGN, true));
     }
