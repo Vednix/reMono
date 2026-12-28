@@ -1020,9 +1020,32 @@ fn trace_us() -> u64 {
 const PATH_SLOW_US: u64 = 1_000;
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
-/// `BACKS_MOST * 2 <= 96` total so idle lists never hoard `Pool::Bind` or
-/// allocator VRAM.
+/// `BACKS_MOST * 2 <= 96` total so idle lists never hoard `Pool::Bind`,
+/// allocator VRAM, or excess warm `draw::State` L3 cache footprint.
 const BACKS_MOST: usize = 48;
+
+/// `LARP_BACKS_REUSE` (default ON): allows `back_list()` to pop detached
+/// (`host == None`) back-lists from `BACKS` so `reset()` attaches a pooled
+/// `HostList` instead of leaking 48 zombie entries and allocating a fresh
+/// `Box<List>` + `State` + 12 KiB `RecordCache` on every command list.
+#[inline(always)]
+fn backs_reuse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_BACKS_REUSE") {
+            Ok(v) => {
+                let s = v.trim();
+                !(s == "0"
+                    || s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("no"))
+            }
+            Err(_) => true,
+        };
+        tracing::info!(enabled = on, "reMono (LARP_BACKS_REUSE): reuse detached hostless back-lists from BACKS pool");
+        on
+    })
+}
 
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
@@ -1523,16 +1546,22 @@ impl Drop for Recording {
 }
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+/// One kept is taken if its host list is absent (detached on submit, to be
+/// re-attached from `IDLE` at `reset`) or matches `kind`'s queue type
+/// ([`compute_for`]).
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
+    let reuse_hostless = backs_reuse_enabled();
     let kept = {
         let mut backs = held(&BACKS[usize::from(compute)]);
         let at = backs.iter().rposition(|&back| {
             // SAFETY: a list of ours nobody uses.
             let host = unsafe { &(*(back as *const List)).host };
-            host.as_ref().is_some_and(|host| host.compute == compute)
+            if reuse_hostless {
+                host.as_ref().is_none_or(|host| host.compute == compute)
+            } else {
+                host.as_ref().is_some_and(|host| host.compute == compute)
+            }
         });
         at.map(|at| backs.swap_remove(at))
     };
@@ -4261,5 +4290,20 @@ mod upload_tests {
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
         assert_eq!(list.thin.retained.slots, [0; super::RETAIN_SLOTS]);
+    }
+
+    #[test]
+    fn detached_hostless_back_list_is_reused_from_pool() {
+        let pool = usize::from(super::compute_for(0));
+        let raw = Box::into_raw(super::super::back_list_boxed(0)) as usize;
+        // Verify a newly created back-list starts hostless (identical to post-detach).
+        assert!(unsafe { (*(raw as *const List)).host.is_none() });
+        {
+            let mut backs = super::held(&super::BACKS[pool]);
+            backs.push(raw);
+        }
+        let popped = super::back_list(0) as usize;
+        assert_eq!(popped, raw, "back_list must reuse hostless detached shells from BACKS");
+        unsafe { drop(Box::from_raw(popped as *mut List)) };
     }
 }

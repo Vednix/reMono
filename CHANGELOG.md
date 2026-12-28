@@ -2,6 +2,27 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.20
+
+Clean-room command-list pool, multi-table descriptor-cache, and overlay SIMD optimization release — fixes a 100%-miss detached back-list pool leak in `list/thin.rs`, extends `own_table_cache` and zero-scratch standing-table binds to multi-table stages in `draw.rs`, and accelerates HUD canvas rendering with zero-copy pixel ownership and bit-exact AVX2 span blending. Verified across a balanced 6-run Downtown 60 s `A-B-B-A-A-B` sweep (**`+1.14 FPS / +3.23%`** mean, **`P50 -0.97 ms`**, **`P95 -1.07 ms`**, **`P99 -1.03 ms / -2.61%`**, **`closes -3.00%`**, 3/3 pairs won, 0 errors), while preserving **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD RDNA 1 GPUs.
+
+### Engine (`reMono.exe`)
+- **Detached Back-List Pool Reuse Fix (`LARP_BACKS_REUSE`, default ON — `crates/larp-gpu/src/list/thin.rs`):**
+  - Fixed `back_list()` checking `host.as_ref().is_some_and(|h| h.compute == compute)` on `BACKS[pool]`, which had a `0%` hit rate after `detach()` took `list.host` (`None`), clogging `BACKS` with 48 unused entries and forcing fresh `Box<List>` + `State::default()` + 12 KiB `RecordCache` allocations on every command list. Switching to `is_none_or(|h| h.compute == compute)` (keeping `BACKS_MOST = 48` so the warm `State` working set stays inside L3 cache) eliminated `RecordCache::default()` (`879M` profile blocks), `mi_malloc_aligned`, and `Mutex::lock_contended` from the Top 35 CPU hotspots and cut `thin::Recording::run_slice` samples by **`-75%`**.
+- **Multi-Table `own_table_cache`, Zero-Scratch Multi-Table Fast Path & Fast Byte-View Collector (`LARP_MULTI_OWN_CACHE`, default ON — `crates/larp-gpu/src/draw.rs`):**
+  - Extended `own_table_cache` (keyed by `(chunk, offset, table_plan_ptr, writes)`) and added `Source::CachedOwn` + automatic chunk-rollover retry so multi-table stages (2+ descriptor tables) reuse cached byte-view scratch placements instead of re-entering `State::stand()`, copying `built.words`, and re-resolving `view_entry()` on every draw.
+  - Added `try_multi_table_fast()` zero-scratch stack fast path for `2..=4`-table stages sharing one scratch chunk (zero `TableScratch` checkout/clear).
+  - Replaced `built.bytes.iter().filter_map(...)` (`4.01B` profile blocks) with specialized `collect_byte_views()` hoisting `every_slot` and `picks.is_empty()`, inlined `Built::begin_owe()`/`note_owed()` in the remaining `stand()` retake/dirty loops, and guarded `SlotTable::forget()` on `std::mem::take(&mut self.used)` so `State::clear()` skips untouched `Box<Built>` boxes.
+- **Zero-Copy Overlay Canvas & Bit-Exact AVX2 Span Blending (`LARP_FAST_CANVAS`, default ON — `crates/larp-gpu/src/overlay/canvas.rs`, `overlay.rs`):**
+  - Stored `Canvas::px` natively as `Vec<[u8; 4]>` so `Canvas::into_floating()` transfers pixels in `O(1)` with zero allocation or copy, and vectorized `blend_span()` with bit-exact AVX2 fixed-point premultiplied alpha blending (`_mm256_mulhi_epu16(..., 0x8081) >> 7`, unit-tested bit-exact across all channel/alpha combinations), eliminating `2.07B` profile block executions from the HUD redraw path.
+- **Fresh 3-Pass Steady-State MSVC `x86-64-v3` Fat-LTO + PGO Build & Controlled Verification (`0` errors, `0` MinGW DLLs, 3 consecutive full-res visual frames verified):**
+  - **Downtown 60 s · `2560×1440` Series X RT · DLSS Quality (K) (`v1.2.19 → v1.2.20`, 6-run balanced `A-B-B-A-A-B`):** `35.399 → 36.542 FPS (+1.143 FPS / +3.23%)`, **`P50 28.21 → 27.24 ms (-3.44%)`**, **`P95 35.03 → 33.96 ms (-3.05%)`**, **`P99 39.26 → 38.23 ms (-1.03 ms / -2.61%)`**, **`close 10.12 → 9.81 ms (-3.00%)`**, `draws/frame 5,680 → 5,825 (+2.55%)`.
+  - **6 GB Tier-1 (`--card-budget 5200`, `1280×720` Series S FSR Quality):** `40.23 FPS`, `P95 31.23 ms`, `P99 36.59 ms`, `vram 4,423 / 5,037 MiB`, `refused_total=0`, `0` errors.
+  - **4 GB Low-VRAM (`--card-budget 3250`, `1280×720` Series S FSR Quality, `LARP_LOW_VRAM=1`):** `37.09 FPS`, `P95 32.70 ms`, `P99 37.05 ms`, `vram 3,060 / 3,090 MiB`, `refused_total=0`, `0` errors.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.20+`).
+
 ## 1.2.19
 
 Clean-room CPU, descriptor-pipeline, audio-codec, and input-polling optimization release — cuts Windows kernel overhead by **`-28.5%`** (`74.6 s → 53.4 s` per 60 s pass), improves deterministic Downtown 1440p Series X RT native FPS (`+0.47 FPS` mean, **`P99 -0.94 ms / -2.52%`**, `P95 -0.35 ms`, `P50 -0.26 ms`, `closes -1.31%`, `prep -1.22%`), and preserves **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD RDNA 1 GPUs.

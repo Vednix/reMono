@@ -9,11 +9,66 @@ use std::cell::RefCell;
 /// How much larger the figures (Bahnschrift) are drawn than the size asked.
 pub(crate) const FIGURES: f32 = 1.18;
 
+/// `LARP_FAST_CANVAS` (default ON): AVX2 fixed-point span blending in overlay canvas.
+#[inline(always)]
+fn opt_fast_canvas() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FAST_CANVAS") {
+        Ok(v) => {
+            let s = v.trim();
+            !(s == "0"
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
+    })
+}
+
+/// Exact AVX2 fixed-point premultiplied alpha blend over `[u8; 4]` RGBA pixels:
+/// `dst[c] = (src[c] + (dst[c] * inv + 127) / 255).min(255)` (bit-exact with scalar).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_span_avx2(span: &mut [[u8; 4]], sr: u16, sg: u16, sb: u16, sa: u16, inv: u16) {
+    use std::arch::x86_64::*;
+    let inv_v = _mm256_set1_epi16(inv as i16);
+    let c127 = _mm256_set1_epi16(127);
+    let magic = _mm256_set1_epi16(0x8081u16 as i16);
+    let src_v = _mm256_setr_epi16(
+        sr as i16, sg as i16, sb as i16, sa as i16,
+        sr as i16, sg as i16, sb as i16, sa as i16,
+        sr as i16, sg as i16, sb as i16, sa as i16,
+        sr as i16, sg as i16, sb as i16, sa as i16,
+    );
+    let ptr = span.as_mut_ptr() as *mut u8;
+    let n = span.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        unsafe {
+            let p = ptr.add(i * 4);
+            let d16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p as *const __m128i));
+            let prod = _mm256_add_epi16(_mm256_mullo_epi16(d16, inv_v), c127);
+            let div = _mm256_srli_epi16::<7>(_mm256_mulhi_epu16(prod, magic));
+            let sum = _mm256_add_epi16(src_v, div);
+            let lo = _mm256_castsi256_si128(sum);
+            let hi = _mm256_extracti128_si256::<1>(sum);
+            _mm_storeu_si128(p as *mut __m128i, _mm_packus_epi16(lo, hi));
+        }
+        i += 4;
+    }
+    for dst in &mut span[i..] {
+        dst[0] = (sr + (u16::from(dst[0]) * inv + 127) / 255).min(255) as u8;
+        dst[1] = (sg + (u16::from(dst[1]) * inv + 127) / 255).min(255) as u8;
+        dst[2] = (sb + (u16::from(dst[2]) * inv + 127) / 255).min(255) as u8;
+        dst[3] = (sa + (u16::from(dst[3]) * inv + 127) / 255).min(255) as u8;
+    }
+}
+
 /// A premultiplied RGBA picture (bytes R, G, B, A).
 pub(crate) struct Canvas {
     pub w: u32,
     pub h: u32,
-    pub px: Vec<u8>,
+    pub px: Vec<[u8; 4]>,
     /// The face of the texts from here on.
     pub face: Face,
     /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
@@ -54,7 +109,7 @@ impl Canvas {
         Canvas {
             w,
             h,
-            px: vec![0; (w * h * 4) as usize],
+            px: vec![[0; 4]; (w * h) as usize],
             face: Face::Plain,
             k: 1.0,
         }
@@ -66,9 +121,9 @@ impl Canvas {
             return;
         }
         let a = alpha.min(1.0);
-        let i = ((y as u32 * self.w + x as u32) * 4) as usize;
+        let i = (y as u32 * self.w + x as u32) as usize;
         let keep = 1.0 - a;
-        let p = &mut self.px[i..i + 4];
+        let p = &mut self.px[i];
         p[0] = (f32::from(r) * a + f32::from(p[0]) * keep).round() as u8;
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
@@ -154,17 +209,12 @@ impl Canvas {
         w as f32
     }
 
-    /// Converts this premultiplied RGBA canvas directly into a `FloatingPicture`.
+    /// Converts this premultiplied RGBA canvas directly into a `FloatingPicture` (zero-copy).
     pub fn into_floating(self) -> super::FloatingPicture {
-        let pixels = self
-            .px
-            .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
-            .collect();
         super::FloatingPicture {
             width: self.w,
             height: self.h,
-            pixels,
+            pixels: self.px,
         }
     }
 
@@ -335,16 +385,20 @@ impl Canvas {
         let sg = (u16::from(color[1]) * sa + 127) / 255;
         let sb = (u16::from(color[2]) * sa + 127) / 255;
         let inv = 255 - sa;
-        let row_start = (py as usize * self.w as usize + x0) * 4;
-        let row_end = (py as usize * self.w as usize + x1) * 4;
+        let row_start = py as usize * self.w as usize + x0;
+        let row_end = py as usize * self.w as usize + x1;
+        let span = &mut self.px[row_start..row_end];
         if inv == 0 {
-            let px_val = [sr as u8, sg as u8, sb as u8, 255u8];
-            for dst in self.px[row_start..row_end].chunks_exact_mut(4) {
-                dst.copy_from_slice(&px_val);
-            }
+            span.fill([sr as u8, sg as u8, sb as u8, 255u8]);
             return;
         }
-        for dst in self.px[row_start..row_end].chunks_exact_mut(4) {
+        #[cfg(target_arch = "x86_64")]
+        if span.len() >= 4 && opt_fast_canvas() && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked above.
+            unsafe { blend_span_avx2(span, sr, sg, sb, sa, inv) };
+            return;
+        }
+        for dst in span {
             dst[0] = (sr + (u16::from(dst[0]) * inv + 127) / 255).min(255) as u8;
             dst[1] = (sg + (u16::from(dst[1]) * inv + 127) / 255).min(255) as u8;
             dst[2] = (sb + (u16::from(dst[2]) * inv + 127) / 255).min(255) as u8;
@@ -786,12 +840,12 @@ impl Canvas {
                 let fall = 1.0 - d2 * inv_r2;
                 let a = peak_alpha * fall * fall * clip_cov;
                 if a > 0.004 {
-                    let i = (row_base + px as usize) * 4;
+                    let p = &mut self.px[row_base + px as usize];
                     let inv = 1.0 - a;
-                    self.px[i] = (cr * a + f32::from(self.px[i]) * inv).min(255.0) as u8;
-                    self.px[i + 1] = (cg * a + f32::from(self.px[i + 1]) * inv).min(255.0) as u8;
-                    self.px[i + 2] = (cb * a + f32::from(self.px[i + 2]) * inv).min(255.0) as u8;
-                    self.px[i + 3] = (255.0 * a + f32::from(self.px[i + 3]) * inv).min(255.0) as u8;
+                    p[0] = (cr * a + f32::from(p[0]) * inv).min(255.0) as u8;
+                    p[1] = (cg * a + f32::from(p[1]) * inv).min(255.0) as u8;
+                    p[2] = (cb * a + f32::from(p[2]) * inv).min(255.0) as u8;
+                    p[3] = (255.0 * a + f32::from(p[3]) * inv).min(255.0) as u8;
                 }
             }
         }
@@ -1151,5 +1205,55 @@ impl Gdi {
                 .collect();
             Some((w, h, mask))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn blend_span_avx2_matches_scalar_bit_exact() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 64] {
+            let mut seed = 0x1234_5678u32 ^ (len as u32);
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            };
+            let base: Vec<[u8; 4]> = (0..len).map(|_| [next(), next(), next(), next()]).collect();
+            for sa in [1u16, 2, 63, 127, 128, 191, 254] {
+                let inv = 255 - sa;
+                for color in [[0u8, 0, 0], [255, 255, 255], [70, 204, 255], [253, 116, 175]] {
+                    let sr = (u16::from(color[0]) * sa + 127) / 255;
+                    let sg = (u16::from(color[1]) * sa + 127) / 255;
+                    let sb = (u16::from(color[2]) * sa + 127) / 255;
+                    let mut scalar = base.clone();
+                    for dst in &mut scalar {
+                        dst[0] = (sr + (u16::from(dst[0]) * inv + 127) / 255).min(255) as u8;
+                        dst[1] = (sg + (u16::from(dst[1]) * inv + 127) / 255).min(255) as u8;
+                        dst[2] = (sb + (u16::from(dst[2]) * inv + 127) / 255).min(255) as u8;
+                        dst[3] = (sa + (u16::from(dst[3]) * inv + 127) / 255).min(255) as u8;
+                    }
+                    let mut avx = base.clone();
+                    unsafe { blend_span_avx2(&mut avx, sr, sg, sb, sa, inv) };
+                    assert_eq!(avx, scalar, "mismatch len={len} sa={sa} color={color:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn into_floating_preserves_dimensions_and_pixels_zero_copy() {
+        let mut c = Canvas::new(16, 4);
+        c.fill_rect(2.0, 1.0, 10.0, 2.0, [70, 204, 255], 0.5);
+        let expected = c.px.clone();
+        let fp = c.into_floating();
+        assert_eq!(fp.width, 16);
+        assert_eq!(fp.height, 4);
+        assert_eq!(fp.pixels, expected);
     }
 }

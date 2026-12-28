@@ -743,12 +743,12 @@ fn mini_strip(panel: &Panel, k: f32) -> Option<FloatingPicture> {
     if spinner {
         let mut x = 40.0;
         let phase = f32::from(panel.rows[0].spans[0].column) * std::f32::consts::TAU / 16.0;
-        for (i, pixel) in c.px.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in c.px.iter_mut().enumerate() {
             let dx = (i % c.w as usize) as f32 / k - 21.0;
             let dy = (i / c.w as usize) as f32 / k - 17.0;
             let angle = (dy.atan2(dx) - phase).rem_euclid(std::f32::consts::TAU);
             if (dx.hypot(dy) - 9.0).abs() < 1.6 && angle > 1.2 {
-                pixel.copy_from_slice(&[70, 204, 255, 255]);
+                *pixel = [70, 204, 255, 255];
             }
         }
         let mut previous = "";
@@ -775,9 +775,9 @@ fn mini_strip(panel: &Panel, k: f32) -> Option<FloatingPicture> {
             return None;
         }
         let mut pixels = Vec::with_capacity((width * height) as usize);
-        for (y, row) in c.px.chunks_exact(c.w as usize * 4).enumerate() {
+        for (y, row) in c.px.chunks_exact(c.w as usize).enumerate() {
             let fy = y as f32 / (height - 1) as f32;
-            for (x, p) in row.chunks_exact(4).take(width as usize).enumerate() {
+            for (x, p) in row.iter().take(width as usize).enumerate() {
                 let under = 0.45 * (1.0 - f32::from(p[3]) / 255.0);
                 let tint = under * x as f32 / (width - 1) as f32;
                 let add = |i: usize, value: f32| (f32::from(p[i]) + value).round() as u8;
