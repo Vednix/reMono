@@ -218,8 +218,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
-    float3 specular = specular_in[id.xy].rgb;
+    float3 albedo_raw = albedo_in[id.xy].rgb;
+    float3 specular_raw = specular_in[id.xy].rgb;
+    float3 albedo = all(isfinite(albedo_raw)) ? max(albedo_raw, 0.0) : float3(0.0, 0.0, 0.0);
+    float3 specular = all(isfinite(specular_raw)) ? max(specular_raw, 0.0) : float3(0.0, 0.0, 0.0);
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -228,6 +230,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     float3 n = decode_normal(normal_texel);
     float roughness = decode_roughness(int2(id.xy));
+    if ((flags & 4u) != 0u && roughness < 0.65) {
+        float z = linear_depth(depth_in.Load(int3(id.xy, 0)));
+        if (z > 0.0) {
+            toksvig(int2(id.xy), z, n, roughness);
+        }
+    }
 #if SPECULAR == 2
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
@@ -239,13 +247,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
+    specular = all(isfinite(specular)) ? max(specular, 0.0) : float3(0.0, 0.0, 0.0);
 #endif
-    if ((flags & 4u) != 0u && roughness < 0.65) {
-        float z = linear_depth(depth_in.Load(int3(id.xy, 0)));
-        if (z > 0.0) {
-            toksvig(int2(id.xy), z, n, roughness);
-        }
-    }
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);
     normals_out[id.xy] = float4(n, roughness);

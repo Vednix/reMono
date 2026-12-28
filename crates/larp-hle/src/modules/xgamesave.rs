@@ -220,6 +220,55 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+fn save_retry_budget_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_SAVE_RETRY_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(1000)
+            .min(5000)
+    })
+}
+
+fn is_transient_lock_err(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    // Windows ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Retries a filesystem operation briefly when Windows antivirus, cloud sync, or
+/// backup indexers transiently hold a handle on a newly written save file or folder.
+fn retry_transient_io_with<T, F>(budget_ms: u64, mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    const BACKOFF_MS: &[u64] = &[10, 20, 40, 80, 120, 160, 200, 200, 200];
+    let mut waited = 0u64;
+    let mut step = 0usize;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_transient_lock_err(&e) && waited < budget_ms => {
+                let delay = BACKOFF_MS[step.min(BACKOFF_MS.len() - 1)].min(budget_ms - waited);
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                waited = waited.saturating_add(delay);
+                step += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn retry_transient_io<T, F>(op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    retry_transient_io_with(save_retry_budget_ms(), op)
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -230,27 +279,30 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        retry_transient_io(|| std::fs::remove_dir_all(&staged))?;
     }
-    std::fs::create_dir_all(&staged)?;
+    retry_transient_io(|| std::fs::create_dir_all(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(data)?;
-        file.sync_all()
+        retry_transient_io(|| {
+            let mut file = std::fs::File::create(&path)?;
+            file.write_all(data)?;
+            file.sync_all()
+        })
     };
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| copy_flushed(from, &path))?,
+            Source::Kept(from) => retry_transient_io(|| std::fs::hard_link(from, &path))
+                .or_else(|_| retry_transient_io(|| copy_flushed(from, &path)))?,
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let final_dir = dir.join(format!("v{number}"));
+    retry_transient_io(|| std::fs::rename(&staged, &final_dir))?;
     Ok(())
 }
 
@@ -258,7 +310,7 @@ fn commit(
 // previous version may be removed immediately on a volume without hard links.
 fn copy_flushed(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut source = std::fs::File::open(from)?;
-    let mut target = std::fs::File::create_new(to)?;
+    let mut target = std::fs::File::create(to)?;
     std::io::copy(&mut source, &mut target)?;
     target.sync_all()
 }
@@ -560,6 +612,30 @@ impl Update {
         }
         S_OK
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_transient_io_recovers_sharing_violation_and_stops_on_permanent_error() {
+    let mut attempts = 0u32;
+    let res = retry_transient_io_with(100, || {
+        attempts += 1;
+        if attempts < 3 {
+            Err(std::io::Error::from_raw_os_error(32))
+        } else {
+            Ok(42u32)
+        }
+    });
+    assert_eq!(res.unwrap(), 42);
+    assert_eq!(attempts, 3);
+
+    let mut perm_attempts = 0u32;
+    let perm: std::io::Result<()> = retry_transient_io_with(100, || {
+        perm_attempts += 1;
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+    });
+    assert!(perm.is_err());
+    assert_eq!(perm_attempts, 1);
 }
 
 #[cfg(test)]

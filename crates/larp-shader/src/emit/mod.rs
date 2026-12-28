@@ -703,6 +703,14 @@ pub fn kills_go_on_unread() -> &'static [String] {
 /// no translation ([`kills_go_on_key_of`]), so the keys of the hosts and runs it changes
 /// nothing for stay as they were.
 pub fn kills_go_on_key() -> Option<String> {
+    // BEGIN AMD FIX
+    if lower::host_is_amd() {
+        return Some(match kills_go_on_key_of(no_live_quads(), kills_go_on(), true, kills_go_on_default()) {
+            Some(k) => format!("{k}+canon-br"),
+            None => "canon-br".to_owned(),
+        });
+    }
+    // END AMD FIX
     kills_go_on_key_of(no_live_quads(), kills_go_on(), lower::host_is_amd(), kills_go_on_default())
 }
 

@@ -753,6 +753,17 @@ impl Module {
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             self.narrow_raw_loads();
         }
+        // BEGIN AMD FIX
+        // AMD's RDNA 1 DXIL compiler (`amdxc64`) miscompiles `br i1 (xor i1 %c, true), T, F`
+        // when `%c` is an `icmp ne 0, %x`: its equality propagation forgets the `xor` polarity
+        // and replaces `%x` with `0` on the false edge `F` (where `%x != 0`), zeroing live
+        // shadow tile visibility (`9991e29feaa26e3e`) and window reflection masks
+        // (`a14c1da4be7b9837`). Flipping negated conditional branches to `CondBr(%c, F, T)`
+        // eliminates the driver miscompilation and lets DCE drop the redundant `xor`.
+        if crate::emit::host_is_amd() && passes & FOLD != 0 {
+            self.canonicalize_negated_branches();
+        }
+        // END AMD FIX
         if passes & DEAD != 0 {
             self.drop_dead();
             self.dedup_barriers();
@@ -763,6 +774,35 @@ impl Module {
         }
     }
 
+    // BEGIN AMD FIX
+    fn canonicalize_negated_branches(&mut self) {
+        for idx in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[idx].term else {
+                continue;
+            };
+            let mut flipped = false;
+            while let V::Inst(id) = c {
+                let inner = match self.insts[id as usize].op {
+                    Op::Bin(Bin::Xor, a, b) if self.int_k(b) == Some((1, 1)) => a,
+                    Op::Bin(Bin::Xor, a, b) if self.int_k(a) == Some((1, 1)) => b,
+                    Op::Select(cond, tv, fv)
+                        if self.int_k(tv) == Some((1, 0)) && self.int_k(fv) == Some((1, 1)) =>
+                    {
+                        cond
+                    }
+                    _ => break,
+                };
+                c = inner;
+                std::mem::swap(&mut t, &mut f);
+                flipped = true;
+            }
+            if flipped {
+                self.blocks[idx].term = Some(Term::CondBr(c, t, f));
+            }
+        }
+    }
+
+    // END AMD FIX
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
         let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
             return None;
@@ -13312,4 +13352,43 @@ mod pr3145_tests {
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
     }
+    // BEGIN AMD FIX
+
+    #[test]
+    fn canonicalize_negated_branches_flips_xor_and_select() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let b_zero = s.m.new_block();
+        let b_nz = s.m.new_block();
+        let b_done = s.m.new_block();
+        let lane = s.op(entry, "flattenedThreadIdInGroup", Attr::ReadNone, s.t.i32, 96, &[]);
+        let zero = s.m.i32(0);
+        let cmp = s.m.cmp(entry, pred::NE, zero, lane);
+        let t = s.m.bool(true);
+        let neg = s.m.bin(entry, Bin::Xor, cmp, t);
+        s.m.terminate(entry, Term::CondBr(neg, b_zero, b_nz));
+        s.m.terminate(b_zero, Term::Br(b_done));
+        s.m.terminate(b_nz, Term::Br(b_done));
+        let p = s.m.phi(b_done, s.t.i32);
+        s.m.set_phi(p, vec![(zero, b_zero), (lane, b_nz)]);
+        let ptr = s.m.global("out", s.t.i32, 3);
+        s.m.store(b_done, ptr, p);
+        s.m.terminate(b_done, Term::Ret);
+
+        s.m.canonicalize_negated_branches();
+        s.m.drop_dead();
+
+        assert!(
+            matches!(s.m.blocks[entry].term, Some(Term::CondBr(c, a, b)) if c == cmp && a == b_nz && b == b_zero),
+            "negated branch should flip to CondBr(cmp, b_nz, b_zero), got {:?}",
+            s.m.blocks[entry].term,
+        );
+        let has_xor = s.m.blocks[entry]
+            .body
+            .iter()
+            .any(|&id| matches!(s.m.insts[id as usize].op, Op::Bin(Bin::Xor, _, _)));
+        assert!(!has_xor, "redundant xor should be eliminated by DCE");
+    }
+    // END AMD FIX
 }

@@ -2081,12 +2081,38 @@ fn streamline_frame(
     constants.prev_clip_to_clip = single(&before.clip_to_clip_of(&view));
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
-    // upscaler's scale (to pixels of the vectors' texture) over that size,
-    // as prior fork gives it.
-    constants.mvec_scale = [
-        scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32,
-        scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32,
-    ];
+    // upscaler's scale (to pixels of the vectors' texture) over that size.
+    // Diagnostic switch `LARP_FG_MVEC_NORMALIZE=0` passes `vectors_scale`
+    // directly without dividing by `vectors_size` for motion-vector A/B checks.
+    static MVEC_NORMALIZE: OnceLock<bool> = OnceLock::new();
+    let normalize = *MVEC_NORMALIZE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FG_MVEC_NORMALIZE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        );
+        if !on {
+            tracing::info!("DLSS frame generation: raw un-normalized motion vector scale active (LARP_FG_MVEC_NORMALIZE=0)");
+        }
+        on
+    });
+    constants.mvec_scale = if normalize {
+        [
+            scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32,
+            scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32,
+        ]
+    } else {
+        [scale(inputs.vectors_scale[0]), scale(inputs.vectors_scale[1])]
+    };
+    static MVEC_LOGGED: AtomicBool = AtomicBool::new(false);
+    if !MVEC_LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            normalize,
+            raw_scale = format_args!("{:.4} {:.4}", inputs.vectors_scale[0], inputs.vectors_scale[1]),
+            vectors_size = format_args!("{}x{}", inputs.vectors_size[0], inputs.vectors_size[1]),
+            mvec_scale = format_args!("{:.6} {:.6}", constants.mvec_scale[0], constants.mvec_scale[1]),
+            "DLSS frame generation: Streamline motion vector scaling"
+        );
+    }
     constants.position = position;
     constants.up = up;
     constants.right = right;

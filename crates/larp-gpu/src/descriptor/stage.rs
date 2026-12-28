@@ -2065,7 +2065,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
-                crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
+                crate::host::shown_after_let_go(&resource.resource, heap.base + slot, "a staged view");
             }
             (resource, resolved)
         }
@@ -2302,7 +2302,7 @@ impl Mine {
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
-            crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
+            crate::host::shown_after_let_go(&resource.resource, heap.base + slot, "a staged view");
         }
         #[cfg(feature = "diagnostics")]
         {

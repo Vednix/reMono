@@ -18,6 +18,7 @@ mod pieces;
 mod run;
 mod script_rate;
 mod shader;
+mod sticky_keys;
 mod subrender;
 mod title_opt;
 mod translate;
@@ -63,6 +64,17 @@ unsafe extern "C" {
     // Exported by the mimalloc library the `mimalloc` crate links (without
     // its `extended` feature the binding is not re-exported).
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    fn mi_collect(force: bool);
+}
+
+fn host_ram_relief() -> usize {
+    let freed = larp_hle::modules::dstorage::release_decoded_cache();
+    #[cfg(windows)]
+    // SAFETY: mimalloc v3 `mi_collect(true)` safely purges unused segments back to the OS.
+    unsafe {
+        mi_collect(true);
+    }
+    freed
 }
 
 /// Total installed physical RAM in bytes (0 if query fails).
@@ -108,6 +120,7 @@ fn total_physical_ram_bytes() -> u64 {
 fn tune_allocator() -> bool {
     const LOW_RAM_LIMIT: u64 = 20 << 30;
     let large_pages = larp_hle::modules::xmem::enable_large_pages_for_allocator();
+    larp_hle::cardmem::register_ram_relief(host_ram_relief);
     let total_ram = total_physical_ram_bytes();
     let low_ram = total_ram != 0 && total_ram <= LOW_RAM_LIMIT;
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.

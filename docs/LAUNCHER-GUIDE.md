@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.17+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.18+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -51,15 +51,17 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 
 ### System RAM Requirements
 - **8 GB RAM:** **Not playable.** Windows 11 + the engine require ~11–12 GB minimum; 8 GB causes severe disk paging stalls and crashes. Upgrade to **16 GB+** RAM.
-- **16 GB RAM:** Playable and stable (`v1.2.17+` automatically uses a `10 ms` `mimalloc` purge delay on `<= 20 GiB` systems without Large Pages to keep peak commit lean). Keep **Shader Preload = `Essential` (`drawn`)** (or `Off` if paging), close heavy browsers, and use **Series S** on GPUs under 12 GB.
+- **16 GB RAM:** Playable and stable (`v1.2.17+` automatically uses a `10 ms` `mimalloc` purge delay on `<= 20 GiB` systems without Large Pages, and `v1.2.18+` adds a `96 MiB` `inflate_cache` working-set cap plus automatic `LARP_RAM_RELIEF` background cache/allocator purging when free RAM drops `< 1.5 GiB` or commit reaches `>= 88–94%`). Keep **Shader Preload = `Essential` (`drawn`)** (or `Off` if paging), close heavy browsers, and use **Series S** on GPUs under 12 GB.
 - **24–32 GB+ RAM:** Optimal. Grant **Large Pages (`SeLockMemoryPrivilege`)** in **PC Setup** (1-click, takes effect after next sign-in/reboot) for extra CPU TLB efficiency. Use **Shader Preload = `Essential` (`drawn`)** on `<= 8 GB` VRAM GPUs, **`Auto`** on `>= 10 GB` VRAM + 24–32 GB RAM, or **`Full` (`all`)** on `>= 10 GB` VRAM + 32–64 GB RAM.
 
-### Built-In `v1.2.17` Automatic Engine Enhancements (Always On, Zero Tuning Needed)
-- **VRAM Efficiency:** `1536`-byte sub-allocated `4 MiB` copy slabs (`LARP_DIRECT_SLAB`, ReBAR CPU-mapped + non-ReBAR GPU-zeroed `DEFAULT` slabs) and the proactive age-tiered `remono-vram-trim` worker (`LARP_VRAM_TRIM`, zero work below 70% VRAM) cut `Title Memory Copies` by `~150 MiB` and total VRAM by up to `~570 MiB` across 4 GB, 6 GB, 8 GB, and 16 GB GPUs.
-- **Visual Quality:** Fixed interior **bathroom mirror reflections** (`mirror_cbv=true`), preserved **underwater glass** (`LARP_WATER_GLASS`), upgraded indoor **specular disocclusion GI** (`34fb51b8a0312e82.compute.dxil`) to smooth sunlit wooden floors even with Ray Reconstruction OFF, and added **plane-aware Toksvig roughness broadening** (`LARP_RR_TOKSVIG`) when Ray Reconstruction is ON.
-- **CPU Throughput:** Native AVX2+FMA / AVX-512 **software occlusion rasterization** (`LARP_OCCLUSION_RECOMP`), 44 `CAS → LOCK ADD/XADD` patches, lock-free per-thread PSO L1 cache, 64-way sharded table locks, fast Padé `tanf`, AVX2 sparse scanning, and paced 256-reset command-allocator retirement.
+### Built-In `v1.2.18` Automatic Engine Enhancements (Always On, Zero Tuning Needed)
+- **AMD RDNA 1 Sunlight & Window-Glass Fix (`v1.2.18`):** Automatically canonicalizes negated DXIL conditional branches on AMD GPUs (`+canon-br`), eliminating missing outdoor sunlight, `16×16` bright flashing squares, and flickering window-glass blotches on RX 5700 / RDNA 1 hardware (stale AMD shader caches refresh automatically on first launch while NVIDIA keeps its exact `translator-id` with zero cache rebuild).
+- **Host RAM, Save & Input Reliability (`v1.2.18`):** Automatic background host RAM/commit relief (`LARP_RAM_RELIEF`) on 16 GB systems, session-only Windows 5×-Shift Sticky Keys popup suppression (`LARP_ALLOW_STICKY_KEYS=1` opts out; preserves active accessibility Sticky Keys), atomic save transient lock-retry (`LARP_SAVE_RETRY_MS`, up to `1000 ms`) against antivirus/sync handles, and Launcher active-session save-race protection.
+- **VRAM Efficiency (`v1.2.17+`):** `1536`-byte sub-allocated `4 MiB` copy slabs (`LARP_DIRECT_SLAB`, ReBAR CPU-mapped + non-ReBAR GPU-zeroed `DEFAULT` slabs) and the proactive age-tiered `remono-vram-trim` worker (`LARP_VRAM_TRIM`, zero work below 70% VRAM) cut `Title Memory Copies` by `~150 MiB` and total VRAM by up to `~570 MiB` across 4 GB, 6 GB, 8 GB, and 16 GB GPUs.
+- **Visual Quality (`v1.2.17`–`v1.2.18`):** Fixed interior **bathroom mirror reflections** (`mirror_cbv=true`), preserved **underwater glass** (`LARP_WATER_GLASS`), upgraded indoor **specular disocclusion GI** (`34fb51b8a0312e82.compute.dxil`) to smooth sunlit wooden floors even with Ray Reconstruction OFF, and refined **plane-aware Toksvig roughness broadening** (`LARP_RR_TOKSVIG`) + finite/non-negative `albedo`/`specular` sanitization when Ray Reconstruction is ON.
+- **CPU Throughput (`v1.2.17+`):** Native AVX2+FMA / AVX-512 **software occlusion rasterization** (`LARP_OCCLUSION_RECOMP`), 44 `CAS → LOCK ADD/XADD` patches, lock-free per-thread PSO L1 cache, 64-way sharded table locks, fast Padé `tanf`, AVX2 sparse scanning, and paced 256-reset command-allocator retirement.
 
-### GPU & VRAM Tiers (`Auto-Hardware` v1.2.17)
+### GPU & VRAM Tiers (`Auto-Hardware` v1.2.18)
 | GPU Tier | Profile | Output Resolution | Upscaler & Mode | Textures | World (`Draw / Traffic / Crowd`) | RT | ReBAR Direct | Preload | Frame Gen |
 |---|---|---|---|---|---|---|---|---|---|
 | **4 GB Native Mesh** (e.g., GTX 1650 Turing) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` (`-1`) | **`50% / 40% / 40%`** (mission-safe) | Auto **Off** (SM 6.6 Non-RT) | **Off** | `Essential` | Off (30 FPS cap + **Reflex On**) or **FSR 2× (Auto Low-VRAM FG)** |

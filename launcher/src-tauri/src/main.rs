@@ -615,7 +615,13 @@ fn backup_save_slot(
     name: String,
 ) -> Reply<saves::SaveSlotsPayload> {
     let _settings = state.settings_io.lock().unwrap();
-    reply(saves::backup_slot(&state.base, &config, &name))
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Close the game before backing up active saves."
+        );
+        saves::backup_slot(&state.base, &config, &name)
+    })())
 }
 
 #[tauri::command]
@@ -637,14 +643,18 @@ fn restore_save_slot(
     restore_config: bool,
 ) -> Reply<RestoreSlotReply> {
     let _settings = state.settings_io.lock().unwrap();
-    reply(
-        saves::restore_slot(&state.base, &config, &name, restore_config).map(
-            |(restored_configs, payload)| RestoreSlotReply {
-                restored_configs,
-                payload,
-            },
-        ),
-    )
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Close the game before restoring a save slot."
+        );
+        let (restored_configs, payload) =
+            saves::restore_slot(&state.base, &config, &name, restore_config)?;
+        Ok(RestoreSlotReply {
+            restored_configs,
+            payload,
+        })
+    })())
 }
 
 #[tauri::command]
@@ -663,13 +673,18 @@ fn quick_checkpoint_save(
     config: Config,
 ) -> Reply<QuickSaveReply> {
     let _settings = state.settings_io.lock().unwrap();
-    reply(saves::quick_checkpoint(&state.base, &config).map(|(slot_name, payload)| {
-        QuickSaveReply {
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Close the game before creating a save checkpoint."
+        );
+        let (slot_name, payload) = saves::quick_checkpoint(&state.base, &config)?;
+        Ok(QuickSaveReply {
             slot_name,
             restored_configs: Vec::new(),
             payload,
-        }
-    }))
+        })
+    })())
 }
 
 #[tauri::command]
@@ -696,15 +711,19 @@ fn restore_latest_checkpoint(
     restore_config: bool,
 ) -> Reply<QuickSaveReply> {
     let _settings = state.settings_io.lock().unwrap();
-    reply(
-        saves::restore_latest_checkpoint(&state.base, &config, restore_config).map(
-            |(slot_name, restored_configs, payload)| QuickSaveReply {
-                slot_name,
-                restored_configs,
-                payload,
-            },
-        ),
-    )
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Close the game before restoring a checkpoint."
+        );
+        let (slot_name, restored_configs, payload) =
+            saves::restore_latest_checkpoint(&state.base, &config, restore_config)?;
+        Ok(QuickSaveReply {
+            slot_name,
+            restored_configs,
+            payload,
+        })
+    })())
 }
 
 #[tauri::command]
@@ -715,12 +734,15 @@ fn export_save_zip(
     out_zip: PathBuf,
 ) -> Reply<saves::ExportZipReply> {
     let _settings = state.settings_io.lock().unwrap();
-    reply(saves::export_save_zip(
-        &state.base,
-        &config,
-        slot_name.as_deref(),
-        &out_zip,
-    ))
+    reply((|| {
+        if slot_name.is_none() {
+            ensure!(
+                !state.runner.busy(),
+                "Close the game before exporting the active save folder."
+            );
+        }
+        saves::export_save_zip(&state.base, &config, slot_name.as_deref(), &out_zip)
+    })())
 }
 
 #[tauri::command]
@@ -736,15 +758,19 @@ fn import_save_zip(
     restore_config: bool,
 ) -> Reply<ImportZipReply> {
     let _settings = state.settings_io.lock().unwrap();
-    reply(
-        saves::import_save_zip(&state.base, &config, &zip_path, restore_config).map(
-            |(files, restored_configs, payload)| ImportZipReply {
-                files,
-                restored_configs,
-                payload,
-            },
-        ),
-    )
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Close the game before importing a save archive."
+        );
+        let (files, restored_configs, payload) =
+            saves::import_save_zip(&state.base, &config, &zip_path, restore_config)?;
+        Ok(ImportZipReply {
+            files,
+            restored_configs,
+            payload,
+        })
+    })())
 }
 
 #[tauri::command]

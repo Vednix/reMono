@@ -759,8 +759,7 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
     ok.then_some(m.ullAvailPageFile)
 }
 
-/// Optional card mirrors only. Adapted from dazacode's reMono #919
-/// (upstream #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
+/// Optional card mirrors only. Opt in with a positive MiB
 /// count. A system-only mirror can itself need a CPU snapshot on writes.
 fn host_ram_floor_mb(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 26)

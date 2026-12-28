@@ -51,6 +51,8 @@ use crate::hostmem::Pool;
 pub(crate) mod placeline;
 pub(crate) mod trim;
 
+pub use trim::register_ram_relief;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

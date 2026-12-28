@@ -44,6 +44,7 @@ pub fn run(
 ) -> Result<()> {
     #[cfg(feature = "pgo-flush")]
     start_pgo_flusher();
+    let _sticky_keys = crate::sticky_keys::StickyKeysGuard::install();
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};

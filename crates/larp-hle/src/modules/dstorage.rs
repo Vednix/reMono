@@ -41,6 +41,12 @@ mod scratch;
 mod stats;
 mod store;
 
+/// Releases disposable decoded zlib working-set blocks under host RAM/commit
+/// pressure and returns approximate reclaimed bytes.
+pub fn release_decoded_cache() -> usize {
+    inflate_cache::release_decoded_bytes()
+}
+
 use scratch::Scratch;
 use stats::{Phase, Served, Stamp};
 

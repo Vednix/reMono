@@ -182,8 +182,15 @@ fn is_internal_entry(name: &OsStr) -> bool {
     name == OsStr::new(SLOT_META_FILE) || name == OsStr::new(SLOT_CONFIG_DIR)
 }
 
+/// Skips in-flight atomic save commit (`v<N>.new`) and pending delete (`*.gone`)
+/// folders so the Launcher never holds a handle on files `xgamesave` is renaming.
+fn is_transient_save_dir(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.ends_with(".new") || s.ends_with(".gone"))
+}
+
 /// Computes `(file_count, total_bytes, newest_mtime_epoch)` for actual save files only,
-/// skipping `.remono-slot.json` and `.remono-config/`.
+/// skipping `.remono-slot.json`, `.remono-config/`, and transient `*.new`/`*.gone` commit dirs.
 fn save_dir_stats(dir: &Path) -> (u64, u64, u64) {
     let mut files = 0u64;
     let mut bytes = 0u64;
@@ -192,11 +199,15 @@ fn save_dir_stats(dir: &Path) -> (u64, u64, u64) {
     while let Some((d, is_root)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
-            if is_root && is_internal_entry(&e.file_name()) {
+            let fname = e.file_name();
+            if is_root && is_internal_entry(&fname) {
                 continue;
             }
             let p = e.path();
             if p.is_dir() {
+                if is_transient_save_dir(&fname) {
+                    continue;
+                }
                 stack.push((p, false));
             } else if p.is_file() {
                 files += 1;
@@ -223,12 +234,16 @@ fn copy_save_files_inner(src: &Path, dst: &Path, is_root: bool) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        if is_root && is_internal_entry(&entry.file_name()) {
+        let fname = entry.file_name();
+        if is_root && is_internal_entry(&fname) {
             continue;
         }
         let sp = entry.path();
-        let dp = dst.join(entry.file_name());
+        let dp = dst.join(&fname);
         if sp.is_dir() {
+            if is_transient_save_dir(&fname) {
+                continue;
+            }
             copy_save_files_inner(&sp, &dp, false)?;
         } else {
             fs::copy(&sp, &dp)?;
@@ -378,11 +393,15 @@ fn fingerprint_save_dir(dir: &Path) -> Result<String> {
     while let Some((d, is_root)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
-            if is_root && is_internal_entry(&e.file_name()) {
+            let fname = e.file_name();
+            if is_root && is_internal_entry(&fname) {
                 continue;
             }
             let p = e.path();
             if p.is_dir() {
+                if is_transient_save_dir(&fname) {
+                    continue;
+                }
                 stack.push((p, false));
             } else if p.is_file() {
                 if let Ok(rel) = p.strip_prefix(dir) {
@@ -422,11 +441,15 @@ fn zip_save_files_recursive(
     let mut count = 0u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if is_root && is_internal_entry(&entry.file_name()) {
+        let fname = entry.file_name();
+        if is_root && is_internal_entry(&fname) {
             continue;
         }
         let path = entry.path();
         if path.is_dir() {
+            if is_transient_save_dir(&fname) {
+                continue;
+            }
             count += zip_save_files_recursive(root, &path, false, zip, opts)?;
         } else if path.is_file() {
             let rel = path.strip_prefix(root)?;

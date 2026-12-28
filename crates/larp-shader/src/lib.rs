@@ -58,8 +58,8 @@ pub fn native_source(source: &'static str) -> &'static str {
     let mut skip = false;
     for line in source.split_inclusive('\n') {
         match line.trim() {
-            "// BEGIN MESH EMULATION" => { assert!(!skip); skip = true; }
-            "// END MESH EMULATION" => { assert!(skip); skip = false; }
+            "// BEGIN MESH EMULATION" | "// BEGIN AMD FIX" => { assert!(!skip); skip = true; }
+            "// END MESH EMULATION" | "// END AMD FIX" => { assert!(skip); skip = false; }
             _ if !skip => result.push_str(line),
             _ => {}
         }

@@ -137,8 +137,8 @@ fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), 
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
         Some(48..) => 768,
-        Some(24..) => 512,
-        Some(15..) => 192,
+        Some(21..) => 512,
+        Some(15..) => 96,
         _ => 0,
     }
 }
@@ -162,18 +162,27 @@ fn budget() -> usize {
 
 static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
 
-/// Give back disposable decoded blocks under resource pressure. In-flight
-/// copies own their Arcs. Drop each shard outside its lock, before the next.
+/// Give back disposable decoded blocks under resource pressure and return
+/// approximate reclaimed heap bytes. In-flight copies own their Arcs. Drop
+/// each shard outside its lock, before the next.
 #[cold]
-pub(super) fn release_decoded() {
+pub(super) fn release_decoded_bytes() -> usize {
+    let mut freed = 0usize;
     if let Some(shards) = CACHE.get() {
         for shard in shards {
             let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            freed = freed.saturating_add(guard.used);
             let old = std::mem::take(&mut *guard);
             drop(guard);
             drop(old);
         }
     }
+    freed
+}
+
+#[cold]
+pub(super) fn release_decoded() {
+    let _ = release_decoded_bytes();
 }
 
 fn shard(key: &Key) -> &'static Mutex<Shard> {

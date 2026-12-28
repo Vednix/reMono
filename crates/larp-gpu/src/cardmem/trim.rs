@@ -17,6 +17,100 @@ pub(crate) use rules::{Load, Tier};
 
 const EMPTY_HEAP_BASE_COOLDOWN_TICKS: u64 = 4;
 const EMPTY_HEAP_MAX_COOLDOWN_TICKS: u64 = 120;
+const RAM_RELIEF_POLL_TICKS: u64 = 5_000 / rules::TICK_MS;
+const RAM_RELIEF_COOLDOWN_TICKS: u64 = 30_000 / rules::TICK_MS;
+const RAM_RELIEF_LOW_AVAIL_MIB: u64 = 1536;
+const RAM_RELIEF_TIGHT_AVAIL_MIB: u64 = 4096;
+const RAM_RELIEF_HIGH_COMMIT_PCT: u64 = 88;
+const RAM_RELIEF_CRITICAL_COMMIT_PCT: u64 = 94;
+
+static RAM_RELIEF_HOOK: OnceLock<fn() -> usize> = OnceLock::new();
+static RAM_RELIEF_RUNS: AtomicU64 = AtomicU64::new(0);
+static RAM_RELIEF_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Registers a host callback (typically dropping decoded zlib working-set blocks
+/// and forcing a `mimalloc` purge) invoked automatically on the background trim
+/// thread whenever host RAM or commit-charge nears paging exhaustion.
+pub fn register_ram_relief(hook: fn() -> usize) {
+    let _ = RAM_RELIEF_HOOK.set(hook);
+}
+
+fn ram_relief_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_RAM_RELIEF").ok().as_deref()))
+}
+
+pub(crate) fn ram_pressure_triggered(avail_phys_mib: u64, commit_used_pct: u64) -> bool {
+    avail_phys_mib < RAM_RELIEF_LOW_AVAIL_MIB
+        || commit_used_pct >= RAM_RELIEF_CRITICAL_COMMIT_PCT
+        || (avail_phys_mib < RAM_RELIEF_TIGHT_AVAIL_MIB && commit_used_pct >= RAM_RELIEF_HIGH_COMMIT_PCT)
+}
+
+#[cfg(windows)]
+fn query_host_memory_pressure() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: properly sized MEMORYSTATUSEX buffer.
+    if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 || st.ull_total_page_file == 0 {
+        return None;
+    }
+    let avail_phys_mib = st.ull_avail_phys >> 20;
+    let commit_used = st.ull_total_page_file.saturating_sub(st.ull_avail_page_file);
+    let commit_pct = commit_used.saturating_mul(100) / st.ull_total_page_file;
+    Some((avail_phys_mib, commit_pct))
+}
+
+#[cfg(not(windows))]
+fn query_host_memory_pressure() -> Option<(u64, u64)> {
+    None
+}
+
+fn maybe_run_ram_relief(ticks: u64, next_allowed_tick: &mut u64) {
+    if !ram_relief_on() || ticks < *next_allowed_tick || !ticks.is_multiple_of(RAM_RELIEF_POLL_TICKS) {
+        return;
+    }
+    let Some(hook) = RAM_RELIEF_HOOK.get() else { return };
+    let Some((avail_mib, commit_pct)) = query_host_memory_pressure() else { return };
+    if !ram_pressure_triggered(avail_mib, commit_pct) {
+        return;
+    }
+    let freed = hook() as u64;
+    RAM_RELIEF_RUNS.fetch_add(1, Ordering::Relaxed);
+    RAM_RELIEF_BYTES.fetch_add(freed, Ordering::Relaxed);
+    *next_allowed_tick = ticks.saturating_add(RAM_RELIEF_COOLDOWN_TICKS);
+    tracing::info!(
+        avail_phys_mib = avail_mib,
+        commit_pct,
+        freed_mb = freed >> 20,
+        runs = RAM_RELIEF_RUNS.load(Ordering::Relaxed),
+        "ram relief: purged disposable decoded cache & allocator pages under host memory pressure (LARP_RAM_RELIEF=0 disables)"
+    );
+}
 
 pub(crate) fn parse_enabled(raw: Option<&str>) -> bool {
     !matches!(
@@ -282,8 +376,12 @@ pub(crate) fn start() {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         }
         let mut ticks_since_log = 0u64;
+        let mut ram_ticks = 0u64;
+        let mut ram_next_allowed = 0u64;
         loop {
             std::thread::park_timeout(Duration::from_millis(rules::TICK_MS));
+            ram_ticks = ram_ticks.saturating_add(1);
+            maybe_run_ram_relief(ram_ticks, &mut ram_next_allowed);
             live_tick(AT_ONCE.swap(false, Ordering::AcqRel), &mut ticks_since_log);
         }
     });
@@ -469,5 +567,18 @@ mod tests {
         assert_eq!(rules::stretch(4, 8, 4, 0), (4, false));
         assert_eq!(rules::stretch(4, 0, 0, rules::EASE_S), (2, true));
         assert_eq!(rules::stretch(2, 0, 0, rules::EASE_S), (1, true));
+    }
+
+    #[test]
+    fn ram_pressure_thresholds_protect_16gb_systems() {
+        assert!(!ram_pressure_triggered(4096, 65));
+        assert!(!ram_pressure_triggered(1536, 87));
+        // 64 GB host with 25 GiB free physical RAM should not purge at 90% virtual commit.
+        assert!(!ram_pressure_triggered(25877, 90));
+        // Critical commit exhaustion still triggers on any host.
+        assert!(ram_pressure_triggered(25877, 94));
+        assert!(ram_pressure_triggered(1200, 60));
+        assert!(ram_pressure_triggered(3200, 88));
+        assert!(ram_pressure_triggered(512, 95));
     }
 }
