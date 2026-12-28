@@ -370,7 +370,75 @@ unsafe fn zero_1k_inline_avx2(dst: *mut u8) {
     }
 }
 
+/// Zeroes one 1 KiB audio mix buffer inline with 32 AVX2 `vmovdqu` stores
+/// while interleaving 16 `prefetchw` hints across all cache lines of the next
+/// 1 KiB buffer (`nxt`), pulling lines directly into L1D Exclusive/Modified
+/// state before stores hit the second half (`+0x200..+0x3e0`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn zero_1k_inline_avx2_prefetchw(dst: *mut u8, nxt: *mut u8) {
+    unsafe {
+        std::arch::asm!(
+            "vpxor ymm0, ymm0, ymm0",
+            "prefetchw [{q} + 0x000]",
+            "vmovdqu [{p} + 0x000], ymm0",
+            "vmovdqu [{p} + 0x020], ymm0",
+            "prefetchw [{q} + 0x040]",
+            "vmovdqu [{p} + 0x040], ymm0",
+            "vmovdqu [{p} + 0x060], ymm0",
+            "prefetchw [{q} + 0x080]",
+            "vmovdqu [{p} + 0x080], ymm0",
+            "vmovdqu [{p} + 0x0a0], ymm0",
+            "prefetchw [{q} + 0x0c0]",
+            "vmovdqu [{p} + 0x0c0], ymm0",
+            "vmovdqu [{p} + 0x0e0], ymm0",
+            "prefetchw [{q} + 0x100]",
+            "vmovdqu [{p} + 0x100], ymm0",
+            "vmovdqu [{p} + 0x120], ymm0",
+            "prefetchw [{q} + 0x140]",
+            "vmovdqu [{p} + 0x140], ymm0",
+            "vmovdqu [{p} + 0x160], ymm0",
+            "prefetchw [{q} + 0x180]",
+            "vmovdqu [{p} + 0x180], ymm0",
+            "vmovdqu [{p} + 0x1a0], ymm0",
+            "prefetchw [{q} + 0x1c0]",
+            "vmovdqu [{p} + 0x1c0], ymm0",
+            "vmovdqu [{p} + 0x1e0], ymm0",
+            "prefetchw [{q} + 0x200]",
+            "vmovdqu [{p} + 0x200], ymm0",
+            "vmovdqu [{p} + 0x220], ymm0",
+            "prefetchw [{q} + 0x240]",
+            "vmovdqu [{p} + 0x240], ymm0",
+            "vmovdqu [{p} + 0x260], ymm0",
+            "prefetchw [{q} + 0x280]",
+            "vmovdqu [{p} + 0x280], ymm0",
+            "vmovdqu [{p} + 0x2a0], ymm0",
+            "prefetchw [{q} + 0x2c0]",
+            "vmovdqu [{p} + 0x2c0], ymm0",
+            "vmovdqu [{p} + 0x2e0], ymm0",
+            "prefetchw [{q} + 0x300]",
+            "vmovdqu [{p} + 0x300], ymm0",
+            "vmovdqu [{p} + 0x320], ymm0",
+            "prefetchw [{q} + 0x340]",
+            "vmovdqu [{p} + 0x340], ymm0",
+            "vmovdqu [{p} + 0x360], ymm0",
+            "prefetchw [{q} + 0x380]",
+            "vmovdqu [{p} + 0x380], ymm0",
+            "vmovdqu [{p} + 0x3a0], ymm0",
+            "prefetchw [{q} + 0x3c0]",
+            "vmovdqu [{p} + 0x3c0], ymm0",
+            "vmovdqu [{p} + 0x3e0], ymm0",
+            p = in(reg) dst,
+            q = in(reg) nxt,
+            out("ymm0") _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 static AUDIO_ZERO_ASM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static AUDIO_ZERO_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Zeroes all 1 KiB (256-float) audio mix buffers listed at `[ctx + 0x628]`
 /// (`count` u16 indices at `[ctx + 0x7d0]`) in one hoisted AVX2 loop,
@@ -382,6 +450,7 @@ static AUDIO_ZERO_ASM: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 unsafe fn zero_audio_buffers_avx2(pool_base: *mut u8, indices: *const u16, count: u32) {
     use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
     let use_asm = AUDIO_ZERO_ASM.load(Ordering::Relaxed);
+    let use_pfw = AUDIO_ZERO_PREFETCH.load(Ordering::Relaxed);
     let mut i = 0usize;
     let n = count as usize;
     if use_asm {
@@ -389,15 +458,20 @@ unsafe fn zero_audio_buffers_avx2(pool_base: *mut u8, indices: *const u16, count
             // SAFETY: caller verified `indices[0..n]` and `pool_base + (idx << 10)` for `idx <= 0xfffe`.
             let idx = unsafe { *indices.add(i) } as usize;
             if idx <= 0xFFFE {
+                let dst = unsafe { pool_base.add(idx << 10) };
                 if i + 1 < n {
                     let next_idx = unsafe { *indices.add(i + 1) } as usize;
                     if next_idx <= 0xFFFE {
-                        unsafe {
-                            _mm_prefetch::<_MM_HINT_T0>(pool_base.add(next_idx << 10) as *const i8);
+                        let nxt = unsafe { pool_base.add(next_idx << 10) };
+                        if use_pfw {
+                            unsafe { zero_1k_inline_avx2_prefetchw(dst, nxt) };
+                            i += 1;
+                            continue;
                         }
+                        _mm_prefetch::<_MM_HINT_T0>(nxt as *const i8);
                     }
                 }
-                unsafe { zero_1k_inline_avx2(pool_base.add(idx << 10)) };
+                unsafe { zero_1k_inline_avx2(dst) };
             }
             i += 1;
         }
@@ -547,7 +621,9 @@ pub fn install(blake3_hex: &str, base: usize) {
         ];
         AUDIO_POOL_GLOBAL.store(base + 0x0A92_3120, Ordering::Relaxed);
         let asm = env_enabled("LARP_AUDIO_ZERO_ASM");
+        let pfw = env_enabled("LARP_AUDIO_ZERO_PREFETCH");
         AUDIO_ZERO_ASM.store(asm, Ordering::Relaxed);
+        AUDIO_ZERO_PREFETCH.store(pfw, Ordering::Relaxed);
         // SAFETY: byte-verified retail 1.0.2.1 entry point placed before title threads run.
         let r = unsafe {
             larp_loader::replace(
@@ -559,6 +635,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::info!(
             ok = r.is_ok(),
             asm,
+            prefetchw = pfw,
             "reMono (LARP_REMONO_AUDIO_ZERO_LOOP): hoisted AVX2 1 KiB audio mix buffer zeroer (+0x4d9f630)"
         );
     }
@@ -859,24 +936,28 @@ mod tests {
         if !std::is_x86_feature_detected!("avx2") {
             return;
         }
-        // 8 slots * 1024 bytes, filled with non-zero sentinel pattern.
-        let mut pool = vec![0xA5u8; 8 * 1024];
-        let indices: [u16; 4] = [1, 0xFFFF, 5, 0];
-        unsafe {
-            zero_audio_buffers_avx2(pool.as_mut_ptr(), indices.as_ptr(), indices.len() as u32);
-        }
-        for slot in 0..8usize {
-            let slice = &pool[slot * 1024..(slot + 1) * 1024];
-            if matches!(slot, 0 | 1 | 5) {
-                assert!(slice.iter().all(|&b| b == 0), "slot {slot} was not zeroed");
-            } else {
-                assert!(slice.iter().all(|&b| b == 0xA5), "slot {slot} was clobbered");
+        for pfw in [true, false] {
+            AUDIO_ZERO_PREFETCH.store(pfw, Ordering::Relaxed);
+            // 8 slots * 1024 bytes, filled with non-zero sentinel pattern.
+            let mut pool = vec![0xA5u8; 8 * 1024];
+            let indices: [u16; 5] = [1, 3, 0xFFFF, 5, 0];
+            unsafe {
+                zero_audio_buffers_avx2(pool.as_mut_ptr(), indices.as_ptr(), indices.len() as u32);
             }
+            for slot in 0..8usize {
+                let slice = &pool[slot * 1024..(slot + 1) * 1024];
+                if matches!(slot, 0 | 1 | 3 | 5) {
+                    assert!(slice.iter().all(|&b| b == 0), "pfw={pfw} slot {slot} was not zeroed");
+                } else {
+                    assert!(slice.iter().all(|&b| b == 0xA5), "pfw={pfw} slot {slot} was clobbered");
+                }
+            }
+            // Zero count is a safe no-op.
+            unsafe {
+                zero_audio_buffers_avx2(pool.as_mut_ptr(), indices.as_ptr(), 0);
+            }
+            assert!(pool[2 * 1024..3 * 1024].iter().all(|&b| b == 0xA5));
         }
-        // Zero count is a safe no-op.
-        unsafe {
-            zero_audio_buffers_avx2(pool.as_mut_ptr(), indices.as_ptr(), 0);
-        }
-        assert!(pool[2 * 1024..3 * 1024].iter().all(|&b| b == 0xA5));
+        AUDIO_ZERO_PREFETCH.store(true, Ordering::Relaxed);
     }
 }

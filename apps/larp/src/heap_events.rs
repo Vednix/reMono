@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
@@ -16,6 +16,12 @@ use larp_hle::heapfeed::{self, Event};
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
+
+/// Pre-resolved hot pointers/mode for `material_binding` (`LARP_FAST_MATBIND_STATICS`,
+/// default ON): avoids `OnceLock` and `Acquire` loads on every draw call.
+static MATBIND_TABLE: AtomicPtr<HeapEvents> = AtomicPtr::new(std::ptr::null_mut());
+static MATBIND_FAST_MODE: AtomicU8 = AtomicU8::new(0);
+static MATBIND_STATICS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn env_remono_default_on(remono_name: &str, legacy_name: &str) -> bool {
     match std::env::var(remono_name).or_else(|_| std::env::var(legacy_name)) {
@@ -1029,6 +1035,8 @@ impl Drop for Setting {
 
 /// At the end of a bind of `material`, with a setter in flight somewhere:
 /// waits until no setter of `material` is (its announcement is queued).
+#[cold]
+#[inline(never)]
 fn setters_done(material: usize, shard: &Setters) {
     seen(BIND_WHILE_SETTING, 1);
     let mut materials = shard.materials.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1194,12 +1202,24 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// is a locked instruction). Once per draw: a load per named handle when
 /// there is nothing to copy, the fence, and a load of the count.
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
+    let fast_statics = MATBIND_STATICS_ON.load(Ordering::Relaxed);
+    // SAFETY: `ORIGINALS[MATERIAL_BIND]` is written before the detour is installed.
+    let original: extern "system" fn(usize, usize, usize) -> u64 = if fast_statics {
+        let at = ORIGINALS[MATERIAL_BIND].load(Ordering::Relaxed);
+        unsafe { std::mem::transmute_copy(&at) }
+    } else {
+        unsafe { original(MATERIAL_BIND) }
+    };
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
-    if let Some((t, _)) = TABLE.get() {
+    let table_opt: Option<&HeapEvents> = if fast_statics {
+        // SAFETY: `MATBIND_TABLE` points into the static `OnceLock` `TABLE`, live for `'static`.
+        unsafe { MATBIND_TABLE.load(Ordering::Relaxed).as_ref() }
+    } else {
+        TABLE.get().map(|(t, _)| t)
+    };
+    if let Some(t) = table_opt {
         let m = &t.materials;
         // SAFETY: the material and the descriptor the title passed, alive
         // for this call: the descriptor's bytes as the table lays them out,
@@ -1228,7 +1248,12 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         }
     }
     let result = original(material, ctx, descriptor);
-    if opt_fast_matbind() >= 2 {
+    let fast_mode = if fast_statics {
+        MATBIND_FAST_MODE.load(Ordering::Relaxed)
+    } else {
+        opt_fast_matbind()
+    };
+    if fast_mode >= 2 {
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
     } else {
         fence(Ordering::SeqCst);
@@ -1780,6 +1805,12 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         return;
     };
     let _ = TABLE.set((events, base));
+    let matbind_statics = env_remono_default_on("LARP_FAST_MATBIND_STATICS", "LARP_FAST_MATBIND_STATICS");
+    MATBIND_STATICS_ON.store(matbind_statics, Ordering::Release);
+    MATBIND_FAST_MODE.store(opt_fast_matbind(), Ordering::Release);
+    if let Some((t, _)) = TABLE.get() {
+        MATBIND_TABLE.store(std::ptr::from_ref(t).cast_mut(), Ordering::Release);
+    }
     let e = &events;
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until

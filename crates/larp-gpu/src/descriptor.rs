@@ -185,23 +185,138 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>, retired_
 /// list may find a heap dropped since, where the lock had the drop wait for
 /// it: only for a descriptor the title writes into a heap it is releasing,
 /// whose callers used the heap past the lock as well.
+#[derive(Clone, Copy)]
+struct ShaderHeapEntry {
+    start: u64,
+    /// Exact indexed end (`start + (count << shift)`): `handle < end` matches `Heap::index(handle).is_some()`.
+    end: u64,
+    heap: usize,
+    shift: u32,
+}
+
+const SHADER_SNAP_INLINE: usize = 8;
+
+/// Flat inline snapshot of live shader-visible heaps, removing the extra `Vec`
+/// heap dereference and `Heap::index()` struct chase on every `shader_slot` call.
+struct ShaderHeapSnap {
+    len: usize,
+    inline: [ShaderHeapEntry; SHADER_SNAP_INLINE],
+    overflow: Vec<ShaderHeapEntry>,
+}
+
+impl ShaderHeapSnap {
+    #[inline(always)]
+    fn entries(&self) -> &[ShaderHeapEntry] {
+        if self.len <= SHADER_SNAP_INLINE {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+}
+
+#[repr(align(64))]
+struct ShaderHeapsBounds {
+    low: std::sync::atomic::AtomicU64,
+    high: std::sync::atomic::AtomicU64,
+}
+
+static SHADER_HEAPS_BOUNDS: ShaderHeapsBounds = ShaderHeapsBounds {
+    low: std::sync::atomic::AtomicU64::new(u64::MAX),
+    high: std::sync::atomic::AtomicU64::new(0),
+};
+static SHADER_HEAPS_SNAP: std::sync::atomic::AtomicPtr<ShaderHeapSnap> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 static SHADER_HEAPS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[inline(always)]
+fn opt_fast_shader_slot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_SHADER_SLOT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_SHADER_SLOT): inline shader-heap bounds and flat slot snapshot"
+        );
+        on
+    })
+}
+
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
+    use std::sync::atomic::Ordering::Release;
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
+    let mut entries = Vec::with_capacity(heaps.len());
+    let mut new_low = u64::MAX;
+    let mut new_high = 0u64;
+    for &(start, _alloc_end, at) in &*heaps {
+        // SAFETY: every entry in `SHADER_HEAPS` is a live `Heap` until removed under this write lock.
+        let heap = unsafe { &*(at as *const Heap) };
+        let shift = increment_shift(heap.desc.kind).unwrap_or(0);
+        let real_end = heap.end();
+        if start < real_end {
+            new_low = new_low.min(start);
+            new_high = new_high.max(real_end);
+        }
+        entries.push(ShaderHeapEntry { start, end: real_end, heap: at, shift });
+    }
+    let mut inline = [ShaderHeapEntry { start: 0, end: 0, heap: 0, shift: 0 }; SHADER_SNAP_INLINE];
+    let len = entries.len();
+    let overflow = if len <= SHADER_SNAP_INLINE {
+        inline[..len].copy_from_slice(&entries);
+        Vec::new()
+    } else {
+        entries
+    };
+    let snap = Box::leak(Box::new(ShaderHeapSnap { len, inline, overflow }));
     let read = Box::leak(Box::new(heaps.clone()));
-    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
-    SHADER_HEAPS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    if opt_fast_shader_slot() {
+        // Widen bounds before publishing new snapshot so newly added heaps are never skipped.
+        SHADER_HEAPS_BOUNDS.low.fetch_min(new_low, Release);
+        SHADER_HEAPS_BOUNDS.high.fetch_max(new_high, Release);
+        SHADER_HEAPS_SNAP.store(snap, Release);
+        SHADER_HEAPS_READ.store(read, Release);
+        SHADER_HEAPS_GEN.fetch_add(1, Release);
+        // Narrow bounds after publication so dropped heaps shrink the rejected range.
+        SHADER_HEAPS_BOUNDS.low.store(new_low, Release);
+        SHADER_HEAPS_BOUNDS.high.store(new_high, Release);
+    } else {
+        SHADER_HEAPS_BOUNDS.low.store(0, Release);
+        SHADER_HEAPS_BOUNDS.high.store(u64::MAX, Release);
+        SHADER_HEAPS_SNAP.store(snap, Release);
+        SHADER_HEAPS_READ.store(read, Release);
+        SHADER_HEAPS_GEN.fetch_add(1, Release);
+    }
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
+#[inline]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if handle < SHADER_HEAPS_BOUNDS.low.load(Relaxed) || handle >= SHADER_HEAPS_BOUNDS.high.load(Relaxed) {
+        return None;
+    }
+    if opt_fast_shader_slot() {
+        // SAFETY: null, or a leaked `ShaderHeapSnap` published for the run.
+        let snap = unsafe { SHADER_HEAPS_SNAP.load(Acquire).as_ref() }?;
+        for e in snap.entries() {
+            if handle >= e.start && handle < e.end {
+                // SAFETY: a heap is in the snapshot until it is dropped, and the title
+                // writes no descriptor into a heap it is releasing.
+                let heap = unsafe { &*(e.heap as *const Heap) };
+                return Some((heap, ((handle - e.start) >> e.shift) as u32));
+            }
+        }
+        return None;
+    }
     // SAFETY: null, or a list published for the run.
-    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
+    let heaps = unsafe { SHADER_HEAPS_READ.load(Acquire).as_ref() }?;
     let &(_, _, at) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
@@ -339,6 +454,10 @@ struct BatchHeap {
 
 impl BatchHeap {
     fn resolve(handle: u64) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if handle < SHADER_HEAPS_BOUNDS.low.load(Relaxed) || handle >= SHADER_HEAPS_BOUNDS.high.load(Relaxed) {
+            return None;
+        }
         let ranges = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         let i = ranges.iter().position(|&(start, end, _)| (start..end).contains(&handle))?;
         let (start, end, at) = ranges[i];
@@ -1116,14 +1235,64 @@ impl Views {
     }
 }
 
+/// `LARP_FAST_PLACED_SHAPE` (default ON): eliminates redundant double
+/// `normalize_placed_desc` + intermediate `[u32; 16]` copies on `create_placed_srv`
+/// and `create_placed_uav`, constructing [`Shape`] directly in-place.
+#[inline(always)]
+fn opt_fast_placed_shape() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_FAST_PLACED_SHAPE") {
+            Ok(v) => {
+                let s = v.trim();
+                !(s == "0"
+                    || s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("no"))
+            }
+            Err(_) => true,
+        };
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_PLACED_SHAPE): single-pass placed-view Shape construction"
+        );
+        on
+    })
+}
+
+/// Builds a placed view's normalized [`Shape`] and 64-bit address directly
+/// from an already-normalized descriptor (skipping the redundant second
+/// [`normalize_placed_desc`] and `rest[10..14]` copy).
+#[inline]
+fn shape_of_normalized(unordered: bool, resource: &[u32; 14], norm_desc: &[u32; 16]) -> (Shape, u64) {
+    let mut key_res = *resource;
+    key_res[1] = 0;
+    key_res[13] = 0;
+    let mut rest = [0u32; 14];
+    rest[..10].copy_from_slice(&norm_desc[..10]);
+    (
+        (unordered, key_res, rest),
+        u64::from(norm_desc[10]) | u64::from(norm_desc[11]) << 32,
+    )
+}
+
 /// Inline-record encoding for a placed view: computes `shape_hash` once and
 /// consults the thread-local [`SHAPE_NUMBERS`] cache before probing the 32 MiB
 /// global [`SHAPE_INDEX`] (every cached shape is already indexed, so TLS hits
 /// skip both the global probe and `setnames` checks completely).
-fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Result<[u32; 2], View> {
-    let key_res = crate::resource::placed_desc_key(resource);
-    let norm_desc = normalize_placed_desc(unordered, desc);
-    let (shape, address) = shape_of(unordered, &key_res, &norm_desc);
+fn words_for_placed_inner(
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    already_normalized: bool,
+) -> Result<[u32; 2], View> {
+    let (shape, address) = if already_normalized && opt_fast_placed_shape() {
+        shape_of_normalized(unordered, resource, desc)
+    } else {
+        let key_res = crate::resource::placed_desc_key(resource);
+        let norm_desc = normalize_placed_desc(unordered, desc);
+        shape_of(unordered, &key_res, &norm_desc)
+    };
     let h = shape_hash(&shape);
     if crate::mips::is_handle(address)
         && let Some(n) = shape_number_with_hash(shape, h)
@@ -1149,12 +1318,17 @@ fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> 
                     Some(n)
                 }
                 Err(_) => {
-                    if key_res[0] == 1 && setnames::enabled() {
-                        let len = (u64::from(key_res[4]) | u64::from(key_res[5]) << 32).max(1);
+                    if shape.1[0] == 1 && setnames::enabled() {
+                        let len = (u64::from(shape.1[4]) | u64::from(shape.1[5]) << 32).max(1);
                         if crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
                             && !setnames::recurring(h)
                         {
-                            let keyed = View::Placed(unordered, key_res, norm_desc);
+                            let norm_desc = if already_normalized {
+                                *desc
+                            } else {
+                                normalize_placed_desc(unordered, desc)
+                            };
+                            let keyed = View::Placed(unordered, shape.1, norm_desc);
                             if let Some(name) = setnames::name(&keyed) {
                                 return Ok(placed_words(setnames::FRAMED_SHAPE, name));
                             }
@@ -1177,7 +1351,16 @@ fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> 
             return Ok(placed_words(n, address));
         }
     }
-    Err(View::Placed(unordered, key_res, norm_desc))
+    let norm_desc = if already_normalized {
+        *desc
+    } else {
+        normalize_placed_desc(unordered, desc)
+    };
+    Err(View::Placed(unordered, shape.1, norm_desc))
+}
+
+fn words_for_placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Result<[u32; 2], View> {
+    words_for_placed_inner(unordered, resource, desc, false)
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -1203,7 +1386,7 @@ fn words_for(view: View) -> [u32; 2] {
 /// Borrowed variant of [`words_for`] for callers (`placed_record`,
 /// `event_record`) that still pass `&view` to `stage::carry` right afterward:
 /// avoids a 128-byte `View::clone()` on the common inline-record fast path.
-fn words_for_ref(view: &View) -> [u32; 2] {
+fn words_for_ref_placed(view: &View, already_normalized: bool) -> [u32; 2] {
     match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
@@ -1213,12 +1396,19 @@ fn words_for_ref(view: &View) -> [u32; 2] {
             }
             VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
         }
-        View::Placed(unordered, resource, desc) => match words_for_placed(*unordered, resource, desc) {
-            Ok(words) => words,
-            Err(keyed) => VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(keyed),
-        },
+        View::Placed(unordered, resource, desc) => {
+            match words_for_placed_inner(*unordered, resource, desc, already_normalized) {
+                Ok(words) => words,
+                Err(keyed) => VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(keyed),
+            }
+        }
         _ => VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone()),
     }
+}
+
+#[cfg(test)]
+fn words_for_ref(view: &View) -> [u32; 2] {
+    words_for_ref_placed(view, false)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -2037,7 +2227,7 @@ pub(crate) extern "system" fn create_placed_srv(
         if crate::texevents::takes(&view) {
             crate::texevents::placed(&view);
             if handle != 0 {
-                event_record(handle, view);
+                event_record(handle, view, true);
             }
             return;
         }
@@ -2049,7 +2239,7 @@ pub(crate) extern "system" fn create_placed_srv(
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
 /// the title slot `handle`, as a texture event's ([`event_record`]).
 pub(crate) fn write_mip_view(handle: u64, view: View) {
-    event_record(handle, view);
+    event_record(handle, view, false);
 }
 
 /// The record of a texture event's `view` (a placed texture of
@@ -2066,8 +2256,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// its judgement; the record and its note as the slot's own are written
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
-fn event_record(handle: u64, view: View) {
-    let [i, generation] = words_for_ref(&view);
+fn event_record(handle: u64, view: View, already_normalized: bool) {
+    let [i, generation] = words_for_ref_placed(&view, already_normalized);
     let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2129,7 +2319,7 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let [i, generation] = words_for_ref(&view);
+    let [i, generation] = words_for_ref_placed(&view, true);
     let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
@@ -2481,10 +2671,24 @@ mod placed_view_tests {
 
         let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
         let first = words_for_ref(&view);
-        let second = words_for_ref(&view);
+        let second = words_for_ref_placed(&view, true);
         let owned = words_for(view.clone());
         assert_eq!(first, second);
         assert_eq!(first, owned);
+
+        // Verify `shape_of_normalized` matches `shape_of` bit-for-bit across all SRV & UAV dimensions.
+        for unordered in [false, true] {
+            for dim in 1u32..=11 {
+                let mut d = [0xDEAD_BEEFu32; 16];
+                d[0] = 28;
+                d[1] = dim;
+                d[10] = 0x1234_5678;
+                d[11] = 0x0000_0020;
+                let norm = normalize_placed_desc(unordered, &d);
+                let kr = crate::resource::placed_desc_key(&resource);
+                assert_eq!(shape_of_normalized(unordered, &resource, &norm), shape_of(unordered, &kr, &norm));
+            }
+        }
 
         // Shape must now reside in the thread-local SHAPE_NUMBERS cache.
         let key_res = crate::resource::placed_desc_key(&resource);
@@ -2618,5 +2822,48 @@ mod placed_view_tests {
         );
         assert_eq!(dst2[0], src_slots[2]);
         assert_eq!(dst2[1], [0u8; 16]);
+    }
+
+    #[test]
+    fn shader_slot_snapshot_and_bounds_match_heap_index_and_drop() {
+        let heap = Box::new(Heap {
+            object: Object::new(&FUNCTIONS),
+            desc: HeapDesc { kind: VIEWS_KIND, count: 8, flags: SHADER_VISIBLE, nodes: 0 },
+            start: 0x0000_0080_0000_0000,
+            memory: None,
+            host: Default::default(),
+            pending: Default::default(),
+        });
+        let zero_heap = Box::new(Heap {
+            object: Object::new(&FUNCTIONS),
+            desc: HeapDesc { kind: SAMPLERS, count: 0, flags: SHADER_VISIBLE, nodes: 0 },
+            start: 0x0000_0090_0000_0000,
+            memory: None,
+            host: Default::default(),
+            pending: Default::default(),
+        });
+        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+        let z_at = std::ptr::from_ref::<Heap>(&zero_heap) as usize;
+        shader_heaps_change(|h| {
+            h.push((heap.start, heap.start + 8 * 32, at));
+            h.push((zero_heap.start, zero_heap.start + 16, z_at));
+        });
+        // Outside range rejected cleanly.
+        assert!(shader_slot(heap.start - 32).is_none());
+        assert!(shader_slot(heap.start + 8 * 32).is_none());
+        // Zero-count heap rejected even though alloc_end > start.
+        assert!(shader_slot(zero_heap.start).is_none());
+        // Valid slots match `Heap::index` bit-for-bit.
+        for i in 0..8u32 {
+            let handle = heap.start + u64::from(i) * 32;
+            let (found, idx) = shader_slot(handle).expect("valid slot must resolve");
+            assert_eq!(std::ptr::from_ref(found) as usize, at);
+            assert_eq!(idx, i);
+            assert_eq!(Some(idx), heap.index(handle));
+        }
+        // Dropping removes both heaps and rejects their addresses.
+        drop(heap);
+        drop(zero_heap);
+        assert!(shader_slot(0x0000_0080_0000_0000).is_none());
     }
 }

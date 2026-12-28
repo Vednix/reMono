@@ -227,6 +227,14 @@ mod layout_tests {
         assert_eq!(decode(&layout, &mut decoded), Some(4));
         assert_eq!(decoded, [uav | 3]);
     }
+
+    #[test]
+    fn written_and_will_write_fast_path_safe_before_persistent_init() {
+        // Before `PERSISTENT` is initialized, both fast guards must exit cleanly without panicking.
+        will_write(0x1000, 64);
+        written(0x1000, 64);
+        written(u64::MAX - 8, 64);
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -276,6 +284,28 @@ impl Persistent {
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
 
+/// Read-mostly bounds `[PERSISTENT_LOW, PERSISTENT_HIGH)` of persistent tables
+/// (`LARP_FAST_TABLEFILL_RANGE`, default ON). Initialized to `(0, 0)` so calls
+/// before init exit in a single branch, and set inside `PERSISTENT.get_or_init`
+/// before publication so non-persistent descriptor copies skip `OnceLock` and
+/// `Persistent` dereferencing.
+#[repr(align(64))]
+struct PersistentRange {
+    low: AtomicU64,
+    high: AtomicU64,
+}
+static PERSISTENT_RANGE: PersistentRange = PersistentRange {
+    low: AtomicU64::new(0),
+    high: AtomicU64::new(0),
+};
+
+fn fast_tablefill_range_on() -> bool {
+    !matches!(
+        std::env::var("LARP_FAST_TABLEFILL_RANGE").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+    )
+}
+
 /// The persistent tables, read from the title's array once the title has
 /// made its objects; none before (or without the front end's place of it).
 fn persistent() -> Option<&'static Persistent> {
@@ -311,7 +341,16 @@ fn persistent() -> Option<&'static Persistent> {
     tables.sort_by_key(|t| t.start);
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
     let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
+    let p = PERSISTENT.get_or_init(|| {
+        if fast_tablefill_range_on() {
+            PERSISTENT_RANGE.low.store(low, Relaxed);
+            PERSISTENT_RANGE.high.store(high, std::sync::atomic::Ordering::Release);
+        } else {
+            PERSISTENT_RANGE.low.store(0, Relaxed);
+            PERSISTENT_RANGE.high.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        }
+        Persistent { tables, layouts, writes, low, high }
+    });
     tracing::debug!(
         tables = p.tables.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
@@ -329,10 +368,17 @@ pub(crate) fn writes(i: u32) -> u64 {
 /// The device is about to write the view descriptors `[dst, dst + len)`
 /// (bytes): in a rewrite of a global table, each persistent table they meet is
 /// kept from draws until the rewrite ends.
+#[inline(always)]
 pub(crate) fn will_write(dst: u64, len: u64) {
     if !crate::list::tables_rewriting() {
         return;
     }
+    will_write_slow(dst, len);
+}
+
+#[cold]
+#[inline(never)]
+fn will_write_slow(dst: u64, len: u64) {
     let Some(p) = persistent() else {
         return;
     };
@@ -350,7 +396,18 @@ pub(crate) fn will_write(dst: u64, len: u64) {
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
+#[inline(always)]
 pub(crate) fn written(dst: u64, len: u64) {
+    let high = PERSISTENT_RANGE.high.load(Relaxed);
+    if dst >= high || dst.saturating_add(len) <= PERSISTENT_RANGE.low.load(Relaxed) {
+        return;
+    }
+    written_slow(dst, len);
+}
+
+#[cold]
+#[inline(never)]
+fn written_slow(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };

@@ -16,8 +16,8 @@
 //!   replacing the scalar `[0xdb40..0x12180)` loop at `0x4da9ec0`.
 //! - `LARP_FAST_TABLE_FILL`: Native AVX2 descriptor-table fillers replacing
 //!   both `0x4d9efd0` (graphics) and `0x4eec8e0` (compute) via
-//!   `hooks::set_fast_table_fill` with hoisted loop counts, direct dirty-helper
-//!   calls, and 2-ahead pointer prefetching.
+//!   `hooks::set_fast_table_fill` with pre-resolved statics, cold dirty
+//!   helpers, and 2-ahead + 1-ahead pointer prefetching.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -63,6 +63,14 @@ static ORIG_PSO_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PSO_TEARDOWN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TANF: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SCAN_4DA9EC0: AtomicUsize = AtomicUsize::new(0);
+
+static TABLE_FILL_SRV_NULLS: AtomicUsize = AtomicUsize::new(0);
+static TABLE_FILL_UAV_NULLS: AtomicUsize = AtomicUsize::new(0);
+static TABLE_FILL_CBV_NULL: AtomicUsize = AtomicUsize::new(0);
+static TABLE_FILL_GFX_SRV: AtomicUsize = AtomicUsize::new(0);
+static TABLE_FILL_GFX_CBV: AtomicUsize = AtomicUsize::new(0);
+static TABLE_FILL_COMP_SRV: AtomicUsize = AtomicUsize::new(0);
+static TABLE_FILL_COMP_CBV: AtomicUsize = AtomicUsize::new(0);
 
 static PSO_GEN: AtomicU64 = AtomicU64::new(1);
 static TABLE_WAS_NONEMPTY: AtomicBool = AtomicBool::new(false);
@@ -1111,6 +1119,24 @@ fn table_fill_fallback_idx(entry: u32) -> usize {
     }
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn table_fill_dirty_slow(
+    dirty_ptr: *mut u16,
+    obj_ptr: *mut *mut u8,
+    ctx: *mut u8,
+    slot: usize,
+    dirty: u16,
+    helper: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8,
+) -> *mut u8 {
+    unsafe {
+        *dirty_ptr = 0;
+        let updated = helper(ctx, slot, *obj_ptr, usize::from(dirty));
+        *obj_ptr = updated;
+        updated
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -1160,12 +1186,7 @@ unsafe fn table_fill_avx2<
             let obj = if dirty == 0 {
                 unsafe { *obj_ptr }
             } else {
-                unsafe {
-                    *dirty_ptr = 0;
-                    let updated = dirty_srv(ctx, slot, *obj_ptr, usize::from(dirty));
-                    *obj_ptr = updated;
-                    updated
-                }
+                unsafe { table_fill_dirty_slow(dirty_ptr, obj_ptr, ctx, slot, dirty, dirty_srv) }
             };
             let src = if !obj.is_null() {
                 unsafe { *(obj.add(0x18) as *const *const u8) }
@@ -1235,12 +1256,7 @@ unsafe fn table_fill_avx2<
             let obj = if dirty == 0 {
                 unsafe { *obj_ptr }
             } else {
-                unsafe {
-                    *dirty_ptr = 0;
-                    let updated = dirty_cbv(ctx, slot, *obj_ptr, usize::from(dirty));
-                    *obj_ptr = updated;
-                    updated
-                }
+                unsafe { table_fill_dirty_slow(dirty_ptr, obj_ptr, ctx, slot, dirty, dirty_cbv) }
             };
             let src = if !obj.is_null() {
                 unsafe { *(obj.add(0x38) as *const *const u8) }
@@ -1257,14 +1273,13 @@ unsafe fn table_fill_avx2<
 }
 
 unsafe extern "system" fn hook_table_fill_4d9efd0(ctx: *mut u8, layout: *const u8, dst: *mut u8) -> u64 {
-    let base = TITLE_BASE.load(Ordering::Acquire);
-    let srv_nulls = (base + TABLE_FILL_SRV_NULL_TBL_RVA) as *const *const u8;
-    let uav_nulls = (base + TABLE_FILL_UAV_NULL_TBL_RVA) as *const *const u8;
-    let cbv_null = (base + TABLE_FILL_CBV_NULL_PTR_RVA) as *const *const u8;
+    let srv_nulls = TABLE_FILL_SRV_NULLS.load(Ordering::Relaxed) as *const *const u8;
+    let uav_nulls = TABLE_FILL_UAV_NULLS.load(Ordering::Relaxed) as *const *const u8;
+    let cbv_null = TABLE_FILL_CBV_NULL.load(Ordering::Relaxed) as *const *const u8;
     let dirty_srv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
-        unsafe { std::mem::transmute(base + TABLE_FILL_GFX_SRV_HELPER_RVA) };
+        unsafe { std::mem::transmute(TABLE_FILL_GFX_SRV.load(Ordering::Relaxed)) };
     let dirty_cbv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
-        unsafe { std::mem::transmute(base + TABLE_FILL_GFX_CBV_HELPER_RVA) };
+        unsafe { std::mem::transmute(TABLE_FILL_GFX_CBV.load(Ordering::Relaxed)) };
     #[cfg(target_arch = "x86_64")]
     unsafe {
         table_fill_avx2::<0x12740, 0xc580, 0xedc0, 0xd240, 0xb6c0>(
@@ -1275,14 +1290,13 @@ unsafe extern "system" fn hook_table_fill_4d9efd0(ctx: *mut u8, layout: *const u
 }
 
 unsafe extern "system" fn hook_table_fill_4eec8e0(ctx: *mut u8, layout: *const u8, dst: *mut u8) -> u64 {
-    let base = TITLE_BASE.load(Ordering::Acquire);
-    let srv_nulls = (base + TABLE_FILL_SRV_NULL_TBL_RVA) as *const *const u8;
-    let uav_nulls = (base + TABLE_FILL_UAV_NULL_TBL_RVA) as *const *const u8;
-    let cbv_null = (base + TABLE_FILL_CBV_NULL_PTR_RVA) as *const *const u8;
+    let srv_nulls = TABLE_FILL_SRV_NULLS.load(Ordering::Relaxed) as *const *const u8;
+    let uav_nulls = TABLE_FILL_UAV_NULLS.load(Ordering::Relaxed) as *const *const u8;
+    let cbv_null = TABLE_FILL_CBV_NULL.load(Ordering::Relaxed) as *const *const u8;
     let dirty_srv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
-        unsafe { std::mem::transmute(base + TABLE_FILL_COMP_SRV_HELPER_RVA) };
+        unsafe { std::mem::transmute(TABLE_FILL_COMP_SRV.load(Ordering::Relaxed)) };
     let dirty_cbv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
-        unsafe { std::mem::transmute(base + TABLE_FILL_COMP_CBV_HELPER_RVA) };
+        unsafe { std::mem::transmute(TABLE_FILL_COMP_CBV.load(Ordering::Relaxed)) };
     #[cfg(target_arch = "x86_64")]
     unsafe {
         table_fill_avx2::<0x122c0, 0xc100, 0xe940, 0xcdc0, 0xb240>(
@@ -1297,6 +1311,13 @@ fn install_fast_table_fill(base: usize) {
     if !std::arch::is_x86_feature_detected!("avx2") {
         return;
     }
+    TABLE_FILL_SRV_NULLS.store(base + TABLE_FILL_SRV_NULL_TBL_RVA, Ordering::Release);
+    TABLE_FILL_UAV_NULLS.store(base + TABLE_FILL_UAV_NULL_TBL_RVA, Ordering::Release);
+    TABLE_FILL_CBV_NULL.store(base + TABLE_FILL_CBV_NULL_PTR_RVA, Ordering::Release);
+    TABLE_FILL_GFX_SRV.store(base + TABLE_FILL_GFX_SRV_HELPER_RVA, Ordering::Release);
+    TABLE_FILL_GFX_CBV.store(base + TABLE_FILL_GFX_CBV_HELPER_RVA, Ordering::Release);
+    TABLE_FILL_COMP_SRV.store(base + TABLE_FILL_COMP_SRV_HELPER_RVA, Ordering::Release);
+    TABLE_FILL_COMP_CBV.store(base + TABLE_FILL_COMP_CBV_HELPER_RVA, Ordering::Release);
     // `hooks::descriptor_tables` already displaced the first 8 prologue bytes
     // of `0x4d9efd0` and `0x4eec8e0`, so verify post-prologue body bytes and
     // replace `TABLE_FILLS[0]` / `[1]` directly (zero double detour).

@@ -3135,6 +3135,7 @@ pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
 }
 
 /// Whether this thread is rewriting a global table.
+#[inline(always)]
 pub(crate) fn tables_rewriting() -> bool {
     thin::rewriting()
 }

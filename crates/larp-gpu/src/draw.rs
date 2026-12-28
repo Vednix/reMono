@@ -62,9 +62,6 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 
 thread_local! {
-    /// While a stage's tables are walked (`State::bind`): whether that
-    /// stage's shader can store to buffers (`Translated::stores`).
-    static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The grid of pixels last read after a draw on this thread
     /// (`State::cells_after`): the host list, the target and the grid's
     /// first slot. The next draw there takes it as its "before".
@@ -1272,6 +1269,31 @@ fn opt_multi_own_cache() -> bool {
         tracing::info!(
             enabled = on,
             "reMono (LARP_MULTI_OWN_CACHE): multi-table own_table_cache and zero-scratch multi-table fast path"
+        );
+        on
+    })
+}
+
+/// `LARP_FAST_VB_SCAN` (default ON): bounds vertex-buffer view array zeroing
+/// and iteration in `State::inputs()` to active bits in `slots` via `lzcnt`/
+/// `tzcnt` instead of zeroing 512 bytes and looping all 32 slots on every VB bind.
+#[inline(always)]
+fn opt_fast_vb_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_FAST_VB_SCAN") {
+            Ok(v) => {
+                let s = v.trim();
+                !(s == "0"
+                    || s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("no"))
+            }
+            Err(_) => true,
+        };
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_VB_SCAN): bit-scanned bounded vertex-buffer view binding"
         );
         on
     })
@@ -4513,32 +4535,68 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
+            if opt_fast_vb_scan() {
+                if slots != 0 {
+                    let count = (32 - slots.leading_zeros()) as usize;
+                    let mut views = [std::mem::MaybeUninit::<D3D12_VERTEX_BUFFER_VIEW>::uninit(); 32];
+                    // SAFETY: `D3D12_VERTEX_BUFFER_VIEW` is POD (`u64, u32, u32`) whose
+                    // default is all zero bytes; `count` is in `1..=32`.
+                    unsafe { std::ptr::write_bytes(views.as_mut_ptr(), 0, count) };
+                    let mut mask = slots;
+                    while mask != 0 {
+                        let slot = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let v = self.vertex[slot];
+                        if v.address == 0 || v.size == 0 {
+                            continue;
+                        }
+                        let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
+                            whole = false;
+                            continue;
+                        };
+                        shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                        views[slot].write(D3D12_VERTEX_BUFFER_VIEW {
+                            BufferLocation: shadow.gpu(v.address),
+                            SizeInBytes: v.size,
+                            StrideInBytes: v.stride,
+                        });
+                        self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                    }
+                    // SAFETY: `views[..count]` was zero-initialized above and all written
+                    // entries name live host buffers on this open command list.
+                    unsafe {
+                        let slice = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
+                        l.IASetVertexBuffers(0, Some(slice));
+                    }
                 }
-                count = slot + 1;
-                if v.address == 0 || v.size == 0 {
-                    continue;
+            } else {
+                let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                let mut count = 0;
+                for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+                    if slots & 1 << slot == 0 {
+                        continue;
+                    }
+                    count = slot + 1;
+                    if v.address == 0 || v.size == 0 {
+                        continue;
+                    }
+                    let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
+                        whole = false;
+                        continue;
+                    };
+                    shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                    *view = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: v.size,
+                        StrideInBytes: v.stride,
+                    };
+                    self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
                 }
-                let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
-                    whole = false;
-                    continue;
-                };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
-                    StrideInBytes: v.stride,
-                };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
-            }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe {
+                    if count > 0 {
+                        l.IASetVertexBuffers(0, Some(&views[..count]));
+                    }
                 }
             }
             if whole {
@@ -4870,9 +4928,6 @@ impl State {
         {
             return false;
         }
-        if !t.stores {
-            STORES.set(false);
-        }
         #[cfg(feature = "diagnostics")]
         crate::nullviews::begin();
         // A stage that reads a view descriptor through a table reads
@@ -4891,9 +4946,6 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
-        if !t.stores {
-            STORES.set(true);
-        }
         if plan.lists && list_view.is_none() {
             self.scratch.made = made;
             once!(
@@ -5046,9 +5098,8 @@ impl State {
                     continue;
                 }
                 if srv && slot == larp_shader::emit::SLOT_SHIFTS {
-                    // Ours, not the title's: the bytes each raw buffer
-                    // view of the bound view heap begins before the
-                    // title's view, which the shader adds to its offsets.
+                    // Ours, not the title's: the shader reads buffers
+                    // through one that is not set
                     match self.view_shifts(list, list_ctx) {
                         // SAFETY: an open list; the list holds the table.
                         Some(gpu) => unsafe { self.sent.set(list, target_compute, param, Arg::Srv, gpu) },
@@ -8402,7 +8453,7 @@ impl State {
                 let why = if now != 0 { now } else { host.null_why(index) };
                 crate::nullviews::note(why, u.slot, u.table_offset_dwords, &view);
             }
-            readable(list, u.kind, &view, None);
+            readable(list, u.kind, &view, None, true);
             #[cfg(feature = "diagnostics")]
             if crate::descriptor::host::is_texture_view(&view) {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
@@ -8908,6 +8959,7 @@ impl State {
             return None;
         };
         let draw_fast = opt_draw_fast();
+        let stores = t.stores;
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
         // bind. Skip polling when this stage has no descriptor tables.
@@ -9134,7 +9186,7 @@ impl State {
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
                 let stood = self.stand(
                     list, host, heap, heap_key, staged_here, (table, first, described), now, reads,
-                    &mut built, snapshot, &table_plan.half_dwords,
+                    &mut built, snapshot, &table_plan.half_dwords, stores,
                 );
                 // Extract standing-list metadata directly from `built` before
                 // putting it back, avoiding a redundant third `built_ref` lookup.
@@ -9195,7 +9247,7 @@ impl State {
                         let Some(kind) = kind else {
                             continue;
                         };
-                        let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
+                        let word = self.twin_entry(list, host, heap_key, view, twin, kind, stores)?;
                         if let Some(w) = words.get_mut(start + *k as usize) {
                             *w = word;
                         }
@@ -9209,7 +9261,7 @@ impl State {
                         } else {
                             crate::descriptor::record_words(table + u64::from(k) * 32)
                         };
-                        let word = self.view_entry(list, host, heap_key, record, kind)?;
+                        let word = self.view_entry(list, host, heap_key, record, kind, stores)?;
                         if let Some(w) = words.get_mut(start + k as usize) {
                             *w = word;
                         }
@@ -9404,6 +9456,7 @@ impl State {
         built: &mut Built,
         snapshot: &mut TableSnapshot,
         halves: &[u32],
+        stores: bool,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
         let in_heap = entries_in(heap, table);
@@ -9628,7 +9681,7 @@ impl State {
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        let entry = self.list_entry(list, title, host, heap_key, staged_here, kind, is_read, kept, decoded)?;
+                        let entry = self.list_entry(list, title, host, heap_key, staged_here, kind, is_read, kept, decoded, stores)?;
                         if let Some(idx) = rc_idx
                             && staged_here
                             && entry.own == Own::None
@@ -9700,7 +9753,7 @@ impl State {
                     own => Some((own, prev_word)),
                 };
                 let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
-                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded);
+                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded, stores);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -9780,7 +9833,7 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
-            if let Some(lasts) = state.read_entry(list, built.words[k as usize], decoded, entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, built.words[k as usize], decoded, entry_kind(e), stores) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
@@ -9851,7 +9904,7 @@ impl State {
             bytes_word(list, host, handle)
         } else {
             let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
-            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded)
+            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded, true)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -9899,6 +9952,7 @@ impl State {
         word: u32,
         record: Option<DecodedRecord>,
         kind: ResourceType,
+        stores: bool,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
         if let Some(DecodedRecord::Staged(r)) = record
@@ -9917,7 +9971,7 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == word
             {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
+                return match readable(list, kind, taken.view(), Some(&taken), stores) {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
@@ -9928,7 +9982,7 @@ impl State {
         }
         match decoded_view(record) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+            Some(view) => readable(list, kind, &view, None, stores).map(Steady::lasts),
         }
     }
 
@@ -10062,6 +10116,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
         decoded: Option<DecodedRecord>,
+        stores: bool,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
@@ -10117,7 +10172,7 @@ impl State {
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
         let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
+            if read { readable(list, kind, view, staged, stores) } else { None }
         };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
@@ -10292,6 +10347,7 @@ impl State {
         heap_key: usize,
         words: [u64; 4],
         kind: ResourceType,
+        stores: bool,
     ) -> Option<u32> {
         let kind_tag = match kind {
             ResourceType::Srv => 0u8,
@@ -10310,7 +10366,7 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        readable(list, kind, &view, None, stores);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
         Some(index)
@@ -10321,6 +10377,7 @@ impl State {
     /// single slot of the stage's own list; the view's memory made readable
     /// as `kind`, the layout's class of the entry. None if no single slot is
     /// free.
+    #[allow(clippy::too_many_arguments)]
     fn twin_entry(
         &mut self,
         list: &HostList,
@@ -10329,12 +10386,13 @@ impl State {
         view: &View,
         twin: &View,
         kind: ResourceType,
+        stores: bool,
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, view, None);
+        readable(list, kind, view, None, stores);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
     }
@@ -11751,6 +11809,7 @@ fn readable(
     kind: ResourceType,
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
+    stores: bool,
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -11867,7 +11926,7 @@ fn readable(
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() {
+            if stores {
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -12949,6 +13008,51 @@ mod lasts_tests {
                     .collect();
                 assert_eq!(got, expected, "mismatch every_slot={every_slot} picks={picks:?}");
             }
+        }
+    }
+
+    #[test]
+    fn fast_vb_scan_matches_full_32_slot_loop_for_all_patterns() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_VERTEX_BUFFER_VIEW;
+        let cases: [u32; 7] = [0, 1, 0b1011, 1 << 31, (1 << 0) | (1 << 15) | (1 << 31), 0xFFFF_FFFF, 0x0010_0020];
+        for slots in cases {
+            let mut ref_views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut ref_count = 0usize;
+            for (slot, view) in ref_views.iter_mut().enumerate() {
+                if slots & (1u32 << slot) == 0 {
+                    continue;
+                }
+                ref_count = slot + 1;
+                if slot % 3 != 0 {
+                    *view = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: 0x1000 + slot as u64 * 0x40,
+                        SizeInBytes: (slot as u32 + 1) * 16,
+                        StrideInBytes: 32,
+                    };
+                }
+            }
+            let mut fast_views = [std::mem::MaybeUninit::<D3D12_VERTEX_BUFFER_VIEW>::uninit(); 32];
+            let fast_count = if slots == 0 { 0 } else { (32 - slots.leading_zeros()) as usize };
+            if fast_count > 0 {
+                unsafe { std::ptr::write_bytes(fast_views.as_mut_ptr(), 0, fast_count) };
+                let mut mask = slots;
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if slot % 3 != 0 {
+                        fast_views[slot].write(D3D12_VERTEX_BUFFER_VIEW {
+                            BufferLocation: 0x1000 + slot as u64 * 0x40,
+                            SizeInBytes: (slot as u32 + 1) * 16,
+                            StrideInBytes: 32,
+                        });
+                    }
+                }
+            }
+            assert_eq!(fast_count, ref_count, "count mismatch for slots={slots:#x}");
+            let fast_slice = unsafe {
+                std::slice::from_raw_parts(fast_views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), fast_count)
+            };
+            assert_eq!(fast_slice, &ref_views[..ref_count], "views mismatch for slots={slots:#x}");
         }
     }
 }

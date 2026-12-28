@@ -90,6 +90,14 @@ pub(crate) fn on() -> bool {
             return false;
         }
         let _ = AUTO.set(auto);
+        if matches!(
+            std::env::var("LARP_FAST_REWRITING_GUARD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        ) {
+            // Keep REWRITING_ACTIVE permanently non-zero so `rewriting()` always reads TLS.
+            REWRITING_ACTIVE.0.fetch_add(1, Relaxed);
+            tracing::info!("reMono (LARP_FAST_REWRITING_GUARD): disabled (unconditional TLS read)");
+        }
         start();
         true
     })
@@ -438,7 +446,7 @@ impl Front {
         // Not deferring: translated here, at once, as without the deferral
         // ([`adapt`]). Not while this thread rewrites a global table: the
         // translation would wait for the rewrite it is inside.
-        if !deferring() && !REWRITING.get() {
+        if !deferring() && !rewriting() {
             let start = close_help.as_ref().map(|_| Instant::now());
             recording.clone().run_guarded();
             if let (Some(start), Some(help)) = (start, close_help) {
@@ -2200,12 +2208,21 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Cache-line-isolated process-wide count of threads currently inside a
+/// [`Rewriting`] guard (`LARP_FAST_REWRITING_GUARD`, default ON). Almost all
+/// descriptor writes happen outside any global-table rewrite, so checking this
+/// read-mostly atomic avoids a Windows MSVC TLS lookup on every descriptor write.
+#[repr(align(64))]
+struct RewritingCounter(std::sync::atomic::AtomicU32);
+static REWRITING_ACTIVE: RewritingCounter = RewritingCounter(std::sync::atomic::AtomicU32::new(0));
+
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
 /// it takes are the thread's).
 pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
 
 impl Rewriting {
     fn begin() -> Self {
+        REWRITING_ACTIVE.0.fetch_add(1, Relaxed);
         REWRITING.set(true);
         Rewriting(std::marker::PhantomData)
     }
@@ -2214,6 +2231,7 @@ impl Rewriting {
 impl Drop for Rewriting {
     fn drop(&mut self) {
         REWRITING.set(false);
+        REWRITING_ACTIVE.0.fetch_sub(1, Relaxed);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
         #[cfg(windows)]
@@ -2243,8 +2261,9 @@ fn elevate_writer() {
 }
 
 /// Whether this thread is rewriting a global table.
+#[inline(always)]
 pub(crate) fn rewriting() -> bool {
-    REWRITING.get()
+    REWRITING_ACTIVE.0.load(Relaxed) != 0 && REWRITING.get()
 }
 
 /// Persistent table `i` is about to be written on this thread: in a rewrite,
@@ -4128,6 +4147,20 @@ mod table_lock_tests {
         assert!(!free(6) && !free(9));
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
+    }
+
+    #[test]
+    fn rewriting_active_guard_tracks_current_and_other_threads() {
+        assert!(!rewriting());
+        let before = REWRITING_ACTIVE.0.load(Relaxed);
+        let rewrite = Rewriting::begin();
+        assert!(rewriting());
+        assert_eq!(REWRITING_ACTIVE.0.load(Relaxed), before + 1);
+        let other = std::thread::spawn(rewriting).join().unwrap();
+        assert!(!other, "other threads must not observe rewriting() == true");
+        drop(rewrite);
+        assert!(!rewriting());
+        assert_eq!(REWRITING_ACTIVE.0.load(Relaxed), before);
     }
 }
 

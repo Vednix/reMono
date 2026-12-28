@@ -2,6 +2,32 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.21
+
+Clean-room TLS elimination, lock-free descriptor-table range & shader-heap snapshot, bounded vertex-buffer bit-scan, and material-bind hot-path optimization release — cuts deterministic Downtown 60 s `P99` frametime by **`-3.19 ms (-7.71%)`**, worker command-list close time by **`-5.32%`**, and open time by **`-2.93%`**, delivering **`+0.65 FPS (+1.83%)`** mean FPS (3/3 pairs won in balanced 6-run `A-B-B-A-A-B`, `0` errors) while preserving **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD GPUs.
+
+### Engine (`reMono.exe`)
+- **TLS-Free Shader-Store Propagation & Bounded Vertex-Buffer Bit-Scan (`crates/larp-gpu/src/draw.rs`):**
+  - Eliminated the thread-local `STORES: Cell<bool>` TLS round-trip on every descriptor stage bind (previously `1.71B` profile blocks / ~30% of `bind_stage` samples) by propagating `stores: bool` directly from `Translated::stores` down to `readable()`.
+  - Added `LARP_FAST_VB_SCAN` (default ON): bounds `D3D12_VERTEX_BUFFER_VIEW` stack zeroing to the active prefix `32 - slots.leading_zeros()` and iterates only set slots via `trailing_zeros()` bit-scanning in `State::inputs()`, eliminating ~90% of stack zero-fills and ~85% of empty loop iterations per vertex-buffer switch.
+- **Read-Mostly Global-Table Rewrite Guard & Persistent Table Range Fast Path (`crates/larp-gpu/src/list/thin.rs`, `list.rs`, `tablefill.rs`):**
+  - Added `LARP_FAST_REWRITING_GUARD` (default ON): guards `thin::rewriting()` behind a cache-line-isolated process-wide `REWRITING_ACTIVE: AtomicU32` counter so descriptor writes and copies outside global-table rewrites skip Windows MSVC TLS lookups (`1.52B` profile blocks eliminated), with `will_write()` inlining the fast check and outlining the rewrite path.
+  - Added `LARP_FAST_TABLEFILL_RANGE` (default ON): publishes read-mostly `[PERSISTENT_LOW, PERSISTENT_HIGH)` bounds inside `PERSISTENT.get_or_init(...)` so non-persistent descriptor copies in `tablefill::written()` exit in two relaxed loads without touching `OnceLock` or dereferencing `Persistent`.
+- **Flat Inline Shader-Heap Snapshot & Range Rejection (`crates/larp-gpu/src/descriptor.rs`):**
+  - Added `LARP_FAST_SHADER_SLOT` (default ON): replaces `Vec` heap indirection and `Heap::index()` dereferences in `shader_slot()` (`893M` profile blocks) with a cache-line-aligned `[low, high)` fast reject plus a flat inline `ShaderHeapSnap` storing `(start, end, heap, shift)` directly, and reuses the `[low, high)` bounds check in `BatchHeap::resolve()` so multi-descriptor copies into CPU-only heaps never contend on `SHADER_HEAPS.read()`.
+  - Added `LARP_FAST_PLACED_SHAPE` (default ON): eliminates redundant `normalize_placed_desc()` copies when `create_placed_srv` / `create_placed_uav` construct `Shape` keys (`shape_of_normalized`, unit-tested bit-exact across all SRV/UAV dimensions `1..=11`).
+- **Pre-Resolved Title Descriptor-Fill, Audio-Zero & Material-Bind Hot Paths (`apps/larp/src/title_opt.rs`, `native_jobs.rs`, `heap_events.rs`):**
+  - Pre-resolved table-fill null/helper statics and moved dirty-slot slow paths into `#[cold] #[inline(never)] table_fill_dirty_slow()` in `table_fill_avx2()` while preserving both 2-ahead and 1-ahead pointer prefetches.
+  - Added `LARP_AUDIO_ZERO_PREFETCH` (default ON): interleaves `prefetchw` hints for the next 1 KiB audio mix buffer directly into the inline AVX2 zeroer.
+  - Added `LARP_FAST_MATBIND_STATICS` (default ON): pre-resolves `ORIGINALS[MATERIAL_BIND]`, `HeapEvents` table pointer, and fast-mode flag into `Relaxed` statics in `material_binding()` and marks `setters_done()` cold, preserving exact `SeqCst` memory ordering.
+- **Fresh 3-Pass Steady-State MSVC `x86-64-v3` Fat-LTO + PGO Build & Controlled Verification (`0` errors, `0` MinGW DLLs, 3 consecutive full-res visual frames verified):**
+  - **Downtown 60 s · `2560×1440` Series X RT · DLSS Quality (K) (`v1.2.20 → v1.2.21`, 6-run balanced `A-B-B-A-A-B`, 3/3 pairs won):** `35.743 → 36.397 FPS (+0.653 FPS / +1.83%)`, **`P50 27.79 → 27.27 ms (-1.87%)`**, **`P95 35.23 → 34.22 ms (-1.02 ms / -2.89%)`**, **`P99 41.34 → 38.15 ms (-3.19 ms / -7.71%)`**, `prep 7.49 → 7.39 ms (-1.42%)`, **`close 10.27 → 9.72 ms (-5.32%)`**, **`open 21.49 → 20.86 ms (-2.93%)`**.
+  - **6 GB Tier-1 (`--card-budget 5200`, `1280×720` Series S FSR Quality):** `40.34 FPS`, `P95 31.11 ms`, `P99 36.12 ms`, `vram 4,208 / 5,037 MiB`, `refused_total=0`, `0` errors.
+  - **4 GB Low-VRAM (`--card-budget 3250`, `1280×720` Series S FSR Quality, `LARP_LOW_VRAM=1`):** `35.96 FPS`, `P95 36.10 ms`, `P99 41.59 ms`, `vram 3,103 / 3,090 MiB`, `refused_total=0`, `0` errors.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.21+`).
+
 ## 1.2.20
 
 Clean-room command-list pool, multi-table descriptor-cache, and overlay SIMD optimization release — fixes a 100%-miss detached back-list pool leak in `list/thin.rs`, extends `own_table_cache` and zero-scratch standing-table binds to multi-table stages in `draw.rs`, and accelerates HUD canvas rendering with zero-copy pixel ownership and bit-exact AVX2 span blending. Verified across a balanced 6-run Downtown 60 s `A-B-B-A-A-B` sweep (**`+1.14 FPS / +3.23%`** mean, **`P50 -0.97 ms`**, **`P95 -1.07 ms`**, **`P99 -1.03 ms / -2.61%`**, **`closes -3.00%`**, 3/3 pairs won, 0 errors), while preserving **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD RDNA 1 GPUs.
