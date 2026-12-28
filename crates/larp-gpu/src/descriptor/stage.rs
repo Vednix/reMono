@@ -233,6 +233,7 @@ pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
     REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
 }
 
+#[inline(always)]
 fn heap() -> Option<&'static Heap> {
     REGION.get()
 }

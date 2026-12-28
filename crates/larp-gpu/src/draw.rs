@@ -1251,6 +1251,28 @@ pub(crate) fn opt_draw_fast2() -> bool {
     })
 }
 
+/// `LARP_INLINE_OWE` (default ON): accumulates `owed`, `lasts_mask`, and
+/// `owing` directly inside `stand()`'s single entry pass instead of walking
+/// `built.entries` a second time in `Built::owe()`.
+#[inline(always)]
+fn opt_inline_owe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_INLINE_OWE") {
+            Ok(v) => {
+                let s = v.trim();
+                !(s == "0"
+                    || s.eq_ignore_ascii_case("false")
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("no"))
+            }
+            Err(_) => true,
+        };
+        tracing::info!(enabled = on, "reMono (LARP_INLINE_OWE): single-pass inline Built::owe accumulation");
+        on
+    })
+}
+
 #[inline(always)]
 fn table_record(table: u64, in_heap: u32, k: u32) -> [u64; 4] {
     if k < in_heap {
@@ -9246,6 +9268,10 @@ impl State {
             } else {
                 0
             };
+            let inline_owe = opt_inline_owe();
+            if inline_owe {
+                built.begin_owe();
+            }
             let entries_len = built.entries.len();
             #[cfg(target_arch = "x86_64")]
             if captured.is_none() && entries_len > 1 {
@@ -9292,7 +9318,7 @@ impl State {
                             let handle = table + u64::from(k) * 32;
                             self.carry_checked(list, title, host, heap_key, staged_here, handle, old, built.words[k as usize], was_bytes);
                         }
-                        built.entries[i] = if !any_emptied {
+                        let carried_entry = if !any_emptied {
                             old
                         } else {
                             match Lasts::of(old) {
@@ -9302,6 +9328,10 @@ impl State {
                                 _ => old,
                             }
                         };
+                        built.entries[i] = carried_entry;
+                        if inline_owe {
+                            built.note_owed(carried_entry);
+                        }
                         if was_bytes {
                             built.bytes.push(k);
                         }
@@ -9330,7 +9360,7 @@ impl State {
                         if slot.tag == RECORD_TAG_FED_BYTES {
                             built.bytes.push(k);
                             let entry = Entry { word: slot.word, owed: false, lasts: Lasts::List, own: Own::Place };
-                            changed |= built.write_entry(i, layout, record, &entry);
+                            changed |= built.write_entry(i, layout, record, &entry, inline_owe);
                             continue;
                         }
                         if slot.tag == RECORD_TAG_STAGED && staged_here {
@@ -9340,7 +9370,7 @@ impl State {
                                 count_view(Sight::Repeat);
                                 let lasts = ready.unwrap_or(if slot.texture { Lasts::Textures } else { Lasts::Buffers });
                                 let entry = Entry { word: slot.word, owed: ready.is_none(), lasts, own: Own::None };
-                                changed |= built.write_entry(i, layout, record, &entry);
+                                changed |= built.write_entry(i, layout, record, &entry, inline_owe);
                                 continue;
                             }
                         }
@@ -9394,9 +9424,11 @@ impl State {
                         entry
                     }
                 };
-                changed |= built.write_entry(i, layout, record, &entry);
+                changed |= built.write_entry(i, layout, record, &entry, inline_owe);
             }
-            built.owe();
+            if !inline_owe {
+                built.owe();
+            }
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -11316,8 +11348,8 @@ impl Built {
 
     /// Save the binding and its pending work even when the word is unchanged.
     /// Only a changed word requires a new copy of the list.
-    #[inline]
-    fn write_entry(&mut self, i: usize, layout: u64, record: [u64; 4], entry: &Entry) -> bool {
+    #[inline(always)]
+    fn write_entry(&mut self, i: usize, layout: u64, record: [u64; 4], entry: &Entry, inline_owe: bool) -> bool {
         let e = self.entries[i];
         let k = (e & crate::tablefill::INDEX) as usize;
         let changed = entry.word != self.words[k];
@@ -11326,15 +11358,35 @@ impl Built {
         if layout != 0 {
             self.records[i] = record;
         }
-        self.entries[i] = walked(e, entry);
+        let w = walked(e, entry);
+        self.entries[i] = w;
+        if inline_owe {
+            self.note_owed(w);
+        }
         changed
+    }
+
+    #[inline(always)]
+    fn begin_owe(&mut self) {
+        self.owing.clear();
+        self.owing.resize(self.words.len().div_ceil(64), 0);
+        self.owed = 0;
+        self.lasts_mask = 0;
+    }
+
+    #[inline(always)]
+    fn note_owed(&mut self, e: u32) {
+        self.lasts_mask |= 1u8 << (Lasts::of(e) as u8);
+        if e & OWED != 0 {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
+        }
     }
 
     /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
-        self.owing.clear();
-        self.owing.resize(self.words.len().div_ceil(64), 0);
-        self.owed = 0;
+        self.begin_owe();
         let mut mask = 0u8;
         for &e in &self.entries {
             mask |= 1u8 << (Lasts::of(e) as u8);
@@ -11853,6 +11905,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_owe_matches_full_owe_pass() {
+        let mut a = Built::default();
+        a.words.resize(130, 0);
+        a.at.resize(130, 0);
+        a.entries = vec![
+            0 | (0 << crate::tablefill::CLASS_SHIFT),
+            7 | (1 << crate::tablefill::CLASS_SHIFT),
+            64 | (2 << crate::tablefill::CLASS_SHIFT),
+            129 | (0 << crate::tablefill::CLASS_SHIFT),
+        ];
+        a.begin_owe();
+        let samples = [
+            Entry { word: 10, owed: true, lasts: Lasts::Buffers, own: Own::None },
+            Entry { word: 20, owed: false, lasts: Lasts::List, own: Own::Place },
+            Entry { word: 30, owed: true, lasts: Lasts::Textures, own: Own::None },
+            Entry { word: 40, owed: true, lasts: Lasts::Opening, own: Own::None },
+        ];
+        for (i, s) in samples.iter().enumerate() {
+            a.write_entry(i, 0, [0; 4], s, true);
+        }
+        let mut b = Built::default();
+        b.words = a.words.clone();
+        b.at = a.at.clone();
+        b.entries = a.entries.clone();
+        b.owe();
+        assert_eq!(a.owed, b.owed);
+        assert_eq!(a.lasts_mask, b.lasts_mask);
+        assert_eq!(a.owing, b.owing);
+    }
+
+    #[test]
     fn complete_binding_after_a_missing_target_must_refresh_the_gbuffer() {
         let resolve = |handle: u64| (handle != 0).then_some(handle);
         let incomplete = [1, 2, 0, 3, 4, 5, 6];
@@ -12025,7 +12108,7 @@ mod tests {
         built.at.resize(66, 0);
         built.prepare_snapshots(0);
         let pending = Entry { word: 17, owed: true, lasts: Lasts::Textures, own: Own::None };
-        assert!(built.write_entry(0, 0, [1; 4], &pending));
+        assert!(built.write_entry(0, 0, [1; 4], &pending, false));
         built.owe();
         assert_eq!((built.words[65], built.at[65]), (17, 1));
         assert!(built.owes(65) && !built.owes(0));
@@ -12034,7 +12117,7 @@ mod tests {
         // A transient fill can resolve to the same slot with different work.
         built.prepare_snapshots(1);
         let ready = Entry { word: 17, owed: false, lasts: Lasts::List, own: Own::Place };
-        assert!(!built.write_entry(0, 1, [2; 4], &ready));
+        assert!(!built.write_entry(0, 1, [2; 4], &ready, false));
         built.owe();
         assert!(!built.owes(65));
         assert_eq!(Lasts::of(built.entries[0]), Lasts::List);
@@ -12042,7 +12125,7 @@ mod tests {
 
         built.prepare_snapshots(0);
         let replacement = Entry { word: 19, ..pending };
-        assert!(built.write_entry(0, 0, [3; 4], &replacement));
+        assert!(built.write_entry(0, 0, [3; 4], &replacement, false));
         built.owe();
         assert_eq!(built.words[65], 19);
         assert!(built.owes(65));

@@ -2675,6 +2675,7 @@ const DIRTY_SCRATCH: u16 = 1 << 10;
 const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
+const DIRTY_OPEN_USES: u16 = 1 << 14;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -12090,6 +12091,7 @@ impl Host {
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         thread_local! {
             static SUBMIT_LISTS: std::cell::RefCell<Vec<Option<ID3D12CommandList>>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
             static SUBMIT_PRELUDE: std::cell::RefCell<Vec<PreludeWork<CardFill>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_SPANS: std::cell::RefCell<FastMap<usize, (usize, usize)>> = std::cell::RefCell::new(FastMap::default());
@@ -12103,7 +12105,8 @@ impl Host {
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
-        let mut batch = Batch::default();
+        let mut batch = SUBMIT_BATCH.take();
+        batch.clear();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -12628,6 +12631,8 @@ impl Host {
                 res
             });
             self.card_sent(queue);
+            batch.clear();
+            SUBMIT_BATCH.set(batch);
             lists.clear();
             SUBMIT_LISTS.set(lists);
             prelude.clear();
@@ -12896,6 +12901,8 @@ impl Host {
             }
         }
         self.log_messages();
+        batch.clear();
+        SUBMIT_BATCH.set(batch);
         lists.clear();
         SUBMIT_LISTS.set(lists);
         prelude.clear();
@@ -14858,6 +14865,7 @@ impl HostList {
         }
         d.open_uses.push(object.clone());
         drop(d);
+        self.mark_dirty(DIRTY_OPEN_USES);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
         true
@@ -14868,12 +14876,16 @@ impl HostList {
     /// yet taken.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn noted_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        self.deferred().open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+        self.has_dirty(DIRTY_OPEN_USES)
+            && self.deferred().open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
     }
 
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if !self.has_dirty(DIRTY_OPEN_USES) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -15356,7 +15368,7 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
@@ -15377,6 +15389,11 @@ struct Gathered {
 }
 
 impl Batch {
+    fn clear(&mut self) {
+        self.refreshes.clear();
+        self.index.clear();
+    }
+
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;

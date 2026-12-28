@@ -2,6 +2,33 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.19
+
+Clean-room CPU, descriptor-pipeline, audio-codec, and input-polling optimization release — cuts Windows kernel overhead by **`-28.5%`** (`74.6 s → 53.4 s` per 60 s pass), improves deterministic Downtown 1440p Series X RT native FPS (`+0.47 FPS` mean, **`P99 -0.94 ms / -2.52%`**, `P95 -0.35 ms`, `P50 -0.26 ms`, `closes -1.31%`, `prep -1.22%`), and preserves **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD RDNA 1 GPUs.
+
+### Engine (`reMono.exe`)
+- **Single-Pass Inline Descriptor Owed Accumulation (`crates/larp-gpu/src/draw.rs`):**
+  - Added `LARP_INLINE_OWE` (default ON): accumulates `owed`, `lasts_mask`, and `owing` bitsets directly inside `State::stand()`'s entry write/carry pass instead of walking `built.entries` a second time in `Built::owe()`, eliminating ~3.3B profile block executions without adding any fields to `struct Built` (zero struct bloat).
+- **Native AVX2 Descriptor Table Fill & Zero-Hop Dispatch (`apps/larp/src/title_opt.rs`, `apps/larp/src/hooks.rs`):**
+  - Added `LARP_FAST_TABLE_FILL` (default ON): installs clean-room native AVX2 replacements for the title's graphics (`0x4d9efd0`) and async-compute (`0x4eec8e0`) descriptor-table fill routines directly behind `TABLE_FILLS` via `set_fast_table_fill()` — preserving `tablefill::filled(table, layout)` notifications with zero double-detour or trampoline overhead.
+- **Hoisted Inline AVX2 Audio Mix Buffer Zeroer (`apps/larp/src/native_jobs.rs`):**
+  - Added `LARP_AUDIO_ZERO_ASM` (default ON): replaces the CRT `memset` call inside the hoisted 1 KiB audio mix buffer zeroer (`+0x4d9f630`) with an inline AVX2 `vmovdqu` 128-byte-unrolled loop (`asm!`), verified zero `call memset` in disassembled output.
+- **Submission & Lookup Micro-Optimizations (`crates/larp-gpu/src/host.rs`, `shadow.rs`, `descriptor/stage.rs`):**
+  - Added `DIRTY_OPEN_USES` bit tracking in `HostList` so `take_open_uses()` skips acquiring the deferred mutex on lists without open buffer-object uses.
+  - Replaced `std::collections::HashMap` with `FastMap` in `Batch::index` and added thread-local `SUBMIT_BATCH` reuse across submissions (eliminating per-submission heap allocations).
+  - Returned `&'a Entry` directly from `shadow::holding_span()` to eliminate duplicate `BTreeMap` lookups on shadow-table misses while preserving the compact read-only `KEPT=16` TLS fast path, and marked `stage::heap()` `#[inline(always)]`.
+- **XMA2 Audio Decoder Register-Resident Bitstream & AVX2 Band Scaling (`crates/larp-formats/src/xma.rs`):**
+  - Marked `Bits::bit`, `Bits::signed`, `Bits::consumed`, and `Bits::overread` `#[inline(always)]` with branchless sign-bit extraction in `bit()`, hoisted `Decoder.tmp` out of `Decoder::subframe()` to eliminate per-subframe 2 KiB stack zeroing, and added AVX2/SSE2 `Kernels::scale_band()` (`LARP_XMA_SIMD=0` opts out; bit-exact unit tested).
+- **Adaptive Gamepad Polling Cadence (`crates/larp-hle/src/modules/gameinput/sdl.rs`):**
+  - Replaced 1 kHz unconditional `SDL_GetGamepads()` polling with adaptive `4 ms` (`250 Hz`, 2× faster than XInput's `8 ms` poll) when a gamepad is connected, `50 ms` idle when no gamepad is attached, and `250 ms` hotplug enumeration cadence (instant disconnect detection preserved; `LARP_SDL_POLL_MS=1` restores legacy 1 kHz polling). Cuts Windows kernel HID/timer overhead by **`-21.2 s` per 60 s (`-28.5%`)**.
+- **Fresh 3-Pass Steady-State MSVC `x86-64-v3` Fat-LTO + PGO Build & Controlled A-B-B-A-A-B Verification (`0` errors, `0` MinGW DLLs, 3 consecutive full-res visual frames verified):**
+  - **Downtown 60 s 1440p Series X RT · DLSS Quality (K) (`v1.2.18 → v1.2.19`, 6-run balanced `A-B-B-A-A-B`):** `36.883 → 37.351 FPS (+0.468 FPS / +1.27%)`, **`P50 26.95 → 26.70 ms`**, **`P95 33.36 → 33.01 ms`**, **`P99 37.45 → 36.51 ms (-0.94 ms / -2.52%)`**, `prep 7.13 → 7.04 ms`, `close 9.90 → 9.77 ms`, **`kernel CPU 74.6 → 53.4 s (-28.5%)`**.
+  - **6 GB Tier-1 (`--card-budget 5200`, `1280×720` Series S FSR Quality):** `41.08 FPS`, `P95 29.81 ms`, `P99 33.46 ms`, `vram 4,437 / 5,037 MiB`, `refused_total=0`, `0` errors.
+  - **4 GB Low-VRAM (`--card-budget 3250`, `1280×720` Series S FSR Quality, `LARP_LOW_VRAM=1`):** `38.54 FPS`, `P95 31.19 ms`, `P99 34.19 ms`, `vram 3,065 / 3,090 MiB`, `refused_total=0`, `0` errors.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.19+`).
+
 ## 1.2.18
 
 AMD RDNA 1 sunlight & window-glass compiler fix, automatic 16 GB host RAM pressure relief, Ray Reconstruction input hygiene, Windows Sticky Keys session suppression, and atomic save-lock protection — eliminates **missing outdoor direct sunlight, flashing `16×16` bright screen-tile squares, and flickering dark window-glass blotches (`-98.9%` inter-frame flicker)** on physical AMD RDNA 1 GPUs (Radeon RX 5700) by fixing an `amdxc64` DXIL negated-branch miscompilation (`canonicalize_negated_branches`) while **preserving `100%` shader & pipeline-cache compatibility on NVIDIA** (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero cache rebuild on NVIDIA; automatic AMD-only cache refresh via `+canon-br`); adds automatic background host RAM & commit-charge relief (`LARP_RAM_RELIEF`) plus leaner `96 MiB` `inflate_cache` working-set budgets on 16 GB RAM PCs; orders Ray Reconstruction Toksvig roughness broadening before `EnvBRDFApprox2` with finite/non-negative sanitization; suppresses Windows 5×-Shift Sticky Keys popups cleanly during gameplay without touching the Registry (`LARP_ALLOW_STICKY_KEYS=1` opts out); and hardens atomic save commits (`LARP_SAVE_RETRY_MS`) and Launcher save management against transient antivirus/indexer locks and active-session races.

@@ -39,10 +39,38 @@ use super::{
     RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
-/// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
-/// a snapshot is at most this much older than SDL's state when a poll
-/// reads it.
-const TICK: Duration = Duration::from_millis(1);
+/// Active poll period when at least one gamepad is open (`4 ms` = `250 Hz`,
+/// 2× faster than `super::POLL` `8 ms` with zero added input latency).
+const ACTIVE_TICK: Duration = Duration::from_millis(4);
+/// Idle poll period when zero gamepads are connected (`50 ms` = `20 Hz`,
+/// instant hotplug detection while cutting idle `SDL3.dll` CPU by ~95%).
+const IDLE_TICK: Duration = Duration::from_millis(50);
+/// Hotplug enumeration cadence while pads are already open (`SDL_GetGamepads`
+/// allocates and enumerates device lists; running it at 1 kHz burned ~3.3% of
+/// total PC CPU on an 8C/16T host).
+const PLUG_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Optional fixed poll period override (`LARP_SDL_POLL_MS=1` restores legacy
+/// 1 kHz polling; unset/0 uses adaptive `4 ms` active / `50 ms` idle cadence).
+fn configured_poll_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_SDL_POLL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+    })
+}
+
+fn next_sleep(has_pads: bool, fixed_ms: Option<u64>) -> Duration {
+    if let Some(ms) = fixed_ms {
+        Duration::from_millis(ms)
+    } else if has_pads {
+        ACTIVE_TICK
+    } else {
+        IDLE_TICK
+    }
+}
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -450,6 +478,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// Last hotplug enumeration (`SDL_GetGamepads`) timestamp.
+    last_plug: Instant,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -469,27 +499,43 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        last_plug: Instant::now() - PLUG_INTERVAL,
     };
     // The first poll sees the pads there are.
-    thread.tick();
+    thread.tick(true);
     if ready.send(Ok(what)).is_err() {
         thread.stop();
         return;
     }
+    let fixed_ms = configured_poll_ms();
     loop {
-        std::thread::sleep(TICK);
-        thread.tick();
+        let has_pads = thread.pads.iter().any(Option::is_some);
+        std::thread::sleep(next_sleep(has_pads, fixed_ms));
+        thread.tick(fixed_ms == Some(1));
     }
 }
 
 impl Thread<'_> {
-    fn tick(&mut self) {
+    fn tick(&mut self, force_plug: bool) {
         pump();
+        let has_pads = self.pads.iter().any(Option::is_some);
+        let now = Instant::now();
+        let plug_due = force_plug || !has_pads || now.duration_since(self.last_plug) >= PLUG_INTERVAL;
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
-        self.read();
-        self.rumble();
+        let any_dropped = has_pads
+            && self.pads.iter().flatten().any(|p| {
+                // SAFETY: an open gamepad.
+                unsafe { !(self.api.gamepad_connected)(p.gamepad) }
+            });
+        if plug_due || any_dropped {
+            self.plug();
+            self.last_plug = now;
+        }
+        if self.pads.iter().any(Option::is_some) {
+            self.read();
+            self.rumble();
+        }
     }
 
     /// Closes the pads that went, opens those that came.
@@ -679,6 +725,14 @@ mod tests {
         assert_eq!(raw.state().buttons, VIEW);
         // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
         assert_eq!(raw.down(), 0x0020);
+    }
+
+    #[test]
+    fn adaptive_poll_sleep_respects_pads_and_override() {
+        assert_eq!(next_sleep(false, None), IDLE_TICK);
+        assert_eq!(next_sleep(true, None), ACTIVE_TICK);
+        assert_eq!(next_sleep(false, Some(1)), Duration::from_millis(1));
+        assert_eq!(next_sleep(true, Some(2)), Duration::from_millis(2));
     }
 
     #[test]

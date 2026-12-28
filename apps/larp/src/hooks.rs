@@ -1481,6 +1481,19 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+/// Replaces the underlying fill routine invoked by `table_filled_gfx` (`0`) or
+/// `table_filled_compute` (`1`) with a verified native AVX2 implementation
+/// while keeping `larp_hle::tablefill::filled(table, layout)` intact and
+/// avoiding double detours or trampoline hops.
+pub(crate) fn set_fast_table_fill(slot: usize, func: usize) -> bool {
+    if slot < TABLE_FILLS.len() && TABLE_FILLS[slot].load(Ordering::Acquire) != 0 {
+        TABLE_FILLS[slot].store(func, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 /// In place of a descriptor table fill `fn(binding block, layout, table)`:
 /// the function fills the table, then the layer is told the table and its
 /// layout, for the bind that follows on this thread

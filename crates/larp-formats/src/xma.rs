@@ -422,18 +422,28 @@ impl<'a> Bits<'a> {
         v
     }
 
+    #[inline(always)]
     fn bit(&mut self) -> bool {
-        self.read(1) != 0
+        if self.avail == 0 {
+            self.refill();
+        }
+        let b = (self.cache as i64) < 0;
+        self.cache <<= 1;
+        self.avail -= 1;
+        b
     }
 
+    #[inline(always)]
     fn signed(&mut self, n: u32) -> i32 {
         ((self.read(n) << (32 - n)) as i32) >> (32 - n)
     }
 
+    #[inline(always)]
     fn consumed(&self) -> usize {
         self.byte_pos * 8 - self.avail as usize
     }
 
+    #[inline(always)]
     fn overread(&self) -> bool {
         self.consumed() > self.end
     }
@@ -952,6 +962,45 @@ mod kernels {
             }
             super::window_overlap(block, window);
         }
+
+        #[inline(always)]
+        pub(super) fn scale_band(self, src: &[f32], dst: &mut [f32], quant: f32) {
+            let n = src.len().min(dst.len());
+            #[cfg(target_arch = "x86_64")]
+            if self.pcm == Pcm::Avx2 && n >= 8 {
+                // SAFETY: select checked AVX2; `n <= src.len()` and `n <= dst.len()`.
+                return unsafe { scale_band_avx2(src.as_ptr(), dst.as_mut_ptr(), n, quant) };
+            }
+            for (t, &c) in dst[..n].iter_mut().zip(&src[..n]) {
+                *t = c * quant;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn scale_band_avx2(src: *const f32, dst: *mut f32, n: usize, quant: f32) {
+        let q8 = _mm256_set1_ps(quant);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            unsafe {
+                let v = _mm256_loadu_ps(src.add(i));
+                _mm256_storeu_ps(dst.add(i), _mm256_mul_ps(v, q8));
+            }
+            i += 8;
+        }
+        if i + 4 <= n {
+            let q4 = _mm256_castps256_ps128(q8);
+            unsafe {
+                let v = _mm_loadu_ps(src.add(i));
+                _mm_storeu_ps(dst.add(i), _mm_mul_ps(v, q4));
+            }
+            i += 4;
+        }
+        while i < n {
+            unsafe { *dst.add(i) = *src.add(i) * quant };
+            i += 1;
+        }
     }
 
     // Pack eight samples at a time. Interleave only after packing so stereo
@@ -1176,6 +1225,7 @@ pub struct Decoder {
     sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
     ch: [Channel; 2],
     scratch: [[f64; FRAME_SAMPLES / 2]; 2],
+    tmp: [f32; FRAME_SAMPLES],
     // Per subframe.
     subframe_len: usize,
     channels_for_cur_subframe: usize,
@@ -1243,6 +1293,7 @@ impl Decoder {
             sf_offsets,
             ch: [Channel::new(), Channel::new()],
             scratch: [[0.0; FRAME_SAMPLES / 2]; 2],
+            tmp: [0.0; FRAME_SAMPLES],
             subframe_len: FRAME_SAMPLES,
             channels_for_cur_subframe: 0,
             channel_indexes: [0, 1],
@@ -1703,12 +1754,16 @@ impl Decoder {
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
             let quants = quant_table();
-            let mut tmp = [0f32; FRAME_SAMPLES];
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
                 let sf = ch.saved_scale_factors[ch.scale_factors];
+                let mut covered = 0usize;
                 for band in 0..self.num_bands {
+                    let start = sfb[band];
                     let end = sfb[band + 1].min(subframe_len);
+                    if start > covered {
+                        self.tmp[covered..start].fill(0.0);
+                    }
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
                     let qi = exp - QUANT_MIN;
                     let quant = if qi >= 0 && (qi as usize) < QUANT_LEN {
@@ -1716,12 +1771,15 @@ impl Decoder {
                     } else {
                         10f32.powf(exp as f32 / 20.0)
                     };
-                    for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
-                        *t = c * quant;
-                    }
+                    self.kernels
+                        .scale_band(&ch.coeffs[start..end], &mut self.tmp[start..end], quant);
+                    covered = covered.max(end);
+                }
+                if covered < subframe_len {
+                    self.tmp[covered..subframe_len].fill(0.0);
                 }
                 imdct_half(
-                    &tmp[..subframe_len],
+                    &self.tmp[..subframe_len],
                     &mut ch.out[at..at + subframe_len],
                     scale,
                     self.kernels,
@@ -1817,6 +1875,21 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_band_avx2_matches_scalar_exact() {
+        let avx2 = Kernels::select(None);
+        let scalar = Kernels::select(Some("0"));
+        for n in [0usize, 1, 3, 4, 5, 7, 8, 9, 12, 15, 16, 20, 31, 32, 64, 128] {
+            let src: Vec<f32> = (0..n).map(|i| (i as f32 - 17.5) * 0.375).collect();
+            let quant = 1.778_279_4f32;
+            let mut dst_avx2 = vec![-99.0f32; n];
+            let mut dst_scalar = vec![-99.0f32; n];
+            avx2.scale_band(&src, &mut dst_avx2, quant);
+            scalar.scale_band(&src, &mut dst_scalar, quant);
+            assert_eq!(dst_avx2, dst_scalar, "scale_band mismatch for n={n}");
+        }
+    }
 
     /// Pack `(value, bit_count)` pairs MSB-first for `Bits`.
     fn pack_bits(fields: &[(u32, u32)]) -> (Vec<u8>, usize) {

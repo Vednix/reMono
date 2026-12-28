@@ -14,6 +14,10 @@
 //! - `LARP_FAST_TANF`: `<0.5 ULP` Padé `[7/6]` `tanf` on IAT `0x6794710`.
 //! - `LARP_FAST_SCAN_4DA9EC0`: AVX2 128-byte `vptest` sparse qword scan
 //!   replacing the scalar `[0xdb40..0x12180)` loop at `0x4da9ec0`.
+//! - `LARP_FAST_TABLE_FILL`: Native AVX2 descriptor-table fillers replacing
+//!   both `0x4d9efd0` (graphics) and `0x4eec8e0` (compute) via
+//!   `hooks::set_fast_table_fill` with hoisted loop counts, direct dirty-helper
+//!   calls, and 2-ahead pointer prefetching.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -43,6 +47,16 @@ const PSO_SETS: usize = 128;
 const PSO_GEN_MASK: u64 = (1u64 << 40) - 1;
 
 const TANF_IAT_RVA: usize = 0x0679_4710;
+
+const TABLE_FILL_4D9EFD0_RVA: usize = 0x04d9_efd0;
+const TABLE_FILL_GFX_SRV_HELPER_RVA: usize = 0x04d9_f200;
+const TABLE_FILL_GFX_CBV_HELPER_RVA: usize = 0x04d9_f510;
+const TABLE_FILL_4EEC8E0_RVA: usize = 0x04ee_c8e0;
+const TABLE_FILL_COMP_SRV_HELPER_RVA: usize = 0x04ee_cb40;
+const TABLE_FILL_COMP_CBV_HELPER_RVA: usize = 0x04ee_ccb0;
+const TABLE_FILL_SRV_NULL_TBL_RVA: usize = 0x075e_7540;
+const TABLE_FILL_UAV_NULL_TBL_RVA: usize = 0x075e_7570;
+const TABLE_FILL_CBV_NULL_PTR_RVA: usize = 0x075e_7598;
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PSO_LOOKUP: AtomicUsize = AtomicUsize::new(0);
@@ -1088,6 +1102,267 @@ fn install_fast_scan_4da9ec0(base: usize) {
     }
 }
 
+#[inline(always)]
+fn table_fill_fallback_idx(entry: u32) -> usize {
+    if (entry as i16) < 0 {
+        4
+    } else {
+        ((entry >> 12) & 3) as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn table_fill_avx2<
+    const SRV_OBJ_OFF: usize,
+    const SRV_DIRTY_OFF: usize,
+    const UAV_OBJ_OFF: usize,
+    const CBV_OBJ_OFF: usize,
+    const CBV_DIRTY_OFF: usize,
+>(
+    ctx: *mut u8,
+    layout: *const u8,
+    dst: *mut u8,
+    srv_nulls: *const *const u8,
+    uav_nulls: *const *const u8,
+    cbv_null: *const *const u8,
+    dirty_srv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8,
+    dirty_cbv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8,
+) {
+    use std::arch::x86_64::{__m256i, _MM_HINT_T0, _mm_prefetch, _mm256_loadu_si256, _mm256_storeu_si256};
+
+    let n_srv = unsafe { *layout.add(0x0b) } as usize;
+    let n_uav = unsafe { *layout.add(0x0d) } as usize;
+    let n_cbv = unsafe { *layout.add(0x0f) } as usize;
+    let mut entries = unsafe { layout.add(0x18) } as *const u32;
+
+    if n_srv != 0 {
+        let dirty_base = ctx.wrapping_sub(SRV_DIRTY_OFF) as *mut u16;
+        let obj_base = ctx.wrapping_sub(SRV_OBJ_OFF) as *mut *mut u8;
+        for i in 0..n_srv {
+            if i + 2 < n_srv {
+                let s2 = (unsafe { *entries.add(i + 2) } & 0x7ff) as usize;
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(obj_base.add(s2) as *const i8) };
+            }
+            if i + 1 < n_srv {
+                let s1 = (unsafe { *entries.add(i + 1) } & 0x7ff) as usize;
+                let obj1 = unsafe { *obj_base.add(s1) };
+                if !obj1.is_null() {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(obj1.add(0x18) as *const i8) };
+                }
+            }
+            let entry = unsafe { *entries.add(i) };
+            let slot = (entry & 0x7ff) as usize;
+            let dirty_ptr = unsafe { dirty_base.add(slot) };
+            let dirty = unsafe { *dirty_ptr };
+            let obj_ptr = unsafe { obj_base.add(slot) };
+            let obj = if dirty == 0 {
+                unsafe { *obj_ptr }
+            } else {
+                unsafe {
+                    *dirty_ptr = 0;
+                    let updated = dirty_srv(ctx, slot, *obj_ptr, usize::from(dirty));
+                    *obj_ptr = updated;
+                    updated
+                }
+            };
+            let src = if !obj.is_null() {
+                unsafe { *(obj.add(0x18) as *const *const u8) }
+            } else {
+                unsafe { *srv_nulls.add(table_fill_fallback_idx(entry)) }
+            };
+            let dst_off = ((entry >> 11) & 0x7fe0) as usize;
+            unsafe {
+                let v = _mm256_loadu_si256(src as *const __m256i);
+                _mm256_storeu_si256(dst.add(dst_off) as *mut __m256i, v);
+            }
+        }
+        entries = unsafe { entries.add(n_srv) };
+    }
+
+    if n_uav != 0 {
+        let obj_base = ctx.wrapping_sub(UAV_OBJ_OFF) as *const *const u8;
+        for i in 0..n_uav {
+            if i + 2 < n_uav {
+                let s2 = (unsafe { *entries.add(i + 2) } & 0x7ff) as usize;
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(obj_base.add(s2) as *const i8) };
+            }
+            if i + 1 < n_uav {
+                let s1 = (unsafe { *entries.add(i + 1) } & 0x7ff) as usize;
+                let obj1 = unsafe { *obj_base.add(s1) };
+                if !obj1.is_null() {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(obj1.add(0x18) as *const i8) };
+                }
+            }
+            let entry = unsafe { *entries.add(i) };
+            let slot = (entry & 0x7ff) as usize;
+            let obj = unsafe { *obj_base.add(slot) };
+            let src = if !obj.is_null() {
+                unsafe { *(obj.add(0x18) as *const *const u8) }
+            } else {
+                unsafe { *uav_nulls.add(table_fill_fallback_idx(entry)) }
+            };
+            let dst_off = ((entry >> 11) & 0x7fe0) as usize;
+            unsafe {
+                let v = _mm256_loadu_si256(src as *const __m256i);
+                _mm256_storeu_si256(dst.add(dst_off) as *mut __m256i, v);
+            }
+        }
+        entries = unsafe { entries.add(n_uav) };
+    }
+
+    if n_cbv != 0 {
+        let dirty_base = ctx.wrapping_sub(CBV_DIRTY_OFF) as *mut u16;
+        let obj_base = ctx.wrapping_sub(CBV_OBJ_OFF) as *mut *mut u8;
+        for i in 0..n_cbv {
+            if i + 2 < n_cbv {
+                let s2 = (unsafe { *entries.add(i + 2) } & 0x7ff) as usize;
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(obj_base.add(s2) as *const i8) };
+            }
+            if i + 1 < n_cbv {
+                let s1 = (unsafe { *entries.add(i + 1) } & 0x7ff) as usize;
+                let obj1 = unsafe { *obj_base.add(s1) };
+                if !obj1.is_null() {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(obj1.add(0x38) as *const i8) };
+                }
+            }
+            let entry = unsafe { *entries.add(i) };
+            let slot = (entry & 0x7ff) as usize;
+            let dirty_ptr = unsafe { dirty_base.add(slot) };
+            let dirty = unsafe { *dirty_ptr };
+            let obj_ptr = unsafe { obj_base.add(slot) };
+            let obj = if dirty == 0 {
+                unsafe { *obj_ptr }
+            } else {
+                unsafe {
+                    *dirty_ptr = 0;
+                    let updated = dirty_cbv(ctx, slot, *obj_ptr, usize::from(dirty));
+                    *obj_ptr = updated;
+                    updated
+                }
+            };
+            let src = if !obj.is_null() {
+                unsafe { *(obj.add(0x38) as *const *const u8) }
+            } else {
+                unsafe { *cbv_null }
+            };
+            let dst_off = ((entry >> 11) & 0x7fe0) as usize;
+            unsafe {
+                let v = _mm256_loadu_si256(src as *const __m256i);
+                _mm256_storeu_si256(dst.add(dst_off) as *mut __m256i, v);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn hook_table_fill_4d9efd0(ctx: *mut u8, layout: *const u8, dst: *mut u8) -> u64 {
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    let srv_nulls = (base + TABLE_FILL_SRV_NULL_TBL_RVA) as *const *const u8;
+    let uav_nulls = (base + TABLE_FILL_UAV_NULL_TBL_RVA) as *const *const u8;
+    let cbv_null = (base + TABLE_FILL_CBV_NULL_PTR_RVA) as *const *const u8;
+    let dirty_srv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
+        unsafe { std::mem::transmute(base + TABLE_FILL_GFX_SRV_HELPER_RVA) };
+    let dirty_cbv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
+        unsafe { std::mem::transmute(base + TABLE_FILL_GFX_CBV_HELPER_RVA) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        table_fill_avx2::<0x12740, 0xc580, 0xedc0, 0xd240, 0xb6c0>(
+            ctx, layout, dst, srv_nulls, uav_nulls, cbv_null, dirty_srv, dirty_cbv,
+        );
+    }
+    0
+}
+
+unsafe extern "system" fn hook_table_fill_4eec8e0(ctx: *mut u8, layout: *const u8, dst: *mut u8) -> u64 {
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    let srv_nulls = (base + TABLE_FILL_SRV_NULL_TBL_RVA) as *const *const u8;
+    let uav_nulls = (base + TABLE_FILL_UAV_NULL_TBL_RVA) as *const *const u8;
+    let cbv_null = (base + TABLE_FILL_CBV_NULL_PTR_RVA) as *const *const u8;
+    let dirty_srv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
+        unsafe { std::mem::transmute(base + TABLE_FILL_COMP_SRV_HELPER_RVA) };
+    let dirty_cbv: unsafe extern "system" fn(*mut u8, usize, *mut u8, usize) -> *mut u8 =
+        unsafe { std::mem::transmute(base + TABLE_FILL_COMP_CBV_HELPER_RVA) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        table_fill_avx2::<0x122c0, 0xc100, 0xe940, 0xcdc0, 0xb240>(
+            ctx, layout, dst, srv_nulls, uav_nulls, cbv_null, dirty_srv, dirty_cbv,
+        );
+    }
+    0
+}
+
+fn install_fast_table_fill(base: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    // `hooks::descriptor_tables` already displaced the first 8 prologue bytes
+    // of `0x4d9efd0` and `0x4eec8e0`, so verify post-prologue body bytes and
+    // replace `TABLE_FILLS[0]` / `[1]` directly (zero double detour).
+    const GFX_POST_PROLOGUE: [u8; 20] = [
+        0x80, 0x7A, 0x0B, 0x00, 0x4C, 0x89, 0xC6, 0x48, 0x89, 0xD7,
+        0x48, 0x89, 0xCB, 0x4C, 0x8D, 0xB1, 0x80, 0xD8, 0xFE, 0xFF,
+    ];
+    const GFX_LEA_SRV_TBL: [u8; 7] = [0x4C, 0x8D, 0x2D, 0x2E, 0x85, 0x84, 0x02];
+    const GFX_LEA_UAV_TBL: [u8; 7] = [0x48, 0x8D, 0x2D, 0xCA, 0x84, 0x84, 0x02];
+    const GFX_LEA_CBV_NULL: [u8; 7] = [0x4C, 0x8D, 0x05, 0x24, 0x84, 0x84, 0x02];
+    const GFX_THUNK_1F0: [u8; 12] = [0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x04, 0x00, 0x00, 0x00];
+    const GFX_THUNK_500: [u8; 12] = [0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x04, 0x00, 0x00, 0x00];
+
+    let gfx_ok = unsafe {
+        std::slice::from_raw_parts((base + 0x04d9_efe0) as *const u8, GFX_POST_PROLOGUE.len()) == GFX_POST_PROLOGUE
+            && std::slice::from_raw_parts((base + 0x04d9_f00b) as *const u8, GFX_LEA_SRV_TBL.len()) == GFX_LEA_SRV_TBL
+            && std::slice::from_raw_parts((base + 0x04d9_f0c7) as *const u8, GFX_LEA_UAV_TBL.len()) == GFX_LEA_UAV_TBL
+            && std::slice::from_raw_parts((base + 0x04d9_f145) as *const u8, GFX_LEA_CBV_NULL.len()) == GFX_LEA_CBV_NULL
+            && std::slice::from_raw_parts((base + 0x04d9_f1f0) as *const u8, GFX_THUNK_1F0.len()) == GFX_THUNK_1F0
+            && std::slice::from_raw_parts((base + 0x04d9_f500) as *const u8, GFX_THUNK_500.len()) == GFX_THUNK_500
+    };
+    if gfx_ok {
+        if crate::hooks::set_fast_table_fill(0, hook_table_fill_4d9efd0 as *const () as usize) {
+            tracing::info!(
+                target = format_args!("{TABLE_FILL_4D9EFD0_RVA:#x}"),
+                "reMono (LARP_FAST_TABLE_FILL): native AVX2 graphics descriptor-table filler active"
+            );
+        } else {
+            tracing::warn!("title_opt: 0x4d9efd0 hooks::set_fast_table_fill(0) skipped (base hook absent)");
+        }
+    } else {
+        tracing::warn!("title_opt: 0x4d9efd0 body signature mismatch; skipped");
+    }
+
+    const COMP_POST_PROLOGUE: [u8; 21] = [
+        0x80, 0x7A, 0x0B, 0x00, 0x4C, 0x8D, 0xA9, 0x00, 0xDD, 0xFE, 0xFF,
+        0x48, 0x8D, 0x5A, 0x18, 0x0F, 0x84, 0xC1, 0x00, 0x00, 0x00,
+    ];
+    const COMP_LEA_SRV: [u8; 7] = [0x4C, 0x8D, 0x25, 0x26, 0xAC, 0x6F, 0x02];
+    const COMP_LEA_UAV: [u8; 7] = [0x4C, 0x8D, 0x1D, 0x8F, 0xAB, 0x6F, 0x02];
+    const COMP_LEA_CBV: [u8; 7] = [0x4C, 0x8D, 0x3D, 0x54, 0xAB, 0x6F, 0x02];
+    const COMP_THUNK_B20: [u8; 12] = [0x48, 0x81, 0xC1, 0x00, 0x23, 0x01, 0x00, 0xE9, 0x14, 0x00, 0x00, 0x00];
+    const COMP_THUNK_B30: [u8; 12] = [0x48, 0x81, 0xC1, 0x00, 0x23, 0x01, 0x00, 0xE9, 0x74, 0x01, 0x00, 0x00];
+
+    let comp_ok = unsafe {
+        std::slice::from_raw_parts((base + 0x04ee_c8f0) as *const u8, COMP_POST_PROLOGUE.len()) == COMP_POST_PROLOGUE
+            && std::slice::from_raw_parts((base + 0x04ee_c913) as *const u8, COMP_LEA_SRV.len()) == COMP_LEA_SRV
+            && std::slice::from_raw_parts((base + 0x04ee_c9da) as *const u8, COMP_LEA_UAV.len()) == COMP_LEA_UAV
+            && std::slice::from_raw_parts((base + 0x04ee_ca3d) as *const u8, COMP_LEA_CBV.len()) == COMP_LEA_CBV
+            && std::slice::from_raw_parts((base + 0x04ee_cb20) as *const u8, COMP_THUNK_B20.len()) == COMP_THUNK_B20
+            && std::slice::from_raw_parts((base + 0x04ee_cb30) as *const u8, COMP_THUNK_B30.len()) == COMP_THUNK_B30
+    };
+    if comp_ok {
+        if crate::hooks::set_fast_table_fill(1, hook_table_fill_4eec8e0 as *const () as usize) {
+            tracing::info!(
+                target = format_args!("{TABLE_FILL_4EEC8E0_RVA:#x}"),
+                "reMono (LARP_FAST_TABLE_FILL): native AVX2 compute descriptor-table filler active"
+            );
+        } else {
+            tracing::warn!("title_opt: 0x4eec8e0 hooks::set_fast_table_fill(1) skipped (base hook absent)");
+        }
+    } else {
+        tracing::warn!("title_opt: 0x4eec8e0 body signature mismatch; skipped");
+    }
+}
+
 /// Installs verified retail `1.0.2.1` CPU micro-optimizations before title threads start.
 pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_1021) {
@@ -1098,7 +1373,8 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     let div4_on = env_default_on("LARP_DIV4_PATCH");
     let tanf_on = env_default_on("LARP_FAST_TANF");
     let scan_on = env_default_on("LARP_FAST_SCAN_4DA9EC0");
-    if !(pso_on || cas_on || div4_on || tanf_on || scan_on) {
+    let tfill_on = env_default_on("LARP_FAST_TABLE_FILL");
+    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || tfill_on) {
         return;
     }
     TITLE_BASE.store(base, Ordering::Release);
@@ -1156,6 +1432,9 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
     }
     if scan_on {
         install_fast_scan_4da9ec0(base);
+    }
+    if tfill_on {
+        install_fast_table_fill(base);
     }
 }
 
@@ -1273,5 +1552,173 @@ mod tests {
         for s in &CAS_SITES {
             assert_eq!(s.expected.len(), s.patch.len(), "site {:#x}", s.span_rva);
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fast_table_fill_4d9efd0_matches_retail_semantics() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        static DIRTY_SRV_CALLS: AtomicU32 = AtomicU32::new(0);
+        static DIRTY_UAV_CALLS: AtomicU32 = AtomicU32::new(0);
+        static NEW_SRV_OBJ: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static NEW_UAV_OBJ: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+
+        unsafe extern "system" fn mock_dirty_srv(_ctx: *mut u8, slot: usize, _old: *mut u8, dirty: usize) -> *mut u8 {
+            assert_eq!(slot, 3);
+            assert_eq!(dirty, 7);
+            DIRTY_SRV_CALLS.fetch_add(1, Ordering::Relaxed);
+            NEW_SRV_OBJ.load(Ordering::Acquire)
+        }
+        unsafe extern "system" fn mock_dirty_uav(_ctx: *mut u8, slot: usize, _old: *mut u8, dirty: usize) -> *mut u8 {
+            assert_eq!(slot, 5);
+            assert_eq!(dirty, 9);
+            DIRTY_UAV_CALLS.fetch_add(1, Ordering::Relaxed);
+            NEW_UAV_OBJ.load(Ordering::Acquire)
+        }
+
+        // Backing buffer covering [ctx - 0x12780 .. ctx]
+        let mut backing = vec![0u8; 0x13000];
+        let ctx = unsafe { backing.as_mut_ptr().add(0x12800) };
+
+        let desc_srv_clean = [0x11u8; 32];
+        let desc_srv_dirty = [0x22u8; 32];
+        let desc_srv_nulls: [[u8; 32]; 5] = [[0xA0; 32], [0xA1; 32], [0xA2; 32], [0xA3; 32], [0xA4; 32]];
+        let desc_cbv_live = [0x33u8; 32];
+        let desc_cbv_nulls: [[u8; 32]; 5] = [[0xB0; 32], [0xB1; 32], [0xB2; 32], [0xB3; 32], [0xB4; 32]];
+        let desc_uav_dirty = [0x44u8; 32];
+        let desc_uav_null = [0xC0u8; 32];
+
+        let mut obj_srv_clean = [0u64; 8];
+        let mut obj_srv_dirty = [0u64; 8];
+        let mut obj_cbv_live = [0u64; 8];
+        let mut obj_uav_dirty = [0u64; 8];
+        unsafe {
+            *(obj_srv_clean.as_mut_ptr().cast::<u8>().add(0x18) as *mut *const u8) = desc_srv_clean.as_ptr();
+            *(obj_srv_dirty.as_mut_ptr().cast::<u8>().add(0x18) as *mut *const u8) = desc_srv_dirty.as_ptr();
+            *(obj_cbv_live.as_mut_ptr().cast::<u8>().add(0x18) as *mut *const u8) = desc_cbv_live.as_ptr();
+            *(obj_uav_dirty.as_mut_ptr().cast::<u8>().add(0x38) as *mut *const u8) = desc_uav_dirty.as_ptr();
+        }
+        NEW_SRV_OBJ.store(obj_srv_dirty.as_mut_ptr().cast(), Ordering::Release);
+        NEW_UAV_OBJ.store(obj_uav_dirty.as_mut_ptr().cast(), Ordering::Release);
+
+        let srv_null_ptrs: [*const u8; 5] = std::array::from_fn(|i| desc_srv_nulls[i].as_ptr());
+        let cbv_null_ptrs: [*const u8; 5] = std::array::from_fn(|i| desc_cbv_nulls[i].as_ptr());
+        let uav_null_ptr: *const u8 = desc_uav_null.as_ptr();
+
+        // Populate context arrays: SRV slot 1 (clean), SRV slot 3 (dirty=7), CBV slot 2 (live), UAV slot 5 (dirty=9)
+        unsafe {
+            *(ctx.sub(0x12740) as *mut *mut u8).add(1) = obj_srv_clean.as_mut_ptr().cast();
+            *(ctx.sub(0xc580) as *mut u16).add(3) = 7;
+            *(ctx.sub(0xedc0) as *mut *mut u8).add(2) = obj_cbv_live.as_mut_ptr().cast();
+            *(ctx.sub(0xb6c0) as *mut u16).add(5) = 9;
+        }
+
+        // Encode entries: (dst_slot << 16) | (bit15 << 15) | (fb << 12) | slot
+        let enc = |dst_slot: u32, slot: u32, fb: u32, high: bool| -> u32 {
+            (dst_slot << 16) | (u32::from(high) << 15) | ((fb & 3) << 12) | (slot & 0x7ff)
+        };
+        // 4 SRV entries (clean, dirty, null fb=2, null high->4), 2 CBV entries (live, null fb=1), 2 UAV entries (dirty, null)
+        let entries: [u32; 8] = [
+            enc(0, 1, 0, false),
+            enc(1, 3, 0, false),
+            enc(2, 4, 2, false),
+            enc(3, 6, 1, true),
+            enc(4, 2, 0, false),
+            enc(5, 7, 1, false),
+            enc(6, 5, 0, false),
+            enc(7, 8, 0, false),
+        ];
+        let mut layout = vec![0u8; 0x18 + entries.len() * 4];
+        layout[0x0b] = 4;
+        layout[0x0d] = 2;
+        layout[0x0f] = 2;
+        for (i, &w) in entries.iter().enumerate() {
+            layout[0x18 + i * 4..0x18 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut dst = vec![0u8; 8 * 32];
+        unsafe {
+            table_fill_avx2::<0x12740, 0xc580, 0xedc0, 0xd240, 0xb6c0>(
+                ctx,
+                layout.as_ptr(),
+                dst.as_mut_ptr(),
+                srv_null_ptrs.as_ptr(),
+                cbv_null_ptrs.as_ptr(),
+                &uav_null_ptr,
+                mock_dirty_srv,
+                mock_dirty_uav,
+            );
+        }
+
+        assert_eq!(DIRTY_SRV_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(DIRTY_UAV_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(unsafe { *(ctx.sub(0xc580) as *const u16).add(3) }, 0);
+        assert_eq!(unsafe { *(ctx.sub(0xb6c0) as *const u16).add(5) }, 0);
+        assert_eq!(&dst[0 * 32..1 * 32], &desc_srv_clean);
+        assert_eq!(&dst[1 * 32..2 * 32], &desc_srv_dirty);
+        assert_eq!(&dst[2 * 32..3 * 32], &desc_srv_nulls[2]);
+        assert_eq!(&dst[3 * 32..4 * 32], &desc_srv_nulls[4]);
+        assert_eq!(&dst[4 * 32..5 * 32], &desc_cbv_live);
+        assert_eq!(&dst[5 * 32..6 * 32], &desc_cbv_nulls[1]);
+        assert_eq!(&dst[6 * 32..7 * 32], &desc_uav_dirty);
+        assert_eq!(&dst[7 * 32..8 * 32], &desc_uav_null);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fast_table_fill_4eec8e0_compute_offsets_match_retail() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        unsafe extern "system" fn noop_dirty(_ctx: *mut u8, _slot: usize, old: *mut u8, _dirty: usize) -> *mut u8 {
+            old
+        }
+        let mut backing = vec![0u8; 0x13000];
+        let ctx = unsafe { backing.as_mut_ptr().add(0x12800) };
+
+        let desc_srv = [0x51u8; 32];
+        let desc_uav = [0x62u8; 32];
+        let desc_cbv = [0x73u8; 32];
+        let desc_null = [0xEEu8; 32];
+        let null_ptrs = [desc_null.as_ptr(); 5];
+
+        let mut obj_srv = [0u64; 8];
+        let mut obj_uav = [0u64; 8];
+        let mut obj_cbv = [0u64; 8];
+        unsafe {
+            *(obj_srv.as_mut_ptr().cast::<u8>().add(0x18) as *mut *const u8) = desc_srv.as_ptr();
+            *(obj_uav.as_mut_ptr().cast::<u8>().add(0x18) as *mut *const u8) = desc_uav.as_ptr();
+            *(obj_cbv.as_mut_ptr().cast::<u8>().add(0x38) as *mut *const u8) = desc_cbv.as_ptr();
+            *(ctx.sub(0x122c0) as *mut *mut u8).add(2) = obj_srv.as_mut_ptr().cast();
+            *(ctx.sub(0xe940) as *mut *mut u8).add(4) = obj_uav.as_mut_ptr().cast();
+            *(ctx.sub(0xcdc0) as *mut *mut u8).add(6) = obj_cbv.as_mut_ptr().cast();
+        }
+        let enc = |dst_slot: u32, slot: u32| -> u32 { (dst_slot << 16) | (slot & 0x7ff) };
+        let entries = [enc(0, 2), enc(1, 4), enc(2, 6)];
+        let mut layout = vec![0u8; 0x18 + entries.len() * 4];
+        layout[0x0b] = 1;
+        layout[0x0d] = 1;
+        layout[0x0f] = 1;
+        for (i, &w) in entries.iter().enumerate() {
+            layout[0x18 + i * 4..0x18 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut dst = vec![0u8; 3 * 32];
+        unsafe {
+            table_fill_avx2::<0x122c0, 0xc100, 0xe940, 0xcdc0, 0xb240>(
+                ctx,
+                layout.as_ptr(),
+                dst.as_mut_ptr(),
+                null_ptrs.as_ptr(),
+                null_ptrs.as_ptr(),
+                &null_ptrs[0],
+                noop_dirty,
+                noop_dirty,
+            );
+        }
+        assert_eq!(&dst[0..32], &desc_srv);
+        assert_eq!(&dst[32..64], &desc_uav);
+        assert_eq!(&dst[64..96], &desc_cbv);
     }
 }
