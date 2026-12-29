@@ -387,6 +387,14 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
             return r;
         }
     }
+    // SAFETY: valid exception pointers from Windows VEH.
+    if unsafe { crate::script_null::recover(fault, &mut *(*info).ContextRecord) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: valid exception pointers from Windows VEH.
+    if unsafe { crate::title_stops::recover(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
@@ -396,6 +404,17 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         unsafe { report("first-chance exception", info, false) };
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Reads `buf.len()` bytes from this process at `at` through the kernel so
+/// unmapped addresses return `false` instead of faulting.
+pub(crate) fn read_memory(at: u64, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: kernel validates source address and writes at most `buf.len()` bytes.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read) } != 0;
+    ok && read == buf.len()
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -709,7 +728,7 @@ pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
-fn module_of(address: usize) -> Option<String> {
+pub(crate) fn module_of(address: usize) -> Option<String> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {

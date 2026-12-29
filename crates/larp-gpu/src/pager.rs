@@ -520,8 +520,27 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// 384 MiB forced heavy eviction/re-stream thrashing (~400+ MB/s on 4 GB cards);
 /// 960 MiB keeps the active neighborhood resident alongside `ask_texture_drop(2)`.
 const ULTRA_TIGHT_STREAM_MOST: u64 = 960 << 20;
+/// Startup streaming pool ceiling on 6-8 GB cards (`5..=8.5 GiB`) when Frame
+/// Generation is active and no explicit `--stream-budget` was set.
+const EIGHT_GB_FG_POOL_CEIL: u64 = 3600 << 20;
+const EIGHT_GB_VRAM_MAX: u64 = (8 << 30) + (512 << 20);
+/// Automatic category scaling range on 10-18 GiB cards when DLSS 5 Neural
+/// Rendering is active (~2.5-3.4 GiB unpooled NGX model VRAM).
+const NR_STREAM_MIN: u64 = 3072 << 20;
+const NR_STREAM_MAX: u64 = 4608 << 20;
 
-fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+fn nr_stream_scale_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_NR_STREAM_SCALE"))
+}
+
+fn auto_category_target_for(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    nvidia_wine: bool,
+    nr_active: bool,
+) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -534,12 +553,21 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
         return third.min(NVIDIA_WINE_MOST);
     }
     if physical >= (10 << 30) {
+        if nr_active && effective <= (18 << 30) && nr_stream_scale_on() {
+            let avail = effective.saturating_sub(3584 << 20);
+            return ((avail * 2 / 5) & !0xFFFF).clamp(NR_STREAM_MIN, NR_STREAM_MAX);
+        }
         return 0;
     }
     if effective < (5 << 30) {
         return third.min(ULTRA_TIGHT_STREAM_MOST);
     }
     third
+}
+
+#[cfg(test)]
+fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+    auto_category_target_for(asked, process_budget, physical, nvidia_wine, false)
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
@@ -609,18 +637,37 @@ fn configure_streaming() {
     {
         crate::cardmem::ask_texture_drop(2);
     }
-    let asked = auto_category_target(asked, process, effective_physical, nvidia_wine);
-    if asked == 0 {
-        return;
-    }
+    let nr_active = crate::dlss::nr::asked();
+    let fg_active = crate::cardmem::fg_pressure_for(effective_physical);
+    let asked_target = auto_category_target_for(asked, process, effective_physical, nvidia_wine, nr_active);
     let t = title();
     // SAFETY: init is paused and the title's native pool counter is live.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    ELASTIC_OWN.store(own, Relaxed);
+    ELASTIC_EXPLICIT.store(explicit, Relaxed);
+    if !explicit
+        && fg_active
+        && effective_physical >= (5 << 30)
+        && effective_physical <= EIGHT_GB_VRAM_MAX
+        && own > EIGHT_GB_FG_POOL_CEIL
+        && dynamic_stream_pool_on()
+    {
+        // SAFETY: init is paused in pager::open before any streaming worker runs.
+        unsafe { (t.budget as *mut u64).write_volatile(EIGHT_GB_FG_POOL_CEIL) };
+        tracing::info!(
+            native_mb = own >> 20,
+            capped_mb = EIGHT_GB_FG_POOL_CEIL >> 20,
+            "streamed memory: capped startup pool budget for 8 GB Frame Generation headroom"
+        );
+    }
+    if asked_target == 0 {
+        return;
+    }
     let arena = ARENA.arena().1 as u64;
-    let target = stream_target(own, asked, explicit, arena, physical);
-    if target != asked {
+    let target = stream_target(own, asked_target, explicit, arena, physical);
+    if target != asked_target {
         tracing::warn!(
-            asked_mb = asked >> 20,
+            asked_mb = asked_target >> 20,
             effective_mb = target >> 20,
             native_mb = own >> 20,
             arena_mb = arena >> 20,
@@ -804,9 +851,41 @@ impl Locked<'_> {
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
     /// Checks additional committed bytes, not space reused in a small page.
+    /// If the dynamic VRAM controller stepped the pool below the title's own
+    /// budget and refusals persist past [`GIVE_WAY_MS`], raise the budget in
+    /// [`GIVE_WAY_STEP`] increments back toward `ELASTIC_OWN` so a streaming
+    /// pause never hits the title's stalled-streaming breakpoint.
     fn allows(&self, bytes: u64) -> bool {
-        if self.used().checked_add(bytes).is_some_and(|used| used <= self.budget()) {
+        let used = self.used();
+        let budget = self.budget();
+        if used.checked_add(bytes).is_some_and(|next| next <= budget) {
+            GIVE_WAY_SINCE.store(0, Relaxed);
             return true;
+        }
+        let own = ELASTIC_OWN.load(Relaxed);
+        if own > budget && used.checked_add(bytes).is_some_and(|next| next <= own) {
+            let now = crate::host::now_ms().max(1);
+            let since = GIVE_WAY_SINCE.load(Relaxed);
+            if since == 0 {
+                GIVE_WAY_SINCE.store(now, Relaxed);
+            } else if now.saturating_sub(since) >= GIVE_WAY_MS {
+                let raised = budget.max(used).saturating_add(GIVE_WAY_STEP).min(own) & !0xFFFF;
+                if raised > budget {
+                    // SAFETY: title lock is held by `self`.
+                    unsafe { (self.0.budget as *mut u64).write_volatile(raised) };
+                    POOL_BUDGET.store(raised, Relaxed);
+                    GIVE_WAY_SINCE.store(now, Relaxed);
+                    tracing::info!(
+                        from_mb = budget >> 20,
+                        to_mb = raised >> 20,
+                        used_mb = used >> 20,
+                        "streamed memory: persistent refusal under lowered pool gave way toward native budget"
+                    );
+                    if used.checked_add(bytes).is_some_and(|next| next <= raised) {
+                        return true;
+                    }
+                }
+            }
         }
         self.starve();
         add(REFUSED_BUDGET, 1);
@@ -2103,24 +2182,105 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
 // any heap is made. That room, less the allocator's one spare heap, counts
 // as room under the target.
 
-/// The title's own pool budget, and the most the elastic one rises to (the
-/// arena's size where it is larger); 0: the arena is not open, nothing moves.
+/// The title's native pool budget (`ELASTIC_OWN`), effective startup base
+/// (`ELASTIC_BASE`), and the arena ceiling (`ELASTIC_MOST`).
+static ELASTIC_OWN: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_BASE: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Frames since a budget refusal.
 static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_GRANTED: AtomicU64 = AtomicU64::new(0);
+static STORM_LOOKED: AtomicU64 = AtomicU64::new(0);
+static STORM_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static GRANT_LEFT_FRAMES: AtomicU64 = AtomicU64::new(0);
+static DYNAMIC_STEP_AGE: AtomicU64 = AtomicU64::new(0);
+static GIVE_WAY_SINCE: AtomicU64 = AtomicU64::new(0);
+
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
+const RAISE_STEP: u64 = 64 << 20;
+const RAISE_LOOKS: u64 = 15;
+const RAISE_NEAR: u64 = 96 << 20;
+const FREE_RAISE_MIN: u64 = 128 << 20;
+const FREE_SHRINK_UNDER: u64 = 48 << 20;
+const PAST_MOST: u64 = 192 << 20;
+const DOWN_MOST: u64 = 768 << 20;
+const DOWN_LOOKS: u64 = 15;
+const DOWN_HARD_FLOOR: u64 = 1280 << 20;
+const STORM_THRESHOLD: u64 = 4096;
+const STORM_LOOKS: u64 = 120;
+const GRANT_MOST: u64 = 512 << 20;
+const GRANT_LEFT_LASTS: u64 = 1800;
+const GIVE_WAY_MS: u64 = 100;
+const GIVE_WAY_STEP: u64 = 256 << 20;
 
-/// Arms the elastic budget when the arena of `arena` bytes opens: the
-/// title's own pool budget is the floor, the arena's size the ceiling
-/// where it is larger (else nothing moves).
+fn dynamic_stream_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_DYNAMIC_STREAM_POOL"))
+}
+
+fn over_budget_stepdown_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_STREAM_OVER_BUDGET_STEPDOWN"))
+}
+
+/// Arms the elastic budget when the arena of `arena` bytes opens.
 fn elastic_arm(arena: u64) {
     // SAFETY: the title's pool budget, eight bytes in its image; read
     // without its lock, for the elastic budget's bounds.
-    let own = unsafe { (title().budget as *const u64).read_volatile() };
-    ELASTIC_BASE.store(own, Relaxed);
+    let current = unsafe { (title().budget as *const u64).read_volatile() };
+    let own = ELASTIC_OWN.load(Relaxed).max(current);
+    ELASTIC_OWN.store(own, Relaxed);
+    ELASTIC_BASE.store(current, Relaxed);
     ELASTIC_MOST.store(own.max(arena), Relaxed);
+    ELASTIC_GRANTED.store(0, Relaxed);
+    STORM_LOOKED.store(0, Relaxed);
+    STORM_REFUSALS.store(0, Relaxed);
+    GRANT_LEFT_FRAMES.store(0, Relaxed);
+    DYNAMIC_STEP_AGE.store(0, Relaxed);
+    GIVE_WAY_SINCE.store(0, Relaxed);
+}
+
+fn next_storm_grant(held: u64, storm: bool, left_frames: u64, past_over: u64) -> u64 {
+    if past_over > PAST_MOST {
+        return 0;
+    }
+    if storm {
+        return held.saturating_add(RAISE_STEP).min(GRANT_MOST);
+    }
+    if held > 0 && left_frames >= GRANT_LEFT_LASTS {
+        return 0;
+    }
+    held
+}
+
+#[allow(clippy::too_many_arguments)]
+fn over_budget_next(
+    budget: u64,
+    base: u64,
+    used: u64,
+    past_over: u64,
+    card_free: u64,
+    since_step: u64,
+) -> Option<u64> {
+    let min_floor = base.saturating_sub(DOWN_MOST).max(DOWN_HARD_FLOOR).min(base);
+    if past_over > PAST_MOST {
+        if since_step < DOWN_LOOKS {
+            return Some(budget);
+        }
+        let excess = past_over.saturating_sub(PAST_MOST).div_ceil(ELASTIC_STEP) * ELASTIC_STEP;
+        let use_floor = used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP;
+        let lowered = budget.saturating_sub(excess.max(ELASTIC_STEP)).max(min_floor).max(use_floor).min(budget);
+        return Some(lowered);
+    }
+    if budget < base {
+        if card_free >= RAISE_STEP && since_step >= RAISE_LOOKS {
+            return Some(budget.saturating_add(RAISE_STEP).min(base));
+        }
+        return Some(budget);
+    }
+    None
 }
 
 /// The elastic budget's next value: `budget` now, `base` and `most` its
@@ -2152,10 +2312,54 @@ fn elastic_next(
     budget
 }
 
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_vram(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    card_budget: u64,
+    room: u64,
+    target: u64,
+    granted: u64,
+    since_step: u64,
+    explicit: bool,
+    allow_stepdown: bool,
+) -> u64 {
+    let past_over = if card_budget != 0 { card.saturating_sub(card_budget) } else { 0 };
+    let card_free = if card_budget != 0 { card_budget.saturating_sub(card) } else { 0 };
+    if !explicit && allow_stepdown && card_budget != 0 {
+        if let Some(held) = over_budget_next(budget, base, used, past_over, card_free, since_step) {
+            return held;
+        }
+    }
+    let effective_base = base.saturating_add(granted).min(most);
+    if budget < effective_base {
+        return effective_base;
+    }
+    if !explicit
+        && card_budget != 0
+        && used.saturating_add(RAISE_NEAR) >= budget
+        && card_free >= FREE_RAISE_MIN
+        && since_step >= RAISE_LOOKS
+        && budget < most
+    {
+        return budget.saturating_add(RAISE_STEP).min(most);
+    }
+    if !explicit && card_budget != 0 && budget > effective_base && card_free < FREE_SHRINK_UNDER {
+        let floor = effective_base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
+    }
+    elastic_next(budget, effective_base, most, used, refused, calm, card, room, target)
+}
+
 /// One frame's step of the elastic budget (comment above), with the card's
-/// use, the free space in the texture heaps and the target: the new budget
-/// if it moved.
-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> Option<u64> {
+/// use, card budget, free space in the texture heaps and the target: the new
+/// budget if it moved.
+pub(crate) fn elastic_tick(card: u64, card_budget: u64, room: u64, target: u64, refused: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA.arena().1 == 0 {
         return None;
@@ -2167,12 +2371,76 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let most = ELASTIC_MOST.load(Relaxed);
-    let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    let explicit = ELASTIC_EXPLICIT.load(Relaxed);
+    let dynamic_on = dynamic_stream_pool_on();
+    let stepdown_on = over_budget_stepdown_on();
     let (used, budget) = title_use();
+    let past_over = if card_budget != 0 { card.saturating_sub(card_budget) } else { 0 };
+    let since_step = DYNAMIC_STEP_AGE.fetch_add(1, Relaxed) + 1;
+
+    let granted = if dynamic_on && !explicit {
+        let held = ELASTIC_GRANTED.load(Relaxed);
+        let looked = STORM_LOOKED.fetch_add(1, Relaxed) + 1;
+        let storm_sum = STORM_REFUSALS.fetch_add(refused, Relaxed) + refused;
+        let storm = if looked >= STORM_LOOKS {
+            STORM_LOOKED.store(0, Relaxed);
+            STORM_REFUSALS.store(0, Relaxed);
+            storm_sum >= STORM_THRESHOLD
+        } else {
+            false
+        };
+        let left = if used.saturating_add(RAISE_NEAR) < base {
+            GRANT_LEFT_FRAMES.fetch_add(1, Relaxed) + 1
+        } else {
+            GRANT_LEFT_FRAMES.store(0, Relaxed);
+            0
+        };
+        let next_grant = next_storm_grant(held, storm, left, past_over);
+        if next_grant != held {
+            ELASTIC_GRANTED.store(next_grant, Relaxed);
+            tracing::info!(
+                used_mb = used >> 20,
+                base_mb = base >> 20,
+                granted_mb = next_grant >> 20,
+                storm,
+                "streamed memory: anti-thrashing pool grant updated"
+            );
+        }
+        next_grant
+    } else {
+        0
+    };
+
+    let next = |u, b| {
+        if dynamic_on {
+            elastic_next_vram(
+                b,
+                base,
+                most,
+                u,
+                refused,
+                calm,
+                card,
+                card_budget,
+                room,
+                target,
+                granted,
+                since_step,
+                explicit,
+                stepdown_on,
+            )
+        } else {
+            elastic_next(b, base, most, u, refused, calm, card, room, target)
+        }
+    };
     if next(used, budget) == budget {
         return None;
     }
-    apply_elastic_step(&Locked::take(), next)
+    let moved = apply_elastic_step(&Locked::take(), next);
+    if moved.is_some() {
+        DYNAMIC_STEP_AGE.store(0, Relaxed);
+    }
+    moved
 }
 
 // The unlocked sample only avoids taking the lock on steady frames.
@@ -2562,6 +2830,40 @@ mod tests {
         assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
         assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 0, true), 0);
+    }
+
+    #[test]
+    fn dynamic_vram_controller_scales_nr_follows_free_grants_storms_and_steps_down_over_budget() {
+        const MIB: u64 = 1 << 20;
+        // DLSS 5 NR on 16 GB (14.5 GB DXGI budget) scales categories into [3072, 4608] MiB.
+        let nr16 = auto_category_target_for(0, 14800 * MIB, 16 << 30, false, true);
+        assert!(nr16 >= NR_STREAM_MIN && nr16 <= NR_STREAM_MAX, "nr16={}", nr16 >> 20);
+        // 24 GB card is untouched even with NR.
+        assert_eq!(auto_category_target_for(0, 22 << 30, 24 << 30, false, true), 0);
+
+        // Storm grant rises by 64 MiB up to 512 MiB, clears when over PAST_MOST or left calm.
+        assert_eq!(next_storm_grant(0, true, 0, 0), 64 * MIB);
+        assert_eq!(next_storm_grant(480 * MIB, true, 0, 0), 512 * MIB);
+        assert_eq!(next_storm_grant(128 * MIB, false, GRANT_LEFT_LASTS, 0), 0);
+        assert_eq!(next_storm_grant(128 * MIB, true, 0, PAST_MOST + MIB), 0);
+
+        // Over-budget hold-down: within PAST_MOST (192 MiB) is tolerated; beyond steps down.
+        let base = 4000 * MIB;
+        assert_eq!(over_budget_next(base, base, 3700 * MIB, PAST_MOST, 0, DOWN_LOOKS), None);
+        assert_eq!(over_budget_next(base, base, 3700 * MIB, PAST_MOST + 100 * MIB, 0, DOWN_LOOKS), Some(3872 * MIB));
+        assert_eq!(over_budget_next(3872 * MIB, base, 3700 * MIB, 0, 64 * MIB, RAISE_LOOKS), Some(3936 * MIB));
+
+        // Free-VRAM follower grows by 64 MiB when near ceiling with >= 128 MiB free, shrinks under 48 MiB free.
+        let grown = elastic_next_vram(
+            3600 * MIB, 3600 * MIB, 4600 * MIB, 3550 * MIB, 0, 0,
+            6000 * MIB, 7000 * MIB, 0, 6600 * MIB, 0, RAISE_LOOKS, false, true,
+        );
+        assert_eq!(grown, 3664 * MIB);
+        let shrunk = elastic_next_vram(
+            3664 * MIB, 3600 * MIB, 4600 * MIB, 3400 * MIB, 0, 0,
+            6970 * MIB, 7000 * MIB, 0, 6600 * MIB, 0, 1, false, true,
+        );
+        assert_eq!(shrunk, 3632 * MIB);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

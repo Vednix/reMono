@@ -758,6 +758,43 @@ pub(crate) fn take() -> Vec<Op> {
     slice_budget(&mut ops, budget)
 }
 
+/// Puts un-drained tail ops back at the front of `OPS` in exact original order
+/// when `Host::mips_send` hits its wall-clock drain time cap (`LARP_MIPS_DRAIN_MS`).
+pub(crate) fn requeue_front(mut tail: Vec<Op>) {
+    if tail.is_empty() {
+        return;
+    }
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    tail.append(&mut *ops);
+    *ops = tail;
+}
+
+/// Wall-clock time cap in milliseconds for `Host::mips_send` resolve/creation
+/// (`LARP_MIPS_DRAIN_MS`, default `5` ms; `0`/`off` disables). Prevents 140-153 ms
+/// scene-cut stalls when WDDM heap creation slows down under high VRAM load.
+pub(crate) fn drain_budget_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("LARP_MIPS_DRAIN_MS")
+            .ok()
+            .and_then(|v| {
+                let s = v.trim();
+                if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+                    Some(0)
+                } else {
+                    s.parse::<u64>().ok()
+                }
+            })
+            .unwrap_or(5);
+        tracing::info!(
+            enabled = ms > 0,
+            max_ms = ms,
+            "reMono (LARP_MIPS_DRAIN_MS): per-submission mip drain wall-clock budget"
+        );
+        ms
+    })
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
@@ -2582,9 +2619,35 @@ pub(crate) fn submission() {
 // `LARP_COMPACT_TEXTURES=0` opts out of the compaction (read once), which
 // is on by default, so it can be A/B benchmarked.
 
-/// The most bytes and textures moved at one look.
-const COMPACT_MOST_BYTES: u64 = 32 << 20;
-const COMPACT_MOST_TEXTURES: usize = 48;
+/// The most bytes and textures moved at one look (bounded to avoid scene-cut
+/// submission stalls when relocating textures under VRAM pressure).
+const COMPACT_MOST_BYTES: u64 = 16 << 20;
+const COMPACT_MOST_TEXTURES: usize = 16;
+
+/// Wall-clock budget in milliseconds for one per-frame `compact()` pass
+/// (`LARP_COMPACT_BUDGET_MS`, default `2` ms; `0`/`off` disables time cap).
+fn compact_budget_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("LARP_COMPACT_BUDGET_MS")
+            .ok()
+            .and_then(|v| {
+                let s = v.trim();
+                if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+                    Some(0)
+                } else {
+                    s.parse::<u64>().ok()
+                }
+            })
+            .unwrap_or(2);
+        tracing::info!(
+            enabled = ms > 0,
+            max_ms = ms,
+            "reMono (LARP_COMPACT_BUDGET_MS): per-frame texture compaction time cap"
+        );
+        ms
+    })
+}
 /// The most sparse heaps looked at, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
@@ -2725,8 +2788,16 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .collect();
     order.sort_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    let compact_start = std::time::Instant::now();
+    let compact_limit_us = compact_budget_ms().saturating_mul(1000);
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+            break;
+        }
+        if compact_limit_us > 0
+            && (moved > 0 || refused > 0)
+            && compact_start.elapsed().as_micros() as u64 >= compact_limit_us
+        {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };

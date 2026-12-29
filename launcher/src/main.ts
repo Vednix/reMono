@@ -315,13 +315,15 @@ function triggerFluidUpdateReveal(): void {
   })
 }
 
-async function startShadersCompilation(): Promise<void> {
+async function startShadersCompilation(forceClean = false): Promise<void> {
   if (!state.config || state.shaderProgress?.active) return
   state.shaderProgress = {
     active: true,
     tier: state.shaderTier,
     stage: 'preparing',
-    phaseTitle: 'Iniciando compilação de shaders...',
+    phaseTitle: forceClean
+      ? 'Limpando blobs órfãos e reiniciando compilação...'
+      : 'Iniciando compilação de shaders...',
     done: 0,
     total: 0,
     made: 0,
@@ -339,7 +341,7 @@ async function startShadersCompilation(): Promise<void> {
       config: state.config,
       tier: state.shaderTier,
       jobs: state.shaderJobs,
-      forceRetranslate: state.forceRetranslate,
+      forceRetranslate: forceClean || state.forceRetranslate,
     })
   } catch (err) {
     state.shaderProgress = null
@@ -1871,7 +1873,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
 
     case 'select-tier': {
       const nextTier: ShaderTier =
-        value === 'basic' || value === 'recommended' || value === 'complete' ? value : 'recommended'
+        value === 'essential' || value === 'basic' || value === 'recommended' || value === 'complete'
+          ? value
+          : 'essential'
       state.shaderTier = nextTier
       if (state.config) {
         state.config.launch.shaderTier = nextTier
@@ -2166,7 +2170,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       return
     case 'start-shaders':
-      await startShadersCompilation()
+      await startShadersCompilation(false)
+      return
+    case 'clean-orphan-blobs':
+      await startShadersCompilation(true)
       return
     case 'stop-shaders':
       if (state.shaderProgress?.active) {
@@ -3350,8 +3357,8 @@ root.addEventListener('keydown', (ev) => {
 })
 
 function normalizeShaderTier(raw?: string | null): ShaderTier {
-  if (raw === 'basic' || raw === 'recommended' || raw === 'complete') return raw
-  return 'recommended'
+  if (raw === 'essential' || raw === 'basic' || raw === 'recommended' || raw === 'complete') return raw
+  return 'essential'
 }
 
 async function init(): Promise<void> {

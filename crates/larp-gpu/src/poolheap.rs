@@ -211,6 +211,12 @@ impl ResetViews {
 
 /// Fast negative check at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
+/// True whenever `State::layouts` has at least one active layout.
+static HAS_LAYOUTS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_layouts() -> bool {
+    HAS_LAYOUTS.load(Acquire)
+}
 
 pub(crate) fn reset_due() -> bool {
     let after = RESET_AFTER.load(Acquire);
@@ -224,6 +230,35 @@ pub(crate) fn reset_views() -> Option<ResetSweep> {
     let sweep = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
     RESET_AFTER.store(0, Release);
     Some(sweep)
+}
+
+/// Immediately retires every layout older than `current_placement` and drains
+/// any pending `ResetViews`, returning a [`ResetSweep`] for synchronous
+/// reclamation after the host has settled all in-flight GPU work.
+pub(crate) fn take_replaced_now(current_placement: u64) -> Option<ResetSweep> {
+    let mut g = state();
+    let s = g.as_mut()?;
+    let frame = crate::frame::current();
+    s.layouts.retain_mut(|l| {
+        if l.placement < current_placement {
+            s.reset.add(l, current_placement, frame);
+            false
+        } else {
+            true
+        }
+    });
+    HAS_LAYOUTS.store(!s.layouts.is_empty(), Release);
+    if s.reset.keys.is_empty() && s.reset.retired_before == 0 {
+        RESET_AFTER.store(0, Release);
+        return None;
+    }
+    let taken = std::mem::take(&mut s.reset);
+    RESET_AFTER.store(0, Release);
+    Some(ResetSweep {
+        keys: taken.keys,
+        retired_before: taken.retired_before,
+        retired_ranges: taken.retired_ranges,
+    })
 }
 
 // Since the start.
@@ -418,7 +453,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             return None;
         }
         match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
+            Ok(layout) => {
+                s.layouts.push(layout);
+                HAS_LAYOUTS.store(true, Release);
+            }
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -703,7 +741,61 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         total
     };
-    let mut isolated = 0usize;
+    // Keep 1-page (<= 64 KiB) textures apart so tiny lighting-tile textures never
+    // alias across discards (saves negligible VRAM while avoiding tile corruption).
+    if alias_keep_small() {
+        let mut small_isolated = 0usize;
+        for i in 0..ones.len() {
+            if is_one_page_texture(&ones[i].desc, ones[i].size) {
+                for k in 0..ones.len() {
+                    shares[i][k] = false;
+                    shares[k][i] = false;
+                }
+                if tiled {
+                    pages_of[i].clear();
+                }
+                small_isolated += 1;
+            }
+        }
+        if small_isolated != 0 {
+            tracing::info!(
+                count = small_isolated,
+                kb = (small_isolated * PAGE) >> 10,
+                "alias pool: 1-page textures kept apart"
+            );
+        }
+    }
+    // Keep scene-sized writable R8_UINT / R16_UINT per-pixel targets apart on
+    // shared pools (< 10 GB) so opaque-surface reflections never lose material
+    // indices on compact render sizes (e.g. 960x608 / 1080p performance).
+    if alias_keep_small_uint() {
+        let descs: Vec<D3D12_RESOURCE_DESC> = ones.iter().map(|o| o.desc).collect();
+        let uint_mask = scene_small_uint_targets(&descs);
+        let mut uint_isolated = 0usize;
+        let mut uint_bytes = 0u64;
+        for i in (0..ones.len()).filter(|&i| uint_mask[i]) {
+            for k in 0..ones.len() {
+                shares[i][k] = false;
+                shares[k][i] = false;
+            }
+            if tiled {
+                pages_of[i].clear();
+            }
+            uint_isolated += 1;
+            uint_bytes += ones[i].size;
+        }
+        if uint_isolated != 0 {
+            tracing::info!(
+                count = uint_isolated,
+                mb = uint_bytes >> 20,
+                "alias pool: scene-sized R8_UINT/R16_UINT targets kept apart"
+            );
+        }
+    }
+    // Separate partially overlapping cross-format HDR pairs, largest pairs first:
+    // detaching the smaller partner of a large pair settles any smaller conflict
+    // involving it without taking a second texture out of the shared pool.
+    let mut hdr_pairs: Vec<(usize, usize)> = Vec::new();
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
             if !shares[i][j] || ones[i].heap != ones[j].heap {
@@ -716,24 +808,33 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 is_shoreline_float_pair(&a.desc, &b.desc)
                     && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
             };
-            if !conflict {
-                continue;
-            }
-            shares[i][j] = false;
-            shares[j][i] = false;
-            if tiled {
-                // Detach the smaller partner from the shared page indices.
-                // Later comparisons use spans, so we can clear its pages once here.
-                let smaller = if a.size <= b.size { i } else { j };
-                if !pages_of[smaller].is_empty() {
-                    pages_of[smaller].clear();
-                    isolated += 1;
-                }
+            if conflict {
+                hdr_pairs.push((i, j));
             }
         }
     }
+    hdr_pairs.sort_by_key(|&(i, j)| (std::cmp::Reverse(ones[i].size.min(ones[j].size)), i, j));
+    let mut isolated = 0usize;
+    for (i, j) in hdr_pairs {
+        if !shares[i][j] {
+            continue;
+        }
+        if tiled {
+            let smaller = if ones[i].size <= ones[j].size { i } else { j };
+            for k in 0..ones.len() {
+                shares[smaller][k] = false;
+                shares[k][smaller] = false;
+            }
+            pages_of[smaller].clear();
+            isolated += 1;
+        } else {
+            shares[i][j] = false;
+            shares[j][i] = false;
+            isolated += 1;
+        }
+    }
     if isolated != 0 {
-        tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
+        tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures (largest pairs first)");
     }
     let common: Vec<Vec<u64>> = if limit_overlap {
         let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
@@ -1176,6 +1277,64 @@ fn alias_pool_high() -> bool {
     })
 }
 
+/// Whether 1-page (<= 64 KiB) textures are kept apart in the alias pool
+/// (`LARP_ALIAS_KEEP_SMALL`, default ON).
+fn alias_keep_small() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_KEEP_SMALL"))
+}
+
+/// Whether scene-sized writable `R8_UINT`/`R16_UINT` textures are kept apart
+/// in the alias pool (`LARP_ALIAS_KEEP_SMALL_UINT`, default ON).
+fn alias_keep_small_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_KEEP_SMALL_UINT"))
+}
+
+fn is_one_page_texture(desc: &D3D12_RESOURCE_DESC, size: u64) -> bool {
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && size <= PAGE as u64
+}
+
+/// Identifies scene-sized writable 2D `R8_UINT` and `R16_UINT` textures
+/// (matching the dominant render-target resolution >= 640x360) so opaque
+/// reflection passes never read overwritten per-pixel material indices.
+fn scene_small_uint_targets(descs: &[D3D12_RESOURCE_DESC]) -> Vec<bool> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R8_UINT};
+    let mut counts: HashMap<(u64, u32), usize> = HashMap::new();
+    for d in descs {
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.DepthOrArraySize == 1
+            && d.Width >= 640
+            && d.Height >= 360
+            && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0
+        {
+            *counts.entry((d.Width, d.Height)).or_insert(0) += 1;
+        }
+    }
+    let Some(((scene_w, scene_h), _)) = counts
+        .into_iter()
+        .max_by_key(|&((w, h), c)| (c, w.saturating_mul(u64::from(h))))
+    else {
+        return vec![false; descs.len()];
+    };
+    let rw = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    descs
+        .iter()
+        .map(|d| {
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.DepthOrArraySize == 1
+                && d.Width == scene_w
+                && d.Height == scene_h
+                && (d.Flags & rw).0 != 0
+                && matches!(d.Format, DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R16_UINT)
+        })
+        .collect()
+}
+
 /// Whether alias-pool host overlaps are bounded to each pair's common console bytes
 /// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / upstream #1816).
 fn alias_overlap_limit() -> bool {
@@ -1439,6 +1598,44 @@ mod overlap_tests {
         assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
         // Full overlap caps at the smaller member's host size.
         assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn one_page_and_scene_uint_targets_are_detected() {
+        use super::{is_one_page_texture, scene_small_uint_targets};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let tex = |w: u64, h: u32, fmt, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            Format: fmt,
+            Flags: flags,
+            ..Default::default()
+        };
+        let buf = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: PAGE as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            ..Default::default()
+        };
+        assert!(is_one_page_texture(&tex(14, 8, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE), PAGE as u64));
+        assert!(!is_one_page_texture(&tex(14, 8, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE), 2 * PAGE as u64));
+        assert!(!is_one_page_texture(&buf, PAGE as u64));
+
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let descs = [
+            tex(960, 608, DXGI_FORMAT_R8G8B8A8_UNORM, rt),
+            tex(960, 608, DXGI_FORMAT_R11G11B10_FLOAT, rt),
+            tex(960, 608, DXGI_FORMAT_R8_UINT, rt),
+            tex(960, 608, DXGI_FORMAT_R16_UINT, uav),
+            tex(480, 304, DXGI_FORMAT_R8_UINT, rt),
+            tex(960, 608, DXGI_FORMAT_R8_UINT, D3D12_RESOURCE_FLAG_NONE),
+        ];
+        assert_eq!(scene_small_uint_targets(&descs), vec![false, false, true, true, false, false]);
     }
 }
 

@@ -13,17 +13,20 @@
 //! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 
+use std::any::Any;
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, D3D12_VIEWPORT, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
 type Handle = *mut c_void;
+type KeptCopy = Arc<dyn Any + Send + Sync>;
 type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 
 const SUCCESS: i32 = 0;
@@ -34,6 +37,8 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RES_BACK_BUFFER: u32 = 4;
+const RV_UNTIL_NEXT_PRESENT: u32 = 0;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
@@ -132,7 +137,9 @@ struct Api {
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
+    destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    xell_destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
@@ -141,25 +148,70 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
-/// 2 to 4; anything else: off).
-fn asked() -> u32 {
+/// Environment override (`LARP_XESS_FG=2..4`), fixed for the run.
+fn variable() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .trim_end_matches(['x', 'X'])
-            .parse()
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_XESS_FG")
             .ok()
+            .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok())
             .filter(|n| (2..=4).contains(n))
-            .unwrap_or(0),
-        _ => crate::dlssfg::asked_xess_multiplier(),
+            .unwrap_or(0)
     })
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+/// `LARP_XESS_FG` forces Intel XeSS FG for the whole run regardless of F10.
+pub(crate) fn forced() -> bool {
+    variable() > 0
+}
+
+/// Settings currently select Intel XeSS FG with a multiplier >= 2x.
+pub(crate) fn from_settings() -> bool {
+    !forced() && crate::dlssfg::xess_asked() && crate::dlssfg::asked_xess_multiplier() >= 2
+}
+
+/// The active requested multiplier (`2..=4`), or `0` when off.
+fn asked() -> u32 {
+    let env = variable();
+    if env > 0 { env } else { crate::dlssfg::asked_xess_multiplier() }
+}
+
+/// Set if creating Intel's proxy swap chain failed; reset when the user leaves XeSS.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// XeSS frame generation is asked for and not known to fail on this GPU.
 pub(crate) fn on() -> bool {
-    asked() > 0
+    (forced() || from_settings()) && !REFUSED.load(Relaxed)
+}
+
+/// Asked for via settings, but swap chain creation failed.
+pub(crate) fn refused() -> bool {
+    from_settings() && REFUSED.load(Relaxed)
+}
+
+/// Whether the active swap chain differs from the current XeSS FG selection
+/// (so `Host::present` recreates the swap chain live without restarting).
+pub(crate) fn changed() -> bool {
+    let want = forced() || from_settings();
+    if !want {
+        REFUSED.store(false, Relaxed);
+    }
+    let want = want && !REFUSED.load(Relaxed);
+    if want != presents() {
+        return true;
+    }
+    if want && let Some(r) = held().as_ref() {
+        let want_interp = asked().saturating_sub(1).min(r.max_interpolated);
+        if want_interp != r.interpolated {
+            return true;
+        }
+    }
+    false
+}
+
+/// Current shown frames per title frame while XeSS FG is generating (0 = not generating).
+pub(crate) fn shown_each() -> u32 {
+    SHOWN_EACH.load(Relaxed)
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -252,7 +304,9 @@ fn load() -> Result<Api, String> {
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
+        destroy: f!(fg, c"xefgSwapChainDestroy"),
         xell_create: f!(xell, c"xellD3D12CreateContext"),
+        xell_destroy: f!(xell, c"xellDestroyContext"),
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
@@ -291,10 +345,16 @@ struct Running {
     xell: Handle,
     id: u32,
     flags: u32,
+    interpolated: u32,
+    max_interpolated: u32,
     enabled: bool,
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// Keeps the last 2 tagged `InputCopies` alive across `Present` so
+    /// `RV_UNTIL_NEXT_PRESENT` depth/MV inputs are never reused before Intel
+    /// finishes reading them (zero per-frame copy overhead).
+    kept_inputs: VecDeque<KeptCopy>,
     meter: Meter,
 }
 
@@ -372,9 +432,36 @@ fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn destroy_handles(api: &Api, fg: Handle, xell: Handle) {
+    // SAFETY: live contexts, no swap chain or GPU work still referencing them.
+    unsafe {
+        if !fg.is_null() {
+            (api.destroy)(fg);
+        }
+        if !xell.is_null() {
+            (api.xell_destroy)(xell);
+        }
+    }
+}
+
+/// The presenter dropped its swap chain: destroy Intel's XeSS FG and XeLL
+/// contexts and retire any held depth/MV input copies.
+pub(crate) fn gone() {
+    let Some(mut r) = held().take() else { return };
+    PRESENTS.store(false, Release);
+    SHOWN_EACH.store(0, Relaxed);
+    CAPPED_TO.store(0, Relaxed);
+    for kept in r.kept_inputs.drain(..) {
+        crate::host::retire(kept);
+    }
+    if let Some(api) = api() {
+        destroy_handles(api, r.fg, r.xell);
+        tracing::info!("XeSS frame generation: its swap chain is gone");
+    }
+}
+
 /// Intel's proxy swap chain for `hwnd` in place of a plain one, when XeSS FG is asked for; `None` (asked for or
-/// not) leaves the plain one to the caller. Depth inverted, motion vectors at render size without jitter: the
-/// title's; a frame of another kind is presented without generation.
+/// not) leaves the plain one to the caller.
 pub(crate) fn swap_chain(
     factory: &IDXGIFactory2,
     device: &ID3D12Device,
@@ -385,20 +472,24 @@ pub(crate) fn swap_chain(
     if !on() {
         return None;
     }
-    let api = api()?;
+    let Some(api) = api() else {
+        REFUSED.store(true, Relaxed);
+        return None;
+    };
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
     if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
+        REFUSED.store(true, Relaxed);
         tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
         return None;
     }
-    // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
-    // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
-    // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
+    // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0).
     unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
+        destroy_handles(api, null_mut(), xell);
+        REFUSED.store(true, Relaxed);
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
         return None;
     }
@@ -406,8 +497,6 @@ pub(crate) fn swap_chain(
     let params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
-        // The most the card offers (a fixed number past it is refused: "invalid argument" off Intel cards, which
-        // offer one); the multiplier asked is set below within it.
         max_interpolated_frames: u32::MAX,
         creation_node_mask: 0,
         visible_node_mask: 0,
@@ -427,14 +516,17 @@ pub(crate) fn swap_chain(
         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
     };
     if code != SUCCESS || chain.is_null() {
+        destroy_handles(api, fg, xell);
+        REFUSED.store(true, Relaxed);
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
-    let most = props.max_supported_interpolations.saturating_add(1);
+    let max_interpolated = props.max_supported_interpolations.max(1);
+    let interpolated = asked().saturating_sub(1).max(1).min(max_interpolated);
+    let most = max_interpolated.saturating_add(1);
     let actual = interpolated.saturating_add(1);
     if asked() > most {
         CAPPED_TO.store(actual, Relaxed);
@@ -455,18 +547,33 @@ pub(crate) fn swap_chain(
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
         Err(e) => {
+            destroy_handles(api, fg, xell);
+            REFUSED.store(true, Relaxed);
             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
             return None;
         }
     };
+    REFUSED.store(false, Relaxed);
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
-        most = props.max_supported_interpolations.saturating_add(1),
-        multiplier = interpolated.saturating_add(1),
+        most,
+        multiplier = actual,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        interpolated,
+        max_interpolated,
+        enabled: false,
+        tagged: false,
+        slept: None,
+        kept_inputs: VecDeque::with_capacity(3),
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -482,22 +589,31 @@ fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
 
 const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
-/// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
-/// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
+fn picture_area(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> ([u32; 2], [u32; 2]) {
+    match bars {
+        Some(v) => (
+            [v.TopLeftX.max(0.0).round() as u32, v.TopLeftY.max(0.0).round() as u32],
+            [v.Width.max(1.0).round() as u32, v.Height.max(1.0).round() as u32],
+        ),
+        None => ([0, 0], size),
+    }
+}
+
+/// Tags the frame about to be presented, on `list`: depth (at `input.render`
+/// resolution!), motion vectors (at `input.vectors_size`), `hudless` (and
+/// optional letterbox `bars` rect), and frame constants.
 ///
-/// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
-/// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
-/// slot, the title's list that wrote them) may let go of them before this list runs: a new pair is made when the
-/// title's textures change size, and the title's list is reset once it has landed, while this one may still wait
-/// on the card. Without this hold the card could read freed memory.
+/// Uses `RV_UNTIL_NEXT_PRESENT` for depth and motion vectors (zero per-frame
+/// internal copy in XeSS FG) while retaining `input.keep` in `r.kept_inputs`
+/// across Present and returning a clone to hold on `list`.
 #[must_use]
 pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,
     hudless: &ID3D12Resource,
     hudless_state: D3D12_RESOURCE_STATES,
     size: [u32; 2],
-) -> Option<[ID3D12Resource; 2]> {
+    bars: Option<D3D12_VIEWPORT>,
+) -> Option<KeptCopy> {
     let mut running = held();
     let r = running.as_mut()?;
     let api = api()?;
@@ -524,13 +640,14 @@ pub(crate) fn tag(
             tracing::warn!(made = r.flags, frame = want, "XeSS frame generation: the frame's motion vectors or depth are of another kind; presented as they are (said once)");
         }
         set_enabled(api, r, false);
+        crate::host::retire(input.keep);
         return None;
     }
-    let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
+    let tag = |kind: u32, validity: u32, res: &ID3D12Resource, (base, area): ([u32; 2], [u32; 2]), state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
-        validity: RV_ONLY_NOW,
-        base: [0, 0],
-        size,
+        validity,
+        base,
+        size: area,
         resource: res.as_raw(),
         incoming_state: state.0,
     };
@@ -545,33 +662,54 @@ pub(crate) fn tag(
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();
-    // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
-    // kept by the next frame's dispatch only after this present).
+    let depth_area = ([0, 0], input.render);
+    let mv_area = ([0, 0], input.vectors_size);
+    let picture = picture_area(bars, size);
+    // SAFETY: live context and open list; `input.keep` is retained in `r.kept_inputs`
+    // across Present (and retired behind GPU completion) so `RV_UNTIL_NEXT_PRESENT`
+    // avoids XeSS copying depth and motion vectors every frame.
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, RV_UNTIL_NEXT_PRESENT, &input.depth, depth_area, rest));
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, RV_UNTIL_NEXT_PRESENT, &input.vectors, mv_area, rest));
         }
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, RV_ONLY_NOW, hudless, picture, hudless_state));
+        }
+        if code == SUCCESS && bars.is_some() {
+            let bb = ResourceData {
+                kind: RES_BACK_BUFFER,
+                validity: RV_ONLY_NOW,
+                base: picture.0,
+                size: picture.1,
+                resource: null_mut(),
+                incoming_state: 0,
+            };
+            code = (api.tag_resource)(r.fg, raw, id, &bb);
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
         }
         code
     };
+    let keep = input.keep;
+    r.kept_inputs.push_back(keep.clone());
+    while r.kept_inputs.len() > 2 {
+        if let Some(old) = r.kept_inputs.pop_front() {
+            crate::host::retire(old);
+        }
+    }
     if code != SUCCESS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
         }
         set_enabled(api, r, false);
-        // Some may have been tagged (recorded into the list) before the failure.
-        return Some([input.depth, input.vectors]);
+        return Some(keep);
     }
     r.tagged = true;
     set_enabled(api, r, true);
-    Some([input.depth, input.vectors])
+    Some(keep)
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.

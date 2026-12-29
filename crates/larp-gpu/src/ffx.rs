@@ -25,6 +25,7 @@ pub const PARAMETER: u32 = 6;
 
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
+pub const OVERRIDE_VERSION: u64 = 2;
 pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
@@ -215,6 +216,14 @@ impl Header {
     pub const fn new(kind: u64) -> Self {
         Self { kind, next: std::ptr::null_mut() }
     }
+}
+
+/// `ffxOverrideVersion`: chained to a creation desc to select a specific provider ID.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
 }
 
 /// `ffxCreateBackendDX12Desc`: chained to an effect's creation, the device

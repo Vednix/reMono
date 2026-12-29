@@ -227,6 +227,9 @@ function outdatedReasonText(reason: string | null | undefined, lang: 'pt-BR' | '
 
 function formatShaderTierLabel(tier: string, lang: 'pt-BR' | 'en'): string {
   const k = tier.trim().toLowerCase()
+  if (k === 'essential' || k === 'ultra' || k === 'ultrafast') {
+    return lang === 'en' ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)'
+  }
   if (k === 'quick' || k === 'basic' || k === 'fast') return lang === 'en' ? 'Quick' : 'Rápido'
   if (k === 'recommended') return lang === 'en' ? 'Recommended' : 'Recomendado'
   if (k === 'complete' || k === 'full') return lang === 'en' ? 'Complete' : 'Completo'
@@ -2021,6 +2024,63 @@ function renderFidelityQuickRow(s: AppState, lang: 'pt-BR' | 'en'): string {
   `
 }
 
+function renderPostFxQuickRow(s: AppState, lang: 'pt-BR' | 'en'): string {
+  const keys: [string, string, string][] = [
+    ['depth_of_field', 'Depth of Field', 'Profundidade de Campo (DoF)'],
+    ['heat_haze', 'Heat Haze', 'Distorção de Calor (Heat Haze)'],
+  ]
+  if (!s.hardware || s.hardware.supportsDlss) {
+    keys.push(['dlss_preset', 'DLSS Preset', 'Preset DLSS'])
+  }
+  const defs = keys
+    .map(([k, en, pt]) => {
+      const def = s.definitions.find((d) => d.key === k)
+      return def ? { def, label: lang === 'en' ? en : pt, cur: s.settings[k] ?? 'default' } : null
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+  if (defs.length === 0) return ''
+  const seriesS = s.config?.launch.console === 'series-s'
+  const anyCustom = defs.some((x) => x.cur !== 'default')
+  return `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'Post-Processing & Upscaler Model' : 'Pós-Processamento & Modelo DLSS'}
+            <span class="pill ${anyCustom ? 'info' : 'ok'}">${
+              anyCustom
+                ? lang === 'en'
+                  ? 'Custom'
+                  : 'Personalizado'
+                : lang === 'en'
+                  ? 'Default'
+                  : 'Padrão'
+            }</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Toggle camera Depth of Field, Heat Haze distortion, and live DLSS Transformer model preset (Auto uses Preset K for Quality/Balanced/DLAA, M for Performance, L for Ultra Perf — live-synced with F10).'
+              : 'Ative/desative Profundidade de Campo (DoF), Heat Haze e escolha o preset do modelo DLSS ao vivo (Auto usa Preset K em Qualidade/Equilibrado/DLAA, M em Desempenho e L em Ultra Desempenho — sincroniza ao vivo com F10).'
+          }</div>
+        </div>
+        <div class="setting-ctrl fidelity-ctrls">
+          ${defs
+            .map(
+              (x) => `
+            <label class="inline-select-lbl">
+              <span>${esc(x.label)}</span>
+              <select data-action="setting-any" data-key="${esc(x.def.key)}">
+                <option value="default" ${x.cur === 'default' ? 'selected' : ''}>${esc(defaultOptionLabel(x.def, seriesS, lang))}</option>
+                ${x.def.choices.map((c) => `<option value="${esc(c)}" ${x.cur === c ? 'selected' : ''}>${esc(formatSettingChoiceLabel(c, lang))}</option>`).join('')}
+              </select>
+            </label>
+          `,
+            )
+            .join('')}
+        </div>
+      </div>
+  `
+}
+
 function renderTextureAndReflexRows(s: AppState, lang: 'pt-BR' | 'en'): string {
   const hw = s.hardware
   const gpuLow = (hw?.gpu ?? '').toLowerCase()
@@ -2477,7 +2537,13 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
     `)
   }
 
-  if (vramGb != null && vramGb < 5.5) {
+  const is4GbPresetApplied =
+    Boolean(s.config?.launch.lowVramFg) ||
+    (s.config?.launch.console === 'series-s' &&
+      s.config?.launch.resolution === '1280x720' &&
+      s.settings['texture_detail'] === '2 levels down')
+
+  if (vramGb != null && vramGb < 5.5 && !is4GbPresetApplied) {
     const noRtNote = !hw.supportsRt
       ? lang === 'en'
         ? ' Non-RT SM 6.6 shader fallback is enabled automatically (no black silhouettes).'
@@ -3010,6 +3076,7 @@ function renderHome(s: AppState): string {
       ${renderInlineDepAlerts(s, missingDeps, 'rt', lang)}
       ${renderWorldDensityRow(s, lang)}
       ${renderFidelityQuickRow(s, lang)}
+      ${renderPostFxQuickRow(s, lang)}
       ${renderTextureAndReflexRows(s, lang)}
 
       ${
@@ -3347,18 +3414,34 @@ function renderShadersTab(s: AppState): string {
 
   const tiers: { id: ShaderTier; shortName: string; title: string; count: string; desc: string }[] = [
     {
+      id: 'essential',
+      shortName: lang === 'en' ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)',
+      title: lang === 'en' ? 'Ultra-Fast (~10k · New Default)' : 'Ultra-Rápido (~10k · Novo Padrão)',
+      count: adv
+        ? lang === 'en'
+          ? 'Essential ~10k + Silent Background Drain'
+          : 'Essenciais ~10k + Compilação Silenciosa em Jogo'
+        : lang === 'en'
+          ? 'First time: ~2–6 min · Instant Boot'
+          : '1ª vez: ~2 a 6 min · Início Rápido',
+      desc:
+        lang === 'en'
+          ? 'Compiles only compute, prologue, and core open-world pipelines (~10k) upfront — 8× faster first boot! Remaining map pipelines build quietly in the background without hurting FPS.'
+          : 'Compila antes de jogar apenas compute, prólogo e cidade principal (~10k) — até 8× mais rápido na 1ª vez! O restante compila silenciosamente em segundo plano sem cair FPS.',
+    },
+    {
       id: 'basic',
       shortName: lang === 'en' ? 'Basic' : 'Rápido',
-      title: lang === 'en' ? 'Basic (Fast · Required)' : 'Rápido (Obrigatório)',
+      title: lang === 'en' ? 'Basic (Full Observed Catalog)' : 'Rápido (Catálogo Observado)',
       count: adv
         ? lang === 'en' ? 'Phases 1-2' : 'Fases 1-2'
         : lang === 'en' ? 'First time: ~20-60 min' : '1ª vez: ~20 a 60 min',
       desc:
         lang === 'en'
-          ? 'Minimum required to launch. May briefly compile new effects when entering unseen city areas.'
+          ? 'Warms the full ~95k observed pipeline catalog upfront. Good if you want zero background compiling during long sessions.'
           : adv
-            ? 'Traduz os shaders base e aquece os pipelines observados e as variantes de quad. Mínimo obrigatório para abrir o jogo.'
-            : 'O mínimo necessário para abrir o jogo. Pode dar pequenas travadinhas ao entrar em bairros novos pela primeira vez.',
+            ? 'Traduz os shaders base e aquece todos os ~95k pipelines observados e variantes de quad antes de abrir.'
+            : 'Prepara todo o catálogo observado (~95k) antes de jogar para evitar compilação em segundo plano.',
     },
     {
       id: 'recommended',
@@ -3397,7 +3480,7 @@ function renderShadersTab(s: AppState): string {
   const threadsList = threadOptions(s.hardware?.logicalCores ?? 16)
   const indet = Boolean(prog?.active && (prog.total === 0 || prog.stage === 'finalizing'))
   const vr = s.verifyReport
-  const selectedTierObj = tiers.find((x) => x.id === s.shaderTier) ?? tiers[1]
+  const selectedTierObj = tiers.find((x) => x.id === s.shaderTier) ?? tiers[0]
   const needInitial = sc != null && !sc.hasMinimumShaders
   const actionBannerNeeds = needInitial || Boolean(sc?.cacheOutdated)
   const appVer = s.boot?.appVersion ?? '1.2.1'
@@ -3715,6 +3798,30 @@ function renderShadersTab(s: AppState): string {
           : ''
       }
     </div>
+
+    ${
+      sc?.orphanBlobsDetected && !compiling
+        ? `
+    <div class="banner warn" style="margin-bottom:14px">
+      <div>
+        <h3>${
+          lang === 'en'
+            ? `Orphan Shader Blobs Detected (${fmtNum(sc.blobCount)} blobs on disk)`
+            : `Blobs de Shaders Órfãos Detectados (${fmtNum(sc.blobCount)} arquivos em disco)`
+        }</h3>
+        <p>${
+          lang === 'en'
+            ? `Your cache contains over 2× more GPU blobs (${fmtNum(sc.blobCount)} · ${fmtBytes(sc.blobBytes)}) than the active pipeline catalog (${fmtNum(sc.listedPipelines)}). Cleaning removes obsolete files from older drivers/builds while keeping your saves and drawn-pipelines list.`
+            : `Seu cache tem mais de 2× blobs de GPU (${fmtNum(sc.blobCount)} · ${fmtBytes(sc.blobBytes)}) do que o catálogo ativo (${fmtNum(sc.listedPipelines)}). A limpeza remove sobras de drivers/versões antigas preservando seus saves e sua lista de pipelines.`
+        }</p>
+      </div>
+      <button type="button" class="btn sm primary" data-action="clean-orphan-blobs">${
+        lang === 'en' ? 'Clean & Rebuild Cache' : 'Limpar e Recompilar Cache'
+      }</button>
+    </div>
+    `
+        : ''
+    }
 
     <div class="hw-grid">
       <div class="hw-chip">

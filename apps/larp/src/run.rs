@@ -65,6 +65,7 @@ pub fn run(
     larp_gpu::overlay::boot::preload();
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    larp_gpu::pipeline::set_early_seed(larp_game::early_pipelines::seed_drawn());
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.

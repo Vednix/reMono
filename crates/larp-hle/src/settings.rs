@@ -210,8 +210,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            "3" if s.target == Target::Upscaler => Some(3.0),
+            "3" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::DlssPreset => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") || t == "0" => Some(0.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value).or_else(|| {
+                t.parse::<u32>().ok().filter(|n| (1..=15).contains(n)).map(f64::from)
+            }),
         },
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
@@ -298,6 +304,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::DlssPreset => larp_gpu::dlss::ask_preset(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
@@ -335,6 +342,7 @@ fn ours_status(target: Target) -> String {
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr => larp_gpu::hdr::status(),
@@ -824,6 +832,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -864,6 +873,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov

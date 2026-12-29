@@ -153,7 +153,7 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    shadows_init(slots as usize);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -307,7 +307,80 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
-static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// `LARP_FAST_PIECES_ANSWER` (default ON): mirrors `SHADOWS` across 16
+/// cache-line-isolated (`128 B`) `RwLock` shards so concurrent `larp-list-*`
+/// translator threads never ping-pong a single shared `RwLock` cache line on
+/// `pieces::answer()` while writers keep all shards exact with zero `Arc` leaks.
+#[inline(always)]
+fn opt_fast_pieces_answer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_PIECES_ANSWER").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_PIECES_ANSWER): 16-way cache-line-isolated RwLock shards for pieces::answer()"
+        );
+        on
+    })
+}
+
+const SHADOW_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct ShadowShard(RwLock<Vec<Option<Arc<Shadow>>>>);
+
+static SHADOWS: [ShadowShard; SHADOW_SHARDS] =
+    [const { ShadowShard(RwLock::new(Vec::new())) }; SHADOW_SHARDS];
+
+#[inline(always)]
+fn my_shadow_shard() -> usize {
+    if !opt_fast_pieces_answer() {
+        return 0;
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    IDX.with(|c| {
+        let mut v = c.get();
+        if v == usize::MAX {
+            v = NEXT.fetch_add(1, Relaxed) & (SHADOW_SHARDS - 1);
+            c.set(v);
+        }
+        v
+    })
+}
+
+fn shadows_init(slots: usize) {
+    for shard in &SHADOWS {
+        *shard.0.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots];
+    }
+}
+
+fn shadows_clear_range(slot: u32, count: u32) {
+    for shard in &SHADOWS {
+        let mut shadows = shard.0.write().unwrap_or_else(|e| e.into_inner());
+        for s in slot..slot + count {
+            if let Some(e) = shadows.get_mut(s as usize) {
+                *e = None;
+            }
+        }
+    }
+}
+
+fn shadows_set_range(slot: u32, count: u32, shadow: &Arc<Shadow>) {
+    for shard in &SHADOWS {
+        let mut shadows = shard.0.write().unwrap_or_else(|e| e.into_inner());
+        for s in slot..slot + count {
+            if let Some(e) = shadows.get_mut(s as usize) {
+                *e = Some(shadow.clone());
+            }
+        }
+    }
+}
 
 /// Deferred teardown work collected under `STATE` during [`State::settle`]
 /// and executed once `STATE` is dropped so D3D12 resource releases and stage
@@ -404,15 +477,10 @@ impl State {
                 Rest::Own(slot) => {
                     own_settled += 1;
                     if let Some(b) = self.buffers.remove(&slot) {
-                        {
-                            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                            for s in slot..slot + b.slots {
-                                self.taken[s as usize] = false;
-                                if let Some(e) = shadows.get_mut(s as usize) {
-                                    *e = None;
-                                }
-                            }
+                        for s in slot..slot + b.slots {
+                            self.taken[s as usize] = false;
                         }
+                        shadows_clear_range(slot, b.slots);
                         // Views staged there answer no more; notify and release
                         // the D3D12 buffer after dropping `SHADOWS` and `STATE`.
                         let start = slot_address(slot);
@@ -482,15 +550,10 @@ impl State {
             format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
         });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
-        {
-            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-            for s in slot..slot + slots {
-                self.taken[s as usize] = true;
-                if let Some(e) = shadows.get_mut(s as usize) {
-                    *e = Some(shadow.clone());
-                }
-            }
+        for s in slot..slot + slots {
+            self.taken[s as usize] = true;
         }
+        shadows_set_range(slot, slots, &shadow);
         crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
@@ -1315,7 +1378,8 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let shard = &SHADOWS[my_shadow_shard()];
+    let shadow = shard.0.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);

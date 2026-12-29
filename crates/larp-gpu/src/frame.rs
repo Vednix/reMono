@@ -28,6 +28,105 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
 /// frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Loading screen / main menu frame cap (`8 ms` = 125 FPS) before gameplay
+/// begins (`LARP_MENU_CAP_FPS=0` disables), preventing 600–970 FPS menu spins
+/// and driver pipeline-creation race faults inside `Present`.
+const LOADING_FRAME: Duration = Duration::from_millis(8);
+
+/// Holds the presenting thread to [`LOADING_FRAME`] (125 FPS) while still in
+/// the loading screen / main menu before gameplay begins. Zero cost once in
+/// gameplay.
+pub(crate) fn pace_loading() {
+    if crate::overlay::perf::in_gameplay() {
+        return;
+    }
+    static CAP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CAP_ON.get_or_init(|| {
+        !std::env::var("LARP_MENU_CAP_FPS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    }) {
+        return;
+    }
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(left) = last.and_then(|at| LOADING_FRAME.checked_sub(at.elapsed())).filter(|d| !d.is_zero()) {
+        std::thread::sleep(left);
+    }
+    *last = Some(Instant::now());
+}
+
+/// Adaptive even-frame pacer for Intel XeSS FG (`LARP_XEFG_EVEN_PACE=0` opts
+/// out): spaces title frames so the GPU stays just un-behind (max +4% interval
+/// cap, 30-frame recovery), smoothing generated-picture cadence without adding
+/// latency.
+static XEFG_PRESENT_WAITED_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_xefg_present_wait(us: u64) {
+    XEFG_PRESENT_WAITED_US.fetch_add(us, Ordering::Relaxed);
+}
+
+struct EvenPacer {
+    due: Instant,
+    let_go: Instant,
+    held: Duration,
+    full: Duration,
+    waited_us: u64,
+    behind: bool,
+    alike: u32,
+}
+
+static EVEN_PACER: Mutex<Option<EvenPacer>> = Mutex::new(None);
+
+fn xefg_even_pace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_XEFG_EVEN_PACE"))
+}
+
+fn even_interval(held: Duration, behind: bool, alike: u32) -> Duration {
+    held.mul_f64(match (behind, alike) {
+        (true, 0..20) => 1.005,
+        (true, _) => 1.015,
+        (false, 0..30) => 0.9995,
+        (false, _) => 0.996,
+    })
+}
+
+fn pace_xefg_even(now: Instant, floor: Duration, waited_us: u64) -> Duration {
+    const BEHIND_US: u64 = 1_000;
+    const MOST: f64 = 1.04;
+    let mut guard = EVEN_PACER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut even) = guard.take() else {
+        *guard = Some(EvenPacer {
+            due: now + floor,
+            let_go: now,
+            held: floor,
+            full: floor,
+            waited_us,
+            behind: false,
+            alike: 0,
+        });
+        return Duration::ZERO;
+    };
+    let delta_us = waited_us.saturating_sub(even.waited_us);
+    let behind = delta_us >= BEHIND_US;
+    let alike = if behind == even.behind { even.alike.saturating_add(1) } else { 1 };
+    let actual = now.saturating_duration_since(even.let_go);
+    if !actual.is_zero() && actual < Duration::from_millis(250) {
+        even.full = even.full.mul_f64(0.95) + actual.mul_f64(0.05);
+    }
+    let next_held = even_interval(even.held.max(floor), behind, alike)
+        .clamp(floor, even.full.mul_f64(MOST).max(floor));
+    let target = (even.let_go + next_held).max(now);
+    let wait = target.saturating_duration_since(now).min(Duration::from_millis(40));
+    even.due = now + wait;
+    even.let_go = even.due;
+    even.held = next_held;
+    even.waited_us = waited_us;
+    even.behind = behind;
+    even.alike = alike;
+    *guard = Some(even);
+    wait
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -173,6 +272,7 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
+#[inline(always)]
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
@@ -239,6 +339,26 @@ pub(crate) extern "system" fn wait(
     {
         tick -= 1;
         wait = Duration::ZERO;
+    }
+    // Under Intel XeSS FG: enforce the shown-FPS cap (`clock_interval * shown_each`)
+    // and apply `PacingMode::Even` (max +4% cap, 30-frame recovery) on the flip/origin
+    // pace so generated pictures arrive evenly without GPU clock dips.
+    let xefg_shown = crate::xefg::shown_each();
+    if origin && xefg_shown > 1 {
+        let base_interval = clock_interval();
+        let cap_floor = if base_interval > Duration::from_millis(2) {
+            base_interval.saturating_mul(xefg_shown)
+        } else {
+            Duration::ZERO
+        };
+        if xefg_even_pace_enabled() {
+            let even_wait = pace_xefg_even(Instant::now(), cap_floor, XEFG_PRESENT_WAITED_US.load(Ordering::Relaxed));
+            if even_wait > wait {
+                wait = even_wait;
+            }
+        } else if cap_floor > wait {
+            wait = cap_floor.saturating_sub(base_interval).min(limit);
+        }
     }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);

@@ -161,7 +161,7 @@ export function createInitialState(): AppState {
     processStatus: null,
     shaderCache: null,
     shaderBaseBlobs: null,
-    shaderTier: 'recommended',
+    shaderTier: 'essential',
     shaderJobs: null,
     forceRetranslate: false,
     shaderProgress: null,

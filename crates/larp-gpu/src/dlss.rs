@@ -331,7 +331,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
-    crate::rr::reset_guides(None);
+    crate::rr::release_guides();
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
@@ -734,21 +734,64 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// Live F10 DLSS render preset override (`0` = Auto: env `LARP_DLSS_PRESET`, or
+/// K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance).
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
+
+/// Sets a live DLSS Super Resolution render preset (`0`/None = Auto, else 1..=15
+/// for A..=O, e.g. 11 = K, 10 = J, 12 = L, 13 = M, 5 = E). Rebuilds the NGX
+/// feature live on the next dispatch without restarting.
+pub fn ask_preset(preset: Option<u32>) {
+    let val = preset.filter(|&n| (1..=15).contains(&n)).unwrap_or(0);
+    ASKED_PRESET.store(val, Relaxed);
+}
+
+pub fn preset_status() -> String {
+    match ASKED_PRESET.load(Relaxed) {
+        0 => "Auto (K on Quality/Balanced/DLAA, M on Performance, L on Ultra Performance)".to_owned(),
+        n => format!("Preset {} (live)", preset_name(n)),
+    }
+}
+
+/// Effective DLSS SR preset for `quality` (`0=Perf`, `1=Balanced`, `2=Quality`,
+/// `3=UltraPerf`, `4=UltraQuality`, `5=DLAA`): live F10 override wins, then
+/// `LARP_DLSS_PRESET` env var, then smart default (`K` for Quality/Balanced/DLAA,
+/// `M` for Performance, `L` for Ultra Performance).
+fn effective_sr_preset(env_preset: Option<u32>, live_preset: u32, quality: i32) -> u32 {
+    if (1..=15).contains(&live_preset) {
+        return live_preset;
+    }
+    if let Some(p) = env_preset {
+        return p;
+    }
+    match quality {
+        0 => 13, // M for Performance
+        3 => 12, // L for Ultra Performance
+        _ => PRESET_K,
+    }
+}
+
+fn env_preset_override() -> Option<u32> {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let v = std::env::var("LARP_DLSS_PRESET").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        match v.parse::<u32>() {
+            Ok(n) if (1..=15).contains(&n) => Some(n),
+            _ => match v.to_ascii_uppercase().as_bytes() {
+                [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+                _ => None,
+            },
+        }
+    })
+}
+
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
-                },
-            }
-        }
-        Err(_) => PRESET_K,
-    }
+    env_preset_override().unwrap_or(PRESET_K)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -934,6 +977,7 @@ struct Feature {
     render: [u32; 2],
     output: [u32; 2],
     quality: i32,
+    preset: u32,
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
@@ -1285,7 +1329,7 @@ fn make_feature(
     list: *mut c_void,
     request: FeatureRequest,
 ) -> Option<Feature> {
-    let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
+    let FeatureRequest { render, output, quality, preset: req_preset, auto_exposure, packed } = request;
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -1348,7 +1392,7 @@ fn make_feature(
                 c"DLSS.Hint.Render.Preset.UltraPerformance",
                 c"DLSS.Hint.Render.Preset.UltraQuality",
             ],
-            ngx.preset,
+            req_preset,
         )
     };
     for hint in hints {
@@ -1397,6 +1441,7 @@ fn make_feature(
         render,
         output,
         quality,
+        preset: preset_val,
         auto_exposure,
         packed,
         last_evaluated: AtomicU64::new(0),
@@ -1408,6 +1453,7 @@ struct FeatureRequest {
     render: [u32; 2],
     output: [u32; 2],
     quality: i32,
+    preset: u32,
     auto_exposure: bool,
     packed: Option<bool>,
 }
@@ -1430,10 +1476,12 @@ fn feature_request(
         5 if !native => 2,
         mode => mode,
     };
+    let preset = effective_sr_preset(env_preset_override(), ASKED_PRESET.load(Relaxed), quality);
     FeatureRequest {
         render: if native { render } else { std::array::from_fn(|i| maximum[i].min(output[i]).max(render[i])) },
         output,
         quality,
+        preset,
         auto_exposure,
         packed: None,
     }
@@ -1463,6 +1511,7 @@ fn ensure_feature(
     if slot.feature.as_ref().is_some_and(|f| {
         f.output == request.output
             && f.quality == request.quality
+            && (request.packed.is_some() || f.preset == request.preset)
             && render[0] <= f.render[0]
             && render[1] <= f.render[1]
             && (f.auto_exposure || !request.auto_exposure)
@@ -1493,13 +1542,20 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
 }
 
 /// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
-/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
-/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
-/// freezes on cutscenes and black fades that briefly drop back from RR to SR
-/// (credit: Xmarc / @recompdev).
+/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default OFF to save ~150-300 MB
+/// of idle VRAM on RTX GPUs; set `1`/`on` to keep standby SR resident).
 fn keep_sr_with_rr() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+    *KEEP.get_or_init(|| {
+        let on = std::env::var("LARP_DLSS_KEEP_SR").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        tracing::info!(
+            keep_sr = on,
+            "upscaler: DLSS SR standby while Ray Reconstruction runs (LARP_DLSS_KEEP_SR)"
+        );
+        on
+    })
 }
 
 // community branch 94e3ef8: RR can first succeed well after dispatch one. Prepare

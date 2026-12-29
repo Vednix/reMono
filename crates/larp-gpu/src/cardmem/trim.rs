@@ -353,11 +353,11 @@ impl Sources for Live {
     fn release_empty_heaps(&mut self, tier: Tier, freed_bytes: u64) -> u64 {
         let mut reclaimed = crate::directslab::reclaim();
         if tier >= Tier::Warm || freed_bytes > 0 {
-            crate::ownedslab::sweep_now();
-            crate::heaps::trim_idle_card_spare_now();
+            reclaimed = reclaimed.saturating_add(crate::ownedslab::sweep_now());
+            reclaimed = reclaimed.saturating_add(crate::heaps::trim_idle_card_spare_now());
         } else {
-            crate::ownedslab::sweep();
-            crate::heaps::trim_idle_card_spare();
+            reclaimed = reclaimed.saturating_add(crate::ownedslab::sweep());
+            reclaimed = reclaimed.saturating_add(crate::heaps::trim_idle_card_spare());
         }
         if tier >= Tier::Critical {
             reclaimed = reclaimed.saturating_add(crate::directslab::reclaim());

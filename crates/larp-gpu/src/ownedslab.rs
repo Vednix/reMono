@@ -162,14 +162,16 @@ impl<H: Clone> Slabs<H> {
     }
 }
 
-fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
+fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> u64 {
     let Ok(mut guard) = slabs.try_lock() else {
-        return;
+        return 0;
     };
     let drop_now = guard.now.as_ref().is_some_and(|n| idle(n.last_used));
-    let gone = drop_now.then(|| guard.now.take());
+    let gone = drop_now.then(|| guard.now.take()).flatten();
+    let bytes = gone.as_ref().map_or(0, |n| n.capacity);
     drop(guard);
     drop(gone);
+    bytes
 }
 
 // Separate heap types have distinct budgets and mapping requirements.
@@ -286,16 +288,18 @@ impl<H> ReuseSlabs<H> {
         Self { pools: Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]), counts, over_budget }
     }
 
-    fn sweep(&self, idle: impl Fn(u64) -> bool) {
+    fn sweep(&self, idle: impl Fn(u64) -> bool) -> u64 {
         let mut gone = Vec::new();
         let Ok(mut pools) = self.pools.try_lock() else {
-            return;
+            return 0;
         };
         for pool in pools.iter_mut() {
             gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
         }
+        let bytes: u64 = gone.iter().map(|h| h.size).sum();
         drop(pools);
         drop(gone);
+        bytes
     }
 }
 
@@ -525,13 +529,13 @@ pub(crate) fn log_mode() {
 
 /// Called by the once-per-second host sweep to release empty idle slabs back
 /// to D3D12. External resource references retain their heap via `SlotTag` or
-/// `poolheap::hold`.
-pub(crate) fn sweep() {
+/// `poolheap::hold`. Returns bytes of slabs reclaimed.
+pub(crate) fn sweep() -> u64 {
     if !enabled() {
-        return;
+        return 0;
     }
     let Some(f) = crate::cardmem::figures() else {
-        return;
+        return 0;
     };
     let (ms, frames) = if f.over_budget() {
         (1_000, 30)
@@ -541,26 +545,28 @@ pub(crate) fn sweep() {
         (10_000, 300)
     };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
-    if reuse_enabled() {
-        REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+    let mut reclaimed = if reuse_enabled() {
+        REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp))
     } else {
-        trim_idle(&SLABS, idle);
-    }
-    trim_idle(&DIRECT_SLABS, idle);
+        trim_idle(&SLABS, idle)
+    };
+    reclaimed = reclaimed.saturating_add(trim_idle(&DIRECT_SLABS, idle));
+    reclaimed
 }
 
 /// Immediately release idle empty copy slabs (called before swap-chain resize
-/// so DXGI has clean VRAM headroom for new back buffers).
-pub(crate) fn sweep_now() {
+/// or on warm/critical VRAM trim) and return total bytes reclaimed.
+pub(crate) fn sweep_now() -> u64 {
     if !enabled() {
-        return;
+        return 0;
     }
-    if reuse_enabled() {
-        REUSE_SLABS.sweep(|_| true);
+    let mut reclaimed = if reuse_enabled() {
+        REUSE_SLABS.sweep(|_| true)
     } else {
-        trim_idle(&SLABS, |_| true);
-    }
-    trim_idle(&DIRECT_SLABS, |_| true);
+        trim_idle(&SLABS, |_| true)
+    };
+    reclaimed = reclaimed.saturating_add(trim_idle(&DIRECT_SLABS, |_| true));
+    reclaimed
 }
 
 /// `LARP_REMONO_OBJECT_DIRECT_SLAB` (default ON): sub-allocate small

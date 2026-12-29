@@ -1193,10 +1193,20 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    end_with_timeout(Duration::from_secs(2));
+}
+
+/// Offline `warm-pipelines` finalization: waits up to 30 s so every newly
+/// compiled PSO blob is persisted cleanly before process exit.
+pub(crate) fn end_offline() {
+    end_with_timeout(Duration::from_secs(30));
+}
+
+fn end_with_timeout(timeout: Duration) {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
+        done.wait_timeout_while(held, timeout, |_| {
             COUNTS.queue.load(Acquire) > 0
         })
         .unwrap_or_else(|e| e.into_inner()),

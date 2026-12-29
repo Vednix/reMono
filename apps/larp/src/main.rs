@@ -238,6 +238,10 @@ enum Command {
         /// Skip quad-mask pipeline variants.
         #[arg(long)]
         no_quad_masks: bool,
+        /// Ultra-Fast essential tier: warm only compute, bake, cull, embedded
+        /// prologue/city seed, and previously drawn pipelines (~8k-11k).
+        #[arg(long)]
+        essential: bool,
         /// Optional directory holding predicted `created-pipelines.bin` / `created-shaders.bin`
         /// so offline warming fills the live blob cache without bloating boot preload lists.
         #[arg(long)]
@@ -377,8 +381,9 @@ fn main() -> Result<()> {
         Command::WarmPipelines {
             jobs,
             no_quad_masks,
+            essential,
             catalog,
-        } => warm_pipelines_cmd(jobs, !no_quad_masks, catalog.as_deref()),
+        } => warm_pipelines_cmd(jobs, !no_quad_masks, essential, catalog.as_deref()),
         Command::Run {
             exe,
             unimplemented,
@@ -408,19 +413,27 @@ fn main() -> Result<()> {
 fn warm_pipelines_cmd(
     jobs: Option<usize>,
     include_quads: bool,
+    essential: bool,
     catalog_dir: Option<&std::path::Path>,
 ) -> Result<()> {
+    use std::io::Write as _;
     let cfg = larp_core::Config::load()?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
     let pipelines_dir = cfg.cache_subdir("pipelines")?;
     larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
     larp_gpu::pipeline::use_pipeline_cache(pipelines_dir);
+    larp_gpu::pipeline::set_early_seed(larp_game::early_pipelines::seed_drawn());
     larp_gpu::shader_replace::open().map_err(anyhow::Error::msg)?;
     // Probe the exact host D3D12 device limits (`wave32`, `view_heap_limit`) so
     // warmed PSO blobs share the exact same cache key as `reMono run`.
     larp_hle::modules::d3d12x::prepare_host_for_cache();
-    larp_gpu::pipeline::warm_listed(jobs, include_quads, catalog_dir).map_err(anyhow::Error::msg)?;
-    Ok(())
+    larp_gpu::pipeline::warm_listed(jobs, include_quads, essential, catalog_dir)
+        .map_err(anyhow::Error::msg)?;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // All blobs and the warm manifest are already flushed synchronously on disk.
+    // Exit immediately so driver/D3D12 static teardown never hangs the Launcher at 100%.
+    std::process::exit(0);
 }
 
 fn show_config() -> Result<()> {

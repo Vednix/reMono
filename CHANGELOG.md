@@ -2,6 +2,46 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.26
+
+Massive pre-`1.3.0` engine & Launcher milestone — **`+2.02%` native FPS** and **`-2.96%` 1% Low frametime** (`-2.34%` CPU/frame) in balanced VIrage A-B-B-A vs `v1.2.25`, **`-1.52 GB` (`-84%`) reduction in `Heaps Free Space`** at 4K PS5 Pro RT+RR+FG (`1,800 → 282 MB`), **`8–12×` faster Ultra-Fast (`~10k`) first-start shader compilation** (`7,832` essential pipelines + silent background drain), bounded scene-cut mip drain/compaction, Intel XeSS `3.0.2` FG live toggle + `PacingMode::Even`, AMD non-RDNA4 FSR `3.1.x` default + persistent `faulted-pipelines.txt`, and Launcher quality-of-life upgrades — **last `v1.2.x` release preserving `100%` shader & pipeline-cache compatibility** on NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild).
+
+### Engine (`reMono.exe`)
+- **Wave 17 + D3D12 Hot-Path Optimizations (`draw.rs`, `frame.rs`, `framewaits.rs`, `host.rs`, `pieces.rs`, `pipeline.rs`, `pipeline/make.rs`):**
+  - Integrated validated Wave 17 hot-path wins (`LARP_FAST_BIND_STAGE`, `LARP_FAST_PLACE_SLAB`, `LARP_FAST_BUILT_KEEP`, `LARP_FAST_PIECES_ANSWER`, `LARP_FAST_USED_LATELY`, and leaf `#[inline(always)]` on `HostList`, `frame`, `framewaits`, and `pipeline`).
+  - Added per-list constant-buffer raw SRV deduplication (`LARP_CONST_RAW_SRV_CACHE`, default ON) and inline `settled: AtomicPtr<HostPipeline>` fast path on `Pipeline`.
+  - Promoted title GPU upload heaps (`card_mapped_buffer_as`, `uav_buffer_in_mapped_heap`) to `D3D12_RESIDENCY_PRIORITY_HIGH`.
+- **VRAM Spill & Scene-Cut Hitch Elimination (`mips.rs`, `texheap.rs`, `cardmem.rs`, `cardmem/trim.rs`, `ownedslab.rs`, `heaps.rs`, `pager.rs`, `poolheap.rs`, `regions.rs`, `dlss.rs`, `streamline.rs`, `dlssfg.rs`):**
+  - Added wall-clock submission caps `LARP_MIPS_DRAIN_MS` (`5 ms`) and `LARP_COMPACT_BUDGET_MS` (`2 ms`, max `16` textures / `16 MiB` per frame) with front re-queuing to eliminate `140–220 ms` scene-cut hitches and Streamline DLSS-G resets.
+  - Tuned texture heap block sizing (`16 MiB` `< 5 GiB`, `32 MiB` `< 10 GiB` or `< 4 GiB` headroom or when DLSS 5 NR is active on `<= 18 GiB`, `64 MiB` `10–18 GiB`, `128 MiB` only `> 18 GiB` without NR), cutting 4K PS5 Pro `Heaps Free Space` from `~1.8 GB` to `282 MB`.
+  - Enabled `LARP_CARD_HEAP_16MB_4GB` (default ON) for 4 GB GPUs (`32 MB` heap slack), flipped `LARP_DLSS_KEEP_SR` default OFF (`-150–300 MB` with RR), released DLSS-G VRAM (~300 MB) on FG off, cleared RR guides on frame reset, woke `cardmem::trim` on `RESULT_WARN_OUT_OF_VRAM`, and added `HitchDetector` (`LARP_FG_NO_HITCH`, default ON).
+  - Added dynamic VRAM-following streaming pool (`LARP_DYNAMIC_STREAM_POOL`, anti-thrashing storm grant + `PAST_MOST = 192 MiB` over-budget step-down + `100 ms` streaming-pause give-way), `LARP_NR_STREAM_SCALE` auto budget scaling with DLSS 5 NR, `EIGHT_GB_FG_EXTRA_MARGIN` (`192 MiB`) + `3,600 MiB` startup pool cap on 8 GB GPUs with FG active, and synchronous `AliasPool` reclaim on preset change (`LARP_SYNC_POOL_RECLAIM`) + 1-page and `< 10 GB` `R8/R16_UINT` small-card poolheap isolation.
+- **AMD RDNA 1/2/3 & Non-RT Improvements (`ambient.rs`, `mesh_emu.rs`, `ffx.rs`, `fsr.rs`, `pipeline/compiler_guard.rs`):**
+  - Fixed camera-down ambient blackout (`LARP_AMBIENT_PITCH_HOLD`, default ON) when pitching the camera steeply toward the ground on non-RT GPUs.
+  - Raised 8 GB non-RT `mesh_emu` ring to `256 MiB` (`4 × 64 MiB`) when FG is OFF (keeping `192 MiB` with FG ON) with tighter EWMA packing (`1.5× mean + 1`) to cut ring flushes.
+  - Defaulted non-RDNA4 AMD GPUs to FSR `3.1.x` (`LARP_FSR_VERSION` override with safe fallback) to prevent `amdxc64` NULL crashes on RDNA 2/3, and added persistent per-driver `faulted-pipelines.txt` SEH skip-list (`LARP_AMD_FAULT_LIST=0` opt-out).
+- **Intel XeSS `3.0.2` Frame Generation, Live F10 Controls & Stability (`xefg.rs`, `dlssfg.rs`, `dlss.rs`, `frame.rs`, `planes.rs`, `overlay/perf.rs`, `larp-loader`):**
+  - Upgraded Intel XeSS FG to zero-copy `RV_UNTIL_NEXT_PRESENT` depth/MV sharing, fixed `RES_DEPTH` to pass render resolution, added `PacingMode::Even` (`LARP_XEFG_EVEN_PACE=0` opt-out, `4%` cap + smooth recovery), shown-FPS cap enforcement, letterbox tagging, and **live F10 toggle** via `settings.ini` (`frame_generator = xess`) without restarting.
+  - Added live F10 **`dlss_preset`** picker (`Auto` → `K` for Quality/Balanced/DLAA, `M` for Performance, `L` for Ultra Perf; or explicit `K`/`J`/`L`/`M`/`E`).
+  - Added `125 FPS` loading/menu cap before gameplay (`LARP_MENU_CAP_FPS=0` opt-out), zero-alpha `discard` on blended HUD planes, 3 byte-verified VEH title-stop crash guards (`LARP_TITLE_STOP_GUARDS=0` opt-out), and upgraded F9 HUD (`"ReBAR"` → **`"ReBAR Direct"`** + side-by-side **`Min / Max (60s)`** & **`Min / Max FG (60s)`**).
+- **Ultra-Fast (`~10k`) First-Start Prewarm & Clean Exit (`crates/larp-game/src/early_pipelines*`, `crates/larp-gpu/src/pipeline/{make.rs, blobs.rs}`, `apps/larp/src/main.rs`):**
+  - Expanded the embedded early-drawn pipeline seed to **6,841** verified opening-sequence + open-world keys (`b99f876b74d4a77f.txt`).
+  - Added `warm-pipelines --essential` and `LARP_PREWARM_TIER=essential` + `LARP_DEFERRED_DRAIN=1` (low-priority background trickle pinned to the last 2 logical cores during gameplay), cutting initial warm count from `~99,000` down to **`~7,800–10,500`** (`~8–12×` faster first start) with synchronous 30 s blob flush and instant clean exit (fixing the 100% exit hang).
+
+### Launcher (`reMono-Launcher.exe`)
+- **Ultra-Fast (`~10k · New Default`) Shader Tier & Orphan-Blob Cleanup (`shaders.rs`, `config.rs`, `process.rs`, `views.ts`, `main.ts`, `shaderProgress.ts`):**
+  - Added **`Ultra-Fast (~10k)`** (`ShaderTier::Essential`) as the default first-time tier (preserving existing users' saved tier), calling `warm-pipelines --essential` and enabling `LARP_PREWARM_TIER=essential` + `LARP_DEFERRED_DRAIN=1` at launch.
+  - Added automatic **Orphan Shader Blob Detector** (`> 2×` active catalog & `> 120k` blobs) with a 1-click **Clean & Rebuild Cache** banner, and strengthened `prune_stale_blobs()` to delete legacy `blobs-*` folders and `predicted-catalog/` completely on translator/driver upgrades while preserving `drawn-pipelines.txt`, `quad-pipelines.txt`, `created-pipelines.bin`, saves, and `settings.ini` (ready for `v1.3.0`).
+- **Home PostFX & Live Upscaler Controls + 4 GB Banner Fix (`views.ts`, `process.rs`):**
+  - Added Home quick controls for **Depth of Field (`depth_of_field`)**, **Heat Haze (`heat_haze`)**, and live **DLSS Preset (`dlss_preset`)** synced directly to `settings.ini`.
+  - Stopped forcing `LARP_XESS_FG` env var when XeSS FG is selected so Intel XeSS FG can now be toggled live in `F10` without restarting.
+  - Automatically hides the yellow **4 GB Preset** reminder banner once the 4 GB Low-VRAM preset (`low_vram_fg` or `Series S · 720p · Textures -2`) is already applied.
+- **PC Setup Windows Energy Saver Check (`pcsetup.rs`):**
+  - Detects Windows Energy Saver / Battery Saver (`GetSystemPowerStatus`, even while plugged into AC power on Windows 11) and provides a 1-click button opening `ms-settings:powersleep`.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.26+`).
+
 ## 1.2.25
 
 Faster dense-city texture streaming & lower CPU detile load on 6–8 GB GPUs (RX 5700 / RTX 5060 / RTX 4060 / GTX 1060), pinned/favorite quick-restore save slots with automatic-pruning protection, complete Series S/X default quality labels, and cleaner Ray Tracing / Toksvig row layout — preserves **`100%` shader & pipeline-cache compatibility** on NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero cache rebuild) and AMD GPUs.

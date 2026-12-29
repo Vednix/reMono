@@ -123,24 +123,38 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`]. On 4 GB-class cards (`< 5 GiB`) with
-    /// Frame Generation active, reserves an extra [`ULTRA_TIGHT_FG_EXTRA_MARGIN`]
-    /// so FG backbuffers and optical-flow resources stay inside DXGI budget.
-    pub(crate) fn target_for(budget: u64, fg_active: bool) -> u64 {
+    /// of it, at least [`MARGIN_LEAST`].
+    /// - On 4 GB-class cards (`< 5 GiB`) with Frame Generation active, reserves
+    ///   an extra [`ULTRA_TIGHT_FG_EXTRA_MARGIN`] (`256 MiB`).
+    /// - On 6-8 GB-class cards (`5..10 GiB`) with Frame Generation active, reserves
+    ///   an extra [`EIGHT_GB_FG_EXTRA_MARGIN`] (`192 MiB`, `LARP_8GB_FG_MARGIN=0`
+    ///   opts out) so FG swapchain/optical-flow allocations do not push VRAM past
+    ///   target into `level=2` streaming thrash and `gpu_wait` hitches.
+    /// - On 10-18 GiB cards with DLSS 5 Neural Rendering active, reserves an extra
+    ///   [`NR_EXTRA_MARGIN`] (`384 MiB`) to offset unpooled NGX model VRAM and
+    ///   keep 4K + RR + NR + FG out of Shared VRAM spill.
+    pub(crate) fn target_for_mode(budget: u64, fg_active: bool, nr_active: bool) -> u64 {
         let base = (budget / 32).max(MARGIN_LEAST);
-        let margin = if budget > 0 && budget < (5 << 30) && fg_active {
-            base.saturating_add(ULTRA_TIGHT_FG_EXTRA_MARGIN)
-        } else {
-            base
-        };
+        let mut margin = base;
+        if budget > 0 && budget < (5 << 30) && fg_active {
+            margin = margin.saturating_add(ULTRA_TIGHT_FG_EXTRA_MARGIN);
+        } else if budget >= (5 << 30) && budget < SHARE_UNDER && fg_active && eight_gb_fg_margin_on() {
+            margin = margin.saturating_add(EIGHT_GB_FG_EXTRA_MARGIN);
+        } else if budget >= SHARE_UNDER && budget <= (18 << 30) && nr_active {
+            margin = margin.saturating_add(NR_EXTRA_MARGIN);
+        }
         budget.saturating_sub(margin)
+    }
+
+    pub(crate) fn target_for(budget: u64, fg_active: bool) -> u64 {
+        Self::target_for_mode(budget, fg_active, false)
     }
 
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
     /// (upstream PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        Self::target_for(self.budget, fg_pressure_for(self.budget))
+        Self::target_for_mode(self.budget, fg_pressure_for(self.budget), crate::dlss::nr::asked())
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -177,6 +191,15 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// Extra target margin on 4 GB-class cards (`< 5 GiB`) when Frame Generation is active.
 const ULTRA_TIGHT_FG_EXTRA_MARGIN: u64 = 256 << 20;
+/// Extra target margin on 6-8 GB-class cards (`5..10 GiB`) when Frame Generation is active.
+const EIGHT_GB_FG_EXTRA_MARGIN: u64 = 192 << 20;
+/// Extra target margin on 10-18 GiB cards when DLSS 5 Neural Rendering is active.
+const NR_EXTRA_MARGIN: u64 = 384 << 20;
+
+fn eight_gb_fg_margin_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_8GB_FG_MARGIN"))
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -505,7 +528,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen, window) = &mut *g;
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
-    let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    let next_budget = card.and_then(|f| {
+        crate::pager::elastic_tick(f.used, f.budget, texture_heap_room(), f.target(), delta.budget)
+    });
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
@@ -813,7 +838,8 @@ pub fn low_vram_fg_reserved() -> bool {
 #[inline]
 pub(crate) fn fg_pressure_for(budget: u64) -> bool {
     crate::dlssfg::generated_each() > 0
-        || (budget > 0 && budget < (5 << 30) && (low_vram_fg_reserved() || crate::dlssfg::requested()))
+        || (budget > 0 && budget < SHARE_UNDER && crate::dlssfg::requested())
+        || (budget > 0 && budget < (5 << 30) && low_vram_fg_reserved())
 }
 
 /// True when FG VRAM reservation policies should apply: either Frame Generation
@@ -1500,8 +1526,17 @@ mod tests {
         let t_no_fg = Figures::target_for(small_budget, false);
         let t_fg = Figures::target_for(small_budget, true);
         assert_eq!(t_no_fg - t_fg, ULTRA_TIGHT_FG_EXTRA_MARGIN);
-        // 8 GB cards are unaffected by the ultra-tight FG extra margin.
-        assert_eq!(Figures::target_for(budget, false), Figures::target_for(budget, true));
+        // 8 GB cards reserve EIGHT_GB_FG_EXTRA_MARGIN (192 MiB) when FG is active,
+        // and 16 GB cards reserve NR_EXTRA_MARGIN (384 MiB) when DLSS 5 NR is active.
+        assert_eq!(
+            Figures::target_for(budget, false) - Figures::target_for(budget, true),
+            EIGHT_GB_FG_EXTRA_MARGIN
+        );
+        let b16 = 15200 << 20;
+        assert_eq!(
+            Figures::target_for_mode(b16, true, false) - Figures::target_for_mode(b16, true, true),
+            NR_EXTRA_MARGIN
+        );
 
         // 4 GB-class cards with FG OFF keep hot Copies, Textures, up to 416 MiB of
         // Streamed (<90% budget), and up to 224 MiB of Geometry in fast local VRAM

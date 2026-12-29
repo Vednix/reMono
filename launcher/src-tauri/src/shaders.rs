@@ -21,6 +21,9 @@ use crate::{config::Config, process};
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ShaderTier {
+    /// Ultra-Fast (~10k): translate shaders and warm only essential compute, bake,
+    /// prologue/city seed, and previously drawn pipelines; remaining pipelines compile silently in background.
+    Essential,
     /// Phases 0-1: translate the game's shaders and warm the observed and quad pipelines.
     Basic,
     /// Phases 0-5: base, quads, predicted mesh/vertex + pixel pairs and SGD5 extras.
@@ -32,6 +35,7 @@ pub enum ShaderTier {
 impl ShaderTier {
     pub fn label_pt(self) -> &'static str {
         match self {
+            Self::Essential => "Ultra-Rápido (~10k)",
             Self::Basic => "Rápido",
             Self::Recommended => "Recomendado",
             Self::Complete => "Completo",
@@ -40,6 +44,7 @@ impl ShaderTier {
 
     pub fn max_phase(self) -> usize {
         match self {
+            Self::Essential => 0,
             Self::Basic => 1,
             Self::Recommended => 5,
             Self::Complete => 9,
@@ -64,8 +69,15 @@ pub struct ShaderCacheStatus {
     /// True when the outdated reason requires re-translating base DXIL shaders (Stage 1),
     /// false when only GPU pipeline blobs (Stage 2) need refreshing.
     pub cache_needs_retranslate: bool,
+    /// True when on-disk `.blob` count exceeds 2× the catalog size (and > 120k),
+    /// indicating accumulated orphan/stale blobs from earlier drivers or versions.
+    pub orphan_blobs_detected: bool,
     pub checkpoint: Option<CompilerCheckpoint>,
     pub stats_exact: bool,
+}
+
+fn detect_orphan_blobs(blob_count: u64, listed_pipelines: u64) -> bool {
+    blob_count > 120_000 && blob_count > listed_pipelines.max(15_000).saturating_mul(2)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -364,16 +376,16 @@ fn prune_stale_shaders(cache_dir: &Path) -> (u64, u64) {
     (files, bytes)
 }
 
-/// Removes obsolete compiled GPU pipeline blobs under `cache/pipelines/blobs*`
-/// and the stale `warm-manifest.bin` ONLY when the GPU driver, translator, or
-/// cache schema changed (where D3D12 invalidates old blobs anyway).
+/// Removes obsolete compiled GPU pipeline blobs under `cache/pipelines/blobs*`,
+/// temporary `predicted-catalog/`, and stale `warm-manifest.bin` ONLY when the GPU driver,
+/// translator, or cache schema changed (where D3D12 invalidates old blobs anyway).
 /// Strictly preserves `created-pipelines.bin`, `created-shaders.bin`,
 /// `drawn-pipelines.txt`, and `quad-pipelines.txt`.
 fn prune_stale_blobs(cache_dir: &Path) -> (u64, u64) {
     let pipes_dir = cache_dir.join("pipelines");
     let (mut files, mut bytes) = (0u64, 0u64);
     for bd in find_blob_dirs(&pipes_dir) {
-        let mut stack = vec![bd];
+        let mut stack = vec![bd.clone()];
         while let Some(d) = stack.pop() {
             let Ok(rd) = fs::read_dir(&d) else { continue };
             for entry in rd.flatten() {
@@ -388,6 +400,18 @@ fn prune_stale_blobs(cache_dir: &Path) -> (u64, u64) {
                     }
                 }
             }
+        }
+        // Remove empty superseded `blobs-*` directories completely so zero legacy folders remain.
+        if bd.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("blobs-")) {
+            let _ = fs::remove_dir_all(&bd);
+        }
+    }
+    let predicted_dir = pipes_dir.join("predicted-catalog");
+    if predicted_dir.is_dir() {
+        let (pc, pb) = count_dir_files(&predicted_dir, None);
+        if fs::remove_dir_all(&predicted_dir).is_ok() {
+            files += pc;
+            bytes += pb;
         }
     }
     let manifest = pipes_dir.join("warm-manifest.bin");
@@ -735,6 +759,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
             cache_outdated,
             outdated_reason,
             cache_needs_retranslate,
+            orphan_blobs_detected: detect_orphan_blobs(saved.blob_count, saved.listed_pipelines),
             checkpoint,
             stats_exact: true,
         };
@@ -758,6 +783,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         cache_outdated,
         outdated_reason,
         cache_needs_retranslate,
+        orphan_blobs_detected: false,
         checkpoint,
         stats_exact: false,
     }
@@ -805,6 +831,7 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         cache_outdated,
         outdated_reason,
         cache_needs_retranslate,
+        orphan_blobs_detected: detect_orphan_blobs(blob_count, listed_pipelines),
         checkpoint,
         stats_exact: true,
     };
@@ -1008,11 +1035,22 @@ fn seed_catalog_for_tier(
     let pipes_dir = config.paths.cache_dir.join("pipelines");
     fs::create_dir_all(&pipes_dir)?;
 
+    // Ultra-Fast (~10k) reuses the existing observed catalog directly when present,
+    // avoiding re-generating large predicted catalogs.
+    if tier == ShaderTier::Essential && pipes_dir.join("created-pipelines.bin").is_file() {
+        emit_console(
+            app,
+            "[reMono Shaders] Modo Ultra-Rápido (~10k): reutilizando catálogo local para compilar apenas compute + prólogo + pipelines essenciais.",
+        );
+        return Ok((None, vec![1]));
+    }
+
     // For Recommended / Complete tiers, write the large predicted catalog (~284k / ~349k)
     // into a separate `predicted-catalog/` directory and pass `--catalog` to `warm-pipelines`.
     // That fills the shared `blobs-*/` cache for zero in-game misses WITHOUT bloating
     // `created-pipelines.bin` (keeping game startup fast!).
-    let use_separate_catalog = tier != ShaderTier::Basic && pipes_dir.join("created-pipelines.bin").is_file();
+    let use_separate_catalog =
+        !matches!(tier, ShaderTier::Essential | ShaderTier::Basic) && pipes_dir.join("created-pipelines.bin").is_file();
     let target_dir = if use_separate_catalog {
         pipes_dir.join("predicted-catalog")
     } else {
@@ -1418,6 +1456,9 @@ impl ShaderCompiler {
                     .stderr(Stdio::piped())
                     .arg("warm-pipelines")
                     .arg("--no-quad-masks");
+                if tier == ShaderTier::Essential {
+                    wcmd.env("LARP_PREWARM_TIER", "essential").arg("--essential");
+                }
                 crate::process::apply_mesh_options(&mut wcmd, &config.launch);
                 if let Some(cat) = catalog_dir {
                     wcmd.arg("--catalog").arg(cat);
@@ -1813,18 +1854,36 @@ mod tests {
         let cache = tmp.path().join("cache");
         let pipes = cache.join("pipelines");
         let win_blobs = pipes.join("blobs").join("ab");
+        let legacy_blobs = pipes.join("blobs-old-driver");
+        let predicted = pipes.join("predicted-catalog");
         fs::create_dir_all(&win_blobs).unwrap();
+        fs::create_dir_all(&legacy_blobs).unwrap();
+        fs::create_dir_all(&predicted).unwrap();
         fs::write(pipes.join("created-pipelines.bin"), b"VICPSOS1").unwrap();
         fs::write(pipes.join("drawn-pipelines.txt"), b"0001\n").unwrap();
+        fs::write(pipes.join("quad-pipelines.txt"), b"0002\n").unwrap();
         fs::write(pipes.join("warm-manifest.bin"), b"manifest-bytes").unwrap();
         fs::write(win_blobs.join("deadblob1"), b"1234567890abcdef").unwrap();
+        fs::write(legacy_blobs.join("old1"), b"legacy-blob").unwrap();
+        fs::write(predicted.join("created-pipelines.bin"), b"pred").unwrap();
 
         let (removed, freed) = prune_stale_blobs(&cache);
-        assert_eq!(removed, 2);
-        assert_eq!(freed, 30);
+        assert_eq!(removed, 4);
+        assert_eq!(freed, 45);
         assert!(!win_blobs.join("deadblob1").exists());
+        assert!(!legacy_blobs.exists());
+        assert!(!predicted.exists());
         assert!(!pipes.join("warm-manifest.bin").exists());
         assert!(pipes.join("created-pipelines.bin").is_file());
         assert!(pipes.join("drawn-pipelines.txt").is_file());
+        assert!(pipes.join("quad-pipelines.txt").is_file());
+    }
+
+    #[test]
+    fn orphan_blob_detector_flags_bloated_cache_only() {
+        assert!(!detect_orphan_blobs(90_000, 85_000));
+        assert!(!detect_orphan_blobs(100_000, 10_000));
+        assert!(detect_orphan_blobs(900_000, 300_000));
+        assert!(detect_orphan_blobs(250_000, 85_000));
     }
 }

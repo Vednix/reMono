@@ -165,7 +165,7 @@ pub struct LaunchOptions {
     /// Controls how many graphics_no_depth PSOs are preloaded into RAM at startup:
     /// "off" | "drawn" | "auto" | "all" | "force".
     pub preload_no_depth: String,
-    /// Preferred offline shader compilation tier: `"basic"` | `"recommended"` (default) | `"complete"`.
+    /// Preferred offline shader compilation tier: `"essential"` (default, ~10k) | `"basic"` | `"recommended"` | `"complete"`.
     pub shader_tier: String,
     /// RAM / batch-size profile for offline shader pre-compilation (`warm-pipelines`):
     /// "auto" | "conservative" | "balanced" | "aggressive" | "max".
@@ -260,7 +260,7 @@ impl Default for LaunchOptions {
             force_mesh_emulation: false,
             mesh_ring_mb: None,
             preload_no_depth: "auto".into(),
-            shader_tier: "recommended".into(),
+            shader_tier: "essential".into(),
             shader_warm_profile: "auto".into(),
             high_priority: false,
             process_priority: "normal".into(),

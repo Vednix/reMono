@@ -19,6 +19,7 @@ const PHASES: [string, string][] = [
 
 export function tierName(tier: ShaderTier, lang: Lang): string {
   const names: Record<ShaderTier, [string, string]> = {
+    essential: ['Ultra-Fast (~10k)', 'Ultra-Rápido (~10k)'],
     basic: ['Quick', 'Rápido'],
     recommended: ['Recommended', 'Recomendado'],
     complete: ['Complete', 'Completo'],
@@ -28,6 +29,8 @@ export function tierName(tier: ShaderTier, lang: Lang): string {
 
 export function tierPhaseCount(tier: ShaderTier): number {
   switch (tier) {
+    case 'essential':
+      return 1
     case 'basic':
       return 2
     case 'recommended':

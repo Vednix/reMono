@@ -1015,10 +1015,20 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
 
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
 /// for the presents after this; given only where it changes. Its resources
-/// are kept while it is off, so it comes back without a stall.
+/// are kept while it is off (transient pause), so it comes back without a stall.
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
 pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
+    dlssg_with_retain(on, count, true)
+}
+
+/// Switches DLSS-G off AND releases its VRAM resources (~300 MB at 1440p)
+/// when the player turns frame generation off or selects another generator.
+pub(crate) fn dlssg_off_release() -> Option<u32> {
+    dlssg_with_retain(false, 1, false)
+}
+
+fn dlssg_with_retain(on: bool, count: u32, retain_when_off: bool) -> Option<u32> {
     let api = api()?;
     let requested = count.max(1);
     let effective = if on {
@@ -1033,18 +1043,19 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
         // Streamline's DLSS-G flip-metering hook when frame generation is Off.
         return Some(effective);
     }
-    let key = 1 + u32::from(on) * 8 + effective;
+    let key = 1 + u32::from(on) * 8 + u32::from(!on && !retain_when_off) * 32 + effective;
     if prev == key {
         return Some(effective);
     }
     let viewport = viewport();
     let mut try_count = effective;
+    let flags = if on || retain_when_off { RETAIN_RESOURCES_WHEN_OFF } else { 0 };
     loop {
         let options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: u32::from(on),
             num_frames_to_generate: try_count,
-            flags: RETAIN_RESOURCES_WHEN_OFF,
+            flags,
             dynamic_res_width: 0,
             dynamic_res_height: 0,
             num_back_buffers: 0,
@@ -1074,8 +1085,13 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            if !on && !retain_when_off {
+                GIVEN.store(0, Relaxed);
+                tracing::info!("Streamline: DLSS-G off and VRAM resources released");
+            } else {
+                GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
+                tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            }
             return Some(try_count);
         }
         if on && try_count > 1 {
@@ -1152,6 +1168,7 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     if dlssg_result_ok(result) {
         if result == RESULT_WARN_OUT_OF_VRAM {
+            crate::cardmem::trim::wake();
             static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED_VRAM.swap(true, Relaxed) {
                 tracing::info!(

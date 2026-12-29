@@ -107,6 +107,14 @@ const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+    select_block_size_for(override_mb, figures, crate::dlss::nr::asked())
+}
+
+fn select_block_size_for(
+    override_mb: Option<&str>,
+    figures: Option<crate::cardmem::Figures>,
+    nr_active: bool,
+) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
@@ -115,10 +123,20 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     }
     match figures {
         Some(f) if f.budget > 0 && f.budget < 5 << 30 => BLOCK_ULTRA_COMPACT,
-        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
+        // Under 10 GiB, tight headroom, or 12-16 GiB cards running heavy DLSS 5
+        // Neural Rendering (~2.5-3.4 GiB unpooled driver VRAM), use 32 MiB blocks
+        // to cut stranded Heaps Free Space and let compaction reclaim sooner.
+        Some(f)
+            if f.budget < 10 << 30
+                || f.target().saturating_sub(f.used) < 4 << 30
+                || (nr_active && f.budget <= 18 << 30) =>
+        {
             BLOCK_COMPACT
         }
-        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        // Only >= 19 GiB GPUs (24-32 GB class) keep 128 MiB streaming blocks;
+        // 12-16 GB cards use 64 MiB blocks, halving stranded heap slack (~1.8 -> ~0.8 GB)
+        // and lowering compaction slack threshold from 384 MiB to 192 MiB.
+        Some(f) if f.budget > 18 << 30 && !nr_active => BLOCK_STREAMING,
         _ => BLOCK,
     }
 }
@@ -540,18 +558,21 @@ mod tests {
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
         const GIB: u64 = 1 << 30;
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
-        assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK_STREAMING);
-        for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK_STREAMING)] {
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 24 * GIB });
+        assert_eq!(select_block_size_for(None, None, false), BLOCK);
+        assert_eq!(select_block_size_for(None, card(4 * GIB, GIB), false), BLOCK_ULTRA_COMPACT);
+        assert_eq!(select_block_size_for(None, card(7 * GIB, GIB), false), BLOCK_COMPACT);
+        assert_eq!(select_block_size_for(None, card(10 * GIB - 1, 0), false), BLOCK_COMPACT);
+        assert_eq!(select_block_size_for(None, card(10 * GIB, 0), false), BLOCK);
+        assert_eq!(select_block_size_for(None, card(16 * GIB, 0), false), BLOCK);
+        assert_eq!(select_block_size_for(None, card(16 * GIB, 0), true), BLOCK_COMPACT);
+        assert_eq!(select_block_size_for(None, card(20 * GIB, 0), false), BLOCK_STREAMING);
+        assert_eq!(select_block_size_for(None, card(20 * GIB, 0), true), BLOCK);
+        for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK), (20 * GIB, BLOCK_STREAMING)] {
             let used = card(budget, 0).unwrap().target() - 4 * GIB;
-            assert_eq!(select_block_size(None, card(budget, used)), expected);
-            assert_eq!(select_block_size(None, card(budget, used + 1)), BLOCK_COMPACT);
-            assert_eq!(select_block_size(None, card(budget, budget + 1)), BLOCK_COMPACT);
+            assert_eq!(select_block_size_for(None, card(budget, used), false), expected);
+            assert_eq!(select_block_size_for(None, card(budget, used + 1), false), BLOCK_COMPACT);
+            assert_eq!(select_block_size_for(None, card(budget, budget + 1), false), BLOCK_COMPACT);
         }
     }
 
@@ -573,12 +594,12 @@ mod tests {
     #[test]
     fn explicit_block_size_takes_precedence_over_budget() {
         let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
-        let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
-        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
-        assert_eq!(select_block_size(Some("256"), small), 256 << 20);
-        assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
-        assert_eq!(select_block_size(Some("auto"), None), BLOCK);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+        let roomy = Some(crate::cardmem::Figures { budget: 20 << 30, used: 0, system: 24 << 30 });
+        assert_eq!(select_block_size_for(Some(" 8 "), roomy, false), 8 << 20);
+        assert_eq!(select_block_size_for(Some("256"), small, false), 256 << 20);
+        assert_eq!(select_block_size_for(Some("128"), None, false), BLOCK_STREAMING);
+        assert_eq!(select_block_size_for(Some("auto"), None, false), BLOCK);
+        assert_eq!(select_block_size_for(Some("7"), small, false), BLOCK_COMPACT);
+        assert_eq!(select_block_size_for(Some("257"), roomy, false), BLOCK_STREAMING);
     }
 }

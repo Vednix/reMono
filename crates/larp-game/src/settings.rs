@@ -56,8 +56,12 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 XeSS.
     FrameGenerator,
+    /// DLSS Super Resolution render preset (`larp_gpu::dlss::ask_preset`):
+    /// 0 auto (K for Quality/Balanced/DLAA, M for Performance, L for Ultra Performance),
+    /// or explicit preset number (5=E, 10=J, 11=K, 12=L, 13=M).
+    DlssPreset,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -106,6 +110,7 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::DlssPreset => Some("auto"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
@@ -132,6 +137,7 @@ impl Target {
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -560,11 +566,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside reMono.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside reMono.exe).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "DLSS Super Resolution model preset (live): Auto uses K for Quality/Balanced/DLAA, M for Performance, and L for Ultra Performance.",
+        target: Target::DlssPreset,
+        choices: &[c("auto", 0.0), c("K", 11.0), c("J", 10.0), c("L", 12.0), c("M", 13.0), c("E", 5.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
     },
     Setting {
         key: "reflex",

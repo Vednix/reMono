@@ -900,6 +900,9 @@ struct Pipeline {
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     host: Arc<make::Pending>,
+    /// Cached pointer to `host.made` once settled, skipping `Arc`/`OnceLock`/
+    /// `asked` overhead on every draw and dispatch after first readiness.
+    settled: std::sync::atomic::AtomicPtr<host::HostPipeline>,
     /// Its quad mask variant's ([`quad_pipeline`]): the one queued at the
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
@@ -919,10 +922,17 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+#[inline(always)]
 pub(crate) fn bound(this: This) {
     if this.is_null() || !tracing::enabled!(tracing::Level::TRACE) {
         return;
     }
+    bound_slow(this);
+}
+
+#[cold]
+#[inline(never)]
+fn bound_slow(this: This) {
     let p = pipeline(this);
     if p.bound.load(std::sync::atomic::Ordering::Relaxed)
         || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -938,11 +948,22 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
+#[inline]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    let settled = p.settled.load(std::sync::atomic::Ordering::Acquire);
+    if !settled.is_null() {
+        // SAFETY: points into `p.host.made` OnceLock, which is write-once and outlives `p`.
+        return Some(unsafe { &*settled });
+    }
+    let made = make::ready(&p.host);
+    if let Some(host) = made {
+        p.settled.store(std::ptr::from_ref(host).cast_mut(), std::sync::atomic::Ordering::Release);
+    }
+    made
 }
 
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
@@ -1123,6 +1144,7 @@ fn hand_out(
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
+        settled: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         quad,
         builder,
         shaders,
@@ -1457,14 +1479,21 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
-/// Offline pre-warming of all pipelines in `created-pipelines.bin` +
+/// Provides embedded early-drawn pipeline seed keys used by the Ultra-Fast
+/// (`essential`) prewarm tier and first-boot startup prioritization.
+pub fn set_early_seed(keys: impl IntoIterator<Item = &'static str>) {
+    make::set_early_seed(keys);
+}
+
+/// Offline pre-warming of pipelines in `created-pipelines.bin` +
 /// `created-shaders.bin` into the host blob cache without starting the title.
 pub fn warm_listed(
     jobs: Option<usize>,
     include_quads: bool,
+    essential: bool,
     catalog_dir: Option<&std::path::Path>,
 ) -> Result<(u64, u64, u64), String> {
-    make::warm_listed(jobs, include_quads, catalog_dir)
+    make::warm_listed(jobs, include_quads, essential, catalog_dir)
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

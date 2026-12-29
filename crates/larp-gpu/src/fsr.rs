@@ -100,6 +100,56 @@ const DEPTH_INVERTED: u32 = 1 << 3;
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
+static VERSION_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+
+fn version_override() -> Option<&'static str> {
+    VERSION_OVERRIDE
+        .get_or_init(|| {
+            std::env::var("LARP_FSR_VERSION")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("auto"))
+        })
+        .as_deref()
+}
+
+/// Only AMD RDNA 4 GPUs (RX 9000 / R9xxx) default to FSR 4.x. Non-RDNA4 GPUs
+/// (RDNA 1/2/3, NVIDIA, Intel) prefer FSR 3.1.x first because FidelityFX 2.4+
+/// can advertise FSR 4.1.2 on RDNA 2/3 and fault inside `amdxc64.dll` on the
+/// first dispatch (`LARP_FSR_VERSION` overrides).
+fn supports_fsr4_by_default(is_amd: bool, adapter_name: Option<&str>) -> bool {
+    if !is_amd {
+        return false;
+    }
+    let Some(name) = adapter_name else { return false };
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+        let b = tok.as_bytes();
+        (b.len() == 4 && b[0] == b'9' && b[1..].iter().all(u8::is_ascii_digit))
+            || (b.len() == 5
+                && b[0].eq_ignore_ascii_case(&b'r')
+                && b[1] == b'9'
+                && b[2..].iter().all(u8::is_ascii_digit))
+    })
+}
+
+fn pick_upscaler_version(
+    offered: &[(u64, String)],
+    is_amd: bool,
+    adapter_name: Option<&str>,
+    override_env: Option<&str>,
+) -> Option<u64> {
+    if let Some(raw) = override_env.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+        let prefix = format!("{raw}.");
+        return offered
+            .iter()
+            .find(|(_, name)| name == raw || name.starts_with(&prefix))
+            .map(|(id, _)| *id);
+    }
+    if supports_fsr4_by_default(is_amd, adapter_name) {
+        return None;
+    }
+    offered.iter().find(|(_, name)| name.starts_with("3.")).map(|(id, _)| *id)
+}
 
 /// Makes the runtime ready ([`crate::ffx::prepare`]) and checks that it
 /// offers an upscaler on the host device. Ok: the line to print; Err: why
@@ -125,10 +175,24 @@ pub fn ready() -> bool {
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
 /// The FSR version that answers: the one the last context made runs, else
-/// the newest the runtime offers (the one it picks).
+/// the preferred version the runtime offers.
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    running.or_else(|| {
+        if !ready() {
+            return None;
+        }
+        let offered = ffx::versions(ffx::CREATE_UPSCALE);
+        let host = crate::host::host();
+        let is_amd = host.is_some_and(crate::host::Host::is_amd);
+        let adapter = host.and_then(crate::host::Host::adapter_description);
+        if let Some(id) = pick_upscaler_version(&offered, is_amd, adapter.as_deref(), version_override())
+            && let Some((_, name)) = offered.iter().find(|(v, _)| *v == id)
+        {
+            return Some(name.clone());
+        }
+        offered.into_iter().next().map(|v| v.1)
+    })
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -230,20 +294,43 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
-    let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
-    let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
-        backend.header.next = &mut version_desc.header;
-    }
-    let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
-        max_render: title.max_render,
-        max_upscale: title.max_upscale,
-        message: Some(message as Message),
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let host = crate::host::host();
+    let is_amd = host.is_some_and(crate::host::Host::is_amd);
+    let adapter = host.and_then(crate::host::Host::adapter_description);
+    let preferred_id = pick_upscaler_version(&offered, is_amd, adapter.as_deref(), version_override());
+    let try_create = |override_id: Option<u64>| -> Option<(ffx::Context, u32)> {
+        let mut backend = ffx::backend()?;
+        let mut version_desc = UpscaleVersion {
+            header: Header::new(ffx::CREATE_UPSCALE_VERSION),
+            version: version.unwrap_or(0),
+        };
+        let mut override_desc = ffx::OverrideVersion {
+            header: Header::new(ffx::OVERRIDE_VERSION),
+            version_id: override_id.unwrap_or(0),
+        };
+        if version.is_some() {
+            if override_id.is_some() {
+                version_desc.header.next = &mut override_desc.header;
+            }
+            backend.header.next = &mut version_desc.header;
+        } else if override_id.is_some() {
+            backend.header.next = &mut override_desc.header;
+        }
+        let mut create = CreateUpscale {
+            header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+            flags: title.flags,
+            max_render: title.max_render,
+            max_upscale: title.max_upscale,
+            message: Some(message as Message),
+        };
+        let mut context: ffx::Context = std::ptr::null_mut();
+        // SAFETY: the runtime's call with a chain of our descriptions, alive
+        // for the call.
+        let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        Some((context, result))
     };
-    let mut context: ffx::Context = std::ptr::null_mut();
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -252,9 +339,15 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the FSR context is made");
-    // SAFETY: the runtime's call with a chain of our descriptions, alive
-    // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let Some((mut context, mut result)) = try_create(preferred_id) else {
+        return refused("no host device", ffx::ERROR);
+    };
+    if (result != ffx::OK || context.is_null()) && preferred_id.is_some() {
+        // Retry without the explicit version override if the runtime refused it.
+        if let Some(retry) = try_create(None) {
+            (context, result) = retry;
+        }
+    }
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);

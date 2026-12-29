@@ -1350,6 +1350,56 @@ fn check_power_plan() -> Option<Check> {
     })
 }
 
+#[cfg(windows)]
+fn energy_saver_active() -> Option<(bool, bool)> {
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    unsafe extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut status = SystemPowerStatus {
+        ac_line_status: 255,
+        battery_flag: 255,
+        battery_life_percent: 255,
+        system_status_flag: 0,
+        battery_life_time: u32::MAX,
+        battery_full_life_time: u32::MAX,
+    };
+    // SAFETY: valid initialized SYSTEM_POWER_STATUS struct.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return None;
+    }
+    Some((status.system_status_flag == 1, status.ac_line_status == 1))
+}
+
+#[cfg(not(windows))]
+fn energy_saver_active() -> Option<(bool, bool)> {
+    None
+}
+
+fn check_energy_saver() -> Option<Check> {
+    let (active, on_ac) = energy_saver_active()?;
+    if !active {
+        return None;
+    }
+    let detail = if on_ac {
+        "Windows Energy Saver is ON (even while plugged into AC power): throttles CPU boost and background scheduling, cutting FPS and 1% lows."
+    } else {
+        "Windows Energy Saver / Battery Saver is ON: throttles CPU boost and GPU clocks, cutting FPS and 1% lows."
+    };
+    Some(
+        Check::new("energysaver", "Windows Energy Saver", Status::Warn, detail)
+            .fix("Open Power Settings", false, false),
+    )
+}
+
 fn check_vbs() -> Option<Check> {
     const HVCI_KEY: &str =
         r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
@@ -1415,6 +1465,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_ram_config());
     checks.extend(check_storage(&config.paths.game_dir, &config.paths.cache_dir));
     checks.extend(check_power_plan());
+    checks.extend(check_energy_saver());
     checks.extend(check_vbs());
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.push(check_defender_exclusion(root, &config.paths.game_dir));
@@ -1525,6 +1576,18 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             }
             #[cfg(not(windows))]
             bail!("Power plan switching is only supported on Windows.")
+        }
+        "energysaver" => {
+            #[cfg(windows)]
+            {
+                let _ = command("cmd.exe")
+                    .args(["/C", "start", "", "ms-settings:powersleep"])
+                    .spawn()
+                    .context("Opening Windows Power & Battery Settings")?;
+                Ok("Opened Windows Power & Battery Settings — turn off Energy Saver for full CPU boost.".into())
+            }
+            #[cfg(not(windows))]
+            bail!("Windows Power Settings are only supported on Windows.")
         }
         "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)

@@ -257,6 +257,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PRELOAD_NO_DEPTH",
+    "LARP_PREWARM_TIER",
+    "LARP_DEFERRED_DRAIN",
     "LARP_PERF_OVERLAY",
     "LARP_RAM_TARGET_MB",
     "LARP_LOADING_ART",
@@ -467,20 +469,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     let launch = &config.launch;
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
-    let xess_fg_mult = if saved_settings
-        .get("frame_generator")
-        .map(String::as_str)
-        == Some("xess")
-    {
-        match saved_settings.get("frame_generation").map(String::as_str) {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
-    };
     let fg_setting = saved_settings
         .get("frame_generation")
         .map(|s| s.trim().to_ascii_lowercase());
@@ -489,9 +477,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .map(|s| s.trim().to_ascii_lowercase());
     let dlss_fg_requested = matches!(fg_setting.as_deref(), Some("2x" | "3x" | "4x"))
         && !matches!(fg_gen.as_deref(), Some("fsr" | "xess"));
-    if let Some(mult) = xess_fg_mult {
-        child.env("LARP_XESS_FG", mult);
-    } else if dlss_fg_requested {
+    // XeSS FG is driven live from `settings.ini` (`frame_generator = xess` + `frame_generation`)
+    // so users can toggle it in F10 without restarting; only attach MFG Unlocker for DLSS FG.
+    if dlss_fg_requested {
         if let Some(mfg) =
             resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
         {
@@ -505,6 +493,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 }
             }
         }
+    }
+    if launch.shader_tier.eq_ignore_ascii_case("essential") {
+        child
+            .env("LARP_PREWARM_TIER", "essential")
+            .env("LARP_DEFERRED_DRAIN", "1");
     }
     if let Some(resolved_res) = resolve_output_resolution(
         &launch.resolution,
@@ -1947,7 +1940,7 @@ mod tests {
     fn every_key_prepare_command_sets_is_managed() {
         let literals = prepare_command_literal_keys();
         // (a sanity check that the scan found the body: these are set on every launch)
-        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_XESS_FG", "LARP_XESS_PATH"] {
+        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_XESS_PATH"] {
             assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
         }
         for key in &literals {

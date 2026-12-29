@@ -123,12 +123,29 @@ const KINDS: usize = 6;
 /// frame makes come and go a few megabytes at a time. Use the smallest heap
 /// that still fits [`MOST`] to let a heap empty sooner.
 const SMALL_CARD_HEAP: u64 = 32 << 20;
+const ULTRA_TIGHT_CARD_HEAP: u64 = 16 << 20;
 const SMALL_CARD: u64 = 10 << 30;
+const ULTRA_TIGHT_CARD: u64 = 5 << 30;
+
+fn card_heap_16mb_4gb() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_CARD_HEAP_16MB_4GB");
+        tracing::info!(on, "card memory: 16 MiB transient Card heaps on 4 GB GPUs (LARP_CARD_HEAP_16MB_4GB)");
+        on
+    })
+}
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
 fn heap_size_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+    if dedicated != 0 && dedicated < ULTRA_TIGHT_CARD && card_heap_16mb_4gb() {
+        ULTRA_TIGHT_CARD_HEAP
+    } else if dedicated != 0 && dedicated < SMALL_CARD {
+        SMALL_CARD_HEAP
+    } else {
+        HEAP
+    }
 }
 
 /// The heaps' size for the run, by the lower of the adapter's dedicated memory
@@ -551,11 +568,15 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     release(kind, released);
 }
 
-fn release(_kind: Kind, released: Option<Heap>) {
+fn release(_kind: Kind, released: Option<Heap>) -> u64 {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(h.place, h.size);
+        let bytes = h.size;
+        crate::hostmem::heap_of_pieces_gone(h.place, bytes);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+        bytes
+    } else {
+        0
     }
 }
 
@@ -563,19 +584,18 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
-/// The pool lock covers the age check and removal, so a racing allocation
-/// either gets the heap and clears its age or searches for another one.
-pub(crate) fn trim_idle_card_spare() {
+/// Releases a cold, fully empty DEFAULT heap under local memory pressure
+/// (now applies to any card at/near VRAM target, including 12-16 GB cards under
+/// 4K + DLSS 5 NR pressure) and returns bytes reclaimed.
+pub(crate) fn trim_idle_card_spare() -> u64 {
     crate::detile_gpu::trim_idle();
-    let Some(f) = crate::cardmem::figures() else { return };
-    if !crate::cardmem::tight_budget()
-        || (f.used < f.target() && !crate::cardmem::proactive_trim_needed(f))
-    {
-        return;
+    let Some(f) = crate::cardmem::figures() else { return 0 };
+    if f.used < f.target() && !crate::cardmem::proactive_trim_needed(f) {
+        return 0;
     }
     let now = crate::host::now_ms();
     let idle_ms = if f.over_budget() || f.used >= f.target() { 1_000 } else { SPARE_IDLE_MS };
+    let mut reclaimed = 0u64;
     for kind in [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles] {
         let released = {
             let mut pool = pool(kind);
@@ -588,13 +608,16 @@ pub(crate) fn trim_idle_card_spare() {
                 })
                 .and_then(Option::take)
         };
-        release(kind, released);
+        reclaimed = reclaimed.saturating_add(release(kind, released));
     }
+    reclaimed
 }
 
-/// Immediately release empty card spares (called before swap-chain resize).
-pub(crate) fn trim_idle_card_spare_now() {
+/// Immediately release empty card spares (called before swap-chain resize or
+/// on warm/critical VRAM trim) and return total bytes reclaimed.
+pub(crate) fn trim_idle_card_spare_now() -> u64 {
     crate::detile_gpu::trim_idle();
+    let mut reclaimed = 0u64;
     for kind in [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles] {
         let released: Vec<Heap> = {
             let mut pool = pool(kind);
@@ -606,9 +629,10 @@ pub(crate) fn trim_idle_card_spare_now() {
                 .collect()
         };
         for h in released {
-            release(kind, Some(h));
+            reclaimed = reclaimed.saturating_add(release(kind, Some(h)));
         }
     }
+    reclaimed
 }
 
 #[cfg(test)]

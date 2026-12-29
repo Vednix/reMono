@@ -873,6 +873,50 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Reclaims replaced alias-pool layouts synchronously when the title replaces
+/// its alias-pool reservation (e.g. live upscaler/resolution/preset switch),
+/// before the next `poolheap::lay_out` allocates a new heap. Clears RR guide
+/// textures, settles in-flight GPU work, unmakes stale descriptor slots and
+/// shadow buffers, and sweeps idle slabs so 8 GB GPUs do not briefly double-hold
+/// two alias pools and overflow WDDM budget (`LARP_SYNC_POOL_RECLAIM=0` opts out).
+impl Host {
+    #[inline(never)]
+    pub(crate) fn reclaim_replaced_pools_now() {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::enabled_by_default("LARP_SYNC_POOL_RECLAIM")) {
+            return;
+        }
+        if !crate::poolheap::has_layouts() {
+            return;
+        }
+        let Some(host) = HOST.get().and_then(Option::as_ref) else {
+            return;
+        };
+        crate::rr::release_guides();
+        let Ok(mut submitted) = host.submitted.try_lock() else {
+            return;
+        };
+        host.settle(&mut submitted, WHY_SYNC);
+        let current_placement = crate::regions::pool_placements();
+        if let Some(sweep_info) = crate::poolheap::take_replaced_now(current_placement) {
+            let slots = crate::descriptor::unmake_reset_views(&sweep_info.keys, sweep_info.retired_before);
+            for &(start, end) in &sweep_info.retired_ranges {
+                crate::descriptor::stage::changed(start as u64, end as u64);
+            }
+            let shadows = crate::shadow::retire_pool_placement(sweep_info.retired_before);
+            let _ = crate::heaps::trim_idle_card_spare_now();
+            let _ = crate::ownedslab::sweep_now();
+            crate::directslab::reclaim();
+            tracing::info!(
+                slots,
+                shadows,
+                retired_before = sweep_info.retired_before,
+                "alias pool: synchronously reclaimed replaced pool layouts before next allocation"
+            );
+        }
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -2409,7 +2453,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             "host device: selected hardware adapter"
         );
         if nvidia {
-            if usage.needs_streamline(crate::xefg::on()) {
+            if usage.needs_streamline(crate::xefg::forced()) {
                 crate::streamline::init(&device);
             }
             #[cfg(feature = "aftermath")]
@@ -2646,8 +2690,33 @@ impl HeldSet {
     }
 }
 
+/// `LARP_FAST_USED_LATELY` (default ON): expands `HostList::uses()` recent
+/// texture cache from 32 to 64 interleaved `(copy, wanted)` slots (1 cache
+/// line per probe, -50% `self.named` mutex collisions on dense render lists).
+#[inline(always)]
+fn opt_fast_used_lately() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_USED_LATELY").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_USED_LATELY): 64-slot interleaved HostList::uses() texture cache"
+        );
+        on
+    })
+}
+
 /// Places of a list's `used_lately` texture-use fast cache.
-const USED_LATELY: usize = 32;
+const USED_LATELY: usize = 64;
+
+#[derive(Default)]
+struct UsedLatelySlot {
+    copy: std::sync::atomic::AtomicUsize,
+    wanted: std::sync::atomic::AtomicU32,
+}
 
 #[inline(always)]
 fn held_lately_set(copy: usize) -> usize {
@@ -2656,7 +2725,8 @@ fn held_lately_set(copy: usize) -> usize {
 
 #[inline(always)]
 fn used_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+    let shift = if opt_fast_used_lately() { 58 } else { 59 };
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
 }
 
 /// Dirty-field bitmask on [`HostList`] so [`HostList::clear`], submission
@@ -2712,8 +2782,7 @@ pub(crate) struct HostList {
     /// Direct-mapped recent `(copy_ptr, wanted)` cache for [`HostList::uses`]
     /// so repeat draws hitting the same MRTs/depth/SRV textures skip locking
     /// `self.named` and hashing into `FastMap`.
-    used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
-    used_lately_wanted: [std::sync::atomic::AtomicU32; USED_LATELY],
+    used_lately: [UsedLatelySlot; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -8441,8 +8510,7 @@ impl Host {
                 compute: is_compute,
                 deferred: Mutex::default(),
                 held_lately: std::array::from_fn(|_| HeldSet::default()),
-                used_lately_copy: Default::default(),
-                used_lately_wanted: Default::default(),
+                used_lately: std::array::from_fn(|_| UsedLatelySlot::default()),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -9416,9 +9484,9 @@ impl Host {
         let profile = crate::overlay::perf::thread_profile() || crate::mips::trace_stream();
         let began = profile.then(std::time::Instant::now);
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let mut ops = crate::mips::take();
         let drained_at = (!ops.is_empty() && crate::mips::trace_stream()).then(std::time::Instant::now);
-        let count = ops.len();
+        let mut count = ops.len();
         let mark = || began.map_or(0, |start| start.elapsed().as_micros() as u64);
         let drain = mark();
         if ops.is_empty() {
@@ -9476,7 +9544,27 @@ impl Host {
         }
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
         let setup = mark();
+        let drain_limit_us = crate::mips::drain_budget_ms().saturating_mul(1000);
+        let drain_clock = (drain_limit_us > 0).then(std::time::Instant::now);
+        let mut cut = ops.len();
         for (op_idx, op) in ops.iter().enumerate() {
+            // Hard safety ceiling before creating a brand-new D3D12 texture if
+            // WDDM heap creation has already blown past 2x the soft drain budget.
+            if let Some(clock) = drain_clock
+                && (!resolved.is_empty() || !shows.is_empty())
+                && clock.elapsed().as_micros() as u64 >= drain_limit_us.saturating_mul(2)
+            {
+                let needs_create = match op {
+                    Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } => {
+                        into.made().is_none()
+                    }
+                    Op::Shows { .. } => false,
+                };
+                if needs_create {
+                    cut = op_idx;
+                    break;
+                }
+            }
             match op {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push(buffer.clone());
@@ -9503,8 +9591,20 @@ impl Host {
                     let _ = find(&mut seen, &mut seen_idx, hosted);
                     shows.push((*handle, hosted.clone()));
                     if let Some(t) = *queued { publish_times.push(t); }
+                    if let Some(clock) = drain_clock
+                        && op_idx + 1 < ops.len()
+                        && clock.elapsed().as_micros() as u64 >= drain_limit_us
+                    {
+                        cut = op_idx + 1;
+                        break;
+                    }
                 }
             }
+        }
+        if cut < ops.len() {
+            let tail = ops.split_off(cut);
+            crate::mips::requeue_front(tail);
+            count = ops.len();
         }
         let resolve = mark();
         let mut record = resolve;
@@ -13573,8 +13673,8 @@ impl HostList {
         self.zones.reset();
         if dirty & DIRTY_NAMED != 0 {
             self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            for u in &self.used_lately_copy {
-                u.store(0, Ordering::Relaxed);
+            for u in &self.used_lately {
+                u.copy.store(0, Ordering::Relaxed);
             }
         }
         if dirty & DIRTY_ENTRIES != 0 {
@@ -13731,10 +13831,10 @@ impl HostList {
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
         let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
-        let slot = used_lately_slot(copy_ptr);
+        let slot = &self.used_lately[used_lately_slot(copy_ptr)];
         if cacheable
-            && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
-            && self.used_lately_wanted[slot].load(Ordering::Relaxed) == wanted
+            && slot.copy.load(Ordering::Relaxed) == copy_ptr
+            && slot.wanted.load(Ordering::Relaxed) == wanted
         {
             return false;
         }
@@ -13763,10 +13863,10 @@ impl HostList {
             n.seen |= wanted;
             n.write |= write;
             if cacheable {
-                self.used_lately_wanted[slot].store(wanted, Ordering::Relaxed);
-                self.used_lately_copy[slot].store(copy_ptr, Ordering::Relaxed);
+                slot.wanted.store(wanted, Ordering::Relaxed);
+                slot.copy.store(copy_ptr, Ordering::Relaxed);
             } else {
-                self.used_lately_copy[slot].store(0, Ordering::Relaxed);
+                slot.copy.store(0, Ordering::Relaxed);
             }
             (before, new)
         };
@@ -13797,6 +13897,7 @@ impl HostList {
     /// destination, a clear): while it and [`HostList::id`] stand, what a
     /// draw did to make a texture readable for its shaders still holds
     /// (`crate::draw`'s `Seen`).
+    #[inline(always)]
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
     }
@@ -15003,6 +15104,7 @@ impl HostList {
     }
 
     /// The list's number since its last reset ([`HostList::id`]).
+    #[inline(always)]
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
     }
@@ -17046,6 +17148,18 @@ impl Host {
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
+        crate::frame::pace_loading();
+        // Live XeSS FG switch from F10: recreate the swap chain seamlessly
+        // without restarting the game.
+        if presenter.is_some() && crate::xefg::changed() {
+            settle_now(WHY_SYNC);
+            invalidate_target_views();
+            crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
+            *presenter = None;
+            crate::dlssfg::swap_chain_gone();
+            crate::xefg::gone();
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -17220,7 +17334,7 @@ impl Host {
                 copy.hold(Box::new(w.clone()));
             }
             if xefg {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height], None) {
                     copy.hold(Box::new(inputs));
                 }
             }
@@ -17297,6 +17411,10 @@ impl Host {
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
+                let present_us = present_t0.elapsed().as_micros() as u64;
+                if xefg {
+                    crate::frame::note_xefg_present_wait(present_us);
+                }
                 if called.elapsed().as_millis() >= 16 && crate::overlay::perf::thread_profile() {
                     tracing::info!(tid = thread_id(), us = called.elapsed().as_micros() as u64, "slow swap present");
                 }
@@ -17748,6 +17866,13 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// The host adapter's human-readable description string (e.g. `"AMD Radeon RX 5700"`).
+    pub(crate) fn adapter_description(&self) -> Option<String> {
+        let desc = self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok())?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned())
+    }
+
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
@@ -17973,6 +18098,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    self.promote_residency_high(b);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -18228,6 +18354,9 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        // Keep the title's GPU upload heap at HIGH residency priority so WDDM
+        // never evicts hot cull/draw object data to system RAM over PCIe.
+        self.promote_residency_high(&heap);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }

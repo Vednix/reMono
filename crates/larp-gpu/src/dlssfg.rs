@@ -285,6 +285,19 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
     if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
+/// Whether the settings currently ask for Intel XeSS frame generation.
+pub(crate) fn xess_asked() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 3 && !crate::framewarp::active()
+}
+
+/// The swap chain is let go for one another generator brings: drop pending
+/// inputs and clear active generation state until the next present picks up.
+pub(crate) fn swap_chain_gone() {
+    forget_inputs();
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
@@ -294,6 +307,12 @@ pub fn status() -> String {
             None => String::new(),
         };
         return match crate::xefg::status() {
+            Some((version, shown)) if crate::xefg::from_settings() => {
+                format!("Intel XeSS {version} {shown}x generates{cap_note}.")
+            }
+            None if crate::xefg::from_settings() => {
+                format!("Intel XeSS frame generation is on{cap_note}, waiting for the upscaler's frames.")
+            }
             Some((version, shown)) => {
                 format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
             }
@@ -304,8 +323,11 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
+    if crate::xefg::refused() {
+        return "Intel XeSS frame generation could not start here (libxess_fg.dll/libxell.dll missing or refused by GPU).".to_owned();
+    }
     if ASKED_GENERATOR.load(Relaxed) == 3 {
-        return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
+        return "Switching to Intel XeSS frame generation on next present...".to_owned();
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
@@ -926,6 +948,7 @@ pub(crate) fn submitted(lists: &[This]) {
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
     pub(crate) vectors_size: [u32; 2],
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) jitter: [f32; 2],
@@ -934,6 +957,7 @@ pub(crate) struct XefgInputs {
     pub(crate) vectors_jittered: bool,
     pub(crate) vectors_at_output: bool,
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    pub(crate) keep: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// What neural rendering ([`crate::dlss::nr`]) reads of the frame the title
@@ -998,6 +1022,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     Some(XefgInputs {
         depth: i.copies.depth.clone(),
         vectors: i.copies.vectors.clone(),
+        render: i.render,
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
@@ -1006,6 +1031,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: i.vectors_jittered,
         vectors_at_output: i.vectors_at_output,
         camera,
+        keep: i.copies,
     })
 }
 
@@ -1934,9 +1960,63 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
     said
 }
 
-/// Streamline's frame generation off, its resources kept.
+/// Detects a frame-time hitch (> 3x usual pace, or > 100 ms and > 1.5x usual pace)
+/// so DLSS Frame Generation resets its temporal history instead of smearing across
+/// a long stall (`LARP_FG_NO_HITCH=0` opts out). Four consecutive frames at a new
+/// pace recalibrate the baseline automatically.
+#[derive(Default)]
+struct HitchDetector {
+    ema_ms: f32,
+    new_pace_streak: u8,
+    new_pace_sum: f32,
+}
+
+impl HitchDetector {
+    fn observe(&mut self, dt_ms: f32) -> bool {
+        if !dt_ms.is_finite() || dt_ms <= 0.0 {
+            return false;
+        }
+        if self.ema_ms <= 0.0 {
+            self.ema_ms = dt_ms.clamp(4.0, 200.0);
+            return false;
+        }
+        let is_hitch = dt_ms > self.ema_ms * 3.0 || (dt_ms > 100.0 && dt_ms > self.ema_ms * 1.5);
+        if is_hitch {
+            self.new_pace_streak = self.new_pace_streak.saturating_add(1);
+            self.new_pace_sum += dt_ms;
+            if self.new_pace_streak >= 4 {
+                self.ema_ms = (self.new_pace_sum / f32::from(self.new_pace_streak)).clamp(4.0, 250.0);
+                self.new_pace_streak = 0;
+                self.new_pace_sum = 0.0;
+                return false;
+            }
+            return true;
+        }
+        self.new_pace_streak = 0;
+        self.new_pace_sum = 0.0;
+        self.ema_ms = self.ema_ms * 0.85 + dt_ms * 0.15;
+        false
+    }
+}
+
+fn fg_no_hitch_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::enabled_by_default("LARP_FG_NO_HITCH")) {
+        return false;
+    }
+    static STATE: Mutex<(Option<Instant>, HitchDetector)> = Mutex::new((None, HitchDetector { ema_ms: 0.0, new_pace_streak: 0, new_pace_sum: 0.0 }));
+    let mut g = held(&STATE);
+    let now = Instant::now();
+    let prev = g.0.replace(now);
+    let Some(prev) = prev else { return false };
+    let dt_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+    g.1.observe(dt_ms)
+}
+
+/// Streamline's frame generation off and VRAM resources (~300 MB) released
+/// when the player disables FG or switches to another generator.
 fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+    crate::streamline::dlssg_off_release();
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -2121,10 +2201,14 @@ fn streamline_frame(
     constants.far = view.far;
     constants.fov = view.fov;
     constants.aspect = view.aspect;
+    // Reset DLSS FG history after a hitch (> 3x usual pace, or > 100 ms and
+    // > 1.5x usual pace) so generated frames do not smear across long pauses
+    // (`LARP_FG_NO_HITCH=0` opts out).
+    let hitch_reset = fg_no_hitch_reset();
     constants.depth_inverted = u8::from(inputs.depth_inverted);
     constants.camera_motion_included = 1;
     constants.motion_vectors_3d = 0;
-    constants.reset = u8::from(reset);
+    constants.reset = u8::from(reset || hitch_reset);
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");

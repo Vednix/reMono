@@ -796,7 +796,18 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
+#[inline]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        && let Some(made) = p.made.get()
+    {
+        return made.as_ref();
+    }
+    ready_slow(p)
+}
+
+#[inline(never)]
+fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
@@ -1383,6 +1394,122 @@ fn lazy_pipelines() -> bool {
     })
 }
 
+/// Startup prewarm tier (`LARP_PREWARM_TIER`):
+/// - `Essential`: compiles only compute + bake + cull + embedded prologue/city
+///   seed + previously drawn pipelines (~8k-11k) before entering the world,
+///   deferring remaining catalog entries to background drain during gameplay.
+/// - `Full`: warms the entire catalog upfront (legacy behavior).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrewarmTier {
+    Essential,
+    Full,
+}
+
+fn parse_prewarm_tier(raw: Option<&str>) -> PrewarmTier {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PrewarmTier::Full;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "essential" | "fast" | "ultra" | "ultrafast" | "10k" | "1" => PrewarmTier::Essential,
+        _ => PrewarmTier::Full,
+    }
+}
+
+fn prewarm_tier() -> PrewarmTier {
+    static TIER: OnceLock<PrewarmTier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let tier = parse_prewarm_tier(std::env::var("LARP_PREWARM_TIER").ok().as_deref());
+        tracing::info!(?tier, "pipelines: prewarm tier");
+        tier
+    })
+}
+
+fn deferred_drain_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("LARP_DEFERRED_DRAIN")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "no") => false,
+            Some("1" | "on" | "true" | "yes") => true,
+            _ => prewarm_tier() == PrewarmTier::Essential,
+        }
+    })
+}
+
+static EARLY_SEED: OnceLock<HashSet<&'static str>> = OnceLock::new();
+
+pub(crate) fn set_early_seed(keys: impl IntoIterator<Item = &'static str>) {
+    let _ = EARLY_SEED.set(keys.into_iter().collect());
+}
+
+fn early_seed() -> &'static HashSet<&'static str> {
+    static EMPTY: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    EARLY_SEED.get().unwrap_or_else(|| EMPTY.get_or_init(HashSet::new))
+}
+
+static DEFERRED: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
+fn spawn_deferred_drain() {
+    if !deferred_drain_enabled() {
+        DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        return;
+    }
+    let pending = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+    if pending.is_empty() {
+        return;
+    }
+    let count = pending.len();
+    tracing::info!(
+        deferred = count,
+        "pipelines: starting low-priority background deferred drain for remaining catalog"
+    );
+    let _ = std::thread::Builder::new()
+        .name("larp-pipelines-deferred".into())
+        .spawn(move || {
+            let mut bulk_state = None;
+            sync_worker_priority(false, &mut bulk_state);
+            #[cfg(windows)]
+            {
+                let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+                if logical >= 8 {
+                    let top = logical.min(64);
+                    let mask: usize = (1usize << (top - 1)) | (1usize << (top - 2));
+                    unsafe {
+                        windows_sys::Win32::System::Threading::SetThreadAffinityMask(
+                            windows_sys::Win32::System::Threading::GetCurrentThread(),
+                            mask,
+                        );
+                    }
+                }
+            }
+            // Wait briefly so initial world entry frames settle first.
+            std::thread::sleep(Duration::from_secs(5));
+            let mut idx = 0usize;
+            const BATCH: usize = 24;
+            while idx < pending.len() {
+                if REQUESTED_BURST.load(Ordering::Relaxed)
+                    || WAITING.load(Ordering::Relaxed) >= 16
+                    || avail_memory_headroom()
+                        .map(|(c, p)| c.min(p))
+                        .is_some_and(|avail| avail < RESUME_BYTES)
+                {
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                let end = (idx + BATCH).min(pending.len());
+                for p in &pending[idx..end] {
+                    queue(p);
+                }
+                idx = end;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            tracing::info!(deferred = count, "pipelines: background deferred drain queued all entries");
+        });
+}
+
 /// Share one snapshot with the list reader. A title creation can win the
 /// race with listed() and put a pipeline on the workers' queue first.
 /// Mark it *before* either path can warm and discard a previously used PSO.
@@ -1414,7 +1541,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if !p.computes() && prior_draws().contains(p.key()) {
+    if !p.computes() && (prior_draws().contains(p.key()) || early_seed().contains(p.key())) {
         p.mark_preload_drawn();
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
@@ -1458,6 +1585,8 @@ fn listed() {
         let mut containers = super::created::containers();
         let with_variant = super::created::quads();
         let drawn_keys = prior_draws();
+        let seed_keys = early_seed();
+        let essential_only = prewarm_tier() == PrewarmTier::Essential;
         let target_sets: HashSet<String> = if with_variant.is_empty() {
             HashSet::new()
         } else {
@@ -1466,21 +1595,33 @@ fn listed() {
                 .filter_map(|listed| Some(listed.graphics()?.target_set()))
                 .collect()
         };
-        let expected_variants = if target_sets.is_empty() {
-            0u64
-        } else {
-            list.iter()
-                .filter(|listed| {
-                    listed
+        let is_listed_essential = |listed: &super::created::Listed| -> bool {
+            let key = listed.key();
+            listed.shaders.iter().any(|(stage, _)| *stage == "compute")
+                || listed
+                    .shaders
+                    .iter()
+                    .any(|(_, hash)| crate::draw::BAKE_PIXEL_SHADERS.contains(&hash.as_str()))
+                || drawn_keys.contains(&key)
+                || seed_keys.contains(key.as_str())
+        };
+        let expected_items: u64 = list
+            .iter()
+            .filter(|listed| !essential_only || is_listed_essential(listed))
+            .map(|listed| {
+                let has_var = !target_sets.is_empty()
+                    && listed
                         .graphics()
                         .as_ref()
-                        .is_some_and(|g| target_sets.contains(&g.target_set()))
-                })
-                .count() as u64
-        };
-        LISTED_EXPECTED.store(list.len() as u64 + expected_variants, Ordering::Release);
-        let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+                        .is_some_and(|g| target_sets.contains(&g.target_set()));
+                1u64 + u64::from(has_var)
+            })
+            .sum();
+        LISTED_EXPECTED.store(expected_items, Ordering::Release);
+        let [mut queued, mut deferred_cnt, mut variants, mut without_shader, mut drawn_marked] = [0u64; 5];
+        let mut deferred_buf: Vec<Arc<Pending>> = Vec::new();
         for listed in &list {
+            let essential_hit = !essential_only || is_listed_essential(listed);
             let graphics = listed.graphics();
             let variant = !target_sets.is_empty()
                 && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
@@ -1491,31 +1632,56 @@ fn listed() {
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
-                LISTED_PROCESSED.fetch_add(1 + u64::from(variant), Ordering::Relaxed);
+                if essential_hit {
+                    LISTED_PROCESSED.fetch_add(1 + u64::from(variant), Ordering::Relaxed);
+                }
                 continue;
             };
             let p = shared(Pending::new(shaders, graphics));
-            if drawn_keys.contains(p.key()) {
+            if drawn_keys.contains(p.key()) || seed_keys.contains(p.key()) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             }
-            queue(&p);
-            queued += 1;
-            LISTED_PROCESSED.fetch_add(1, Ordering::Relaxed);
+            let queue_now = essential_hit || p.shaders.iter().any(|s| s.cull);
+            if queue_now {
+                queue(&p);
+                queued += 1;
+                if essential_hit {
+                    LISTED_PROCESSED.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if deferred_drain_enabled() {
+                deferred_buf.push(p.clone());
+                deferred_cnt += 1;
+            }
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                if drawn_keys.contains(q.key()) {
+                if drawn_keys.contains(q.key()) || seed_keys.contains(q.key()) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
-                queue(&q);
-                variants += 1;
-                LISTED_PROCESSED.fetch_add(1, Ordering::Relaxed);
+                if queue_now {
+                    queue(&q);
+                    variants += 1;
+                    if essential_hit {
+                        LISTED_PROCESSED.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if deferred_drain_enabled() {
+                    deferred_buf.push(q);
+                    deferred_cnt += 1;
+                }
+            }
+        }
+        if !deferred_buf.is_empty() {
+            DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).extend(deferred_buf);
+            if !HOLD.load(Ordering::Relaxed) {
+                spawn_deferred_drain();
             }
         }
         tracing::info!(
             listed = list.len(),
+            essential_only,
             queued,
+            deferred = deferred_cnt,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
             their_target_sets = target_sets.len(),
@@ -1553,6 +1719,7 @@ fn end_startup() {
     STARTUP_READY.store(true, Ordering::Release);
     set_worker_phase(&HOLD, false);
     prebind::finish();
+    spawn_deferred_drain();
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -3238,6 +3405,7 @@ fn parse_warm_ram_floor_bytes(raw: Option<&str>) -> u64 {
 pub(crate) fn warm_listed(
     jobs: Option<usize>,
     include_quads: bool,
+    essential: bool,
     catalog_dir: Option<&std::path::Path>,
 ) -> Result<(u64, u64, u64), String> {
     use std::io::Write as _;
@@ -3246,6 +3414,7 @@ pub(crate) fn warm_listed(
         return Err("host D3D12 device could not be created".to_owned());
     }
     super::manifest::load();
+    let use_essential = essential || prewarm_tier() == PrewarmTier::Essential;
     let list = match catalog_dir {
         Some(dir) => super::created::list_from(dir),
         None => super::created::list(),
@@ -3268,6 +3437,8 @@ pub(crate) fn warm_listed(
     } else {
         HashSet::new()
     };
+    let drawn_keys = if use_essential { super::created::drawn() } else { HashSet::new() };
+    let seed_keys = early_seed();
     let target_sets: HashSet<String> = list
         .iter()
         .filter(|listed| with_variant.contains(&listed.key()))
@@ -3283,6 +3454,7 @@ pub(crate) fn warm_listed(
     // all Pending / decoded GraphicsState objects in RAM simultaneously.
     let mut compute_plan: Vec<(usize, bool)> = Vec::new();
     let mut graphics_plan: Vec<(usize, bool)> = Vec::new();
+    let mut fallback_graphics: Vec<(usize, bool)> = Vec::new();
     let mut variants = 0u64;
     let mut without_shader = 0u64;
 
@@ -3295,22 +3467,41 @@ pub(crate) fn warm_listed(
         if is_compute {
             compute_plan.push((idx, false));
         } else {
+            let is_essential = if use_essential {
+                let key = listed.key();
+                listed
+                    .shaders
+                    .iter()
+                    .any(|(_, hash)| crate::draw::BAKE_PIXEL_SHADERS.contains(&hash.as_str()))
+                    || drawn_keys.contains(&key)
+                    || seed_keys.contains(key.as_str())
+            } else {
+                true
+            };
             let has_quad = include_quads
                 && listed.graphics().as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            if has_quad {
-                graphics_plan.push((idx, true));
-                variants += 1;
+            if is_essential {
+                if has_quad {
+                    graphics_plan.push((idx, true));
+                    variants += 1;
+                }
+                graphics_plan.push((idx, false));
+            } else if use_essential && fallback_graphics.len() < 10_000 {
+                fallback_graphics.push((idx, false));
             }
-            graphics_plan.push((idx, false));
         }
+    }
+    if use_essential && graphics_plan.is_empty() && !fallback_graphics.is_empty() {
+        graphics_plan = fallback_graphics;
     }
 
     let mut plan = compute_plan;
     plan.extend(graphics_plan);
     let total = plan.len() as u64;
     println!(
-        "WARM_TOTAL {total} listed={} quad_variants={variants} missing_shaders={without_shader} batch={} ram_floor_gb={}",
+        "WARM_TOTAL {total} listed={} essential={} quad_variants={variants} missing_shaders={without_shader} batch={} ram_floor_gb={}",
         list.len(),
+        use_essential,
         batch_size.unwrap_or(0),
         ram_floor_bytes >> 30
     );
@@ -3430,7 +3621,7 @@ pub(crate) fn warm_listed(
 
     println!("WARM_FINALIZING");
     let _ = std::io::stdout().flush();
-    super::blobs::end();
+    super::blobs::end_offline();
     if let Some(Err(e)) = super::manifest::flush() {
         tracing::warn!(error = %e, "pipeline warm manifest: not saved after warm_listed");
     }
@@ -3444,7 +3635,17 @@ pub(crate) fn warm_listed(
 
 #[cfg(test)]
 mod warm_batch_tests {
-    use super::{COMMIT_LOW_BYTES, parse_warm_batch, parse_warm_ram_floor_bytes};
+    use super::{COMMIT_LOW_BYTES, PrewarmTier, parse_prewarm_tier, parse_warm_batch, parse_warm_ram_floor_bytes};
+
+    #[test]
+    fn prewarm_tier_parses_essential_and_defaults_full() {
+        assert_eq!(parse_prewarm_tier(None), PrewarmTier::Full);
+        assert_eq!(parse_prewarm_tier(Some("")), PrewarmTier::Full);
+        assert_eq!(parse_prewarm_tier(Some("full")), PrewarmTier::Full);
+        assert_eq!(parse_prewarm_tier(Some("essential")), PrewarmTier::Essential);
+        assert_eq!(parse_prewarm_tier(Some("FAST")), PrewarmTier::Essential);
+        assert_eq!(parse_prewarm_tier(Some("10k")), PrewarmTier::Essential);
+    }
 
     #[test]
     fn warm_batch_parses_presets_and_clamps_bounds() {

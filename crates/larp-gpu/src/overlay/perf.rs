@@ -119,6 +119,10 @@ fn panel_identity_uses_console_and_release_not_arch_or_nonce() {
     assert_eq!(build_label(SeriesX, "reMono-1.2.2-beta.2-dev"), "reMono-X 1.2.2-beta.2-dev");
 }
 
+pub(crate) fn in_gameplay() -> bool {
+    sampler::in_gameplay()
+}
+
 /// The panel's size: off, Mini LARP (clean FPS/ms strip), Mini reMono
 /// (FPS/ms + 1% low + CPU/GPU), Summary, Full with memory pools, or Advanced
 /// (Full plus the processor, the card's sensors and the PC's memory).
@@ -1345,7 +1349,7 @@ mod sampler {
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
         let low_vram_fg = std::env::var("LARP_LOW_VRAM_FG")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-        let mut s = format!("ReBAR {} · Preload {preload}", if rebar { "ON" } else { "Off" });
+        let mut s = format!("ReBAR Direct {} · Preload {preload}", if rebar { "ON" } else { "Off" });
         if lazy {
             s.push_str(" · Lazy");
         }
@@ -1391,6 +1395,12 @@ mod sampler {
     static GAMEPLAY_START: OnceLock<Instant> = OnceLock::new();
     static GAMEPLAY_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WORLD_DRAWS_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// True once gameplay has begun (used to keep the 125 FPS menu/loading cap
+    /// strictly outside gameplay).
+    pub(crate) fn in_gameplay() -> bool {
+        GAMEPLAY_START.get().is_some()
+    }
 
     /// Called on each presented frame with that frame's draw count. Once world
     /// rendering begins (>= 500 draws/frame), gameplay timing starts even when
@@ -2044,8 +2054,16 @@ mod sampler {
                         )),
                     }
                 }
-                if each > 0 && xess.is_none() {
-                    rows.push(prow("FPS AVG (With FG)", format!("{output:.1} FPS"), PerfTone::Ok));
+                let fg_mult: f64 = if each > 0 {
+                    f64::from(each + 1)
+                } else if let Some(shown) = xess {
+                    f64::from(shown)
+                } else {
+                    0.0
+                };
+                if fg_mult > 1.0 {
+                    let fg_avg = if each > 0 { output } else { native * fg_mult };
+                    rows.push(prow("FPS AVG (With FG)", format!("{fg_avg:.1} FPS"), PerfTone::Ok));
                 }
             } else {
                 rows.push(prow("FPS Native AVG", "-".to_owned(), PerfTone::Muted));
@@ -2058,11 +2076,29 @@ mod sampler {
                     if let Some((lo_fps, hi_fps)) = super::window_min_max_fps(&self.minute) {
                         let lo_ms = 1000.0 / lo_fps;
                         let hi_ms = 1000.0 / hi_fps;
+                        let fg_mult: f32 = if each > 0 {
+                            (each + 1) as f32
+                        } else if let Some(shown) = xess {
+                            shown as f32
+                        } else {
+                            0.0
+                        };
                         rows.push(prow(
                             "Min / Max (60s)",
                             format!("{lo_fps:.0} / {hi_fps:.0} FPS ({lo_ms:.1} / {hi_ms:.1} ms)"),
                             PerfTone::Normal,
                         ));
+                        if fg_mult > 1.0 {
+                            let fg_lo = lo_fps * fg_mult;
+                            let fg_hi = hi_fps * fg_mult;
+                            let fg_lo_ms = 1000.0 / fg_lo;
+                            let fg_hi_ms = 1000.0 / fg_hi;
+                            rows.push(prow(
+                                "Min / Max FG (60s)",
+                                format!("{fg_lo:.0} / {fg_hi:.0} FPS ({fg_lo_ms:.1} / {fg_hi_ms:.1} ms)"),
+                                PerfTone::Ok,
+                            ));
+                        }
                     }
                 }
                 rows.push(prow("1% Low", rate_and_time(one).trim().to_owned(), PerfTone::Accent));
@@ -2250,7 +2286,22 @@ mod sampler {
                     let (min, max) = samples.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &ms| (lo.min(ms), hi.max(ms)));
                     let lo_fps = if max > 0.0 { (1000.0 / max).round() as u32 } else { 0 };
                     let hi_fps = if min.is_finite() && min > 0.0 { (1000.0 / min).round() as u32 } else { 0 };
-                    advanced.push(prow("Min / Max", format!("{lo_fps} / {hi_fps} FPS ({max:.1} / {min:.1} ms)"), PerfTone::Normal));
+                    let fg_mult: u32 = if each > 0 {
+                        each + 1
+                    } else if let Some(shown) = xess {
+                        shown
+                    } else {
+                        0
+                    };
+                    if fg_mult > 1 {
+                        advanced.push(prow(
+                            "Min / Max",
+                            format!("{lo_fps}/{hi_fps} · FG {}/{} FPS", lo_fps * fg_mult, hi_fps * fg_mult),
+                            PerfTone::Normal,
+                        ));
+                    } else {
+                        advanced.push(prow("Min / Max", format!("{lo_fps} / {hi_fps} FPS ({max:.1} / {min:.1} ms)"), PerfTone::Normal));
+                    }
                     advanced.push(prow(if pt { "Quadros > 50 ms" } else { "Frames > 50 ms" }, hitches.to_string(), if hitches > 0 { PerfTone::Warn } else { PerfTone::Ok }));
                     advanced.push(prow(if pt { "Meta 30 / 60 FPS" } else { "Held 30 / 60 FPS" }, format!("{:.0}% / {:.0}%", held(30.0), held(60.0)), PerfTone::Accent));
                 }

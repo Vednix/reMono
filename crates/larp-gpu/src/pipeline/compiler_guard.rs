@@ -29,13 +29,115 @@ pub(crate) unsafe fn create(
 
 #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
 mod native {
+    use std::collections::HashSet;
     use std::ffi::c_void;
-    use std::sync::OnceLock;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
 
+    use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::{GUID, HRESULT, Interface, Type};
 
     use super::{PipelineDesc, Result};
+
+    fn fault_list_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::enabled_by_default("LARP_AMD_FAULT_LIST"))
+    }
+
+    struct FaultList {
+        stamp: String,
+        path: Option<PathBuf>,
+        known: HashSet<String>,
+    }
+
+    static FAULT_LIST: OnceLock<Mutex<FaultList>> = OnceLock::new();
+
+    fn amd_driver_stamp() -> String {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        let mut wide: Vec<u16> = "amdxc64.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: terminated UTF-16 module name.
+        let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if module.is_null() {
+            return "unknown".to_owned();
+        }
+        wide.resize(512, 0);
+        // SAFETY: writable buffer of 512 UTF-16 units.
+        let len = unsafe { GetModuleFileNameW(module, wide.as_mut_ptr(), wide.len() as u32) } as usize;
+        if len == 0 || len >= wide.len() {
+            return "unknown".to_owned();
+        }
+        let path = PathBuf::from(String::from_utf16_lossy(&wide[..len]));
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return "unknown".to_owned();
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        format!("{}:{mtime}", meta.len())
+    }
+
+    fn fault_list() -> &'static Mutex<FaultList> {
+        FAULT_LIST.get_or_init(|| {
+            let stamp = amd_driver_stamp();
+            let path = crate::pipeline::blobs::dir().map(|d| d.join("faulted-pipelines.txt"));
+            let mut known = HashSet::new();
+            if let Some(p) = path.as_ref()
+                && let Ok(text) = std::fs::read_to_string(p)
+            {
+                let mut lines = text.lines();
+                let header = lines.next().unwrap_or("");
+                if header.strip_prefix("# driver=").is_some_and(|s| s.trim() == stamp) {
+                    for line in lines {
+                        let key = line.trim();
+                        if !key.is_empty() && !key.starts_with('#') {
+                            known.insert(key.to_owned());
+                        }
+                    }
+                    if !known.is_empty() {
+                        tracing::info!(
+                            count = known.len(),
+                            driver = %stamp,
+                            "host pipeline: loaded persistent AMD compiler fault skip-list"
+                        );
+                    }
+                } else {
+                    // Driver updated: reset stale fault list so updated compiler can retry.
+                    let _ = std::fs::write(p, format!("# driver={stamp}\n"));
+                }
+            }
+            Mutex::new(FaultList { stamp, path, known })
+        })
+    }
+
+    fn is_known_fault(name: &str) -> bool {
+        if name.is_empty() || !fault_list_enabled() {
+            return false;
+        }
+        fault_list().lock().unwrap_or_else(|e| e.into_inner()).known.contains(name)
+    }
+
+    fn record_fault(name: &str) {
+        if name.is_empty() || !fault_list_enabled() {
+            return;
+        }
+        let mut list = fault_list().lock().unwrap_or_else(|e| e.into_inner());
+        if !list.known.insert(name.to_owned()) {
+            return;
+        }
+        if let Some(p) = list.path.as_ref() {
+            let needs_header = !p.exists();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                if needs_header {
+                    let _ = writeln!(f, "# driver={}", list.stamp);
+                }
+                let _ = writeln!(f, "{name}");
+            }
+        }
+    }
 
     fn policy(amd: bool, wine: bool, value: Option<&str>) -> bool {
         amd && !wine
@@ -97,6 +199,9 @@ mod native {
         name: &str,
         mode: &str,
     ) -> Result<ID3D12PipelineState> {
+        if is_known_fault(name) {
+            return Err(E_FAIL.into());
+        }
         let mut fault = Fault::default();
         let mut out = std::ptr::null_mut();
         let iid = &ID3D12PipelineState::IID;
@@ -116,6 +221,7 @@ mod native {
             }
         };
         if fault.module_base != 0 {
+            record_fault(name);
             tracing::error!(
                 mode,
                 blob = name,

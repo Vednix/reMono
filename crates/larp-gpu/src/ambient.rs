@@ -1197,6 +1197,15 @@ void compact_cells(uint tid:SV_GroupIndex) {
         float4 prev_pc = cells[PACKED_COUNT];
         float prev_out = (prev_pc.w > 0.5 && finite1(prev_pc.z)) ? saturate(prev_pc.z) : raw_out;
         float rate = raw_out > prev_out ? 0.20 : 0.03;
+#ifdef PITCH_HOLD
+        // When pitching the camera steeply downward outdoors (`camera_forward.z < -0.45`),
+        // nearby asphalt/ground fills the upper third (< 9 m), falsely collapsing `raw_out`
+        // to 0.0 and triggering indoor darkening clamps. Hold the prior outdoor factor while
+        // still allowing upward recovery if sky/distant geometry returns.
+        if (camera_valid != 0 && camera_forward.z < -0.45 && prev_out > 0.35 && raw_out < prev_out) {
+            rate = 0.0;
+        }
+#endif
         float outdoor = saturate(lerp(prev_out, raw_out, rate));
         cells[PACKED_COUNT]=float4(float(offsets[tid]), sky_frac, outdoor, 1.0);
     }
@@ -1884,8 +1893,17 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         Ok("1" | "on" | "true" | "yes") => true,
         _ => coherent_default,
     };
+    let pitch_hold = !matches!(
+        std::env::var("LARP_AMBIENT_PITCH_HOLD").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+    );
+    let compact_def = if pitch_hold {
+        "COMPACT_CELLS\n#define PITCH_HOLD"
+    } else {
+        "COMPACT_CELLS"
+    };
     let (place, gather, compact) = if coherent_on {
-        match (pipeline("PLACE\n#define COHERENT_GATHER", s!("place")), pipeline("GATHER\n#define COHERENT_GATHER", s!("gather")), pipeline("COMPACT_CELLS", s!("compact_cells"))) {
+        match (pipeline("PLACE\n#define COHERENT_GATHER", s!("place")), pipeline("GATHER\n#define COHERENT_GATHER", s!("gather")), pipeline(compact_def, s!("compact_cells"))) {
             (Ok(place), Ok(gather), Ok(compact)) => (place, gather, Some(compact)),
             _ => (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None),
         }

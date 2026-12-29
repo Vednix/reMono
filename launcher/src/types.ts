@@ -4,7 +4,7 @@ export type Tab = 'home' | 'settings' | 'controls' | 'saves' | 'mods' | 'benchma
 export type SetupSubTab = 'pc' | 'runtimes'
 export type SettingsSubTab = 'principais' | 'upscaling' | 'otimizacoes' | 'desempenho' | 'avancado'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type ShaderTier = 'basic' | 'recommended' | 'complete'
+export type ShaderTier = 'essential' | 'basic' | 'recommended' | 'complete'
 export type LogFilter = 'all' | 'game' | 'shaders'
 export type SaveKindFilter = 'all' | 'pinned' | 'checkpoint' | 'auto' | 'manual'
 
@@ -336,6 +336,7 @@ export interface ShaderCacheStatus {
   cacheOutdated: boolean
   outdatedReason: string | null
   cacheNeedsRetranslate?: boolean
+  orphanBlobsDetected?: boolean
   checkpoint: CompilerCheckpoint | null
   statsExact: boolean
 }
