@@ -157,17 +157,22 @@ fn shader_replace_stamp_path(cache_dir: &Path) -> PathBuf {
 }
 
 /// Deterministic SHA-256 fingerprint of all relevant files in `shader-replace/`.
-/// Skips `no-rt/` on hardware-RT GPUs (DXR 1.1+) so shipping the non-RT sidecar
-/// never triggers a false cache-invalidation alert for RTX / RX 6000+ / Arc users,
-/// while non-RT GPUs automatically detect newly added/updated `no-rt/` shaders.
+/// Skips `no-rt/` on hardware-RT GPUs (DXR 1.1+) and `nvapi/` on non-NVIDIA / non-RT GPUs
+/// so shipping unrelated sidecars never triggers a false cache-invalidation alert.
 /// Returns `"empty"` when the folder is missing or contains no files so adding
 /// or removing shader replacements is always detected cleanly.
 pub fn shader_replace_fingerprint(dir: Option<&Path>) -> String {
-    let include_no_rt = !crate::hardware::detect().supports_rt;
-    shader_replace_fingerprint_inner(dir, include_no_rt)
+    let hw = crate::hardware::detect();
+    let include_no_rt = !hw.supports_rt;
+    let is_nvidia = hw
+        .gpu
+        .as_deref()
+        .is_some_and(|g| g.to_ascii_lowercase().contains("nvidia"));
+    let include_nvapi = hw.supports_rt && is_nvidia;
+    shader_replace_fingerprint_inner(dir, include_no_rt, include_nvapi)
 }
 
-fn shader_replace_fingerprint_inner(dir: Option<&Path>, include_no_rt: bool) -> String {
+fn shader_replace_fingerprint_inner(dir: Option<&Path>, include_no_rt: bool, include_nvapi: bool) -> String {
     let Some(root) = dir.filter(|p| p.is_dir()) else {
         return "empty".to_owned();
     };
@@ -179,14 +184,14 @@ fn shader_replace_fingerprint_inner(dir: Option<&Path>, include_no_rt: bool) -> 
             let Ok(ft) = entry.file_type() else { continue };
             let p = entry.path();
             if ft.is_dir() {
-                if !include_no_rt
-                    && d == root
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("no-rt"))
-                {
-                    continue;
+                if d == root {
+                    let name = entry.file_name();
+                    if !include_no_rt && name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("no-rt")) {
+                        continue;
+                    }
+                    if !include_nvapi && name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("nvapi")) {
+                        continue;
+                    }
                 }
                 stack.push(p);
             } else if ft.is_file() {
@@ -1885,5 +1890,28 @@ mod tests {
         assert!(!detect_orphan_blobs(100_000, 10_000));
         assert!(detect_orphan_blobs(900_000, 300_000));
         assert!(detect_orphan_blobs(250_000, 85_000));
+    }
+
+    #[test]
+    fn shader_replace_fingerprint_gates_no_rt_and_nvapi_sidecars_by_gpu() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sr = tmp.path().join("shader-replace");
+        fs::create_dir_all(sr.join("no-rt")).unwrap();
+        fs::create_dir_all(sr.join("nvapi")).unwrap();
+        fs::write(sr.join("base.compute.dxil"), b"base").unwrap();
+        fs::write(sr.join("no-rt").join("a.compute.dxil"), b"nort-v1").unwrap();
+        fs::write(sr.join("nvapi").join("a.compute.dxil"), b"nvapi-v1").unwrap();
+
+        let amd_rt_before = shader_replace_fingerprint_inner(Some(&sr), false, false);
+        let nv_rt_before = shader_replace_fingerprint_inner(Some(&sr), false, true);
+        let non_rt_before = shader_replace_fingerprint_inner(Some(&sr), true, false);
+        assert_ne!(amd_rt_before, nv_rt_before);
+        assert_ne!(amd_rt_before, non_rt_before);
+
+        // Changing `nvapi/` only affects NVIDIA+RT fingerprints.
+        fs::write(sr.join("nvapi").join("a.compute.dxil"), b"nvapi-v2").unwrap();
+        assert_eq!(amd_rt_before, shader_replace_fingerprint_inner(Some(&sr), false, false));
+        assert_eq!(non_rt_before, shader_replace_fingerprint_inner(Some(&sr), true, false));
+        assert_ne!(nv_rt_before, shader_replace_fingerprint_inner(Some(&sr), false, true));
     }
 }

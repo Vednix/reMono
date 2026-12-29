@@ -105,6 +105,7 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
+mod costly;
 mod counted;
 mod f16native;
 #[cfg(feature = "host")]
@@ -133,13 +134,17 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
-pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{amd_strict_fp, bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
+pub use lower::{host_is_rdna1, host_is_rdna2, host_is_rdna4, set_host_rdna1, set_host_rdna2, set_host_rdna4};
+pub use costly::constants_in_place;
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, HEAP_VIEWS_SPACE, MEMORY_FAULTS, MEMORY_PAGES,
+    PROMO_CBV_MAX_BYTES, PROMO_CBV_SPACE, PromoCbv, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HEAP_VIEWS,
+    SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS, USER_QUAD_MASK, USER_WINDOW_NIGHT, USER_ZERO,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, WINDOWS_OFF, heap_view_slot,
+    set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -151,6 +156,30 @@ pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+
+/// Bitmask for NVIDIA costly-shader passes (`LARP_HOST_MULTIPLIES`, default `15` on NVIDIA,
+/// `0` elsewhere): `1` = zero-safe legacy multiplies, `2` = root/exact-guarded FMad fusion,
+/// `4` = shared raw-load address limits (`roomy_addresses`), `8` = 16-byte aligned row loads
+/// (`field_rows`, requires `4`). `0` turns all off.
+pub(crate) fn host_multiplies() -> u32 {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let mask = *MASK.get_or_init(|| {
+        std::env::var("LARP_HOST_MULTIPLIES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(15)
+    });
+    if host_nvidia() { mask } else { 0 }
+}
+
+/// Whether the measured heavy raw-buffer shaders read raw SRVs via an unbounded descriptor table
+/// over the view heap (`space 4`, `Module::raw_views_from_table`) on NVIDIA (`LARP_TABLE_VIEWS`,
+/// default `1` on NVIDIA, `0` elsewhere).
+pub(crate) fn table_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && *ON.get_or_init(|| std::env::var("LARP_TABLE_VIEWS").map_or(true, |v| v.trim() != "0"))
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -307,6 +336,8 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// Table constant buffers promoted to Root CBVs (`b<reg>` in [`PROMO_CBV_SPACE`]).
+    pub promo_cbvs: Vec<PromoCbv>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -465,6 +496,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        promo_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -683,13 +715,25 @@ fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
     is_amd && !rdna2
 }
 
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 1 card (RX 5000,
+/// discrete): Navi 10 (`0x7310`-`0x731F`), Navi 14 (`0x7340`-`0x734F`), and Navi 12 (`0x7360`-`0x736F`).
+pub fn rdna1_device(device: u32) -> bool {
+    matches!(device, 0x7310..=0x731F | 0x7340..=0x734F | 0x7360..=0x736F)
+}
+
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
 /// discrete), by the ranges Linux's `amdgpu` lists for its chips: Navi 21 (`0x73A0`-`0x73BF`),
-/// Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`).
-/// RDNA 3 begins at `0x7440` (Navi 31). The RDNA 2 graphics of APUs (Van Gogh, Rembrandt,
-/// Raphael, Mendocino) are not counted.
+/// Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`, excluding Navi 33 RX 7600M XT
+/// `0x73F0`) and Navi 24 (`0x7420`-`0x743F`). RDNA 3 begins at `0x7440` (Navi 31).
+/// The RDNA 2 graphics of APUs (Van Gogh, Rembrandt, Raphael, Mendocino) are not counted.
 pub fn rdna2_device(device: u32) -> bool {
-    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 4 card
+/// (RX 9000): Navi 48 (`0x7550`, `0x7551`, `0x755F`) and Navi 44 (`0x7590`, `0x759F`).
+pub fn rdna4_device(device: u32) -> bool {
+    matches!(device, 0x7550 | 0x7551 | 0x7590 | 0x755F | 0x759F)
 }
 
 /// The entries of `LARP_KILLS_GO_ON` that were not read (no program hash, no word for every
@@ -1499,6 +1543,7 @@ fn emit_program(
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        promo_cbvs: l.promo_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
@@ -1782,10 +1827,23 @@ mod kills_go_on_tests {
         for rdna2 in [0x73A5, 0x73BF, 0x73AB, 0x73DF, 0x73FF, 0x73EF, 0x743F, 0x7422, 0x73A0, 0x7420] {
             assert!(rdna2_device(rdna2), "{rdna2:#06x}");
         }
-        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600 (RDNA 3), 9070 XT (RDNA 4), Raphael's
-        // graphics; the ids just outside the ranges.
-        for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
+        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600, 7600M XT 0x73F0 (RDNA 3),
+        // 9070 XT (RDNA 4), Raphael's graphics; the ids just outside the ranges.
+        for other in [0x731F, 0x73F0, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(other), "{other:#06x}");
         }
+        assert!(super::rdna1_device(0x731F));
+        assert!(super::rdna1_device(0x7340));
+        assert!(!super::rdna1_device(0x73BF));
+        assert!(super::rdna4_device(0x7550));
+        assert!(super::rdna4_device(0x7590));
+        assert!(!super::rdna4_device(0x73FF));
+        // Strict FP defaults ON for AMD RDNA 2/3, OFF for NVIDIA, Intel, RDNA 1 and RDNA 4.
+        assert!(super::lower::amd_strict_fp_for(None, true, false, false));
+        assert!(!super::lower::amd_strict_fp_for(None, true, true, false));
+        assert!(!super::lower::amd_strict_fp_for(None, true, false, true));
+        assert!(!super::lower::amd_strict_fp_for(None, false, false, false));
+        assert!(!super::lower::amd_strict_fp_for(Some("1"), true, false, false));
+        assert!(super::lower::amd_strict_fp_for(Some("0"), false, false, false));
     }
 }

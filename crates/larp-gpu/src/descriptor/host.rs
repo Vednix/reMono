@@ -1296,6 +1296,11 @@ impl HostHeap {
         self.count
     }
 
+    /// The GPU descriptor handle at slot 0 of this heap (for `SLOT_HEAP_VIEWS` table binding).
+    pub(crate) fn gpu_start(&self) -> u64 {
+        self.gpu
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
@@ -2764,6 +2769,12 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
     Some(((start - shift) / 4, dwords, shift as u32))
 }
 
+/// Whether a structured view of `element`-byte elements starting off 16 bytes violates the
+/// whole-rows alignment assumption used by `larp_shader::emit::costly::whole_rows`.
+fn off_its_rows(element: u32) -> bool {
+    element >= 16 && element.is_multiple_of(16)
+}
+
 /// A view heap's table of raw view shifts ([`HostHeap::set_shift`]): the
 /// dwords shaders read, mapped, and what each of them holds, in memory of
 /// ours.
@@ -3174,6 +3185,16 @@ fn buffer_srv_on(
         };
     }
     let shift = window.map_or(0, |w| w.2);
+    if shift != 0 && u32::try_from(element).is_ok_and(off_its_rows) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                element,
+                shift,
+                "descriptor heap: a 16-byte-multiple structured view started off 16 bytes (said once)"
+            );
+        });
+    }
     // A typed view of a typeless format: in its float format, if it has one
     // for shaders (`typeless_as_float`).
     // SAFETY: a buffer view's union member.
@@ -3320,6 +3341,16 @@ fn buffer_uav(
     };
     let window = raw_window(offset, buffer.FirstElement, buffer.NumElements, untyped);
     let shift = window.map_or(0, |w| w.2);
+    if shift != 0 && u32::try_from(element).is_ok_and(off_its_rows) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                element,
+                shift,
+                "descriptor heap: a 16-byte-multiple structured view started off 16 bytes (said once)"
+            );
+        });
+    }
     if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;

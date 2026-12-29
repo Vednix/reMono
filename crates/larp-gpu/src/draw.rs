@@ -432,6 +432,15 @@ pub(crate) struct State {
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`larp_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
+    /// Packed 4-bit 16-byte row deltas (`0..=15`) for promoted Root CBVs `b0..b3`
+    /// in `PROMO_CBV_SPACE` (`larp_shader::emit::USER_PROMO_DELTAS`).
+    promo_deltas: u32,
+    /// Out-of-line per-list cache for promoted Root CBVs (avoids redundant
+    /// `regions::owned` locks and duplicate `defer_fill` scratch uploads).
+    promo_cbv_cache: Option<Box<PromoCbvCache>>,
+    /// Dynamic heap slots holding the null NVAPI op98 extension UAV (`u127, space99`),
+    /// kept out-of-line so non-RT lists carry only 8 bytes.
+    nvapi_views: Option<Box<Vec<((usize, usize), u32)>>>,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -1169,6 +1178,7 @@ impl TableSnapshot {
     ) {
         if all {
             self.entries.clear();
+            self.entries.reserve(built.entries.len());
             self.entries.extend(built.entries.iter().map(|&e| read(e & crate::tablefill::INDEX)));
         } else {
             // A standing list only visits named or selected slots. Keep the
@@ -1594,6 +1604,12 @@ impl State {
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
+        if let Some(v) = self.nvapi_views.as_deref_mut() {
+            v.clear();
+        }
+        if let Some(c) = self.promo_cbv_cache.as_deref_mut() {
+            c.clear();
+        }
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -2463,7 +2479,10 @@ fn table_constants(
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
     if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = match crate::shadow::fed_kept(address, u64::from(size)) {
+            Some(fed) => Some(fed),
+            None => memo.find_ref(address, u64::from(size), Asker::Constants),
+        }
         && shadow.fed()
     {
         if let Some(units) = host.heap_view(address, size) {
@@ -3752,6 +3771,9 @@ impl State {
             quad_mask,
             quad_classed,
             quad_bits,
+            promo_deltas,
+            promo_cbv_cache,
+            nvapi_views,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -3882,6 +3904,13 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        *promo_deltas = 0;
+        if let Some(c) = promo_cbv_cache.as_deref_mut() {
+            c.clear();
+        }
+        if let Some(v) = nvapi_views.as_deref_mut() {
+            v.clear();
+        }
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -4021,6 +4050,207 @@ impl State {
     /// Whether `address` lies in a block the list handed out.
     fn in_upload_block(&self, address: u64) -> bool {
         self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
+    }
+
+    /// Out-of-line binder for rare per-stage extras (promoted Root CBVs in `space 2`
+    /// and NVAPI op98 extension UAV slot `u127, space99`) so the 99% hot path of
+    /// [`State::bind_stage`] stays compact in L1I and register allocation.
+    #[inline(never)]
+    fn bind_stage_extras(
+        &mut self,
+        list: &HostList,
+        extras: &crate::pipeline::host::StageExtras,
+        source_compute: bool,
+        target_compute: bool,
+    ) -> bool {
+        if !extras.promo_cbvs.is_empty() {
+            let mut deltas = 0u32;
+            for &(cbv, param) in &extras.promo_cbvs {
+                let Some((va, delta)) =
+                    self.resolve_promo_cbv(list, source_compute, cbv, extras.promo_in_place)
+                else {
+                    return false;
+                };
+                deltas |= (delta & 15) << (4 * u32::from(cbv.reg));
+                // SAFETY: an open list; `va` is 256-byte aligned in live buffer memory.
+                unsafe { self.sent.set(list, target_compute, param, Arg::Cbv, va) };
+            }
+            self.promo_deltas = deltas;
+        }
+        if let Some(param) = extras.nvapi_extn_param {
+            let key = self.heaps[0];
+            if key == 0 {
+                return false;
+            }
+            let Some(heap) = crate::descriptor::heap(key as This).host() else {
+                return false;
+            };
+            let heap_id = (key, std::ptr::from_ref(heap) as usize);
+            let index = if let Some(&(_, idx)) = self
+                .nvapi_views
+                .as_deref()
+                .and_then(|v| v.iter().find(|&&(k, _)| k == heap_id))
+            {
+                idx
+            } else {
+                let Some(idx) = self.single(key, heap) else {
+                    return false;
+                };
+                crate::nvapi::null_extn_view(heap, idx);
+                let views = self.nvapi_views.get_or_insert_with(Box::default);
+                views.retain(|&((k, _), _)| k != key);
+                views.push((heap_id, idx));
+                idx
+            };
+            // SAFETY: the dynamic slot is held with this list and belongs to its bound heap.
+            unsafe { self.sent.set(list, target_compute, param, Arg::Table, heap.gpu_handle(index).ptr) };
+        }
+        true
+    }
+
+    /// Resolves a promoted table constant buffer (`PromoCbv`) to a 256-byte aligned GPU VA
+    /// and a 16-byte row delta (`0..=15`, always `0` when `in_place` is true).
+    #[inline(never)]
+    fn resolve_promo_cbv(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        cbv: larp_shader::emit::PromoCbv,
+        in_place: bool,
+    ) -> Option<(u64, u32)> {
+        let view = match self.roots_ref(compute).get(usize::from(cbv.table_slot)) {
+            Some(&Root::Table(table)) => {
+                crate::descriptor::view(table + u64::from(cbv.table_dword) * 4)
+            }
+            _ => None,
+        };
+        let Some(View::Constant(address, size)) = view else {
+            return crate::shadow::zeros().map(|va| (va, 0));
+        };
+        if address == 0 || size == 0 {
+            return crate::shadow::zeros().map(|va| (va, 0));
+        }
+        let size_u64 = u64::from(size).min(65_536);
+        let need = size_u64.max(u64::from(cbv.max_bytes)).min(65_536);
+        let list_id = list.id();
+        let use_cache = opt_promo_cbv_cache();
+        if use_cache
+            && let Some(hit) = self
+                .promo_cbv_cache
+                .as_deref()
+                .and_then(|c| c.get(list_id, address, size_u64, need, in_place))
+        {
+            return Some(hit);
+        }
+        // Fast Path 0: Address inside a list-owned upload block (zero lock, zero regions lookup).
+        if !self.upload_blocks.is_empty()
+            && let Some((_, gpu)) = self.upload_view(list, address)
+            && gpu.is_multiple_of(256)
+        {
+            let pair = (gpu, 0);
+            if use_cache {
+                self.promo_cbv_cache
+                    .get_or_insert_with(Box::default)
+                    .insert(list_id, address, size_u64, need, in_place, pair);
+            }
+            return Some(pair);
+        }
+        let copy_to_scratch = || -> Option<(u64, u32)> {
+            let alloc = need.next_multiple_of(256).max(256);
+            let (gpu, to) = list.scratch(alloc)?;
+            list.defer_fill(to, address as *const u8, size_u64 as usize, crate::host::StepFrom::FillTable);
+            if (size_u64 as usize) < (alloc as usize) {
+                // SAFETY: `to` covers `alloc` bytes; zero trailing padding past `size_u64`.
+                unsafe {
+                    std::ptr::write_bytes(to.add(size_u64 as usize), 0, (alloc - size_u64) as usize);
+                }
+            }
+            Some((gpu, 0))
+        };
+        // Helper to bind directly from a live shadow buffer when alignment & room permit.
+        let try_shadow_direct = |shadow: &crate::shadow::Shadow| -> Option<(u64, u32)> {
+            let (start, _) = shadow.span();
+            let va = shadow.gpu(address);
+            let room = shadow.room(address);
+            if !va.is_multiple_of(16) {
+                return None;
+            }
+            if in_place {
+                if va.is_multiple_of(256) && room >= need.next_multiple_of(256) {
+                    return Some((va, 0));
+                }
+                return None;
+            }
+            let rem = va & 255;
+            let aligned_va = va - rem;
+            if aligned_va >= shadow.gpu(start)
+                && rem + need <= 65_536
+                && room + rem >= (rem + need).next_multiple_of(256)
+            {
+                Some((aligned_va, (rem >> 4) as u32))
+            } else {
+                None
+            }
+        };
+        // Path A: Fed title graphics heap in VRAM (zero-copy common path for PS/CS constants).
+        if crate::heapfeed::holds(address, size_u64)
+            && let Some(shadow) = match crate::shadow::fed_kept(address, size_u64) {
+                Some(fed) => Some(fed),
+                None => self.memo.find_ref(address, size_u64, Asker::Constants),
+            }
+            && shadow.fed()
+        {
+            if let Some(pair) = try_shadow_direct(shadow) {
+                hold_fed_once(&mut self.fed_held, list, shadow, address, size_u64, Who::TableCbv);
+                inc_constants_in_place();
+                if use_cache {
+                    self.promo_cbv_cache
+                        .get_or_insert_with(Box::default)
+                        .insert(list_id, address, size_u64, need, in_place, pair);
+                }
+                return Some(pair);
+            }
+            let pair = copy_to_scratch()?;
+            if use_cache {
+                self.promo_cbv_cache
+                    .get_or_insert_with(Box::default)
+                    .insert(list_id, address, size_u64, need, in_place, pair);
+            }
+            return Some(pair);
+        }
+        // Path B: GPU-written or GPU-owned constant buffers (never cached across draws).
+        let gpu_written = crate::host::late()
+            && crate::host::flights_write(address as usize, address as usize + size_u64 as usize);
+        let gpu_owned =
+            crate::regions::owned(address as usize, size_u64 as usize)
+                || crate::pieces::holds(address, size_u64);
+        if (gpu_written || gpu_owned)
+            && let Some(shadow) = self.memo.find_ref(address, size_u64, Asker::Constants)
+            && ((gpu_written
+                && !shadow.writes_stay()
+                && crate::host::flights_write_only(shadow, address as usize, address as usize + size_u64 as usize))
+                || (gpu_owned && shadow.owned()))
+        {
+            shadow.refresh(list, address, size_u64, Ask::sized(Who::TableCbv, size_u64));
+            if let Some(pair) = try_shadow_direct(shadow) {
+                return Some(pair);
+            }
+            let copy_len = need.min(shadow.left(address)).max(size_u64.min(shadow.left(address)));
+            if let Some(gpu) = list.card_constants(shadow, address, copy_len) {
+                return Some((gpu, 0));
+            }
+        }
+        // Path C: Regular CPU-written constants -> 256-byte aligned scratch upload (cached per list).
+        if crate::regions::touches_owned(address as usize, size_u64 as usize) {
+            crate::regions::refused(crate::regions::Refused::Constants, address as usize, size_u64 as usize);
+        }
+        let pair = copy_to_scratch()?;
+        if use_cache {
+            self.promo_cbv_cache
+                .get_or_insert_with(Box::default)
+                .insert(list_id, address, size_u64, need, in_place, pair);
+        }
+        Some(pair)
     }
 
     /// For a root view at `address` inside a block the list handed out:
@@ -4725,8 +4955,8 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_WINDOW_NIGHT, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -4735,6 +4965,12 @@ impl State {
         // Added to the row of every other user-data read (`USER_ZERO`).
         if kind == USER_ZERO {
             return 0;
+        }
+        if kind == USER_PROMO_DELTAS {
+            return self.promo_deltas;
+        }
+        if kind == USER_WINDOW_NIGHT {
+            return crate::WINDOW_NIGHT.load(Ordering::Relaxed);
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
@@ -5323,13 +5559,13 @@ impl State {
         }
         // What the shader stores through root views and raw addresses is
         // copied back into title memory afterwards.
-        let writes = t.stores;
+        let writes = plan.stores;
         // Title memory by address: what the shader finds it by.
         let memory = if plan.memory {
             // A shader that stores only through its views declares no copy of title memory
             // by address written (every one was, each list: GBs a frame compared on the
             // CPU).
-            let writes = writes && t.stores_by_address;
+            let writes = writes && plan.stores_by_address;
             let Some(ready) = self.memory_ready(list, source_compute, writes) else {
                 self.scratch.made = made;
                 once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
@@ -5339,6 +5575,15 @@ impl State {
         } else {
             None
         };
+        // Resolve and bind rare per-stage extras (promoted table CBVs / NVAPI op98 slot)
+        // out-of-line so the common fast path executes a single null-pointer check.
+        self.promo_deltas = 0;
+        if let Some(extras) = stage.extras.as_deref()
+            && !self.bind_stage_extras(list, extras, source_compute, target_compute)
+        {
+            self.scratch.made = made;
+            return false;
+        }
         let fast_bind = opt_fast_bind_stage();
         if let Some((param, dwords)) = stage.user_data {
             let dwords = dwords as usize;
@@ -5483,13 +5728,22 @@ impl State {
             // SAFETY: an open list; the address is in live memory.
             unsafe { self.sent.set(list, target_compute, param, Arg::Cbv, gpu) };
         }
-        // Root SRVs: all synthetic slots (`SLOT_RTAS=248`, `SLOT_TABLES=252`,
-        // `SLOT_SHIFTS=253`, `SLOT_MEMORY=254`, `SLOT_STRIDES=255`) lie at
-        // `>= SLOT_RTAS`, so normal title SRVs skip all 5 checks in 1 branch.
+        // Root SRVs: all synthetic slots (`SLOT_HEAP_VIEWS=247`, `SLOT_RTAS=248`,
+        // `SLOT_TABLES=252`, `SLOT_SHIFTS=253`, `SLOT_MEMORY=254`, `SLOT_STRIDES=255`)
+        // lie at `>= SLOT_HEAP_VIEWS`, so normal title SRVs skip all checks in 1 branch.
+        const SYNTHETIC_SRV_START: u8 = larp_shader::emit::SLOT_HEAP_VIEWS;
         const RTAS_START: u8 = larp_shader::emit::sites::SLOT_RTAS;
         const RTAS_END: u8 = RTAS_START + larp_shader::emit::sites::RTAS_VIEWS;
         for &(slot, param) in &stage.root_srvs {
-            if slot >= RTAS_START {
+            if slot >= SYNTHETIC_SRV_START {
+                if slot == larp_shader::emit::SLOT_HEAP_VIEWS {
+                    match self.view_heap_start(list_ctx) {
+                        // SAFETY: an open list; table starts at slot 0 of the bound view heap.
+                        Some(start) => unsafe { self.sent.set(list, target_compute, param, Arg::Table, start) },
+                        None => once!("view heap: a shader reads buffers through one that is not set"),
+                    }
+                    continue;
+                }
                 if slot == larp_shader::emit::SLOT_TABLES {
                     if let Some(handle) = list_view {
                         // SAFETY: an open list; the slot is in the bound
@@ -5815,6 +6069,32 @@ impl State {
                 None
             }
         }
+    }
+
+    /// GPU descriptor handle of slot 0 of the bound view heap (for `SLOT_HEAP_VIEWS` table binding).
+    fn view_heap_start(
+        &self,
+        list_ctx: Option<(
+            &'static crate::descriptor::Heap,
+            &'static crate::descriptor::host::HostHeap,
+            usize,
+            bool,
+            u64,
+            u64,
+            Option<u64>,
+        )>,
+    ) -> Option<u64> {
+        let host = match list_ctx {
+            Some((_, host, ..)) => host,
+            None => self
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .map(|&h| crate::descriptor::heap(h as This))
+                .find(|h| !h.samplers())?
+                .host()?,
+        };
+        Some(host.gpu_start())
     }
 
     /// For a shader that reads buffers through descriptors from tables or
@@ -6646,6 +6926,10 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
+        let window_cull = p.window_cull;
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -6664,6 +6948,9 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list().Dispatch(x, y, z) },
+        }
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -9903,6 +10190,14 @@ impl State {
         let persistent = matches!(described, Described::Persistent(_));
         if persistent {
             let all = !stands || built.counts.moved != now.moved || cfg!(feature = "diagnostics");
+            if all {
+                for &e in built.entries.iter().take(48) {
+                    let k = e & tablefill::INDEX;
+                    if k < in_heap {
+                        crate::descriptor::expect_record(table + u64::from(k) * 32);
+                    }
+                }
+            }
             snapshot.capture(built, all, built.counts.dirty_mask(now), reads, halves, read);
         }
         // No driver calls, staging, residency waits or scratch uploads under
@@ -11619,6 +11914,10 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
+        let window_cull = kind == DISPATCH && p.window_cull;
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
             unsafe {
@@ -11641,6 +11940,9 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
+        }
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -13583,5 +13885,94 @@ mod lasts_tests {
         st.clear();
         assert!(super::drawn() >= before_d + 2);
         assert!(super::dispatched() >= before_c + 1);
+    }
+
+    #[test]
+    fn promo_cbv_cache_reuses_same_list_and_invalidates_on_list_change() {
+        let mut cache = super::PromoCbvCache::default();
+        assert_eq!(cache.get(1, 0x1000, 256, 256, false), None);
+        cache.insert(1, 0x1000, 256, 512, false, (0xDEAD_0000, 3));
+        assert_eq!(cache.get(1, 0x1000, 256, 256, false), Some((0xDEAD_0000, 3)));
+        assert_eq!(cache.get(1, 0x1000, 256, 512, false), Some((0xDEAD_0000, 3)));
+        // Larger `need` misses so scratch copy covers required bytes.
+        assert_eq!(cache.get(1, 0x1000, 256, 768, false), None);
+        // Different `in_place` mode or list_id misses.
+        assert_eq!(cache.get(1, 0x1000, 256, 256, true), None);
+        assert_eq!(cache.get(2, 0x1000, 256, 256, false), None);
+        cache.clear();
+        assert_eq!(cache.get(1, 0x1000, 256, 256, false), None);
+    }
+}
+
+/// `LARP_PROMO_CBV_CACHE` (default ON; `=0` opt-out): caches resolved promoted
+/// Root CBVs (`PROMO_CBV_SPACE`) within a single command list so repeated draws
+/// referencing the same frame-wide constant buffer skip redundant `regions::owned`
+/// locks and duplicate `defer_fill` scratch uploads.
+#[inline]
+fn opt_promo_cbv_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_PROMO_CBV_CACHE"))
+}
+
+#[derive(Clone, Copy, Default)]
+struct PromoCbvEntry {
+    list_id: u64,
+    address: u64,
+    size: u64,
+    need: u64,
+    in_place: bool,
+    gpu: u64,
+    delta: u32,
+}
+
+struct PromoCbvCache {
+    slots: [PromoCbvEntry; 32],
+}
+
+impl Default for PromoCbvCache {
+    fn default() -> Self {
+        Self {
+            slots: [PromoCbvEntry::default(); 32],
+        }
+    }
+}
+
+impl PromoCbvCache {
+    #[inline]
+    fn slot(address: u64, in_place: bool) -> usize {
+        let h = (address >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(in_place);
+        ((h >> 59) as usize) & 31
+    }
+
+    #[inline]
+    fn get(&self, list_id: u64, address: u64, size: u64, need: u64, in_place: bool) -> Option<(u64, u32)> {
+        let e = &self.slots[Self::slot(address, in_place)];
+        (e.list_id == list_id
+            && e.address == address
+            && e.size == size
+            && e.need >= need
+            && e.in_place == in_place
+            && e.gpu != 0)
+            .then_some((e.gpu, e.delta))
+    }
+
+    #[inline]
+    fn insert(&mut self, list_id: u64, address: u64, size: u64, need: u64, in_place: bool, pair: (u64, u32)) {
+        self.slots[Self::slot(address, in_place)] = PromoCbvEntry {
+            list_id,
+            address,
+            size,
+            need,
+            in_place,
+            gpu: pair.0,
+            delta: pair.1,
+        };
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for s in &mut self.slots {
+            s.gpu = 0;
+        }
     }
 }

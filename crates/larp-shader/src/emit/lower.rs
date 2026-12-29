@@ -33,7 +33,63 @@ mod halves;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+/// Shared room lighting for detailed interiors and distant window volumes (`night_windows`).
+#[path = "window_rooms.rs"]
+mod window_rooms;
 use super::meshexact::MeshExact;
+
+/// Whether screen-covering pixel shaders and frame-wide constant-in-place programs promote up to 4
+/// table constant buffers to Root CBVs (`space 2`) on NVIDIA (`LARP_PS_ROOT_CBV=0` disables).
+pub(super) fn ps_root_cbv_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PS_ROOT_CBV.with(|c| c.get()) {
+        return host_nvidia() && v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && *ON.get_or_init(|| std::env::var("LARP_PS_ROOT_CBV").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PS_ROOT_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_ps_root_cbv<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let prev = TEST_PS_ROOT_CBV.with(|c| c.replace(Some(on)));
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PS_ROOT_CBV.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+#[test]
+fn promo_cap_respects_ps_root_cbv_toggle() {
+    let ps_hash = 0x6318f669e4f17d65u64;
+    let expected_on = if host_nvidia() { 4 } else { 0 };
+    assert_eq!(with_ps_root_cbv(true, || promo_cap(HwStage::Ps, ps_hash)), expected_on);
+    assert_eq!(with_ps_root_cbv(false, || promo_cap(HwStage::Ps, ps_hash)), 0);
+}
+
+/// How many table constant buffers this program may promote to Root CBVs (`space 2`).
+fn promo_cap(stage: HwStage, hash: u64) -> usize {
+    if !ps_root_cbv_enabled() {
+        return 0;
+    }
+    if stage == HwStage::Ps && super::costly::pixel_root_cbvs(hash) {
+        return 4;
+    }
+    if matches!(stage, HwStage::Ps | HwStage::Cs) && super::costly::constants_in_place(hash) {
+        return 4;
+    }
+    0
+}
 
 type Why = &'static str;
 
@@ -298,6 +354,7 @@ pub(crate) struct Lowered {
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
+    pub promo_cbvs: Vec<super::PromoCbv>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
@@ -1021,6 +1078,8 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
+    /// Cached per-block night-window room lighting gains (`window_rooms.rs`).
+    window_gains: Option<(usize, [V; 3])>,
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
@@ -1070,11 +1129,16 @@ struct Lower<'a> {
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
-    /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
-    shifts: HashMap<(usize, Site, u8), V>,
+    /// ([`super::shader::SLOT_SHIFTS`]), by block, descriptor load, and whole-rows flag.
+    shifts: HashMap<(usize, Site, u8, bool), V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// Selected table CBVs promoted to Root CBVs (`space 2`), keyed by `(table_slot, table_dword)`.
+    promo_plan: HashMap<(u8, u16), super::PromoCbv>,
+    /// Entry-block handle and optional row delta (`None` for `constants_in_place`) per promoted
+    /// CBV register `b<reg>, space 2`.
+    promo_handles: HashMap<u8, (V, Option<V>)>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2816,7 +2880,27 @@ pub fn set_host_amd(on: bool) {
 
 /// Whether [`set_host_amd`] said the host GPU is AMD's.
 pub fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static HOST_RDNA1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is a discrete RDNA 1 card (RX 5000).
+pub fn set_host_rdna1(on: bool) {
+    HOST_RDNA1.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna1`] said the host GPU is an RDNA 1 card.
+pub fn host_is_rdna1() -> bool {
+    #[cfg(test)]
+    if let Some(rdna1) = TEST_HOST_RDNA1.get() {
+        return rdna1;
+    }
+    HOST_RDNA1.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2831,6 +2915,56 @@ pub fn set_host_rdna2(on: bool) {
 /// Whether [`set_host_rdna2`] said the host GPU is an RDNA 2 card.
 pub fn host_is_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is a discrete RDNA 4 card (RX 9000).
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna4`] said the host GPU is an RDNA 4 card.
+pub fn host_is_rdna4() -> bool {
+    #[cfg(test)]
+    if let Some(rdna4) = TEST_HOST_RDNA4.get() {
+        return rdna4;
+    }
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pure policy helper for [`amd_strict_fp`].
+pub(crate) fn amd_strict_fp_for(value: Option<&str>, is_amd: bool, is_rdna1: bool, is_rdna4: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false") =>
+        {
+            true
+        }
+        _ => is_amd && !is_rdna1 && !is_rdna4,
+    }
+}
+
+/// Whether strict console FP semantics (keeping full `legacy_mul` `0 * NaN = 0` guards and
+/// disabling aggressive FP contraction) are forced on AMD RDNA 2/3 GPUs to prevent black NaN
+/// lighting patches. Off on NVIDIA, Intel, RDNA 1 (validated without NaN patches), and RDNA 4;
+/// override via `LARP_AMD_FAST_FP=1|0`.
+pub fn amd_strict_fp() -> bool {
+    amd_strict_fp_for(
+        std::env::var("LARP_AMD_FAST_FP").ok().as_deref(),
+        host_is_amd(),
+        host_is_rdna1(),
+        host_is_rdna4(),
+    )
 }
 // BEGIN MESH EMULATION
 
@@ -2904,6 +3038,9 @@ thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
     /// ([`user_zero_wanted`]), whatever the host and the stage.
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_RDNA1: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_RDNA4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
@@ -3781,6 +3918,7 @@ impl<'a> Lower<'a> {
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            window_gains: None,
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
@@ -3828,6 +3966,8 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            promo_plan: HashMap::new(),
+            promo_handles: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -4491,6 +4631,7 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        self.promo_plan = self.select_promo_cbvs();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -4655,7 +4796,8 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let promo_cbvs = self.s.promo_cbvs.iter().map(|(c, _)| *c).collect();
+        let mut root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -4663,10 +4805,14 @@ impl<'a> Lower<'a> {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
+        if super::shader::heap_views_taken() {
+            root_srvs.push(super::shader::SLOT_HEAP_VIEWS);
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
             root_cbvs,
+            promo_cbvs,
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
@@ -5824,7 +5970,7 @@ impl<'a> Lower<'a> {
 
     #[inline]
     fn fast_fp(&self) -> bool {
-        super::shader_opt() & super::FAST_FP != 0
+        super::shader_opt() & super::FAST_FP != 0 && !amd_strict_fp()
     }
 
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
@@ -6383,6 +6529,7 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
+            && !amd_strict_fp()
             && !self.has_class_check
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3);
@@ -7249,6 +7396,26 @@ impl<'a> Lower<'a> {
         }
         if v.clamp {
             f = self.unary(7, f);
+        }
+        // CS_DistanceWindowEmissivesCulling partitions window volumes using four
+        // depth-pyramid samples; at long range that test can drop an entire visible
+        // facade. Force far-plane depth on both complementary paths while preserving
+        // frustum, clip positions, and raster depth tests.
+        if matches!(inst.machine.offset, 0xd00 | 0xe74)
+            && super::by_hash::current_hash() == 0xa1f6_cdf8_8749_60a9
+        {
+            let zero = self.s.m.f32(0.0f32.to_bits());
+            f = self.s.m.bin(self.cur, Bin::Mul, f, zero);
+        }
+        // Fast offset guard before matching the five night-window program hashes.
+        if matches!(
+            inst.machine.offset,
+            0x3b64 | 0x3b50 | 0x3b94
+                | 0x48bc | 0x486c | 0x48cc
+                | 0x5874 | 0x5848 | 0x58ac
+                | 0x6f0 | 0x6f4 | 0x6f8 | 0x718 | 0x71c | 0x720
+        ) {
+            f = self.window_emission(f, inst.machine.offset)?;
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
@@ -9376,7 +9543,8 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let rows = kind.is_some_and(|u| super::costly::whole_rows(u.stride));
+            let shift = self.view_shift_with(src, rows)?;
             let mut raw = Vec::new();
             for k in 0..count {
                 let b = self.cur;
@@ -9435,7 +9603,8 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let rows = kind.is_some_and(|u| super::costly::whole_rows(u.stride));
+            let shift = self.view_shift_with(src, rows)?;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -9467,6 +9636,50 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A promoted table constant view: bound directly as a Root CBV in `PROMO_CBV_SPACE`.
+        if let Some((h, delta)) = self.promo_cbv_for(src) {
+            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base + 4 * k;
+                        let row_idx = byte >> 4;
+                        let row = match rows.get(&row_idx) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = match delta {
+                                    None => self.s.m.i32(row_idx),
+                                    Some(d) if row_idx == 0 => d,
+                                    Some(d) => {
+                                        let rk = self.s.m.i32(row_idx);
+                                        self.s.m.bin(c, Bin::Add, rk, d)
+                                    }
+                                };
+                                let r = self.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    self.s.t.cbuf_ret,
+                                    59,
+                                    &[h, ri],
+                                );
+                                rows.insert(row_idx, r);
+                                r
+                            }
+                        };
+                        self.s.m.extract(c, row, (byte >> 2) & 3)
+                    }
+                    None => {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        self.cbuffer_dword_delta(h, delta, a)
+                    }
+                };
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
@@ -9885,9 +10098,18 @@ impl<'a> Lower<'a> {
 
     /// The dword at a computed byte address of a constant buffer.
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+        self.cbuffer_dword_delta(h, None, a)
+    }
+
+    /// The dword at a computed byte address of a constant buffer with an optional 16-byte row
+    /// delta (`None` when bound at the constant buffer's exact 256-byte aligned start).
+    fn cbuffer_dword_delta(&mut self, h: V, delta: Option<V>, a: V) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
-        let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let mut ri = self.s.m.bin(c, Bin::LShr, a, four);
+        if let Some(d) = delta {
+            ri = self.s.m.bin(c, Bin::Add, ri, d);
+        }
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -9908,6 +10130,138 @@ impl<'a> Lower<'a> {
             x = self.s.m.select(c, is, e, x);
         }
         x
+    }
+
+    /// Selects up to `promo_cap` most-read fixed table constant buffers to promote to Root CBVs
+    /// (`PROMO_CBV_SPACE`) on NVIDIA screen-covering pixel shaders and frame-wide shaders.
+    fn select_promo_cbvs(&self) -> HashMap<(u8, u16), super::PromoCbv> {
+        let cap = promo_cap(self.x.native.stage, super::by_hash::current_hash());
+        if cap == 0 {
+            return HashMap::new();
+        }
+        let mut stats: HashMap<(u8, u16), (u32, u32)> = HashMap::new();
+        let mut excluded: HashSet<(u8, u16)> = HashSet::new();
+        for d in &self.x.res.descriptors {
+            if d.role != Role::Resource {
+                continue;
+            }
+            let Some((slot, dword)) = self.table_place(&d.source) else {
+                continue;
+            };
+            let Ok(table_dword) = u16::try_from(dword) else {
+                continue;
+            };
+            let key = (slot, table_dword);
+            let Source::Loaded { load, .. } = &d.source else {
+                continue;
+            };
+            if self.x.res.waterfall.loads.contains(load) {
+                excluded.insert(key);
+                continue;
+            }
+            let Some(inst) = self
+                .x
+                .p
+                .blocks
+                .get(d.site.0)
+                .and_then(|b| b.insts.get(d.site.1))
+            else {
+                continue;
+            };
+            let used = self.used_kind(&d.source);
+            if let Some(rest) = inst.name().strip_prefix("s_buffer_load_dword")
+                && let Fields::Smem { offset, soffset, .. } = &inst.fields
+            {
+                if used.is_some_and(|u| u.kind != ResourceType::Cbv) {
+                    excluded.insert(key);
+                    continue;
+                }
+                let count = match rest {
+                    "" => 1u32,
+                    "x2" => 2,
+                    "x4" => 4,
+                    "x8" => 8,
+                    "x16" => 16,
+                    _ => {
+                        excluded.insert(key);
+                        continue;
+                    }
+                };
+                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && *offset >= 0 {
+                    let end = (*offset as u32).saturating_add(4 * count);
+                    if end > super::shader::PROMO_CBV_MAX_BYTES {
+                        excluded.insert(key);
+                        continue;
+                    }
+                    let e = stats.entry(key).or_insert((0, 0));
+                    e.0 = e.0.saturating_add(count);
+                    e.1 = e.1.max(end);
+                } else {
+                    let e = stats.entry(key).or_insert((0, 0));
+                    e.0 = e.0.saturating_add(count);
+                }
+            } else if used.is_some_and(|u| u.kind == ResourceType::Cbv)
+                && matches!(inst.fields, Fields::Buffer { format: None, .. })
+                && !inst.name().contains("_format_")
+            {
+                let e = stats.entry(key).or_insert((0, 0));
+                e.0 = e.0.saturating_add(1);
+            } else {
+                excluded.insert(key);
+            }
+        }
+        let mut ranked: Vec<((u8, u16), u32, u32)> = stats
+            .into_iter()
+            .filter(|(k, _)| !excluded.contains(k))
+            .map(|(k, (reads, max_bytes))| (k, reads, max_bytes))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(cap);
+        let mut out = HashMap::with_capacity(ranked.len());
+        for (reg, ((table_slot, table_dword), _, max_bytes)) in ranked.into_iter().enumerate() {
+            out.insert(
+                (table_slot, table_dword),
+                super::PromoCbv {
+                    reg: reg as u8,
+                    table_slot,
+                    table_dword,
+                    max_bytes,
+                },
+            );
+        }
+        out
+    }
+
+    /// Entry-block handle and optional row delta (`None` when `constants_in_place`) if `src` is a
+    /// table constant buffer promoted to a Root CBV in `PROMO_CBV_SPACE`.
+    fn promo_cbv_for(&mut self, src: &Source) -> Option<(V, Option<V>)> {
+        if self.promo_plan.is_empty() {
+            return None;
+        }
+        let (slot, dword) = self.table_place(src)?;
+        let table_dword = u16::try_from(dword).ok()?;
+        let &cbv = self.promo_plan.get(&(slot, table_dword))?;
+        if let Some(&pair) = self.promo_handles.get(&cbv.reg) {
+            return Some(pair);
+        }
+        let h = self.s.promo_cbv_handle(cbv);
+        let delta = if super::costly::constants_in_place(super::by_hash::current_hash()) {
+            None
+        } else {
+            let packed = self.host_word(RootType::Other(super::shader::USER_PROMO_DELTAS), 0, 0);
+            let entry = self.s.entry;
+            let shifted = if cbv.reg > 0 {
+                let sh = self.s.m.i32(4 * u32::from(cbv.reg));
+                self.s.m.bin(entry, Bin::LShr, packed, sh)
+            } else {
+                packed
+            };
+            let mask = self.s.m.i32(15);
+            Some(self.s.m.bin(entry, Bin::And, shifted, mask))
+        };
+        let pair = (h, delta);
+        self.promo_handles.insert(cbv.reg, pair);
+        Some(pair)
     }
 
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
@@ -10794,15 +11148,21 @@ impl<'a> Lower<'a> {
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        self.view_shift_with(src, false)
+    }
+
+    /// [`Self::view_shift`], with `rows = true` for structured views of 16-byte-multiple elements
+    /// in programs lowered with [`super::costly::whole_rows`] (zero shift outside `BYTES_IN_HEAP`).
+    fn view_shift_with(&mut self, src: &Source, rows: bool) -> Result<Option<V>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let key = (self.cur, *load, *first, rows);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.listed_shift(src, index, rows);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -10812,19 +11172,19 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift(src, index, rows)))
     }
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    fn listed_shift(&mut self, src: &Source, index: V, rows: bool) -> V {
         if !self.through_tables(src, false) {
-            return self.shift_at(index);
+            return if rows { self.s.m.i32(0) } else { self.shift_at(index) };
         }
         let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let shift = if rows { self.s.m.i32(0) } else { self.shift_at(index) };
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -15050,6 +15410,16 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            if let Some((h, delta)) = self.promo_cbv_for(src) {
+                self.note_constants(src, None);
+                for k in 0..count {
+                    let four = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, byte, four);
+                    let x = self.cbuffer_dword_delta(h, delta, a);
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             // A table's constant view: its bytes where they lie
             // ([`Self::table_constants`]).
             let placed = self.table_constants(src)?;
@@ -15090,7 +15460,8 @@ impl<'a> Lower<'a> {
         // no stride the code or the host knows, and stops below.)
         if (!typed || format.is_some())
             && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
+            && let Some(shift) =
+                self.view_shift_with(src, !uav && used.is_some_and(|u| super::costly::whole_rows(u.stride)))?
         {
             off = self.shifted(off, shift);
         }

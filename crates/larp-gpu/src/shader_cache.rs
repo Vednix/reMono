@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
+use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -184,7 +184,13 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
 // even when the environment is identical (reMono-rdna 48f5910).
 pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
     if larp_shader::emit::host_is_amd() {
-        hash.update(b"amd");
+        hash.update(b"amd-v2");
+        hash.update(&[
+            u8::from(larp_shader::emit::host_is_rdna1()),
+            u8::from(larp_shader::emit::host_is_rdna2()),
+            u8::from(larp_shader::emit::host_is_rdna4()),
+            u8::from(larp_shader::emit::amd_strict_fp()),
+        ]);
         if let Some(value) = larp_shader::emit::kills_go_on_key() {
             hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());
@@ -440,8 +446,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 1 did not distinguish translations made for 32-lane hosts;
+        // Version 2 did not encode `promo_cbvs` (`PROMO_CBV_SPACE`).
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -503,7 +510,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -614,6 +621,17 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.promo_cbvs.len() as u32);
+    for cbv in &s.promo_cbvs {
+        for value in [
+            u32::from(cbv.reg),
+            u32::from(cbv.table_slot),
+            u32::from(cbv.table_dword),
+            cbv.max_bytes,
+        ] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -699,6 +717,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut promo_cbvs = Vec::with_capacity(n.min(16));
+    for _ in 0..n {
+        promo_cbvs.push(PromoCbv {
+            reg: u8::try_from(r.word()?).ok()?,
+            table_slot: u8::try_from(r.word()?).ok()?,
+            table_dword: u16::try_from(r.word()?).ok()?,
+            max_bytes: r.word()?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -706,6 +734,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        promo_cbvs,
         root_srvs,
         root_uavs,
         root_indexed_views,
@@ -757,5 +786,37 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn encode_decode_round_trips_promo_cbvs() {
+        let shader = HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![1, 2, 3, 4],
+            user_data: vec![UserData {
+                index: 0,
+                slot: 0,
+                root: RootType::Other(larp_shader::emit::USER_PROMO_DELTAS),
+                dword: 0,
+            }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![1],
+            promo_cbvs: vec![
+                PromoCbv { reg: 0, table_slot: 2, table_dword: 8, max_bytes: 512 },
+                PromoCbv { reg: 1, table_slot: 2, table_dword: 24, max_bytes: 1024 },
+            ],
+            root_srvs: vec![252],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let encoded = encode(&shader);
+        let decoded = decode(&encoded).expect("vsh2 decode");
+        assert_eq!(decoded, shader);
     }
 }

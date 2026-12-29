@@ -558,9 +558,9 @@ struct Parts {
     mesh_emulated: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
-    /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, none, or this run's own.
-    samplers: &'static [u8],
+    /// What the static samplers' places and cross-process numbering are this run
+    /// (`super::samplers::markers`).
+    samplers: Vec<u8>,
     /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -583,7 +583,7 @@ impl Parts {
         part(&[u8::from(self.diagnostics)]);
         part(&[u8::from(self.mesh_emulated)]);
         part(&self.replacements);
-        part(self.samplers);
+        part(&self.samplers);
         for module in &self.modules {
             part(module);
         }
@@ -618,8 +618,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         diagnostics: cfg!(feature = "diagnostics"),
         mesh_emulated: host.mesh_emulated(),
         replacements: crate::shader_replace::identity(),
-        // After the host is made: its device primes the samplers.
-        samplers: super::samplers::identity(),
+        // After the host is made: its device primes the samplers and verifies their numbering.
+        samplers: super::samplers::markers(&host.device),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
@@ -747,7 +747,7 @@ mod tests {
             diagnostics: false,
             mesh_emulated: false,
             replacements: [3; 32],
-            samplers: b"title places",
+            samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -774,8 +774,8 @@ mod tests {
             ("diagnostics", |p| p.diagnostics = true),
             ("mesh emulated", |p| p.mesh_emulated = true),
             ("replacements", |p| p.replacements[5] ^= 1),
-            ("samplers refused", |p| p.samplers = b"this run's places"),
-            ("samplers unordered", |p| p.samplers = b"unordered"),
+            ("samplers refused", |p| p.samplers = b"this run's places".to_vec()),
+            ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),

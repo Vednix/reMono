@@ -26,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod cullfirst;
+pub(crate) mod nvapi;
 pub mod nvprofile;
 mod pix;
 mod made;
@@ -83,6 +84,42 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+
+/// Night-windows state word (`larp_shader::emit::USER_WINDOW_NIGHT`): lit-room share in bits `17..=23`.
+const WINDOWS_LIT: u32 = 15 << 17;
+/// Same bits when the option is off (keeps the title's original windows).
+const WINDOWS_OFF: u32 = larp_shader::emit::WINDOWS_OFF << 17;
+pub(crate) static WINDOW_NIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WINDOWS_OFF);
+static NIGHT_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables the experimental `night_windows` room-lighting option.
+pub fn ask_night_windows(on: bool) {
+    NIGHT_WINDOWS.store(on, std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        WINDOW_NIGHT.store(WINDOWS_OFF, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `night_windows` is currently active.
+pub fn night_windows() -> bool {
+    NIGHT_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Updates the evening seed (bits `0..=16`) and distant-window blend (`24..=31`) from the title's clock.
+pub fn set_window_night(night: u32) {
+    WINDOW_NIGHT.store(window_word(night_windows(), night), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn window_word(on: bool, night: u32) -> u32 {
+    if on { (night & 0xff01_ffff) | WINDOWS_LIT } else { WINDOWS_OFF }
+}
+
+#[cfg(test)]
+#[test]
+fn night_windows_leave_titles_own_while_off() {
+    assert_eq!((window_word(false, 0xff01_ffff) >> 17) & 0x7f, larp_shader::emit::WINDOWS_OFF);
+    assert_eq!(window_word(true, 0x80ff_ffff), 0x8001_ffff | (15 << 17));
+}
 mod drivercache;
 pub mod dxgi;
 pub mod fence;

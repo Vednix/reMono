@@ -90,6 +90,8 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Experimental per-room interior & distant window lighting at night (`larp_gpu::ask_night_windows`).
+    NightWindows,
 }
 
 impl Target {
@@ -117,6 +119,7 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::NightWindows => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -144,6 +147,7 @@ impl Target {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::NightWindows
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale => false,
@@ -687,6 +691,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "night_windows",
+        page: Page::Picture,
+        label: "Night windows",
+        about: "Experimental: lights interior rooms behind windows at night with nightly variation and extends distant street globe lamps. Off keeps default windows.",
+        target: Target::NightWindows,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NIGHT_WINDOWS"),
     },
     Setting {
         key: "draw_scale",

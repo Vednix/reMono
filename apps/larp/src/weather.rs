@@ -30,6 +30,7 @@ const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
 struct At {
     w: Weather,
     base: usize,
+    globe_model: bool,
 }
 
 static AT: OnceLock<At> = OnceLock::new();
@@ -199,7 +200,31 @@ unsafe fn put<T>(addr: usize, value: T) {
     unsafe { (addr as *mut T).write_unaligned(value) }
 }
 
+#[path = "globes.rs"]
+mod globes;
+
 impl At {
+    unsafe fn refresh_globe(&self) {
+        if !self.globe_model || !larp_gpu::night_windows() {
+            return;
+        }
+        const GLOBE: u64 = 0x0029_240b_6bd0_d6a0;
+        unsafe {
+            let lookup: extern "system" fn(u64, *mut u32, u32) -> usize =
+                std::mem::transmute(self.f(0x00bf810));
+            let mut index = 0x3f_ffff;
+            let model = lookup(GLOBE, &mut index, 0);
+            if model != 0
+                && get::<u64>(model + 0x60) == GLOBE
+                && get::<u32>(model + 0x48) == 0x409a_e3fc
+                && get::<f32>(model + 0x3c) == 60.0
+            {
+                put(model + 0x3c, 32.0_f32);
+                tracing::info!("lighting: using close globe model inside stable near range");
+            }
+        }
+    }
+
     fn g(&self, rva: usize) -> usize {
         self.base + rva
     }
@@ -314,6 +339,48 @@ fn time_of_day_fraction(dt: &DateTime) -> f32 {
         + (dt.second as f32) / 3600.0
         + (dt.ms as f32) / 3_600_000.0;
     h / 24.0
+}
+
+fn window_night(c: &DateTime) -> u32 {
+    const START: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let y = c.year - 1;
+    let leap = c.year % 4 == 0 && (c.year % 100 != 0 || c.year % 400 == 0);
+    let date = 365 * y + y / 4 - y / 100 + y / 400 + START[c.month as usize]
+        + i32::from(leap && c.month >= 2) + c.day;
+    (date - i32::from(c.hour < 12)) as u32
+}
+
+fn window_state(c: &DateTime) -> u32 {
+    let hours_from_noon = (time_of_day_fraction(c) * 24.0 - 12.0).abs();
+    let t = ((hours_from_noon - 5.0) / 2.0).clamp(0.0, 1.0);
+    let fade = (t * t * (3.0 - 2.0 * t) * 255.0).round() as u32;
+    window_night(c) | (fade << 24)
+}
+
+#[derive(Default)]
+struct WindowClock {
+    previous: Option<(u32, i32)>,
+    offset: i32,
+}
+
+impl WindowClock {
+    fn sample(&mut self, clock: &DateTime) -> u32 {
+        let state = window_state(clock);
+        let night = state & 0x00ff_ffff;
+        let day = night + u32::from(clock.hour < 12);
+        if let Some((prev, hour)) = self.previous.replace((day, clock.hour)) {
+            if day == prev {
+                if hour >= 18 && clock.hour < 6 {
+                    self.offset = self.offset.wrapping_add(1);
+                } else if hour < 6 && clock.hour >= 18 {
+                    self.offset = self.offset.wrapping_sub(1);
+                }
+            } else if day.abs_diff(prev) > 1 {
+                self.offset = 0;
+            }
+        }
+        (state & 0xff00_0000) | (night.wrapping_add_signed(self.offset) & 0x00ff_ffff)
+    }
 }
 
 fn clock_is_valid(c: &DateTime) -> bool {
@@ -921,6 +988,8 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
 extern "system" fn hook_update_dynamic() {
     let t = at();
 
+    unsafe { t.refresh_globe() };
+
     // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
     unsafe {
         let g = &t.w.globals;
@@ -955,6 +1024,16 @@ extern "system" fn hook_update_dynamic() {
         let clk = get::<DateTime>(t.g(g.clock));
         if !clock_is_valid(&clk) {
             return;
+        }
+
+        static CLOCK: std::sync::Mutex<WindowClock> = std::sync::Mutex::new(WindowClock {
+            previous: None,
+            offset: 0,
+        });
+        let sample = CLOCK.lock().unwrap_or_else(|e| e.into_inner()).sample(&clk);
+        larp_gpu::set_window_night(sample);
+        if larp_gpu::night_windows() {
+            globes::draw(t, sample >> 24);
         }
 
         // Prime the runtime `DayPattern` map once tables are populated.
@@ -1269,7 +1348,10 @@ pub fn install(blake3_hex: &str, base: usize) {
     ) {
         Ok(placed) => {
             // Publish `AT` ONLY after all 11 hooks succeed atomically.
-            let _ = AT.set(At { w, base });
+            let globe_model = blake3_hex.eq_ignore_ascii_case(
+                "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+            );
+            let _ = AT.set(At { w, base, globe_model });
             tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
         }
         Err(why) => {
@@ -1352,6 +1434,64 @@ mod tests {
         assert_eq!(patched.get(&(0x1000_0000 + w.find_weather_in_season.rva)).map(Vec::as_slice), Some(w.find_weather_in_season.entry));
         for orig in &origs {
             assert_eq!(orig.load(Ordering::Acquire), 0, "all trampoline pointers must be cleared on rollback");
+        }
+    }
+
+    #[test]
+    fn window_clock_tracks_hour_buttons_and_real_dates_both_ways() {
+        for advance_date in [false, true] {
+            let mut clock = super::WindowClock::default();
+            let start = super::DateTime {
+                year: 2026, month: 11, day: 10, hour: 23, ..Default::default()
+            };
+            let base = super::window_night(&start);
+            for t in (23..=191).chain((0..191).rev()) {
+                let c = super::DateTime {
+                    day: start.day + if advance_date { t / 24 } else { 0 },
+                    hour: t % 24, ..start
+                };
+                let result = clock.sample(&c);
+                assert_eq!(result & 0x00ff_ffff, base + ((t + 12) / 24) as u32 - 1);
+                assert_eq!(result >> 24, super::window_state(&c) >> 24);
+                assert_eq!(clock.sample(&c), result);
+            }
+        }
+    }
+
+    #[test]
+    fn distant_rooms_fade_without_reseeding() {
+        let state = |hour| super::window_state(&super::DateTime {
+            year: 2026, month: 11, day: 31, hour, ..Default::default()
+        });
+        assert_eq!(state(12) >> 24, 0);
+        assert_eq!(state(5) >> 24, 255);
+        assert_eq!(state(7) >> 24, 0);
+        assert_eq!(state(17) >> 24, 0);
+        assert_eq!(state(19) >> 24, 255);
+        assert_eq!(state(18) >> 24, 128);
+        assert_eq!(state(6) >> 24, 128);
+        assert_eq!(state(18) & 0x00ff_ffff, state(23) & 0x00ff_ffff);
+    }
+
+    #[test]
+    fn night_windows_follow_the_evening_date() {
+        let night = |year, month, day, hour| super::window_night(&super::DateTime {
+            year, month, day, hour, ..Default::default()
+        });
+        for ((y, m, d), (ny, nm, nd)) in [
+            ((2025, 11, 31), (2026, 0, 1)),
+            ((2024, 1, 28), (2024, 1, 29)),
+            ((2024, 1, 29), (2024, 2, 1)),
+            ((2100, 1, 28), (2100, 2, 1)),
+            ((2000, 1, 29), (2000, 2, 1)),
+            ((2026, 3, 30), (2026, 4, 1)),
+            ((2026, 5, 14), (2026, 5, 15)),
+        ] {
+            let evening = night(y, m, d, 23);
+            assert_eq!(evening, night(ny, nm, nd, 0));
+            assert_eq!(evening, night(ny, nm, nd, 11));
+            assert_eq!(evening + 1, night(ny, nm, nd, 12));
+            assert_eq!(evening + 1, night(ny, nm, nd, 23));
         }
     }
 }

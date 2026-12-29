@@ -556,6 +556,17 @@ struct CachedTranslated(*const Translated);
 unsafe impl Send for CachedTranslated {}
 unsafe impl Sync for CachedTranslated {}
 
+/// Rare per-stage binding metadata (`PROMO_CBV_SPACE` promoted CBVs and NVAPI op98
+/// extension UAV table) kept out-of-line so common `Stage` entries stay compact in L1D.
+pub(crate) struct StageExtras {
+    /// Promoted table CBVs (`space 2`): `(PromoCbv, host_root_param)`.
+    pub(crate) promo_cbvs: Vec<(larp_shader::emit::PromoCbv, u32)>,
+    /// Whether this stage reads promoted CBVs in place (`constants_in_place`, `delta = 0`).
+    pub(crate) promo_in_place: bool,
+    /// Root parameter of the NVAPI op98 extension UAV table (`u127, space99`) when bound.
+    pub(crate) nvapi_extn_param: Option<u32>,
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -569,6 +580,8 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Out-of-line rare bindings (promoted Root CBVs / NVAPI op98 slot).
+    pub(crate) extras: Option<Box<StageExtras>>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -590,6 +603,9 @@ pub(crate) struct Plan {
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
     pub(crate) structures: bool,
+    /// Hoisted from `Translated` to avoid pointer chasing in `State::bind_stage`.
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -717,6 +733,8 @@ impl Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            stores: t.stores,
+            stores_by_address: t.stores_by_address,
             biased,
             structure_user,
             table_used,
@@ -843,6 +861,9 @@ pub(crate) struct HostPipeline {
     pub(crate) has_lists: bool,
     /// Precomputed `stages.iter().any(|s| s.translated().stores)` for `execute_indirect`.
     pub(crate) stores: bool,
+    /// Precomputed check for `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`)
+    /// so `dispatch` / `execute_indirect` avoid per-dispatch hash string comparisons.
+    pub(crate) window_cull: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -1021,7 +1042,7 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
+        for (stage_idx, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad, fallback)?;
             let t = &translated.host;
             let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
@@ -1032,6 +1053,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                extras: None,
                 walks_listed: !translated.replaced
                     && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
@@ -1052,6 +1074,32 @@ impl HostPipeline {
                     },
                     ShaderVisibility: visibility,
                 });
+            }
+            if !t.promo_cbvs.is_empty() {
+                let promo_in_place = u64::from_str_radix(&shader.hash, 16)
+                    .is_ok_and(larp_shader::emit::constants_in_place);
+                let ex = stage.extras.get_or_insert_with(|| {
+                    Box::new(StageExtras {
+                        promo_cbvs: Vec::with_capacity(t.promo_cbvs.len()),
+                        promo_in_place,
+                        nvapi_extn_param: None,
+                    })
+                });
+                ex.promo_in_place = promo_in_place;
+                for &cbv in &t.promo_cbvs {
+                    ex.promo_cbvs.push((cbv, params.len() as u32));
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(cbv.reg),
+                                RegisterSpace: larp_shader::emit::PROMO_CBV_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                }
             }
             for (slots, kind, out) in [
                 (
@@ -1086,19 +1134,19 @@ impl HostPipeline {
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                            && matches!(
+                                slot,
+                                larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_HEAP_VIEWS
+                            )
                     };
+                    let heap_views = !uav && slot == larp_shader::emit::SLOT_HEAP_VIEWS;
                     if tabled {
-                        // Descriptors for both `SLOT_TABLES` and root UAV
-                        // one-view tables are written before
-                        // `Set*RootDescriptorTable` and held in `self.dynamic`
-                        // until GPU execution finishes (never volatile). For
-                        // `SLOT_TABLES`, the scratch chunk is CPU-written
-                        // before `ExecuteCommandLists` and read-only on the
-                        // GPU, unlocking scalar/uniform constant-cache loads
-                        // on NVIDIA Ampere.
                         let range_flags = if uav {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        } else if heap_views {
+                            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         };
@@ -1108,9 +1156,13 @@ impl HostPipeline {
                             } else {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                             },
-                            NumDescriptors: 1,
-                            BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
+                            NumDescriptors: if heap_views { u32::MAX } else { 1 },
+                            BaseShaderRegister: if heap_views { 0 } else { u32::from(slot) },
+                            RegisterSpace: if heap_views {
+                                larp_shader::emit::HEAP_VIEWS_SPACE
+                            } else {
+                                ROOT_CBV_SPACE
+                            },
                             Flags: range_flags,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
@@ -1176,6 +1228,41 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            if compute.is_some()
+                && crate::nvapi::rt_positions_qualified()
+                && dxils
+                    .get(stage_idx)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(crate::nvapi::uses_nvapi_op98)
+            {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: crate::nvapi::NVAPI_EXTN_REGISTER,
+                    RegisterSpace: crate::nvapi::NVAPI_EXTN_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let ex = stage.extras.get_or_insert_with(|| {
+                    Box::new(StageExtras {
+                        promo_cbvs: Vec::new(),
+                        promo_in_place: false,
+                        nvapi_extn_param: None,
+                    })
+                });
+                ex.nvapi_extn_param = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1254,7 +1341,12 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
+            let native_nvapi = bound
+                .first()
+                .and_then(|s| s.extras.as_deref())
+                .is_some_and(|e| e.nvapi_extn_param.is_some());
+            let salt = if native_nvapi { "nvapi-u127-s99" } else { "" };
+            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], salt);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1263,9 +1355,20 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |attempt| unsafe {
-                    let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
-                    attempt.create(PipelineDesc::Compute(&host.device, &desc))
+                |attempt| {
+                    let _nvapi_slot = native_nvapi
+                        .then(|| {
+                            crate::nvapi::enter_extn_slot_space(
+                                &host.device,
+                                crate::nvapi::NVAPI_EXTN_REGISTER,
+                                crate::nvapi::NVAPI_EXTN_SPACE,
+                            )
+                        })
+                        .transpose()?;
+                    unsafe {
+                        let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
+                        attempt.create(PipelineDesc::Compute(&host.device, &desc))
+                    }
                 },
             );
             let pso = match made {
@@ -1302,6 +1405,7 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             let has_lists = bound.iter().any(|s| s.plan.lists);
             let stores = bound.iter().any(|s| s.translated().stores);
+            let window_cull = bound.first().is_some_and(|s| s.shader.hash == "a1f6cdf8874960a9");
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -1314,6 +1418,7 @@ impl HostPipeline {
                 stages: bound,
                 has_lists,
                 stores,
+                window_cull,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1404,6 +1509,7 @@ impl HostPipeline {
                 stages: bound,
                 has_lists,
                 stores,
+                window_cull: false,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1576,6 +1682,7 @@ impl HostPipeline {
             stages: bound,
             has_lists,
             stores,
+            window_cull: false,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
@@ -1704,6 +1811,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                extras: None,
                 walks_listed: !translated.replaced
                     && !t
                         .root_srvs
@@ -1730,6 +1838,32 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            if !t.promo_cbvs.is_empty() {
+                let promo_in_place = u64::from_str_radix(&shader.hash, 16)
+                    .is_ok_and(larp_shader::emit::constants_in_place);
+                let ex = stage.extras.get_or_insert_with(|| {
+                    Box::new(StageExtras {
+                        promo_cbvs: Vec::with_capacity(t.promo_cbvs.len()),
+                        promo_in_place,
+                        nvapi_extn_param: None,
+                    })
+                });
+                ex.promo_in_place = promo_in_place;
+                for &cbv in &t.promo_cbvs {
+                    ex.promo_cbvs.push((cbv, params.len() as u32));
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(cbv.reg),
+                                RegisterSpace: larp_shader::emit::PROMO_CBV_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                }
+            }
             for (slots, kind, out) in [
                 (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage.root_cbvs),
                 (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage.root_srvs),
@@ -1743,11 +1877,18 @@ impl HostPipeline {
                             || crate::rt::is_positions_slot(slot))
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV
-                            && slot == larp_shader::emit::SLOT_TABLES
+                            && matches!(
+                                slot,
+                                larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_HEAP_VIEWS
+                            )
                     };
+                    let heap_views = !uav && slot == larp_shader::emit::SLOT_HEAP_VIEWS;
                     if tabled {
                         let range_flags = if uav {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        } else if heap_views {
+                            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         };
@@ -1757,9 +1898,13 @@ impl HostPipeline {
                             } else {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                             },
-                            NumDescriptors: 1,
-                            BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
+                            NumDescriptors: if heap_views { u32::MAX } else { 1 },
+                            BaseShaderRegister: if heap_views { 0 } else { u32::from(slot) },
+                            RegisterSpace: if heap_views {
+                                larp_shader::emit::HEAP_VIEWS_SPACE
+                            } else {
+                                ROOT_CBV_SPACE
+                            },
                             Flags: range_flags,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
@@ -2145,6 +2290,7 @@ impl HostPipeline {
             stages: gfx_stages,
             has_lists,
             stores,
+            window_cull: false,
             name: format!("{shaders:?}").into(),
             slots: 0,
             inputs: Arc::from([]),

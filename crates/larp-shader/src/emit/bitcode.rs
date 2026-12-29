@@ -8,9 +8,13 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod field_rows;
+mod heap_views;
+mod host_multiplies;
 pub mod loops;
 pub mod opt;
 mod pairs;
+mod roomy_addresses;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -300,6 +304,8 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Whether this module is a pixel shader (`Shader::new(true)`).
+    pixel: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -328,6 +334,10 @@ impl Module {
         self.types.push(def.clone());
         self.type_ids.insert(def, t.0);
         t
+    }
+
+    pub(crate) fn set_pixel(&mut self, pixel: bool) {
+        self.pixel = pixel;
     }
 
     pub fn void(&mut self) -> Ty {
@@ -440,6 +450,10 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    pub(super) fn is_undef(&self, v: V) -> bool {
+        matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
     }
 
     /// The value of an f32 constant; `None` for anything else.

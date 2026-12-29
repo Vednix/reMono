@@ -71,6 +71,11 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
+/// The active blob entries folder (`blobs/`, `blobs-pix/`, or `blobs-<host>/`), if configured.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
+    entries()
+}
+
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
@@ -451,11 +456,6 @@ thread_local! {
 /// on this thread, whether made, loaded or passed over.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
-}
-
-/// The folder this run's blobs are kept in, if a cache folder is configured.
-pub(crate) fn entries_dir() -> Option<&'static Path> {
-    entries()
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a

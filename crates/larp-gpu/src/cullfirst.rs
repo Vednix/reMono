@@ -53,12 +53,25 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchNoCull")
         || has("CullMaskPass")
         || n == "CS_Visibility"
+        || n == "CS_DistanceWindowEmissivesCulling"
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
 /// (compute and pixel programs only).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+}
+
+/// Protects the five night-window interior and distant shaders from asynchronous pipeline skips.
+pub(crate) fn window_draw(hash: &str) -> bool {
+    matches!(
+        hash,
+        "81749e9de9a48b7b"
+            | "5661fc67ffeefd94"
+            | "2deec721a63fe8a5"
+            | "7bdefdfde461f6e3"
+            | "ee41ebc3eb3fbbdc"
+    )
 }
 
 /// `LARP_CULL_FIRST` (on by default).
@@ -98,10 +111,17 @@ mod tests {
             "x:CS_BatchCullMeshlets_Prev_deadbeef",
             "CS_Tree_BatchCull",
             "CS_Visibility",
+            "group:CS_DistanceWindowEmissivesCulling_8ff56a6e",
             "CS_CullMaskPass",
         ] {
             assert!(in_chain(n), "{n}");
         }
+        assert!(window_draw("2deec721a63fe8a5"));
+        assert!(window_draw("7bdefdfde461f6e3"));
+        assert!(window_draw("ee41ebc3eb3fbbdc"));
+        assert!(window_draw("81749e9de9a48b7b"));
+        assert!(window_draw("5661fc67ffeefd94"));
+        assert!(!window_draw("7bdefdfde461f6e4"));
         for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
             assert!(!in_chain(n), "{n}");
         }

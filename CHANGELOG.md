@@ -2,6 +2,40 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.0
+
+**Shader Engine 2.0** milestone — **1 single clean shader-translator upgrade** (`translator-id: 6cadb3d8a3153d27e441bc0eaa9df634`) with **automatic full purge of legacy DXIL/blobs** (preserving `drawn-pipelines.txt`, `quad-pipelines.txt`, saves, and settings) and **`8–12×` faster Ultra-Fast (`~8k–10k`) first-start compilation**. Delivers **`+3.81%` native FPS** / **`+5.58%` 1% Low** (`-4.23%` CPU/frame) at 1440p Series X RT and **`+2.93%` native FPS** / **`+10.91%` 1% Low** (`-9.83%` p99 frametime) at 4K PS5 Pro RT+RR in balanced VIrage Downtown A-B-B-A vs `v1.2.26`, **`-12%` to `-37%` faster individual GPU pixel/compute passes** (`LARP_CARD_TIMES=1`), **`-180` to `-215 MB` Ray Tracing VRAM saved** via native NVAPI `op98` RT triangle-vertex fetch, **`Carregando` vs `Compilando`** pipeline-pill distinction with silent background drain, and full AMD RDNA 1/2/3/4 shader & stability hardening.
+
+> **One-Time Shader Rebuild (`v1.2.x → v1.3.0`):** Because Shader Engine 2.0 modernizes the DXIL translator (`6cadb3d8a3153d27e441bc0eaa9df634`), reMono Launcher automatically deletes obsolete `v1.2.x` DXIL files and old `blobs-*` caches before compiling the new **Ultra-Fast (`~8k–10k`)** set (~2–6 min, zero wasted SSD space). All subsequent `v1.3.x` updates will preserve this `translator-id`.
+
+### Shader Engine 2.0 (`crates/larp-shader`, `shaders/replace`)
+- **DXIL Translator & Optimizer Overhaul (32-lane NVIDIA & 64-lane AMD validated; RDNA 1 `+canon-br` preserved):**
+  - **Root CBV Promotion (`promo_cap` / `LARP_PROMO_CBV`):** Promotes hot constant buffers to direct root CBVs across full-screen pixel & compute shaders (`constants_in_place` + `promo_in_place`), cutting final-composite and post-processing GPU pass cost by up to **`-37.3%`** (`pixel 8866d7d19733564c: 0.338 → 0.212 ms`, `pixel 19acd330dacc8f32: 1.240 → 0.863 ms`, `compute 8bbcbda6008eaa37: 0.444 → 0.300 ms`).
+  - **16-Byte Vector Loads (`field_rows.rs`), Heap Raw Buffer Views (`heap_views.rs`), Zero-Safe Fused Multiplies (`host_multiplies.rs`) & Shared Address Limits (`roomy_addresses.rs`):** Reduces scalar buffer fetches, eliminates redundant bounds checks, and lowers ALU/memory pressure across both RT and 4 GB Non-RT `mesh_emu` workloads (`mesh compute: 6.305 → 6.048 ms`, `pixel 1cd9bc63: -16.0%`).
+  - **Costly Pass & Parallel Shadow-Classifier Optimization (`costly.rs`, `opt.rs`, `lower.rs`):** Parallel clear in shadow ray classifiers, modern DXIL cleanup passes (`lds_init`, `phi_forwarders`, `use_recompute`, `wavec_barriers`, `quad_perm`), and optional **`night_windows`** (`window_rooms.rs`, `LARP_NIGHT_WINDOWS=1`) + `globes.rs` interior window-globe hook.
+- **AMD RDNA 1 / 2 / 3 / 4 Compatibility & Stability (`crates/larp-shader`, `crates/larp-gpu/src/descriptor/host.rs`, `barriers.rs`):**
+  - Preserves `waveReadLaneFirst` + `nonUniformIndex` semantics, marks coherent UAVs (`0x4000`), expands the shader-visible descriptor heap for 1M views (preventing RDNA 2/3 `0x887A0006` in-world GPU page faults), and applies AMD strict-FP NaN protection (`amd_strict_fp`) while keeping `reMono`'s RDNA 1 `+canon-br` branch canonicalizer 100% intact.
+- **NVAPI `op98` Native RT Triangle-Vertex Fetch (`crates/larp-gpu/src/nvapi.rs`, `rt.rs`, `shader-replace/nvapi/*.dxil`):**
+  - Fetches BLAS triangle vertices directly via NVAPI `op98` on NVIDIA DXR GPUs with a 0-ULP boot self-test and `ALLOW_DATA_ACCESS_EX`, removing CPU/GPU shadow vertex copies to save **`-192 MB` (`-40%`) Ray Tracing VRAM** at 1440p (`480.5 → 288.5 MB`) and **`-180 MB` (`-38%`)** at 4K PS5 Pro RT+RR with **`0%` CPU overhead** (`LARP_NVAPI_OP98=0` opt-out).
+
+### Engine CPU, Pipeline Cache & Overlay (`reMono.exe`)
+- **Hot-Path CPU & Promoted-CBV Cache (`pipeline/host.rs`, `draw.rs`, `shadow.rs`, `descriptor.rs`):**
+  - Packed optional `Stage` fields (`promo_cbvs`, `promo_in_place`, `nvapi_extn_param`) into `Option<Box<StageExtras>>` (`-32 B` per `Stage`), moved `bind_stage_extras` / `resolve_promo_cbv` out-of-line (`#[inline(never)]`), hoisted `stores` / `stores_by_address` into `Plan`, and precomputed `HostPipeline::window_cull`.
+  - Added a 32-slot direct-mapped per-command-list **`PromoCbvCache`** (`LARP_PROMO_CBV_CACHE=0` opt-out) with `upload_blocks` & `shadow::fed_kept` fast paths and software prefetching on persistent descriptor stripes/records (`descriptor::expect_record`), turning a `-3.17%` pre-optimization overhead into a **`+3.81%` native FPS / `+5.58%` 1% Low** win over `v1.2.26` (`-4.23%` CPU/frame).
+- **Distinct `Loading` vs `Compiling` Pipeline Pill & Silent Deferred Drain (`pipeline/make.rs`, `overlay/perf_ui.rs`):**
+  - The top pipeline toast now clearly distinguishes **`Loading Pipelines` / `Carregando Pipelines`** (Cyan → Mint, disk cache hits) from **`Compiling Pipelines` / `Compilando Pipelines`** (Amber → Pink, active GPU PSO compilation with 2-second hysteresis), eliminating the misleading impression of continuous recompilation.
+  - Deduplicated background `spawn_deferred_drain()` with gentle pacing (`BATCH = 8`, `300 ms`) on the last 2 logical cores so deferred background warming never pops up intrusive top-bar notifications during gameplay while foreground `REQUESTED` draws still promote immediately.
+- **NVIDIA `sampler_order` Cache Guard (`pipeline/samplers.rs`, `pipeline/sampler_order.rs`, `pipeline/blobs.rs`, `pipeline/manifest.rs`):**
+  - Proofs sampler-table layout order in pipeline blob keys so driver/cache sampler-order mismatches can never corrupt textures across cache reuse.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Seamless `v1.3.0` Migration & Legacy Cache Purge (`shaders.rs`, `process.rs`):**
+  - Detects the new `v1.3.0` `translator-id` (`6cadb3d8a3153d27e441bc0eaa9df634`) and automatically removes obsolete `v1.2.x` `cache/shaders/` DXIL files, old `cache/pipelines/blobs-*` directories, and stale `predicted-catalog/` before building the compact **Ultra-Fast (`~8k–10k`)** cache — zero wasted disk space, while strictly keeping `drawn-pipelines.txt`, `quad-pipelines.txt`, saves, mods, and `settings.ini`.
+  - Gates `shader-replace/nvapi/` fingerprinting strictly to NVIDIA DXR GPUs so AMD and non-RT GPUs never experience false cache-invalidation alerts.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.3.0+`).
+
 ## 1.2.26
 
 Massive pre-`1.3.0` engine & Launcher milestone — **`+2.02%` native FPS** and **`-2.96%` 1% Low frametime** (`-2.34%` CPU/frame) in balanced VIrage A-B-B-A vs `v1.2.25`, **`-1.52 GB` (`-84%`) reduction in `Heaps Free Space`** at 4K PS5 Pro RT+RR+FG (`1,800 → 282 MB`), **`8–12×` faster Ultra-Fast (`~10k`) first-start shader compilation** (`7,832` essential pipelines + silent background drain), bounded scene-cut mip drain/compaction, Intel XeSS `3.0.2` FG live toggle + `PacingMode::Even`, AMD non-RDNA4 FSR `3.1.x` default + persistent `faulted-pipelines.txt`, and Launcher quality-of-life upgrades — **last `v1.2.x` release preserving `100%` shader & pipeline-cache compatibility** on NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild).

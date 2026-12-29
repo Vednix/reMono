@@ -56,13 +56,22 @@ pub struct PerfRow {
     pub note: Option<String>,
 }
 
-/// Top-of-screen Neon Sunset Glass translucent toast for shader/pipeline compilation progress.
+/// Whether the top-center pipeline pill reflects fast cache blob loads or active
+/// GPU shader/PSO compilation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineToastKind {
+    Loading,
+    Compiling,
+}
+
+/// Top-of-screen Neon Sunset Glass translucent toast for shader/pipeline progress.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineToast {
     pub label: String,
     pub count: String,
     pub fraction: f32,
     pub tick: u32,
+    pub kind: PipelineToastKind,
 }
 
 /// Top-of-screen Neon Sunset Glass translucent toast for live hotkey feedback.
@@ -629,14 +638,22 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     c.into_floating()
 }
 
-/// Renders the modern top-center Neon Sunset Glass "Compiling Pipelines" pill toast.
+/// Renders the modern top-center Neon Sunset Glass pipeline progress pill toast,
+/// distinguishing calm cache loading (Cyan -> Mint) from active compilation (Amber -> Pink).
 pub(crate) fn render_toast(toast: &PipelineToast, output_w: u32, output_h: u32) -> FloatingPicture {
     const BG_DARK: [u8; 3] = [10, 15, 27];
     const TRACK: [u8; 3] = [26, 36, 58];
     const CYAN: [u8; 3] = [56, 189, 248];
+    const MINT: [u8; 3] = [52, 211, 153];
+    const AMBER: [u8; 3] = [251, 191, 36];
     const PINK: [u8; 3] = [244, 114, 182];
     const FG: [u8; 3] = [241, 245, 249];
     const BORDER: [u8; 3] = [148, 163, 184];
+
+    let (accent_l, accent_r) = match toast.kind {
+        PipelineToastKind::Loading => (CYAN, MINT),
+        PipelineToastKind::Compiling => (AMBER, PINK),
+    };
 
     let design_w: f32 = 304.0;
     let design_h: f32 = 42.0;
@@ -649,26 +666,26 @@ pub(crate) fn render_toast(toast: &PipelineToast, output_w: u32, output_h: u32) 
 
     let r = 13.0 * k;
     c.fill_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r, BG_DARK, 0.90);
-    c.radial_glow(pw as f32 * 0.12, ph as f32 * 0.5, 68.0 * k, CYAN, 0.16, r);
-    c.radial_glow(pw as f32 * 0.90, ph as f32 * 0.5, 68.0 * k, PINK, 0.12, r);
-    c.stroke_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r, (1.0 * k).max(1.0), CYAN, PINK, 0.34);
+    c.radial_glow(pw as f32 * 0.12, ph as f32 * 0.5, 68.0 * k, accent_l, 0.16, r);
+    c.radial_glow(pw as f32 * 0.90, ph as f32 * 0.5, 68.0 * k, accent_r, 0.12, r);
+    c.stroke_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r, (1.0 * k).max(1.0), accent_l, accent_r, 0.34);
 
-    // Animated glowing cyan spinner ring on the left
+    // Animated glowing spinner ring on the left
     let spin_cx = 21.0 * k;
     let spin_cy = 18.5 * k;
     let spin_r = 6.5 * k;
     c.stroke_arc(spin_cx, spin_cy, spin_r, (1.8 * k).max(1.2), 0.0, std::f32::consts::TAU, BORDER, 0.18);
     let phase = (toast.tick as f32) * 0.45;
-    c.stroke_arc(spin_cx, spin_cy, spin_r, (2.2 * k).max(1.4), phase, std::f32::consts::TAU * 0.72, CYAN, 0.96);
+    c.stroke_arc(spin_cx, spin_cy, spin_r, (2.2 * k).max(1.4), phase, std::f32::consts::TAU * 0.72, accent_l, 0.96);
 
     // Label + right-aligned tabular count
     let lbl_x = 35.0 * k;
     let lbl_y = 10.5 * k;
-    let cnt_w = c.text_ui(Face::Ui, (design_w - 14.0) * k, lbl_y, 13.0 * k, 700, CYAN, 1.0, Align::Right, &toast.count);
+    let cnt_w = c.text_ui(Face::Ui, (design_w - 14.0) * k, lbl_y, 13.0 * k, 700, accent_l, 1.0, Align::Right, &toast.count);
     let lbl_fit = Canvas::fit_text(Face::Ui, 13.0 * k, 600, &toast.label, (design_w - 56.0) * k - cnt_w);
     c.text_ui(Face::Ui, lbl_x, lbl_y, 13.0 * k, 600, FG, 1.0, Align::Left, &lbl_fit);
 
-    // Ultra-thin rounded Cyan -> Pink progress bar tucked cleanly along the bottom
+    // Ultra-thin rounded gradient progress bar tucked cleanly along the bottom
     let bar_x = 14.0 * k;
     let bar_y = 33.0 * k;
     let bar_w = (design_w - 28.0) * k;
@@ -676,7 +693,7 @@ pub(crate) fn render_toast(toast: &PipelineToast, output_w: u32, output_h: u32) 
     c.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, TRACK, 0.90);
     let fill_w = (bar_w * toast.fraction.clamp(0.0, 1.0)).max(if toast.fraction > 0.0 { bar_h } else { 0.0 });
     if fill_w > 0.5 {
-        c.fill_rounded_gradient_h(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, CYAN, PINK, 0.98);
+        c.fill_rounded_gradient_h(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, accent_l, accent_r, 0.98);
     }
 
     c.into_floating()
@@ -934,6 +951,14 @@ mod tests {
             count: "142 / 260".into(),
             fraction: 142.0 / 260.0,
             tick: 7,
+            kind: PipelineToastKind::Compiling,
+        };
+        let load_toast = PipelineToast {
+            label: "Loading Pipelines".into(),
+            count: "640 / 780".into(),
+            fraction: 640.0 / 780.0,
+            tick: 3,
+            kind: PipelineToastKind::Loading,
         };
         for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let pc = render(&compact, w, h, 100);
@@ -941,11 +966,13 @@ mod tests {
             let psp = render(&sparkline, w, h, 100);
             let pa = render(&advanced, w, h, 100);
             let pt = render_toast(&toast, w, h);
+            let plt = render_toast(&load_toast, w, h);
             assert!(pa.width > ps.width && pa.width <= w * 2 / 5 && pa.height < h);
             assert!(pc.width <= w / 3 && pc.height < h / 2);
             assert!(ps.width <= w / 3 && ps.height < h);
             assert!(psp.width == ps.width && psp.height == ps.height);
             assert!(pt.width < w / 2 && pt.height < h / 8);
+            assert!(plt.width == pt.width && plt.height == pt.height);
             if let Ok(dir) = std::env::var("REMONO_OVERLAY_PREVIEW")
                 && (w, h) == (2560, 1440)
             {

@@ -2264,6 +2264,23 @@ pub(crate) enum DecodedRecord {
     Constant(u64, u32),
 }
 
+/// Prefetches both the descriptor stripe seqlock and the 32-byte view record at
+/// `handle` into L1 cache ahead of [`record_words`] (`PREFETCH` never faults).
+#[inline]
+pub(crate) fn expect_record(handle: u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: prefetch hints are architecturally non-faulting and read no visible state.
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>((&raw const *stripe(handle)).cast());
+            _mm_prefetch::<_MM_HINT_T0>(handle as *const i8);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = handle;
+}
+
 /// Takes a coherent snapshot of the view slot for table comparison and decoding.
 #[inline]
 pub(crate) fn record_words(handle: u64) -> [u64; 4] {

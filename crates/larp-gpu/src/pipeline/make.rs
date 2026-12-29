@@ -308,6 +308,11 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Currently sitting in the worker queue from low-priority background
+    /// deferred catalog drain ([`spawn_deferred_drain`]); cleared on completion
+    /// or promotion to a foreground `REQUESTED` draw so silent background warming
+    /// does not pop up the top-center gameplay progress toast.
+    deferred_queued: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -356,6 +361,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            deferred_queued: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -375,6 +381,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            deferred_queued: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -1243,7 +1250,7 @@ fn make_here(p: &Pending) {
     p.make_caught();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1380,7 +1387,17 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        start_inner(p, QUEUED, false);
+    }
+}
+
+/// Low-priority silent background enqueue from [`spawn_deferred_drain`].
+fn queue_deferred(p: &Arc<Pending>) {
+    if p.warmed.load(Ordering::Relaxed) || p.made.get().is_some() {
+        return;
+    }
+    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+        start_inner(p, QUEUED, true);
     }
 }
 
@@ -1395,10 +1412,10 @@ fn lazy_pipelines() -> bool {
 }
 
 /// Startup prewarm tier (`LARP_PREWARM_TIER`):
-/// - `Essential`: compiles only compute + bake + cull + embedded prologue/city
-///   seed + previously drawn pipelines (~8k-11k) before entering the world,
-///   deferring remaining catalog entries to background drain during gameplay.
-/// - `Full`: warms the entire catalog upfront (legacy behavior).
+/// - `Essential` (default): compiles/loads only compute + bake + cull + embedded
+///   prologue/city seed + previously drawn pipelines (~8k-11k) before entering the
+///   world, deferring remaining catalog entries to low-priority background drain.
+/// - `Full` (`LARP_PREWARM_TIER=full`): queues the entire catalog (~100k+) upfront.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrewarmTier {
     Essential,
@@ -1407,11 +1424,11 @@ pub(crate) enum PrewarmTier {
 
 fn parse_prewarm_tier(raw: Option<&str>) -> PrewarmTier {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return PrewarmTier::Full;
+        return PrewarmTier::Essential;
     };
     match s.to_ascii_lowercase().as_str() {
-        "essential" | "fast" | "ultra" | "ultrafast" | "10k" | "1" => PrewarmTier::Essential,
-        _ => PrewarmTier::Full,
+        "full" | "all" | "legacy" | "0" | "off" | "false" => PrewarmTier::Full,
+        _ => PrewarmTier::Essential,
     }
 }
 
@@ -1461,6 +1478,18 @@ fn spawn_deferred_drain() {
     if pending.is_empty() {
         return;
     }
+    let mut seen: HashSet<usize> = HashSet::with_capacity(pending.len());
+    let pending: Vec<Arc<Pending>> = pending
+        .into_iter()
+        .filter(|p| {
+            p.made.get().is_none()
+                && !p.warmed.load(Ordering::Relaxed)
+                && seen.insert(Arc::as_ptr(p) as usize)
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
     let count = pending.len();
     tracing::info!(
         deferred = count,
@@ -1488,10 +1517,10 @@ fn spawn_deferred_drain() {
             // Wait briefly so initial world entry frames settle first.
             std::thread::sleep(Duration::from_secs(5));
             let mut idx = 0usize;
-            const BATCH: usize = 24;
+            const BATCH: usize = 8;
             while idx < pending.len() {
                 if REQUESTED_BURST.load(Ordering::Relaxed)
-                    || WAITING.load(Ordering::Relaxed) >= 16
+                    || WAITING.load(Ordering::Relaxed) >= 8
                     || avail_memory_headroom()
                         .map(|(c, p)| c.min(p))
                         .is_some_and(|avail| avail < RESUME_BYTES)
@@ -1501,10 +1530,10 @@ fn spawn_deferred_drain() {
                 }
                 let end = (idx + BATCH).min(pending.len());
                 for p in &pending[idx..end] {
-                    queue(p);
+                    queue_deferred(p);
                 }
                 idx = end;
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(300));
             }
             tracing::info!(deferred = count, "pipelines: background deferred drain queued all entries");
         });
@@ -1544,8 +1573,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if !p.computes() && (prior_draws().contains(p.key()) || early_seed().contains(p.key())) {
         p.mark_preload_drawn();
     }
-    if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+    let essential = prewarm_tier() == PrewarmTier::Essential;
+    let queue_now = preload_on_creation(lazy || essential, p.computes(), p.preload_tier())
+        || p.shaders.iter().any(|s| s.cull);
+    if queue_now {
         queue(&p);
+    } else if !lazy && deferred_drain_enabled() && HOLD.load(Ordering::Relaxed) {
+        DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
     }
     if lazy && !p.computes() {
         static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
@@ -1609,7 +1643,8 @@ fn listed() {
             .iter()
             .filter(|listed| !essential_only || is_listed_essential(listed))
             .map(|listed| {
-                let has_var = !target_sets.is_empty()
+                let has_var = !essential_only
+                    && !target_sets.is_empty()
                     && listed
                         .graphics()
                         .as_ref()
@@ -1619,6 +1654,7 @@ fn listed() {
             .sum();
         LISTED_EXPECTED.store(expected_items, Ordering::Release);
         let [mut queued, mut deferred_cnt, mut variants, mut without_shader, mut drawn_marked] = [0u64; 5];
+        let mut deferred_quads: Vec<Arc<Pending>> = Vec::new();
         let mut deferred_buf: Vec<Arc<Pending>> = Vec::new();
         for listed in &list {
             let essential_hit = !essential_only || is_listed_essential(listed);
@@ -1633,7 +1669,7 @@ fn listed() {
             let Some(shaders) = shaders else {
                 without_shader += 1;
                 if essential_hit {
-                    LISTED_PROCESSED.fetch_add(1 + u64::from(variant), Ordering::Relaxed);
+                    LISTED_PROCESSED.fetch_add(1 + u64::from(!essential_only && variant), Ordering::Relaxed);
                 }
                 continue;
             };
@@ -1659,20 +1695,27 @@ fn listed() {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
-                if queue_now {
+                if !essential_only && queue_now {
                     queue(&q);
                     variants += 1;
                     if essential_hit {
                         LISTED_PROCESSED.fetch_add(1, Ordering::Relaxed);
                     }
                 } else if deferred_drain_enabled() {
-                    deferred_buf.push(q);
+                    if queue_now {
+                        deferred_quads.push(q);
+                    } else {
+                        deferred_buf.push(q);
+                    }
                     deferred_cnt += 1;
                 }
             }
         }
-        if !deferred_buf.is_empty() {
-            DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).extend(deferred_buf);
+        if !deferred_quads.is_empty() || !deferred_buf.is_empty() {
+            let mut lock = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+            lock.extend(deferred_quads);
+            lock.extend(deferred_buf);
+            drop(lock);
             if !HOLD.load(Ordering::Relaxed) {
                 spawn_deferred_drain();
             }
@@ -1761,10 +1804,17 @@ pub fn wait_until_all_made() {
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
+/// Subset of [`WAITING`] / [`FINISHED`] submitted silently by [`spawn_deferred_drain`].
+static DEFERRED_WAITING: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    if p.deferred_queued.swap(false, Ordering::Relaxed) {
+        DEFERRED_WAITING.fetch_sub(1, Ordering::Relaxed);
+        DEFERRED_FINISHED.fetch_add(1, Ordering::Relaxed);
+    }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
@@ -1794,14 +1844,28 @@ fn progress() {
     let startup_only = banner == "startup";
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_from = FINISHED.load(Ordering::Relaxed).saturating_sub(DEFERRED_FINISHED.load(Ordering::Relaxed));
+        let mut batch_fresh_from = super::blobs::MADE.load(Ordering::Relaxed);
+        let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut prev_fresh = batch_fresh_from;
+        let mut recent_compile_ticks: u8 = 0;
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, u32)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let hold = HOLD.load(Ordering::Relaxed);
-            let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let total_waiting = WAITING.load(Ordering::Relaxed);
+            let fg_waiting = if hold {
+                total_waiting
+            } else {
+                total_waiting.saturating_sub(DEFERRED_WAITING.load(Ordering::Relaxed))
+            };
+            let fg_finished = if hold {
+                FINISHED.load(Ordering::Relaxed)
+            } else {
+                FINISHED.load(Ordering::Relaxed).saturating_sub(DEFERRED_FINISHED.load(Ordering::Relaxed))
+            };
+            let made = fg_finished.saturating_sub(batch_from);
             let listed_done = LISTED_QUEUED.load(Ordering::Acquire);
             let listed_expected = LISTED_EXPECTED.load(Ordering::Acquire);
             let remaining_unlisted = if hold && !listed_done {
@@ -1809,10 +1873,18 @@ fn progress() {
             } else {
                 0
             };
-            let of = made + waiting + remaining_unlisted;
-            if waiting == 0 {
+            let of = made + fg_waiting + remaining_unlisted;
+            let cur_fresh = super::blobs::MADE.load(Ordering::Relaxed);
+            let cur_loaded = super::blobs::LOADED.load(Ordering::Relaxed);
+            if cur_fresh > prev_fresh {
+                recent_compile_ticks = 8; // 2 s hysteresis so label does not flicker
+            } else {
+                recent_compile_ticks = recent_compile_ticks.saturating_sub(1);
+            }
+            prev_fresh = cur_fresh;
+            if fg_waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && listed_done && since.elapsed() >= HOLD_EMPTY {
+                if hold && listed_done && total_waiting == 0 && since.elapsed() >= HOLD_EMPTY {
                     end_startup();
                     sync_driver_compiler_priority(false);
                     tracing::info!(
@@ -1827,7 +1899,12 @@ fn progress() {
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
+                    batch_from = FINISHED
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(DEFERRED_FINISHED.load(Ordering::Relaxed));
+                    batch_fresh_from = cur_fresh;
+                    batch_loaded_from = cur_loaded;
+                    recent_compile_ticks = 0;
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1843,12 +1920,19 @@ fn progress() {
                 if !listed_done && listed_expected == 0 {
                     crate::overlay::boot::progress(0, 0, false);
                 } else {
-                    crate::overlay::boot::progress(made, of, waiting == 0 && listed_done);
+                    crate::overlay::boot::progress(made, of, total_waiting == 0 && listed_done);
                 }
             } else if visible {
                 let tick = shown.map_or(0u32, |(_, _, t)| t.wrapping_add(1));
                 shown = Some((made, of, tick));
-                crate::overlay::show_toast_at_top(progress_toast(made, of, tick));
+                let kind = classify_toast_kind(
+                    cur_fresh.saturating_sub(batch_fresh_from),
+                    cur_loaded.saturating_sub(batch_loaded_from),
+                    recent_compile_ticks > 0,
+                    cur_fresh,
+                    cur_loaded,
+                );
+                crate::overlay::show_toast_at_top(progress_toast(made, of, tick, kind));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -1860,16 +1944,56 @@ fn progress() {
     }
 }
 
-/// Modern Neon Sunset Glass progress pill shown at top-center while pipelines compile.
-fn progress_toast(made: u64, of: u64, tick: u32) -> crate::overlay::perf_ui::PipelineToast {
+/// Decides whether the top-center pipeline pill should report calm cache loading
+/// (`Loading`) or active shader compilation (`Compiling`).
+fn classify_toast_kind(
+    batch_fresh: u64,
+    batch_loaded: u64,
+    recent_fresh: bool,
+    total_fresh: u64,
+    total_loaded: u64,
+) -> crate::overlay::perf_ui::PipelineToastKind {
+    use crate::overlay::perf_ui::PipelineToastKind;
+    if recent_fresh {
+        return PipelineToastKind::Compiling;
+    }
+    if batch_loaded > 0 {
+        return PipelineToastKind::Loading;
+    }
+    if batch_fresh > 0 {
+        return PipelineToastKind::Compiling;
+    }
+    if total_loaded > total_fresh {
+        PipelineToastKind::Loading
+    } else {
+        PipelineToastKind::Compiling
+    }
+}
+
+/// Modern Neon Sunset Glass progress pill shown at top-center while foreground
+/// pipelines load from disk cache or compile.
+fn progress_toast(
+    made: u64,
+    of: u64,
+    tick: u32,
+    kind: crate::overlay::perf_ui::PipelineToastKind,
+) -> crate::overlay::perf_ui::PipelineToast {
+    use crate::overlay::perf_ui::PipelineToastKind;
     let pt = std::env::var("LARP_LANGUAGE")
         .ok()
         .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("pt"));
+    let label = match (kind, pt) {
+        (PipelineToastKind::Loading, true) => "Carregando Pipelines",
+        (PipelineToastKind::Loading, false) => "Loading Pipelines",
+        (PipelineToastKind::Compiling, true) => "Compilando Pipelines",
+        (PipelineToastKind::Compiling, false) => "Compiling Pipelines",
+    };
     crate::overlay::perf_ui::PipelineToast {
-        label: if pt { "Compilando Pipelines".into() } else { "Compiling Pipelines".into() },
+        label: label.into(),
         count: format!("{made} / {of}"),
         fraction: if of == 0 { 1.0 } else { (made as f32 / of as f32).clamp(0.0, 1.0) },
         tick,
+        kind,
     }
 }
 
@@ -2233,6 +2357,10 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    start_inner(p, priority, false);
+}
+
+fn start_inner(p: &Arc<Pending>, priority: u8, deferred: bool) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
@@ -2247,7 +2375,15 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            if deferred {
+                p.deferred_queued.store(true, Ordering::Relaxed);
+                DEFERRED_WAITING.fetch_add(1, Ordering::Relaxed);
+            }
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        } else if !deferred && p.deferred_queued.swap(false, Ordering::Relaxed) {
+            // A real gameplay draw requested a pipeline previously queued by silent
+            // deferred drain: promote its accounting to foreground.
+            DEFERRED_WAITING.fetch_sub(1, Ordering::Relaxed);
         }
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
@@ -2856,7 +2992,7 @@ fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
     WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -3414,7 +3550,11 @@ pub(crate) fn warm_listed(
         return Err("host D3D12 device could not be created".to_owned());
     }
     super::manifest::load();
-    let use_essential = essential || prewarm_tier() == PrewarmTier::Essential;
+    let use_essential = essential
+        || std::env::var("LARP_PREWARM_TIER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some_and(|v| parse_prewarm_tier(Some(&v)) == PrewarmTier::Essential);
     let list = match catalog_dir {
         Some(dir) => super::created::list_from(dir),
         None => super::created::list(),
@@ -3635,16 +3775,37 @@ pub(crate) fn warm_listed(
 
 #[cfg(test)]
 mod warm_batch_tests {
-    use super::{COMMIT_LOW_BYTES, PrewarmTier, parse_prewarm_tier, parse_warm_batch, parse_warm_ram_floor_bytes};
+    use super::{
+        COMMIT_LOW_BYTES, PrewarmTier, classify_toast_kind, parse_prewarm_tier, parse_warm_batch,
+        parse_warm_ram_floor_bytes,
+    };
+    use crate::overlay::perf_ui::PipelineToastKind;
 
     #[test]
-    fn prewarm_tier_parses_essential_and_defaults_full() {
-        assert_eq!(parse_prewarm_tier(None), PrewarmTier::Full);
-        assert_eq!(parse_prewarm_tier(Some("")), PrewarmTier::Full);
-        assert_eq!(parse_prewarm_tier(Some("full")), PrewarmTier::Full);
+    fn toast_kind_distinguishes_cache_loading_from_compiling() {
+        // Pure cache load batch -> Loading
+        assert_eq!(classify_toast_kind(0, 120, false, 0, 120), PipelineToastKind::Loading);
+        // Active recent fresh compile -> Compiling even if cached loads outnumber compiles
+        assert_eq!(classify_toast_kind(3, 500, true, 3, 500), PipelineToastKind::Compiling);
+        // Once recent compile window cools off and only cache loads are happening -> Loading
+        assert_eq!(classify_toast_kind(3, 500, false, 3, 500), PipelineToastKind::Loading);
+        // Fresh-only batch -> Compiling
+        assert_eq!(classify_toast_kind(5, 0, false, 5, 0), PipelineToastKind::Compiling);
+        // Start of new batch before counters move -> infer from warm vs cold session history
+        assert_eq!(classify_toast_kind(0, 0, false, 10, 6000), PipelineToastKind::Loading);
+        assert_eq!(classify_toast_kind(0, 0, false, 6000, 10), PipelineToastKind::Compiling);
+    }
+
+    #[test]
+    fn prewarm_tier_defaults_essential_and_accepts_full() {
+        assert_eq!(parse_prewarm_tier(None), PrewarmTier::Essential);
+        assert_eq!(parse_prewarm_tier(Some("")), PrewarmTier::Essential);
         assert_eq!(parse_prewarm_tier(Some("essential")), PrewarmTier::Essential);
         assert_eq!(parse_prewarm_tier(Some("FAST")), PrewarmTier::Essential);
         assert_eq!(parse_prewarm_tier(Some("10k")), PrewarmTier::Essential);
+        assert_eq!(parse_prewarm_tier(Some("full")), PrewarmTier::Full);
+        assert_eq!(parse_prewarm_tier(Some("ALL")), PrewarmTier::Full);
+        assert_eq!(parse_prewarm_tier(Some("0")), PrewarmTier::Full);
     }
 
     #[test]

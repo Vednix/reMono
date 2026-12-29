@@ -432,17 +432,21 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
-    idom: Vec<usize>,
+    pub(super) idom: Vec<usize>,
     depth: Vec<usize>,
 }
 
 impl Tree {
-    fn common(&self, mut a: usize, mut b: usize) -> usize {
+    pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
+        self.idom.get(b).copied().is_some_and(|d| d != usize::MAX) && self.common(a, b) == a
+    }
+
+    pub(super) fn common(&self, mut a: usize, mut b: usize) -> usize {
         while a != b {
             if self.depth[a] >= self.depth[b] {
                 a = self.idom[a];
@@ -803,7 +807,7 @@ impl Module {
     }
 
     // END AMD FIX
-    fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
+    pub(super) fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
         let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
             return None;
         };
@@ -983,7 +987,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -1726,8 +1730,12 @@ impl Module {
             let n = self.low_ones_width(bits)?;
             return (self.unsigned_max(n, 32, 6) <= 31).then_some(n);
         }
-        let x = self
-            .unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118)
+        // On AMD pixel shaders (`heap_first_lane_enabled`), preserve `waveReadLaneFirst`
+        // so `amdxc64` keeps descriptor heap indices scalarized in SGPRs.
+        let keep_rlf = self.pixel && crate::emit::lower::heap_first_lane_enabled();
+        let x = (!keep_rlf)
+            .then(|| self.unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118))
+            .flatten()
             .or_else(|| {
                 let &[opcode, x, _] = self.call_args(v, "dx.op.waveReadLaneAt.i32")? else {
                     return None;
@@ -1956,7 +1964,7 @@ impl Module {
 
     /// A conservative bound for integer address expressions. Stop at unknown
     /// producers and at arithmetic that could wrap at the operand's width.
-    fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
+    pub(super) fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
         if let Some((_, k)) = self.int_k(v) {
             return k;
         }
@@ -2926,6 +2934,7 @@ impl Module {
                     return Some(self.k(ty, 32, u64::from((kx as u32).reverse_bits())));
                 }
                 if name == "dx.op.createHandleFromHeap"
+                    && !crate::emit::lower::host_is_amd()
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
                     && self.int_k(nu) == Some((1, 1))
@@ -3442,7 +3451,7 @@ impl Module {
         }
     }
 
-    fn call_args(&self, v: V, name: &str) -> Option<&[V]> {
+    pub(super) fn call_args(&self, v: V, name: &str) -> Option<&[V]> {
         let V::Inst(i) = v else { return None };
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
@@ -3487,7 +3496,7 @@ impl Module {
 
     /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
     /// `11`), returns `(func, args, source_handle)` from `annotateHandle`.
-    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
+    pub(super) fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
@@ -3561,6 +3570,10 @@ impl Module {
     // therefore cuts reuse through the join. Block and instruction IDs use
     // disjoint ranges.
     fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        self.memory_regions_by(tree, |i| self.class(effects, i) == Effect::Writes)
+    }
+
+    pub(super) fn memory_regions_by(&self, tree: &Tree, writes: impl Fn(u32) -> bool) -> Vec<usize> {
         let n = self.blocks.len();
         let mut entry: Vec<_> = (0..n).collect();
         let mut exit = vec![None; n];
@@ -3576,7 +3589,7 @@ impl Module {
                     .body
                     .iter()
                     .rev()
-                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .find(|&&i| writes(i))
                     .map_or(entry[b], |&i| n + i as usize),
             );
         }
@@ -3589,7 +3602,7 @@ impl Module {
         Some(Key::BufferRead(region, f, args.to_vec()))
     }
 
-    fn op_of(&self, v: V) -> Option<&Op> {
+    pub(super) fn op_of(&self, v: V) -> Option<&Op> {
         let V::Inst(i) = v else { return None };
         Some(&self.insts[i as usize].op)
     }
@@ -4280,7 +4293,7 @@ impl Module {
     }
 
     /// One walk over the dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    pub(super) fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -5235,7 +5248,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    pub(super) fn drop_dead(&mut self) {
         let effects = self.effects();
         self.drop_dead_insts(&effects);
         self.drop_unused_functions();
@@ -6567,9 +6580,15 @@ impl Module {
                     && let Some(&arg) = args.get(1)
                     && is_u(arg)
                 {
-                    repl[id] = Some(arg);
-                    any_repl = true;
+                    // On AMD pixel shaders (`heap_first_lane_enabled`), keep `waveReadLaneFirst`
+                    // intact so `amdxc64` keeps descriptor heap indices in SGPRs.
+                    let keep_rlf = self.pixel && crate::emit::lower::heap_first_lane_enabled();
+                    if !keep_rlf {
+                        repl[id] = Some(arg);
+                        any_repl = true;
+                    }
                 } else if name == "dx.op.createHandleFromHeap"
+                    && !crate::emit::lower::host_is_amd()
                     && !keep_nu[id]
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
@@ -13389,6 +13408,84 @@ mod pr3145_tests {
             .iter()
             .any(|&id| matches!(s.m.insts[id as usize].op, Op::Bin(Bin::Xor, _, _)));
         assert!(!has_xor, "redundant xor should be eliminated by DCE");
+    }
+
+    #[test]
+    fn amd_pixel_keeps_heap_wave_read_lane_first_and_nonuniform_across_full_opt() {
+        fn build(nonuniform: bool) -> Module {
+            let mut m = Module::default();
+            m.set_pixel(true);
+            let void = m.void();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let i8_ptr = m.ptr(i8t);
+            let h_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+            let cb_res = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+            let main_ty = m.func_ty(void, vec![]);
+            m.ptr(main_ty);
+            m.function("main", main_ty, None, true);
+            let entry = m.new_block();
+            let k0 = m.i32(0);
+            let k0_i8 = m.i8(0);
+            let klimit = m.i32(999_999);
+            let bfalse = m.bool(false);
+            let bnu = m.bool(nonuniform);
+            let cb_h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[k0, bfalse, bfalse]);
+            let cb = m.emit_dx_op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_res, 59, &[cb_h, k0]);
+            let idx = m.extract(entry, cb, 0);
+            let rlf = m.emit_dx_op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[idx]);
+            let clamped = m.emit_dx_op(entry, "binary.i32", Attr::ReadNone, i32t, 40, &[rlf, klimit]);
+            let view_h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[clamped, bfalse, bnu]);
+            let ld = m.emit_dx_op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_res, 59, &[view_h, k0]);
+            let out = m.extract(entry, ld, 0);
+            let _ = m.emit_dx_op(entry, "storeOutput.i32", Attr::NoUnwind, void, 5, &[k0, k0, k0_i8, out]);
+            m.terminate(entry, Term::Ret);
+            m
+        }
+
+        let count_rlf = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&i| {
+                    matches!(
+                        &m.insts[i as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.")
+                    )
+                })
+                .count()
+        };
+        let count_nu_true = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&i| {
+                    matches!(
+                        &m.insts[i as usize].op,
+                        Op::Call(f, args)
+                            if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                                && args.get(3).is_some_and(|&nu| m.int_k(nu) == Some((1, 1)))
+                    )
+                })
+                .count()
+        };
+
+        let prev = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
+        let mut amd_rlf = build(false);
+        let mut amd_nu = build(true);
+        amd_rlf.optimise(MODULE);
+        amd_nu.optimise(MODULE);
+        assert_eq!(count_rlf(&amd_rlf), 1, "AMD pixel shader must preserve waveReadLaneFirst across full opt");
+        assert_eq!(count_nu_true(&amd_nu), 1, "AMD host must preserve nonUniformIndex=true on createHandleFromHeap");
+
+        crate::emit::lower::TEST_HOST_AMD.set(Some(false));
+        let mut nv_rlf = build(false);
+        let mut nv_nu = build(true);
+        nv_rlf.optimise(MODULE);
+        nv_nu.optimise(MODULE);
+        crate::emit::lower::TEST_HOST_AMD.set(prev);
+        assert_eq!(count_rlf(&nv_rlf), 0, "non-AMD host still folds uniform waveReadLaneFirst");
+        assert_eq!(count_nu_true(&nv_nu), 0, "non-AMD host still clears uniform nonUniformIndex");
     }
     // END AMD FIX
 }

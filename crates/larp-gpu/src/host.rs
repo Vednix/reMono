@@ -2392,13 +2392,17 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let nvidia = desc.VendorId == 0x10de;
         let amd = desc.VendorId == 0x1002;
+        let rdna1 = amd && larp_shader::emit::rdna1_device(desc.DeviceId);
         let rdna2 = amd && larp_shader::emit::rdna2_device(desc.DeviceId);
+        let rdna4 = amd && larp_shader::emit::rdna4_device(desc.DeviceId);
         // Set these before any worker, heap probe, or translation cache key
-        // is made (reMono-rdna 830c64b, 48f5910). The console DXGI shim
-        // always reports AMD and is not the host's adapter.
+        // is made. The console DXGI shim always reports AMD and is not the
+        // host's adapter.
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
+        larp_shader::emit::set_host_rdna1(rdna1);
         larp_shader::emit::set_host_rdna2(rdna2);
+        larp_shader::emit::set_host_rdna4(rdna4);
         crate::overlay::perf::set_gpu_vendor(desc.VendorId);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
@@ -2428,6 +2432,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             0
         };
         let rt_absent = crate::rt::simulate_no_rt() || rt_tier < D3D12_RAYTRACING_TIER_1_1.0;
+        crate::nvapi::qualify_rt_positions_on(&device, Some(desc.VendorId), !on_wine(), rt_absent);
         let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
         let uma = device
             .CheckFeatureSupport(
@@ -2449,7 +2454,10 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             vendor = format_args!("{:#06x}", desc.VendorId),
             device = format_args!("{:#06x}", desc.DeviceId),
             vram_mib = desc.DedicatedVideoMemory >> 20,
+            rdna1,
             rdna2,
+            rdna4,
+            amd_strict_fp = larp_shader::emit::amd_strict_fp(),
             "host device: selected hardware adapter"
         );
         if nvidia {

@@ -19,6 +19,40 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Register space of promoted table constant buffers bound directly as Root CBVs
+/// (`b0..b3, space 2`) on screen-covering / frame-wide shaders on NVIDIA.
+pub const PROMO_CBV_SPACE: u32 = 2;
+/// Maximum fixed read extent (in bytes) of a promoted table CBV (`65536 - 256` to leave a full
+/// 256-byte window for 16-byte aligned row deltas `0..=15`).
+pub const PROMO_CBV_MAX_BYTES: u32 = 65_280;
+/// Register space of the unbounded descriptor table over the bound view heap
+/// (`t0..unbounded, space 4`) used by [`super::bitcode::Module::raw_views_from_table`].
+pub const HEAP_VIEWS_SPACE: u32 = 4;
+/// Synthetic slot in [`super::HostShader::root_srvs`] telling the host to bind
+/// the view heap's start handle as an unbounded descriptor table in [`HEAP_VIEWS_SPACE`].
+pub const SLOT_HEAP_VIEWS: u8 = 247;
+
+/// One table constant buffer promoted to a Root CBV in [`PROMO_CBV_SPACE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromoCbv {
+    /// Register `b<reg>` in [`PROMO_CBV_SPACE`] (`0..4`).
+    pub reg: u8,
+    /// Title root parameter index of the descriptor table holding this CBV.
+    pub table_slot: u8,
+    /// Dword offset of the CBV descriptor inside that table.
+    pub table_dword: u16,
+    /// Maximum fixed byte offset + length read by the shader (`<= PROMO_CBV_MAX_BYTES`).
+    pub max_bytes: u32,
+}
+
+thread_local! {
+    static HEAP_VIEWS_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last shader finished on this thread took raw buffer views from [`HEAP_VIEWS_SPACE`].
+pub(crate) fn heap_views_taken() -> bool {
+    HEAP_VIEWS_TAKEN.get()
+}
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -259,6 +293,15 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right. Ported from upstream #2811.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword holding four packed 4-bit row deltas (`0..=15`)
+/// for promoted Root CBVs `b0..b3` in [`PROMO_CBV_SPACE`] (bits `4*reg..4*reg+4`).
+pub const USER_PROMO_DELTAS: u32 = 0x10b;
+/// `RootType::Other` code of the night-windows state word (`window_rooms`):
+/// bits `0..=16` evening index, `17..=23` lit-room percentage ([`WINDOWS_OFF`]: disabled),
+/// `24..=31` distant-window night blend (`0..=255`).
+pub const USER_WINDOW_NIGHT: u32 = 0x10f;
+/// Bits `17..=23` of [`USER_WINDOW_NIGHT`] when `night_windows` is off.
+pub const WINDOWS_OFF: u32 = 127;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -362,6 +405,8 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// Promoted table CBVs (`b<reg>, space PROMO_CBV_SPACE`), with their handles.
+    pub promo_cbvs: Vec<(PromoCbv, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -418,6 +463,7 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        m.set_pixel(pixel);
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -456,6 +502,7 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            promo_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -635,6 +682,30 @@ impl Shader {
         h
     }
 
+    /// The handle of a promoted table constant buffer (`b<cbv.reg>` in [`PROMO_CBV_SPACE`]),
+    /// created in the entry block.
+    pub fn promo_cbv_handle(&mut self, cbv: PromoCbv) -> V {
+        if let Some(&(_, h)) = self.promo_cbvs.iter().find(|(c, _)| c.reg == cbv.reg) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(cbv.reg));
+        let bind = [r, r, self.m.i32(PROMO_CBV_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, 65536);
+        self.promo_cbvs.push((cbv, h));
+        h
+    }
+
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
@@ -760,6 +831,9 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // Decide per-program RDNA 2 non-uniform marking before lane scalarization so dynamic
+        // descriptor indices on `0x3e28ebd6128bd351` survive on every lane.
+        let nonuniform = rdna2_heap_nonuniform(index, nonuniform);
         let index = if self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))
@@ -889,7 +963,7 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0 && !super::lower::amd_strict_fp();
         self.m.set_fast_fp(fast_fp);
         let strict_outputs: Vec<u32> = self
             .outputs
@@ -908,8 +982,49 @@ impl Shader {
         }
         // END MESH EMULATION
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut table_views_used = false;
         if passes != 0 {
             self.m.optimise(passes);
+            let hash = super::by_hash::current_hash();
+            let which = super::host_multiplies();
+            if !emulated && which != 0 && super::costly::costly(hash) && passes & super::bitcode::opt::FOLD != 0 {
+                // Position, clip and cull distance, depth stay bit-exact.
+                let exact: Vec<u32> = (0u32..)
+                    .zip(&self.outputs)
+                    .filter(|(_, o)| matches!(o.kind, 3 | 6 | 7 | 17..=19))
+                    .map(|(id, _)| id)
+                    .collect();
+                self.m.host_multiplies(which, &exact);
+                if which & 4 != 0 {
+                    self.m.roomy_addresses();
+                }
+                if let Some(rows) = super::costly::rows(hash) {
+                    self.m.join_field_rows(rows.across);
+                    if rows.turned {
+                        self.m.turn_field_rows();
+                    }
+                }
+            }
+            table_views_used = !emulated
+                && super::table_views()
+                && super::costly::views_from_table(hash)
+                && {
+                    let raw = [self.m.i32(11), self.m.i32(0)];
+                    let raw = self.m.aggregate(self.t.props, &raw);
+                    let bind = [
+                        self.m.i32(0),
+                        self.m.i32(u32::MAX),
+                        self.m.i32(HEAP_VIEWS_SPACE),
+                        self.m.i8(0),
+                    ];
+                    let bind = self.m.aggregate(self.t.bind, &bind);
+                    self.m.raw_views_from_table(raw, bind, self.t.handle)
+                };
+            if table_views_used {
+                let none = self.m.i32(0);
+                self.root_srvs.push((SLOT_HEAP_VIEWS, none));
+                self.flags |= flags::RAW_BUFFERS;
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -928,6 +1043,7 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        HEAP_VIEWS_TAKEN.set(table_views_used);
         // BEGIN MESH EMULATION
         if emulated && self.flags & flags::WAVE_OPS == 0 && self.wave_size.is_none() {
             self.wave_size = super::mesh_emu::compute_wave_size();
@@ -942,6 +1058,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.promo_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -1020,6 +1137,25 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            for (cbv, _) in self.promo_cbvs.clone() {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, PROMO_CBV_SPACE)),
+                    Some(i32c(&mut self, u32::from(cbv.reg))),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: PROMO_CBV_SPACE,
+                    register: u32::from(cbv.reg),
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
@@ -1043,13 +1179,17 @@ impl Shader {
                     } else {
                         (u, 11, None)
                     };
+                    let (space, register, count) = match slot {
+                        SLOT_HEAP_VIEWS => (HEAP_VIEWS_SPACE, 0, u32::MAX),
+                        _ => (ROOT_CBV_SPACE, u32::from(slot), 1),
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
-                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
+                        Some(i32c(&mut self, count)),
                         Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
                         extra,
@@ -1057,8 +1197,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register,
                         dxil_kind: shape,
                     });
                 }
@@ -1526,4 +1666,102 @@ mod tests {
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
     }
+
+    #[test]
+    fn rdna2_heap_nonuniform_defaults_to_rdna2_target_program() {
+        let p = HeapNonuniformPolicy::parse("");
+        assert!(p.applies(RDNA2_NONUNIFORM_PROGRAM, true, true));
+        assert!(!p.applies(RDNA2_NONUNIFORM_PROGRAM, true, false));
+        assert!(!p.applies(RDNA2_NONUNIFORM_PROGRAM, false, true));
+        assert!(!p.applies(0x1111_2222_3333_4444, true, true));
+        assert!(!HeapNonuniformPolicy::parse("off").applies(RDNA2_NONUNIFORM_PROGRAM, true, true));
+        assert!(HeapNonuniformPolicy::parse("1").applies(RDNA2_NONUNIFORM_PROGRAM, false, false));
+    }
+
+    #[test]
+    fn promo_cbv_emits_valid_space2_cbuffer_load() {
+        let mut s = Shader::new(true);
+        let b = s.entry;
+        let cbv = PromoCbv {
+            reg: 0,
+            table_slot: 3,
+            table_dword: 16,
+            max_bytes: 256,
+        };
+        let h = s.promo_cbv_handle(cbv);
+        let row = s.m.i32(2);
+        let loaded = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+        let _x = s.m.extract(b, loaded, 0);
+        s.m.terminate(b, Term::Ret);
+        let dxil = s.finish();
+        assert!(!dxil.is_empty());
+        let c = crate::Container::parse(&dxil).expect("valid DXBC container");
+        assert!(c.part(crate::FourCC::PSV0).is_some());
+    }
+}
+
+/// Program-specific RDNA 2 non-uniform heap index workaround (`LARP_HEAP_NONUNIFORM`).
+/// Marking dynamic descriptor indices non-uniform for `0x3e28ebd6128bd351` prevents RDNA 2
+/// view-heap faults without forcing non-uniform on every shader across other Radeon generations.
+const RDNA2_NONUNIFORM_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
+
+struct HeapNonuniformPolicy {
+    include_default: bool,
+    hashes: Vec<u64>,
+}
+
+impl HeapNonuniformPolicy {
+    fn parse(value: &str) -> Self {
+        let value = value.trim().to_ascii_lowercase();
+        let mut hashes = Vec::new();
+        let mut include_default = false;
+        match value.as_str() {
+            "off" | "0" | "none" | "false" | "no" => {}
+            "on" | "1" | "true" | "yes" => hashes.push(RDNA2_NONUNIFORM_PROGRAM),
+            list => {
+                for item in list.split(',').map(str::trim) {
+                    if item == "default" {
+                        include_default = true;
+                    } else {
+                        let digits = item.strip_prefix("0x").unwrap_or(item);
+                        if digits.len() == 16
+                            && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                            && let Ok(hash) = u64::from_str_radix(digits, 16)
+                        {
+                            hashes.push(hash);
+                        }
+                    }
+                }
+                if !include_default && hashes.is_empty() {
+                    include_default = true;
+                }
+            }
+        }
+        Self { include_default, hashes }
+    }
+
+    fn applies(&self, hash: u64, is_amd: bool, is_rdna2: bool) -> bool {
+        if hash == 0 {
+            return false;
+        }
+        if self.hashes.contains(&hash) {
+            return true;
+        }
+        self.include_default && is_amd && is_rdna2 && hash == RDNA2_NONUNIFORM_PROGRAM
+    }
+}
+
+fn rdna2_heap_nonuniform(index: V, already_nonuniform: bool) -> bool {
+    if already_nonuniform || matches!(index, V::Const(_)) {
+        return already_nonuniform;
+    }
+    static POLICY: std::sync::OnceLock<HeapNonuniformPolicy> = std::sync::OnceLock::new();
+    let policy = POLICY.get_or_init(|| {
+        HeapNonuniformPolicy::parse(&std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default())
+    });
+    policy.applies(
+        super::by_hash::current_hash(),
+        super::lower::host_is_amd(),
+        super::lower::host_is_rdna2(),
+    )
 }

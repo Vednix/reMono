@@ -4405,6 +4405,19 @@ fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)
     })
 }
 
+/// Fast lock-free lookup for title memory backed by the fed graphics heap where
+/// the calling thread already holds that answer, avoiding `Memo` churn on
+/// per-draw bump-allocated constant addresses.
+#[inline]
+pub(crate) fn fed_kept(address: u64, len: u64) -> Option<&'static Arc<Shadow>> {
+    let len = len.max(1);
+    let fed = crate::heapfeed::copy_holding(address, len)?;
+    if crate::pieces::holds(address, len) {
+        return None;
+    }
+    kept(address, address.checked_add(len)?, |copy| Arc::ptr_eq(copy, fed))?.then_some(fed)
+}
+
 /// The calling thread keeps `answer`, and lets go the answers the table's
 /// change has ended, with their copies; with none ended and no place free,
 /// in the place of the oldest.

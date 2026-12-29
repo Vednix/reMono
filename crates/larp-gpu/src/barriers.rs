@@ -1686,6 +1686,36 @@ pub(crate) fn card_copy_after(
     record_buffers(list, &barriers[..count]);
 }
 
+/// Orders the counter reset and depth pyramid before `CS_DistanceWindowEmissivesCulling`
+/// reserves indirect draw slots atomically.
+pub(crate) fn prepare_window_cull(list: &HostList) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    record(
+        &list.list7(),
+        &[Global {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        }],
+        &[],
+    );
+}
+
+/// Flushes window culling's UAV writes (visible-instance list and indirect draw counts)
+/// before subsequent graphics consumers read them.
+pub(crate) fn finish_window_cull(list: &HostList) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    record(
+        &list.list7(),
+        &[Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        }],
+        &[],
+    );
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {

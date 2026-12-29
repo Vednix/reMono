@@ -264,10 +264,199 @@ fn rewrite_no_rt_hlsl(source: &str) -> String {
     out
 }
 
+/// Rewrites an RT replacement shader that declares `positions` into a native NVIDIA
+/// NVAPI op98 variant reading committed triangle vertices directly from hardware BLASes
+/// via `g_NvidiaExt : register(u127, space99)` without binding `rt_pool` / `rt_instances*`.
+fn rewrite_nvapi_op98_hlsl(source: &str) -> Result<String, String> {
+    const NVAPI_PREAMBLE: &str = "\
+struct NvShaderExtnStruct
+{
+    uint opcode;
+    uint rid;
+    uint sid;
+    uint4 dst1u;
+    uint4 src3u;
+    uint4 src4u;
+    uint4 src5u;
+    uint4 src0u;
+    uint4 src1u;
+    uint4 src2u;
+    uint4 dst0u;
+    uint markUavRef;
+    uint numOutputsForIncCounter;
+    float padding1[27];
+};
+RWStructuredBuffer<NvShaderExtnStruct> g_NvidiaExt : register(u127, space99);
+struct NvRtTri
+{
+    bool ok;
+    uint v0x; uint v0y; uint v0z;
+    uint v1x; uint v1y; uint v1z;
+    uint v2x; uint v2y; uint v2z;
+};
+NvRtTri nv_rt_none()
+{
+    NvRtTri r = (NvRtTri)0;
+    return r;
+}
+NvRtTri nv_rt_triangle(uint ray_flags_anchor)
+{
+    NvRtTri r;
+    r.ok = true;
+    uint idx = g_NvidiaExt.IncrementCounter();
+    g_NvidiaExt[idx].opcode = 98u;
+    g_NvidiaExt[idx].src0u.x = ray_flags_anchor;
+    r.v0x = g_NvidiaExt.IncrementCounter();
+    r.v0y = g_NvidiaExt.IncrementCounter();
+    r.v0z = g_NvidiaExt.IncrementCounter();
+    r.v1x = g_NvidiaExt.IncrementCounter();
+    r.v1y = g_NvidiaExt.IncrementCounter();
+    r.v1z = g_NvidiaExt.IncrementCounter();
+    r.v2x = g_NvidiaExt.IncrementCounter();
+    r.v2y = g_NvidiaExt.IncrementCounter();
+    r.v2z = g_NvidiaExt.IncrementCounter();
+    return r;
+}
+";
+    let mut out = String::with_capacity(source.len() + 1024);
+    let mut skip_rt_triangle = false;
+    let mut brace_depth: i32 = 0;
+    let mut tri_vars: Vec<String> = Vec::new();
+    let mut injected = false;
+    let mut assign_count = 0usize;
+
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if skip_rt_triangle {
+            for ch in trimmed.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        skip_rt_triangle = false;
+                    }
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with("RWByteAddressBuffer rt_pool ") && trimmed.contains("u254") {
+            out.push_str(NVAPI_PREAMBLE);
+            injected = true;
+            continue;
+        }
+        if (trimmed.starts_with("RWByteAddressBuffer rt_instances")
+            && (trimmed.contains("u248") || trimmed.contains("u249")))
+            || (trimmed.starts_with("RWByteAddressBuffer rt_counts ") && trimmed.contains("u252"))
+            || trimmed.contains("rt_counts.InterlockedAdd")
+        {
+            continue;
+        }
+        if trimmed.starts_with("uint rt_triangle(") {
+            skip_rt_triangle = true;
+            brace_depth = 0;
+            for ch in trimmed.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            continue;
+        }
+        // `uint <var>_tri = RT_NONE;` -> `NvRtTri <var>_tri = nv_rt_none();`
+        if let Some(rest) = trimmed.strip_prefix("uint ")
+            && let Some((var, rhs)) = rest.split_once('=')
+            && var.trim().ends_with("_tri")
+            && rhs.trim() == "RT_NONE;"
+        {
+            let var_name = var.trim();
+            if !tri_vars.iter().any(|v| v == var_name) {
+                tri_vars.push(var_name.to_owned());
+            }
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push_str(&format!("{indent}NvRtTri {var_name} = nv_rt_none();\n"));
+            continue;
+        }
+        // `<var>_tri = rt_triangle(rt_instances[0|1].Load(4u * rq.CommittedInstanceIndex()), ...);`
+        if trimmed.contains("= rt_triangle(rt_instances")
+            && let Some((lhs, _)) = trimmed.split_once('=')
+        {
+            let var_name = lhs.trim();
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push_str(&format!("{indent}{var_name} = nv_rt_triangle(rq.RayFlags());\n"));
+            assign_count += 1;
+            continue;
+        }
+        let mut rewritten = line.to_owned();
+        if rewritten.contains(" != RT_NONE") {
+            for var in &tri_vars {
+                let pat = format!("{var} != RT_NONE");
+                if rewritten.contains(&pat) {
+                    rewritten = rewritten.replace(&pat, &format!("{var}.ok"));
+                }
+            }
+        }
+        if rewritten.contains("rt_pool.Load") {
+            for var in &tri_vars {
+                if !rewritten.contains(var.as_str()) {
+                    continue;
+                }
+                let reps = [
+                    (
+                        format!("rt_pool.Load3({var} + 24u)"),
+                        format!("uint3({var}.v2x, {var}.v2y, {var}.v2z)"),
+                    ),
+                    (format!("rt_pool.Load({var} + 0u + 8u)"), format!("{var}.v0z")),
+                    (format!("rt_pool.Load({var} + 0u + 4u)"), format!("{var}.v0y")),
+                    (format!("rt_pool.Load({var} + 0u)"), format!("{var}.v0x")),
+                    (format!("rt_pool.Load({var} + 4u)"), format!("{var}.v0y")),
+                    (format!("rt_pool.Load({var} + 8u)"), format!("{var}.v0z")),
+                    (format!("rt_pool.Load({var} + 12u + 8u)"), format!("{var}.v1z")),
+                    (format!("rt_pool.Load({var} + 12u + 4u)"), format!("{var}.v1y")),
+                    (format!("rt_pool.Load({var} + 12u)"), format!("{var}.v1x")),
+                    (format!("rt_pool.Load({var} + 16u)"), format!("{var}.v1y")),
+                    (format!("rt_pool.Load({var} + 20u)"), format!("{var}.v1z")),
+                    (format!("rt_pool.Load({var} + 24u + 8u)"), format!("{var}.v2z")),
+                    (format!("rt_pool.Load({var} + 24u + 4u)"), format!("{var}.v2y")),
+                    (format!("rt_pool.Load({var} + 24u)"), format!("{var}.v2x")),
+                    (format!("rt_pool.Load({var} + 28u)"), format!("{var}.v2y")),
+                    (format!("rt_pool.Load({var} + 32u)"), format!("{var}.v2z")),
+                ];
+                for (from, to) in reps {
+                    if rewritten.contains(&from) {
+                        rewritten = rewritten.replace(&from, &to);
+                    }
+                }
+            }
+        }
+        out.push_str(&rewritten);
+        out.push('\n');
+    }
+
+    if !injected || assign_count == 0 {
+        return Err(format!("nvapi op98 rewrite incomplete (injected={injected}, assigns={assign_count})"));
+    }
+    for line in out.lines() {
+        let code = line.split("//").next().unwrap_or_default();
+        for forbidden in ["rt_pool.Load", "rt_instances0", "rt_instances1", "uint rt_triangle(", "= rt_triangle("] {
+            if code.contains(forbidden) {
+                return Err(format!("nvapi op98 rewrite left residual '{forbidden}'"));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf], no_rt_built: &[PathBuf]) {
+fn stage_replacements(out: &Path, built: &[PathBuf], no_rt_built: &[PathBuf], nvapi_built: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -294,6 +483,9 @@ fn stage_replacements(out: &Path, built: &[PathBuf], no_rt_built: &[PathBuf]) {
         }
         if !no_rt_built.is_empty() {
             stage(&dir.join("no-rt"), no_rt_built);
+        }
+        if !nvapi_built.is_empty() {
+            stage(&dir.join("nvapi"), nvapi_built);
         }
     }
 }
@@ -356,13 +548,21 @@ fn replacements() {
     let no_rt_out = out.join("no-rt");
     std::fs::create_dir_all(&no_rt_out).unwrap_or_else(|e| panic!("{}: {e}", no_rt_out.display()));
     println!("cargo:rerun-if-changed={}", no_rt_out.display());
+    let nvapi_out = out.join("nvapi");
+    std::fs::create_dir_all(&nvapi_out).unwrap_or_else(|e| panic!("{}: {e}", nvapi_out.display()));
+    println!("cargo:rerun-if-changed={}", nvapi_out.display());
+    let build_rs_time = modified(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs").as_path());
+    let nvapi_include = include.max(build_rs_time);
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let no_rt_src_dir = cargo_out.join("no-rt-hlsl");
     std::fs::create_dir_all(&no_rt_src_dir).unwrap_or_else(|e| panic!("{}: {e}", no_rt_src_dir.display()));
+    let nvapi_src_dir = cargo_out.join("nvapi-hlsl");
+    std::fs::create_dir_all(&nvapi_src_dir).unwrap_or_else(|e| panic!("{}: {e}", nvapi_src_dir.display()));
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
     let mut no_rt_built = Vec::new();
+    let mut nvapi_built = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -401,8 +601,10 @@ fn replacements() {
                 jobs.push((path.clone(), od, profile, "-Od", Vec::new()));
             }
         }
-        // Non-RT miss-stub sidecar for every shader that declares RT structure views.
-        if sources.join(format!("{name}.views")).is_file() {
+        // Non-RT miss-stub sidecar for every shader that declares RT structure views,
+        // and native NVAPI op98 sidecar for every RT shader whose `.views` declares `positions`.
+        let views_path = sources.join(format!("{name}.views"));
+        if views_path.is_file() {
             let no_rt_dxil = no_rt_out.join(format!("{name}.dxil"));
             no_rt_built.push(no_rt_dxil.clone());
             let no_rt_fresh =
@@ -427,9 +629,43 @@ fn replacements() {
                     Err(e) => failed.push(format!("{}: {e}", path.display())),
                 }
             }
+            let declares_positions = std::fs::read_to_string(&views_path).is_ok_and(|text| {
+                text.lines().any(|line| {
+                    let body = line.split('#').next().unwrap_or_default();
+                    body.split_whitespace().any(|w| w == "positions")
+                })
+            });
+            if declares_positions {
+                let nvapi_dxil = nvapi_out.join(format!("{name}.dxil"));
+                nvapi_built.push(nvapi_dxil.clone());
+                let nvapi_fresh =
+                    modified(&nvapi_dxil).is_some_and(|made| Some(made) >= from && Some(made) >= nvapi_include);
+                if !nvapi_fresh {
+                    match std::fs::read_to_string(path) {
+                        Ok(src) => match rewrite_nvapi_op98_hlsl(&src) {
+                            Ok(rewritten) => {
+                                let gen_path = nvapi_src_dir.join(format!("{name}.hlsl"));
+                                if let Err(e) = std::fs::write(&gen_path, rewritten) {
+                                    failed.push(format!("{}: {e}", gen_path.display()));
+                                } else {
+                                    jobs.push((
+                                        gen_path,
+                                        nvapi_dxil,
+                                        profile,
+                                        "-O3",
+                                        vec![shaders.clone(), sources.clone()],
+                                    ));
+                                }
+                            }
+                            Err(e) => failed.push(format!("{}: {e}", path.display())),
+                        },
+                        Err(e) => failed.push(format!("{}: {e}", path.display())),
+                    }
+                }
+            }
         }
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built, &no_rt_built);
+    stage_replacements(&out, &built, &no_rt_built, &nvapi_built);
 }

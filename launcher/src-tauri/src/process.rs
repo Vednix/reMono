@@ -494,11 +494,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
-    if launch.shader_tier.eq_ignore_ascii_case("essential") {
-        child
-            .env("LARP_PREWARM_TIER", "essential")
-            .env("LARP_DEFERRED_DRAIN", "1");
-    }
+    // Always keep boot prewarm fast (~8k-10k essential pipelines) with silent background
+    // deferred drain so even upgraded configs with Recommended/Complete offline caches
+    // never stall boot loading 100k+ pipelines upfront.
+    child
+        .env("LARP_PREWARM_TIER", "essential")
+        .env("LARP_DEFERRED_DRAIN", "1");
     if let Some(resolved_res) = resolve_output_resolution(
         &launch.resolution,
         launch.ultrawide,

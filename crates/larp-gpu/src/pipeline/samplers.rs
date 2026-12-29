@@ -26,12 +26,12 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
-type Words = [u32; 10];
+pub(super) type Words = [u32; 10];
 
 /// Every static sampler of the title's shaders and of `shaders/replace`
 /// (25 from upstream #1858 + 2 pixel-shader samplers from #3431).
 /// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 27] = [
+pub(super) const TITLE: [Words; 27] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -113,18 +113,45 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
     let Made { samplers: list, _roots: roots } = &mut *made;
-    places_in(
+    let mut run_own = false;
+    let name = places_in(
         list,
         samplers,
         || {
-            RUN_OWN.set(true);
+            run_own = true;
             run()
         },
         |w| match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
         },
-    )
+    );
+    drop(made);
+    let (name, order_own) = with_order(name, super::sampler_order::order(device));
+    if run_own || order_own {
+        RUN_OWN.set(true);
+    }
+    name
+}
+
+/// Appends the verified cross-process sampler-numbering ID to `name`, returning whether
+/// blobs produced in this run are process-local (`Order::OwnRun`).
+fn with_order(mut name: Vec<u8>, order: super::sampler_order::Order) -> (Vec<u8>, bool) {
+    use super::sampler_order::Order;
+    match order {
+        Order::Proven(id) => name.extend(id),
+        Order::Unknown => name.extend(b"unchecked"),
+        Order::OwnRun => name.extend(run().to_le_bytes()),
+    }
+    (name, order == Order::OwnRun)
+}
+
+/// Marker bytes folded into the warm pipeline manifest (`super::manifest`).
+pub(super) fn markers(device: &ID3D12Device) -> Vec<u8> {
+    if MADE.get().is_none() {
+        return identity().to_vec();
+    }
+    with_order(identity().to_vec(), super::sampler_order::order(device)).0
 }
 
 thread_local! {
@@ -159,7 +186,7 @@ pub(crate) fn identity() -> &'static [u8] {
 fn places_in(
     made: &mut Vec<Words>,
     samplers: &[StaticSampler],
-    run: impl Fn() -> u128,
+    mut run: impl FnMut() -> u128,
     mut unlisted: impl FnMut(&Words),
 ) -> Vec<u8> {
     let mut places = Vec::with_capacity(samplers.len());
@@ -171,7 +198,7 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(|| run())));
     }
     encode(&places)
 }
@@ -191,7 +218,7 @@ fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
     name
 }
 
-fn run() -> u128 {
+pub(super) fn run() -> u128 {
     static RUN: OnceLock<u128> = OnceLock::new();
     *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
 }
@@ -222,8 +249,8 @@ fn words(s: &StaticSampler) -> Words {
     ]
 }
 
-fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
+pub(super) fn desc(w: &Words, register: u32) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
@@ -234,12 +261,29 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
         MinLOD: f32::from_bits(w[8]),
         MaxLOD: f32::from_bits(w[9]),
-        ShaderRegister: 0,
+        ShaderRegister: register,
         RegisterSpace: 0,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
+    root_signature(device, &[], &[desc(w, 0)])
+}
+
+pub(super) fn root_signature(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+) -> windows::core::Result<ID3D12RootSignature> {
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
+        ..Default::default()
     };
-    let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
-    // SAFETY: the description points at `sampler`, which lives through the
+    // SAFETY: the description points at the slices, which live through the
     // call; the blob is read before it is released.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
@@ -271,6 +315,20 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    #[test]
+    fn a_blob_is_named_for_the_numbering_it_was_made_in() {
+        use super::super::sampler_order::Order;
+        let name = |order| with_order(b"places".to_vec(), order);
+        let orders = [Order::Proven([1; 8]), Order::Proven([2; 8]), Order::Unknown, Order::OwnRun];
+        for (i, a) in orders.into_iter().enumerate() {
+            assert_eq!(name(a), name(a), "the same in every start");
+            assert_eq!(name(a).1, a == Order::OwnRun, "kept for later runs");
+            for b in &orders[i + 1..] {
+                assert_ne!(name(a).0, name(*b).0);
+            }
+        }
     }
 
     #[test]
