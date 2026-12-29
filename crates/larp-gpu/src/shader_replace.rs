@@ -287,6 +287,24 @@ pub(crate) fn identity() -> [u8; 32] {
     }
 }
 
+/// Whether caching [`replacements_read_positions`] per active mode tuple is enabled
+/// (`LARP_FAST_RT_POS_CACHE`, default ON).
+#[inline(always)]
+fn opt_fast_rt_pos_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_RT_POS_CACHE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_RT_POS_CACHE): cached per-mode active shader-replacement position check"
+        );
+        on
+    })
+}
+
 /// Whether any active shader replacement currently binds the RT triangle-positions pool (`u254`).
 /// Returns `true` conservatively if the replacements folder has not opened yet.
 pub(crate) fn replacements_read_positions() -> bool {
@@ -296,6 +314,21 @@ pub(crate) fn replacements_read_positions() -> bool {
     let use_od = crate::host::shadow_od();
     let rt_absent = crate::host::rt_absent();
     let use_nvapi = crate::nvapi::rt_positions_qualified();
+    if opt_fast_rt_pos_cache() {
+        // `FOLDER` is a `OnceLock` whose replacement sets never mutate once opened,
+        // so the answer is purely a function of `(use_od, rt_absent, use_nvapi)` (8 states).
+        static CACHE: [std::sync::atomic::AtomicU8; 8] = [const { std::sync::atomic::AtomicU8::new(0) }; 8];
+        let mode = (usize::from(use_od) << 2) | (usize::from(rt_absent) << 1) | usize::from(use_nvapi);
+        let cached = CACHE[mode].load(std::sync::atomic::Ordering::Relaxed);
+        if cached != 0 {
+            return cached == 2;
+        }
+        let reads = files.files.keys().any(|&key| {
+            files.active(key, use_od, rt_absent, use_nvapi).is_some_and(reads_positions)
+        });
+        CACHE[mode].store(if reads { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        return reads;
+    }
     files.files.keys().any(|&key| {
         files.active(key, use_od, rt_absent, use_nvapi).is_some_and(reads_positions)
     })

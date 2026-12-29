@@ -1716,6 +1716,59 @@ pub(crate) fn finish_window_cull(list: &HostList) {
     );
 }
 
+/// Distant lit building windows pixel program (`a09dcf112c9345a7`).
+const DISTANT_WINDOWS_PIXEL: &str = "a09dcf112c9345a7";
+
+/// Compute UAV write -> indirect argument & shader-resource read barrier.
+const DISTANT_WINDOWS_CULLED: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+};
+
+#[inline]
+fn distant_windows_barrier_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DISTANT_WINDOWS_BARRIER").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
+/// Returns true if `hash` is the distant lit-windows pixel shader whose
+/// indirect draw arguments are written by a compute culling pass without a
+/// title-supplied barrier.
+pub(crate) fn is_distant_windows_pixel(hash: &str) -> bool {
+    hash == DISTANT_WINDOWS_PIXEL
+}
+
+/// Orders compute culling writes before indirect draws of distant lit windows
+/// so night-time building windows do not flash or stay white (`LARP_DISTANT_WINDOWS_BARRIER=0` opts out).
+#[inline(never)]
+pub(crate) fn prepare_distant_windows(list: &HostList) {
+    if !distant_windows_barrier_enabled() {
+        return;
+    }
+    list.note_gpu_barrier_work();
+    record(&list.list7(), &[DISTANT_WINDOWS_CULLED], &[]);
+}
+
+#[cfg(test)]
+mod distant_windows_tests {
+    use super::*;
+
+    #[test]
+    fn distant_windows_barrier_targets_exact_pixel_hash_and_is_legal() {
+        assert!(is_distant_windows_pixel("a09dcf112c9345a7"));
+        assert!(!is_distant_windows_pixel("a09dcf112c9345a6"));
+        assert!(!is_distant_windows_pixel(""));
+        assert_eq!(DISTANT_WINDOWS_CULLED.access[0], ACCESS_UNORDERED_ACCESS);
+        assert_ne!(DISTANT_WINDOWS_CULLED.access[1] & ACCESS_INDIRECT_ARGUMENT, 0);
+        assert_ne!(DISTANT_WINDOWS_CULLED.sync[1] & SYNC_EXECUTE_INDIRECT, 0);
+    }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {

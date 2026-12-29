@@ -26,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod cullfirst;
+mod hairtables;
 pub(crate) mod nvapi;
 pub mod nvprofile;
 mod pix;

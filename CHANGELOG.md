@@ -2,6 +2,33 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.1
+
+**Zero-rebuild CPU, Present-Path & Visual Polish Update** (`translator-id` preserved: `6cadb3d8a3153d27e441bc0eaa9df634` — **0 s shader rebuild** from `v1.3.0`). Delivers **`+2.29%` native FPS** / **`+3.02%` 1% Low** (`-2.90%` P99 frametime, `-2.00%` CPU/frame; all B runs beat all A runs) at 1440p Series X RT and **`+1.51%` native FPS** (`-1.58%` CPU/frame) at 4K PS5 Pro RT+RR in balanced VIrage Downtown A-B-B-A vs `v1.3.0`, alongside a **1-pass combined scene+UI present blit**, **non-blocking Lighting Part C** subrender scheduling, **30 FPS hair palette capture**, and **distant night window barrier** fixes.
+
+### Engine CPU & Frame Pacing (`reMono.exe`)
+- **Hot-Path `readable()` Buffer Early-Return & Cold Texture-Side Outlining (`crates/larp-gpu/src/draw.rs` · `LARP_FAST_READABLE=0` opt-out):**
+  - Short-circuits buffer views immediately after resolving their host shadow copy instead of falling through into `TextureSide::of()` (`resource::hosted` + `resource::alias_of`), and outlines uncached `TextureSide::of` resolution out-of-line so `Option<TextureSide>` drop glue never executes on the hot path (`1.49B` PGO blocks eliminated; `resource::hosted` eliminated from `translate` samples).
+- **Per-Mode Active RT Position Check Cache (`crates/larp-gpu/src/shader_replace.rs` · `LARP_FAST_RT_POS_CACHE=0` opt-out):**
+  - Caches `replacements_read_positions()` per immutable `(shadow_od, rt_absent, nvapi_qualified)` 3-bit mode tuple, eliminating `631M` PGO blocks of repeated `HashMap` + binding-table scans on BLAS geometry builds.
+- **Non-Blocking Lighting Part C & Optional Critical-Path Scheduler (`apps/larp/src/subrender.rs`, `apps/larp/src/subrender/order.rs`, `apps/larp/src/heap_events.rs`):**
+  - Lets workers skip blocked Lighting Part C tasks until Part A1 completes (preventing worker convoy stalls on 6C/12T and 8C/16T CPUs) while prioritizing Part A1 by `EMA(A1) + EMA(C)`.
+  - Adds opt-in critical-path `behind` scheduling (`LARP_SUBRENDER_LPT=behind`, default `dynamic` preserved) with `ACTIVE`-gated `order::registering_if_active` / `order::done_if_active` so default `dynamic` incurs zero atomic RMW overhead.
+- **1-Pass Combined Scene + UI Present Blit (`crates/larp-gpu/src/planes.rs`, `crates/larp-gpu/src/host.rs` · `LARP_ONE_PASS_BLIT=0` opt-out):**
+  - Combines SDR 2-plane scene + UI presentation into a single fullscreen composite pass, eliminating a full-screen `CopyResource`, `COPY_DEST → RENDER_TARGET` flush, and backbuffer read-modify-write every frame (reduces GPU memory bandwidth on 4 GB / 6 GB / 8 GB cards).
+- **Ongoing Late D3D Background Thread Pinning & Optional Fast Value Watch (`crates/larp-gpu/src/host.rs`, `crates/larp-gpu/src/queue.rs`):**
+  - Keeps scanning every 30 s after startup so late-spawned `D3D Background Thread`s also inherit background-core pinning; adds opt-in `LARP_FAST_VALUE_WATCH=1` (`0` default) 80 µs micro-spin before kernel timer sleep in `watch_values()`.
+
+### Visual Accuracy (`reMono.exe`)
+- **30 FPS Hair Palette Recording-Time Capture (`crates/larp-gpu/src/hairtables.rs`, `pipeline/host.rs`, `draw.rs`, `host.rs`, `list.rs`, `resource.rs` · `LARP_HAIR_AT_RECORD=0` opt-out):**
+  - Captures hair-palette uploads at command-list recording time for precomputed `HostPipeline::hair_resolve` pipelines, fixing grey/flashing hair artifacts near 30 FPS with zero extra lookup cost on non-hair draws.
+- **Distant Night Building Window Barrier (`crates/larp-gpu/src/barriers.rs`, `pipeline/host.rs`, `draw.rs` · `LARP_DISTANT_WINDOWS_BARRIER=0` opt-out):**
+  - Emits the required transition barrier before precomputed `HostPipeline::distant_windows` draws, eliminating flashing/white distant building windows at night with zero overhead on other draws.
+
+### Documentation & Compatibility
+- Preserved `translator-id: 6cadb3d8a3153d27e441bc0eaa9df634` (`0` shader recompilation from `v1.3.0`).
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.3.1+`).
+
 ## 1.3.0
 
 **Shader Engine 2.0** milestone — **1 single clean shader-translator upgrade** (`translator-id: 6cadb3d8a3153d27e441bc0eaa9df634`) with **automatic full purge of legacy DXIL/blobs** (preserving `drawn-pipelines.txt`, `quad-pipelines.txt`, saves, and settings) and **`8–12×` faster Ultra-Fast (`~8k–10k`) first-start compilation**. Delivers **`+3.81%` native FPS** / **`+5.58%` 1% Low** (`-4.23%` CPU/frame) at 1440p Series X RT and **`+2.93%` native FPS** / **`+10.91%` 1% Low** (`-9.83%` p99 frametime) at 4K PS5 Pro RT+RR in balanced VIrage Downtown A-B-B-A vs `v1.2.26`, **`-12%` to `-37%` faster individual GPU pixel/compute passes** (`LARP_CARD_TIMES=1`), **`-180` to `-215 MB` Ray Tracing VRAM saved** via native NVAPI `op98` RT triangle-vertex fetch, **`Carregando` vs `Compilando`** pipeline-pill distinction with silent background drain, and full AMD RDNA 1/2/3/4 shader & stability hardening.

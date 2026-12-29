@@ -3050,8 +3050,19 @@ fn start_d3d_bg_pin() {
                 let pid = unsafe { GetCurrentProcessId() };
                 let mut pinned = std::collections::HashSet::<u32>::new();
                 // Poll intermittently during startup and early world entry when
-                // the D3D12 runtime spawns its background compiler pool.
-                for &delay_ms in &[1500u64, 3000, 5000, 5000, 5000, 10000, 10000, 15000, 15000, 20000] {
+                // the D3D12 runtime spawns its background compiler pool, then
+                // keep scanning calmly every 30 s so late-spawned compiler
+                // threads are also pinned.
+                let startup = [1500u64, 3000, 5000, 5000, 5000, 10000, 10000, 15000, 15000, 20000];
+                let mut step = 0usize;
+                loop {
+                    let delay_ms = if step < startup.len() {
+                        let d = startup[step];
+                        step += 1;
+                        d
+                    } else {
+                        30_000
+                    };
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                     let mut proc_mask: usize = 0;
                     let mut sys_mask: usize = 0;
@@ -15718,6 +15729,34 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+/// Captures title memory into a list's mapped upload buffer immediately while
+/// recording (used for per-frame hair color palettes that the title overwrites
+/// before submission at 30 FPS).
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    #[cfg(feature = "diagnostics")]
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+        drop(read);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fill_at_recording_preserves_recorded_bytes_when_source_is_overwritten() {
+    for len in [1, 31, 256, 4096, 8193] {
+        let mut source = vec![0x35u8; len];
+        let mut upload = vec![0xa5u8; len + 2];
+        fill_at_recording(upload[1..].as_mut_ptr(), source.as_ptr(), len);
+        source.fill(0x88);
+        assert_eq!((upload[0], upload[len + 1]), (0xa5, 0xa5));
+        assert!(upload[1..=len].iter().all(|&v| v == 0x35));
+    }
+}
+
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     let _zone = larp_tracy::zone_fine!("copy of title memory");
@@ -17295,7 +17334,39 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            // Experimental native Frame Warp: runs strictly on the HUDless 3D
+            // scene before `planes::record` and `overlay::record` composite the
+            // HUD/UI unwarped on top.
+            let sl_warped = crate::dlssfg::take_streamline_warped();
+            let shown_desc = texture.GetDesc();
+            let one_pass = crate::planes::one_pass_blit_enabled()
+                && !cfg!(feature = "diagnostics")
+                && over.len() == 1
+                && !xefg
+                && !crate::hdr::hdr_active()
+                && sl_warped.is_none()
+                && !crate::framewarp::active()
+                && !crate::capture::scene_only()
+                && shown_desc.Width == u64::from(width)
+                && shown_desc.Height == height
+                && (shown_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == D3D12_RESOURCE_FLAG_NONE
+                && (shown_desc.Format == format
+                    || matches!(
+                        (shown_desc.Format, format),
+                        (
+                            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                            DXGI_FORMAT_R8G8B8A8_UNORM
+                        ) | (
+                            DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                            DXGI_FORMAT_B8G8R8A8_UNORM
+                        )
+                    ));
+            let shown_access = if one_pass {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            } else {
+                crate::barriers::ACCESS_COPY_SOURCE
+            };
+            let (mut read, mut unread) = crate::barriers::bracket(shown, shown_access);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
@@ -17310,46 +17381,62 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            // Experimental native Frame Warp: runs strictly on the HUDless 3D
-            // scene before `planes::record` and `overlay::record` composite the
-            // HUD/UI unwarped on top.
-            let sl_warped = crate::dlssfg::take_streamline_warped();
-            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
-                crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
-                    let res = crate::framewarp::record_warp(
-                        self,
-                        list,
-                        texture,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        size,
-                        format,
-                        &fw_in,
-                        false,
-                    );
-                    copy.hold(Box::new(fw_in.depth));
-                    res
-                })
-            } else {
-                None
-            };
-            let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            list.CopyResource(&back, copy_src);
-            if let Some(ref w) = sl_warped {
-                copy.hold(Box::new(w.clone()));
-            }
-            if let Some(ref w) = direct_warped {
-                copy.hold(Box::new(w.clone()));
-            }
-            if xefg {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height], None) {
-                    copy.hold(Box::new(inputs));
-                }
-            }
-            if drawn {
+            if one_pass {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                for plane in &over {
-                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                let ok = crate::planes::record_both(
+                    self,
+                    list,
+                    &back,
+                    size,
+                    format,
+                    &over[0].0.texture,
+                    over[0].1,
+                    texture,
+                    format,
+                );
+                if !ok {
+                    // Fallback to two SRV passes (`shown` is already bracketed as SHADER_RESOURCE).
+                    crate::planes::record(self, list, &back, size, format, texture, format, false);
+                    crate::planes::record(self, list, &back, size, format, &over[0].0.texture, over[0].1, true);
+                }
+            } else {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
+                    crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
+                        let res = crate::framewarp::record_warp(
+                            self,
+                            list,
+                            texture,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            size,
+                            format,
+                            &fw_in,
+                            false,
+                        );
+                        copy.hold(Box::new(fw_in.depth));
+                        res
+                    })
+                } else {
+                    None
+                };
+                let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
+                list.CopyResource(&back, copy_src);
+                if let Some(ref w) = sl_warped {
+                    copy.hold(Box::new(w.clone()));
+                }
+                if let Some(ref w) = direct_warped {
+                    copy.hold(Box::new(w.clone()));
+                }
+                if xefg {
+                    if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height], None) {
+                        copy.hold(Box::new(inputs));
+                    }
+                }
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                    }
                 }
             }
             let capture = crate::capture::wanted(frame)

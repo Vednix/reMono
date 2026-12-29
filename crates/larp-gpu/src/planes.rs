@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> under : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
@@ -49,13 +50,8 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
-float4 texel(Corner c) : SV_Target {
+float4 shade(Corner c) {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 4: blended HUD/UI overlay plane — discard fully transparent texels
-    // so ~85% of the backbuffer skips redundant read-modify-write blend traffic.
-    if ((flags & 4u) != 0u && !any(col)) {
-        discard;
-    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -71,14 +67,53 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
+float4 texel(Corner c) : SV_Target {
+    float4 col = shade(c);
+    // flags & 4: blended HUD/UI overlay plane — discard fully transparent texels
+    // so ~85% of the backbuffer skips redundant read-modify-write blend traffic.
+    if ((flags & 4u) != 0u && !any(col)) {
+        discard;
+    }
+    return col;
+}
+// Combined 1-pass scene + UI composite: writes every backbuffer pixel once
+// without an intermediate CopyResource + COPY_DEST->RENDER_TARGET barrier.
+float4 both(Corner c) : SV_Target {
+    float4 col = shade(c);
+    uint w, h;
+    under.GetDimensions(w, h);
+    int2 px = clamp(int2(c.at.xy), int2(0, 0), int2(int(w) - 1, int(h) - 1));
+    float4 below = under.Load(int3(px, 0));
+    return col + below * (1.0 - col.a);
+}
 "#;
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+/// its list has run, and a present records up to two ([`PER_DRAW`]) per draw.
+const VIEWS: u32 = 128;
+const PER_DRAW: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Alone,
+    Over,
+    Both,
+}
+
+/// Whether 1-pass scene+UI present compositing is enabled (`LARP_ONE_PASS_BLIT=0` opts out).
+#[inline]
+pub(crate) fn one_pass_blit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_ONE_PASS_BLIT").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
+/// signature, and a pipeline for each back buffer format and draw [`Way`]
 /// (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -87,7 +122,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, Way, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -112,7 +147,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: PER_DRAW,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -183,28 +218,32 @@ impl Pass {
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// The pipeline that draws into a target of `format` using `way`.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, way: Way) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, way)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, way) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, ?way, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, way, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, way: Way) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let ps = crate::host::compile(
+            SOURCE,
+            if way == Way::Both { s!("both") } else { s!("texel") },
+            s!("ps_5_1"),
+        )?;
+        let blend = way == Way::Over;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -265,6 +304,34 @@ pub(crate) fn record(
     record_rect(host, list, back, [0, 0, size[0], size[1]], format, plane, viewed, blend)
 }
 
+/// Combined 1-pass draw of `plane` (UI overlay) composited directly over `under`
+/// (scene texture of matching `size`) into `back`, eliminating the full-screen
+/// `CopyResource` + `COPY_DEST -> RENDER_TARGET` flush and backbuffer read-modify-write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_both(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    under: &ID3D12Resource,
+    under_viewed: DXGI_FORMAT,
+) -> bool {
+    record_inner(
+        host,
+        list,
+        back,
+        [0, 0, size[0], size[1]],
+        format,
+        plane,
+        viewed,
+        Some((under, under_viewed)),
+        Way::Both,
+    )
+}
+
 /// Like [`record`], drawing `plane` into the sub-rectangle `[x, y, w, h]` of `back`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_rect(
@@ -277,25 +344,60 @@ pub(crate) fn record_rect(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_inner(
+        host,
+        list,
+        back,
+        rect,
+        format,
+        plane,
+        viewed,
+        None,
+        if blend { Way::Over } else { Way::Alone },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_inner(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    rect: [u32; 4],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    under: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    way: Way,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
-    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: viewed,
+    let Some(pipeline) = pass.pipeline(&host.device, format, way) else { return false };
+    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / PER_DRAW)) * PER_DRAW;
+    let srv_desc = |fmt| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: fmt,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let view0 = srv_desc(viewed);
+    let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 1) * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
+    let blend = way == Way::Over;
+    // SAFETY: an open list; two contiguous slots of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        host.device.CreateShaderResourceView(plane, Some(&view0), cpu0);
+        crate::shows::wrote(cpu0, Some(plane), "as a pass's view of a plane");
+        if let Some((under_res, under_fmt)) = under {
+            let view1 = srv_desc(under_fmt);
+            host.device.CreateShaderResourceView(under_res, Some(&view1), cpu1);
+            crate::shows::wrote(cpu1, Some(under_res), "as a pass's view of the scene under a plane");
+        } else {
+            host.device.CreateShaderResourceView(None, Some(&view0), cpu1);
+        }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);

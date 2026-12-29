@@ -131,6 +131,31 @@ static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
 
 /// How often the memory of a value wait a queue stands at is read.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+/// Spin-poll window before sleeping on the OS timer (`LARP_FAST_VALUE_WATCH=0` opts out).
+const VALUE_WATCH_SPIN: std::time::Duration = std::time::Duration::from_micros(80);
+
+#[inline]
+fn fast_value_watch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_FAST_VALUE_WATCH").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES")
+        )
+    })
+}
+
+/// Checks non-blockingly whether any waiting queue's front `Held::Value` is now met.
+#[inline]
+fn any_value_wait_met() -> bool {
+    WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
+        })
+    })
+}
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
@@ -149,6 +174,7 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// 60).
 fn watch_values() {
     crate::host::frame_thread();
+    let fast = fast_value_watch_enabled();
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
@@ -157,15 +183,28 @@ fn watch_values() {
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
-            })
-        });
+        let mut met = false;
+        if fast {
+            let start = std::time::Instant::now();
+            let mut iters = 0u32;
+            while start.elapsed() < VALUE_WATCH_SPIN {
+                if any_value_wait_met() {
+                    met = true;
+                    break;
+                }
+                iters += 1;
+                if iters & 7 == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        if !met {
+            std::thread::sleep(VALUE_WATCH);
+            // Without a wait for a lock a looker holds: it looks itself.
+            met = any_value_wait_met();
+        }
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;

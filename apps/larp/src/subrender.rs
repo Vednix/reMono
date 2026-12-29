@@ -49,6 +49,8 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
+pub(crate) mod order;
+
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -326,6 +328,7 @@ mod tests {
     fn lpt_mode_and_hoist_dep_parsing_defaults_and_opt_out() {
         assert_eq!(parse_lpt_mode(None), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("")), LptMode::Dynamic);
+        assert_eq!(parse_lpt_mode(Some("behind")), LptMode::Behind);
         assert_eq!(parse_lpt_mode(Some("dynamic")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("dyn")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("auto")), LptMode::Dynamic);
@@ -338,6 +341,9 @@ mod tests {
         assert_eq!(parse_lpt_mode(Some("10")), LptMode::TopN(10));
         assert_eq!(parse_lpt_mode(Some("99")), LptMode::TopN(32));
         assert_eq!(parse_lpt_mode(Some("garbage")), LptMode::Off);
+        assert_eq!(resolve_lpt_mode(LptMode::Behind, true), LptMode::Behind);
+        assert_eq!(resolve_lpt_mode(LptMode::Behind, false), LptMode::Dynamic);
+        assert_eq!(resolve_lpt_mode(LptMode::Dynamic, false), LptMode::Dynamic);
 
         assert!(parse_default_on(None));
         assert!(parse_default_on(Some("1")));
@@ -354,6 +360,42 @@ mod tests {
         assert_eq!(parse_hoist_dep_mode(Some("ready")), (true, 128, "ready"));
         assert_eq!(parse_hoist_dep_mode(Some("off")), (false, 128, "off"));
         assert_eq!(parse_hoist_dep_mode(Some("0")), (false, 128, "off"));
+    }
+
+    #[test]
+    fn part_c_is_held_back_until_part_a1_exits_and_a1_counts_c_weight() {
+        let free = [0usize; 8];
+        let mut tasks = [free.as_ptr() as usize; 4];
+        let mut ring = [0usize; 128];
+        for (place, task) in [126, 127, 0, 1].into_iter().zip(tasks.iter_mut()) {
+            ring[place] = (&raw mut *task) as usize;
+        }
+        let was = ring;
+        unsafe { step_over_held_back(ring.as_mut_ptr(), 125, 4, 0) };
+        assert_eq!(ring, was);
+        unsafe { to_head(ring.as_mut_ptr(), 125, 2) };
+        assert_eq!([ring[126], ring[127], ring[0], ring[1]], [was[0], was[126], was[127], was[1]]);
+
+        let epoch = light_sync_reset(true);
+        TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+        assert!(!light_wait_part_a1(std::time::Duration::from_millis(1)));
+        let (b, c) = (PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        assert!(held_back(c) && !held_back(b));
+        light_signal_past_46();
+        assert!(held_back(c), "Part A1 still holds render targets");
+        light_signal_part_a1_done();
+        assert!(!held_back(c));
+
+        LPT_EMA_US[EMA_LIGHT_C].store(5_400, Ordering::Relaxed);
+        SPLIT_4WAY_ACTIVE_THIS_FRAME.store(true, Ordering::Release);
+        assert_eq!(awaited_us(1, 0, 0x015B_4AA0), 5_400);
+        assert_eq!(
+            [awaited_us(1, 0, 0x0125_8AD0), awaited_us(b, 0, 0x015B_4AA0), awaited_us(c, 0, 0x015B_4AA0)],
+            [0; 3]
+        );
+        SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+        assert_eq!(awaited_us(1, 0, 0x015B_4AA0), 0);
+        light_sync_reset(false);
     }
 
     #[test]
@@ -1834,12 +1876,25 @@ const P11_TARGET_CHECKS: [ByteCheck; 4] = [
 ///   order so GPU submission stays fed.
 /// - `All`: full dynamic LPT (same heavy-threshold hoist under the worker room
 ///   cap).
+/// - `Behind` (default when worker pop hooks are active): critical-path order
+///   by `own_duration + registration_time_behind_it` ([`order`]), keeping one
+///   recorder strictly on the earliest unfinished title task so command-memory
+///   page reservations never stall. Falls back to `Dynamic` if pop hooks could
+///   not be placed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LptMode {
     Off,
     TopN(usize),
     Dynamic,
     All,
+    Behind,
+}
+
+impl LptMode {
+    #[inline]
+    fn measures(self) -> bool {
+        matches!(self, LptMode::Dynamic | LptMode::All | LptMode::Behind)
+    }
 }
 
 fn parse_lpt_mode(val: Option<&str>) -> LptMode {
@@ -1848,10 +1903,10 @@ fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     };
     let s = val.trim().to_ascii_lowercase();
     match s.as_str() {
-        "" => LptMode::Dynamic,
+        "" | "dyn" | "dynamic" | "auto" => LptMode::Dynamic,
+        "behind" => LptMode::Behind,
         "0" | "off" | "false" | "no" => LptMode::Off,
         "all" | "full" => LptMode::All,
-        "dyn" | "dynamic" | "auto" => LptMode::Dynamic,
         "top6" => LptMode::TopN(6),
         "1" | "on" | "true" | "top4" => LptMode::TopN(4),
         _ => match s.parse::<usize>() {
@@ -1862,9 +1917,19 @@ fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     }
 }
 
+#[inline]
+fn resolve_lpt_mode(mode: LptMode, picks_installed: bool) -> LptMode {
+    if mode == LptMode::Behind && !picks_installed {
+        LptMode::Dynamic
+    } else {
+        mode
+    }
+}
+
 fn lpt_mode() -> LptMode {
     static MODE: OnceLock<LptMode> = OnceLock::new();
-    *MODE.get_or_init(|| parse_lpt_mode(std::env::var("LARP_SUBRENDER_LPT").ok().as_deref()))
+    let mode = *MODE.get_or_init(|| parse_lpt_mode(std::env::var("LARP_SUBRENDER_LPT").ok().as_deref()));
+    resolve_lpt_mode(mode, CREDIT_HOOKS_READY.load(Ordering::Relaxed))
 }
 
 /// Parses `LARP_LPT_HOIST_DEP`:
@@ -2045,7 +2110,7 @@ fn begin_wave_credits(
 
 fn initial_hoist_limit(mode: LptMode, cap_hoist: usize, room: usize) -> usize {
     match mode {
-        LptMode::Off => 0,
+        LptMode::Off | LptMode::Behind => 0,
         LptMode::TopN(n) => n.min(room),
         LptMode::Dynamic | LptMode::All => cap_hoist.min(room),
     }
@@ -2109,6 +2174,21 @@ fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, ou
         LptMode::Off => {
             for j in 0..count {
                 out[j] = tasks[j].0;
+            }
+            0
+        }
+        LptMode::Behind => {
+            let mut ranked = [(0usize, 0u32, 0u8); 128];
+            ranked[..count].copy_from_slice(&tasks[..count]);
+            let first = ranked[..count].iter().filter_map(|t| order::place(t.0)).min();
+            let last = ranked[..count].iter().filter_map(|t| order::place(t.0)).max();
+            if let (Some(first), Some(last)) = (first, last) {
+                order::handed_out(first, last);
+                let behind = order::behind();
+                order::by_finish(&mut ranked[..count], |task| order::place(task).map_or(0, |p| behind[p]));
+            }
+            for j in 0..count {
+                out[j] = ranked[j].0;
             }
             0
         }
@@ -2411,7 +2491,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let order = LightingOrder::current(split_3way, split_4way);
     let mode = lpt_mode();
-    if mode != LptMode::Off && (room > 0 || order.is_some()) {
+    let ranked = mode == LptMode::Behind;
+    if mode != LptMode::Off && (room > 0 || ranked || order.is_some()) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
         unsafe {
             let ring = (base + 0x9C3_BA30) as *mut usize;
@@ -2425,7 +2506,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let read_idx = read_idx + pinned;
                 let count = bounded - pinned;
                 let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
-                let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
+                let use_ema = mode.measures();
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
                 let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
@@ -2457,10 +2538,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                     false
                                 }
                             };
-                            if is_ready {
+                            if is_ready || ranked {
                                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                                 let pid = ((phase + 0x1C) as *const u32).read();
-                                if phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire) {
+                                if !ranked && held_back(phase) {
                                     0
                                 } else {
                                     let ema = if use_ema {
@@ -2479,6 +2560,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                         pid,
                                         fn_rva,
                                     )
+                                    .saturating_add(awaited_us(phase, base, fn_ptr))
                                 }
                             } else {
                                 0
@@ -2525,6 +2607,97 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     res
 }
 
+/// Additional downstream duration awaiting `phase`: Part A1 unlocks render
+/// targets for Part C in 4-way lighting split, so prioritizing A1 by
+/// `own_ema + C_ema` starts the critical chain sooner.
+#[inline]
+fn awaited_us(phase: usize, base: usize, fn_ptr: usize) -> u32 {
+    if SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+        && fn_ptr.wrapping_sub(base) == 0x015B_4AA0
+        && phase != PART_A2_PHASE.addr()
+        && phase != PART_B_PHASE.addr()
+        && phase != PART_C_PHASE.addr()
+    {
+        LPT_EMA_US[EMA_LIGHT_C].load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// Returns true if a split child phase would only block waiting on its producer
+/// if popped right now, letting the worker record other useful tasks instead.
+#[inline]
+fn held_back(phase: usize) -> bool {
+    (phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire))
+        || (phase == PART_C_PHASE.addr() && !light_part_c_free())
+}
+
+/// Rotates ring element `j` to the ring head while preserving FIFO order for
+/// `0..j`. Caller holds `queue_mutex` and `j < count`.
+#[inline]
+unsafe fn to_head(ring: *mut usize, read_idx: usize, j: usize) {
+    if j == 0 {
+        return;
+    }
+    unsafe {
+        let task = ring.add((read_idx + 1 + j) & 127).read();
+        for k in (1..=j).rev() {
+            ring.add((read_idx + 1 + k) & 127)
+                .write(ring.add((read_idx + k) & 127).read());
+        }
+        ring.add((read_idx + 1) & 127).write(task);
+    }
+}
+
+/// Steps over a head task that is currently held back waiting on its split
+/// producer, promoting the earliest ready task behind it.
+unsafe fn step_over_held_back(ring: *mut usize, read_idx: usize, count: usize, base: usize) {
+    unsafe {
+        let head = ring.add((read_idx + 1) & 127).read();
+        if head == 0 || !held_back((head as *const usize).read()) {
+            return;
+        }
+        for j in 1..count {
+            let task = ring.add((read_idx + 1 + j) & 127).read();
+            if task == 0 {
+                return;
+            }
+            if lpt_eval_phase((task as *const usize).read(), base, false, false, true).0 {
+                to_head(ring, read_idx, j);
+                return;
+            }
+        }
+    }
+}
+
+/// Picks the next task under `LptMode::Behind` via [`order::next`] and marks
+/// its place as active before returning it at the ring head.
+unsafe fn take_in_order(ring: *mut usize, read_idx: usize, count: usize, base: usize) {
+    let mut waiting = [(0usize, false); 128];
+    let mut n = 0usize;
+    unsafe {
+        for j in 0..count.min(waiting.len()) {
+            let task = ring.add((read_idx + 1 + j) & 127).read();
+            if task == 0 {
+                break;
+            }
+            let Some(place) = order::place(task) else {
+                break;
+            };
+            let ready = lpt_eval_phase((task as *const usize).read(), base, false, false, true).0;
+            waiting[n] = (place, ready);
+            n += 1;
+        }
+        if n == 0 {
+            step_over_held_back(ring, read_idx, count, base);
+            return;
+        }
+        let next = order::next(&waiting[..n], order::running_after, LPT_THREADS.load(Ordering::Relaxed) as usize);
+        order::taken(waiting[next].0);
+        to_head(ring, read_idx, next);
+    }
+}
+
 /// Computes the ready status, whether it may be hoisted (`LARP_LPT_HOIST_DEP`
 /// honored: with `off` a phase with a dependency semaphore is never hoisted),
 /// and the EMA/seed weight (microseconds) for a queued phase object.
@@ -2542,7 +2715,7 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
             true
         } else {
             (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire) < 0
-        }) && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire));
+        }) && !held_back(phase);
         let hoistable = dep_hoistable(ready, dep_sem != 0, allow_dep);
         if !ready && !weigh_blocked {
             return (false, false, 0);
@@ -2564,7 +2737,8 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
             P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             pid,
             fn_rva,
-        );
+        )
+        .saturating_add(awaited_us(phase, base, fn_ptr));
         (ready, hoistable, w)
     }
 }
@@ -2601,6 +2775,10 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
 
         let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+        if lpt_mode() == LptMode::Behind {
+            take_in_order(ring, read_idx, count, base);
+            return res;
+        }
         match pop_credit(
             pop_idx,
             INITIAL_HOISTS.load(Ordering::Relaxed),
@@ -2612,13 +2790,15 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 TLS_DYN_HOISTED.with(|c| c.set(true));
                 return res;
             }
-            PopCredit::Fifo => return res,
-            PopCredit::MayHoist if !lpt_dynamic_pop_enabled() => return res,
-            PopCredit::MayHoist => {}
+            PopCredit::MayHoist if lpt_dynamic_pop_enabled() => {}
+            PopCredit::Fifo | PopCredit::MayHoist => {
+                step_over_held_back(ring, read_idx, count, base);
+                return res;
+            }
         }
 
         const DYN_HEAVY_US: u32 = 3_000;
-        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+        let use_ema = lpt_mode().measures();
         let (allow_dep, _, _) = hoist_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
         let revision = WEIGHT_REVISION.load(Ordering::Acquire);
@@ -2684,14 +2864,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j);
         }
         if best_j > 0 {
-            let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
-            // Rotate ring[0..=best_j] right by 1 so all remaining tasks preserve exact FIFO order.
-            for k in (1..=best_j).rev() {
-                let src = (read_idx + 1 + k - 1) & 127;
-                let dst = (read_idx + 1 + k) & 127;
-                ring.add(dst).write(ring.add(src).read());
-            }
-            ring.add(slot0).write(best_ptr);
+            to_head(ring, read_idx, best_j);
             ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
             TLS_DYN_HOISTED.with(|c| c.set(true));
             if !head_ready {
@@ -2764,6 +2937,18 @@ enum ThreeWaySync {
     Past46,
     Past47,
     Full,
+}
+
+impl ThreeWaySync {
+    #[inline]
+    fn met(self) -> bool {
+        match self {
+            ThreeWaySync::None => true,
+            ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
+            ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
+            ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
+        }
+    }
 }
 
 fn parse_three_way_sync(val: Option<&str>) -> ThreeWaySync {
@@ -2949,6 +3134,13 @@ static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
 static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
 static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
 static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
+/// Part A1 (4-way split) has exited and unlocked its render targets (or the
+/// frame is not 4-way split). Updated under [`LIGHT_SYNC`]'s mutex.
+static PART_A1_DONE: AtomicBool = AtomicBool::new(true);
+/// A recording worker has claimed Part A1 for the current split epoch.
+static PART_A1_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// Bounded wait if Part A1 was never claimed by any worker, preventing hangs.
+const A1_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(100);
 // (epoch, past_46, past_47, part_a_done, part_b_done)
 static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
     (Mutex::new((0, true, true, true, true)), Condvar::new());
@@ -3026,7 +3218,7 @@ unsafe fn read_tls_base() -> usize {
     }
 }
 
-fn light_sync_reset() -> u64 {
+fn light_sync_reset(four_way: bool) -> u64 {
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.0 = g.0.wrapping_add(1);
     g.1 = false;
@@ -3039,9 +3231,56 @@ fn light_sync_reset() -> u64 {
     PAST_47_FAST.store(false, Ordering::Release);
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
+    PART_A1_CLAIMED.store(false, Ordering::Release);
+    PART_A1_DONE.store(!four_way, Ordering::Release);
     // A waiter of an older epoch (none once the set has drained) must see it.
     LIGHT_SYNC.1.notify_all();
     epoch
+}
+
+fn light_claim_part_a1() {
+    let _g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    PART_A1_CLAIMED.store(true, Ordering::Release);
+}
+
+fn light_signal_part_a1_done() {
+    let _g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    PART_A1_DONE.store(true, Ordering::Release);
+    LIGHT_SYNC.1.notify_all();
+}
+
+/// Waits for Part A1 to exit and unlock its render targets before Part C locks
+/// them, avoiding out-of-order shadow/light/glass flicker. Bounded by `cap` if
+/// no worker has claimed Part A1 so an unscheduled A1 can never deadlock.
+fn light_wait_part_a1(cap: std::time::Duration) -> bool {
+    if PART_A1_DONE.load(Ordering::Acquire) {
+        return true;
+    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+    let deadline = std::time::Instant::now() + cap;
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch && !PART_A1_DONE.load(Ordering::Acquire) {
+        if PART_A1_CLAIMED.load(Ordering::Acquire) {
+            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            drop(g);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("lighting split: Part C proceeded past wait cap without Part A1 starting");
+            });
+            return false;
+        }
+        g = LIGHT_SYNC.1.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
+#[inline]
+fn light_part_c_free() -> bool {
+    PART_A1_DONE.load(Ordering::Acquire) && lighting_3way_sync().met()
 }
 
 fn light_signal_past_46() {
@@ -3106,18 +3345,13 @@ fn light_wait_past_46() {
 }
 
 fn light_wait_part_c() {
-    let mode = lighting_3way_sync();
-    if mode == ThreeWaySync::None {
+    if light_part_c_free() {
         return;
     }
-    let ready_fast = || match mode {
-        ThreeWaySync::None => true,
-        ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
-    };
-    if !ready_fast() {
-        let start = light_prof_now_us();
+    let start = light_prof_now_us();
+    light_wait_part_a1(A1_WAIT_CAP);
+    let mode = lighting_3way_sync();
+    if !mode.met() {
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
         while g.0 == my_epoch
@@ -3131,11 +3365,11 @@ fn light_wait_part_c() {
             g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         drop(g);
-        let elapsed = light_prof_now_us().saturating_sub(start);
-        TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-        if lighting_prof_enabled() {
-            LIGHT_PROF_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
-        }
+    }
+    let elapsed = light_prof_now_us().saturating_sub(start);
+    TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    if lighting_prof_enabled() {
+        LIGHT_PROF_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
     }
 }
 
@@ -3309,7 +3543,7 @@ fn inject_lighting_split_inner(list: usize, base: usize, want_3way: bool, want_4
         let src_arg = ((src_phase + 0x18) as *const u32).read();
 
         LIGHT_TIER.store(if want_4way { 4 } else if want_3way { 3 } else { 2 }, Ordering::Relaxed);
-        light_sync_reset();
+        light_sync_reset(want_4way);
         // Only this exact instance becomes Part A (`lpt_exec_task`).
         LIGHT_SRC_PHASE.store(src_phase, Ordering::Release);
 
@@ -4320,7 +4554,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_P11_ROLE.with(|c| c.set(p11_role));
     }
 
-    let track_ema = ema_slot.is_some() && matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+    let track_ema = ema_slot.is_some() && lpt_mode().measures();
     let t0 = if track_ema || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
         light_prof_now_us()
     } else {
@@ -4332,10 +4566,14 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     } else if light_kind == 3 {
         TLS_C_BLOCKED_US.with(|wait| wait.set(0));
     }
+    if light_kind == 1 && is_4way {
+        light_claim_part_a1();
+    }
 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
     let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
     let res = exec(task, gctx, async_ctx);
+    order::done_if_active(task);
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema
@@ -4355,7 +4593,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 
     if is_lighting {
         // Deadlock-proof safety net: if Part A/A2 or Part B exits by any path, always unblock waiters.
-        if (light_kind == 1 && !is_4way) || light_kind == 5 {
+        if light_kind == 1 && is_4way {
+            light_signal_part_a1_done();
+        } else if (light_kind == 1 && !is_4way) || light_kind == 5 {
             light_signal_part_a_done();
         } else if light_kind == 2 {
             light_signal_part_b_done();
@@ -4442,6 +4682,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     }
 
     LPT_THREADS.store(threads as u32, Ordering::Relaxed);
+    order::start(base, 0x9C3_BE60, 0x30);
     LPT_BASE.store(base, Ordering::Release);
     let tls_ok = if larp_loader::has_title_tls() {
         if let Some(tls_idx) = larp_loader::title_tls_index() {

@@ -864,6 +864,12 @@ pub(crate) struct HostPipeline {
     /// Precomputed check for `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`)
     /// so `dispatch` / `execute_indirect` avoid per-dispatch hash string comparisons.
     pub(crate) window_cull: bool,
+    /// Precomputed check for distant lit-windows pixel shader (`a09dcf112c9345a7`)
+    /// so `execute_indirect` avoids per-draw hash scans.
+    pub(crate) distant_windows: bool,
+    /// Precomputed check for the 8 hair-resolve compute shaders so `dispatch` /
+    /// `execute_indirect` capture hair-palette textures with zero string compare.
+    pub(crate) hair_resolve: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -1406,6 +1412,7 @@ impl HostPipeline {
             let has_lists = bound.iter().any(|s| s.plan.lists);
             let stores = bound.iter().any(|s| s.translated().stores);
             let window_cull = bound.first().is_some_and(|s| s.shader.hash == "a1f6cdf8874960a9");
+            let hair_resolve = bound.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash));
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -1419,6 +1426,8 @@ impl HostPipeline {
                 has_lists,
                 stores,
                 window_cull,
+                distant_windows: false,
+                hair_resolve,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1497,6 +1506,7 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             let has_lists = bound.iter().any(|s| s.plan.lists);
             let stores = bound.iter().any(|s| s.translated().stores);
+            let distant_windows = bound.iter().any(|s| s.shader.stage == "pixel" && crate::barriers::is_distant_windows_pixel(&s.shader.hash));
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -1510,6 +1520,8 @@ impl HostPipeline {
                 has_lists,
                 stores,
                 window_cull: false,
+                distant_windows,
+                hair_resolve: false,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1670,6 +1682,7 @@ impl HostPipeline {
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         let has_lists = bound.iter().any(|s| s.plan.lists);
         let stores = bound.iter().any(|s| s.translated().stores);
+        let distant_windows = bound.iter().any(|s| s.shader.stage == "pixel" && crate::barriers::is_distant_windows_pixel(&s.shader.hash));
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -1683,6 +1696,8 @@ impl HostPipeline {
             has_lists,
             stores,
             window_cull: false,
+            distant_windows,
+            hair_resolve: false,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
@@ -2275,6 +2290,7 @@ impl HostPipeline {
         let has_lists = gfx_stages.iter().any(|s| s.plan.lists);
         let stores = gfx_stages.iter().any(|s| s.translated().stores)
             || compute.cs_stage.translated().stores;
+        let distant_windows = gfx_stages.iter().any(|s| s.shader.stage == "pixel" && crate::barriers::is_distant_windows_pixel(&s.shader.hash));
         Some(HostPipeline {
             bind_trace: BindTrace::new(gfx_name),
             compute: false,
@@ -2291,6 +2307,8 @@ impl HostPipeline {
             has_lists,
             stores,
             window_cull: false,
+            distant_windows,
+            hair_resolve: false,
             name: format!("{shaders:?}").into(),
             slots: 0,
             inputs: Arc::from([]),
