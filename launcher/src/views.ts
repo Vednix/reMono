@@ -1797,35 +1797,47 @@ const KNOWN_TITLE_DEFAULTS: Record<string, { x?: string; s?: string }> = {
   sync_interval: { x: '1', s: '1' },
   scaling_mode: { x: 'Auto', s: 'Auto' },
   desired_fps: { x: '30', s: '30' },
-  // Verified from live `first settings apply` logs on Series X / Series S:
-  reflection_quality: { x: 'low' },
+  // 100% verified from live `first settings apply` logs on Xbox Series X and Xbox Series S:
+  reflection_quality: { x: 'low', s: 'low' },
   mirror_quality: { x: 'high', s: 'high' },
   directional_shadow_quality: { x: 'high', s: 'medium' },
-  local_shadow_quality: { x: 'high' },
-  global_illumination_quality: { x: 'medium' },
-  rt_directional_shadows: { x: 'low' },
-  rt_lod_light_shadows: { x: 'off' },
-  rt_dynamic_shadows: { x: 'on' },
-  bvh_quality: { x: 'high' },
-  lighting_quality: { x: 'medium' },
+  local_shadow_quality: { x: 'high', s: 'low' },
+  global_illumination_quality: { x: 'medium', s: 'medium' },
+  rt_directional_shadows: { x: 'low', s: 'low' },
+  rt_local_shadows: { x: 'low', s: 'low' },
+  rt_lod_light_shadows: { x: 'off', s: 'off' },
+  rt_dynamic_shadows: { x: 'on', s: 'on' },
+  bvh_quality: { x: 'high', s: 'low' },
+  lighting_quality: { x: 'medium', s: 'medium' },
   particle_quality: { x: 'medium', s: 'medium' },
   subsurface_scatter_quality: { x: 'medium', s: 'medium' },
   tessellation: { x: 'high', s: 'low' },
-  texture_quality: { x: 'high' },
-  alpha_transmission: { s: 'high' },
+  texture_quality: { x: 'high', s: 'medium' },
+  texture_streaming_quality: { x: 'medium', s: 'low' },
+  timecycle_quality: { x: 'medium', s: 'low' },
+  async_compute_enabled: { x: 'on', s: 'on' },
+  damage_models_enabled: { x: 'on', s: 'on' },
+  alpha_transmission: { x: 'high', s: 'high' },
   decal_quality: { x: 'high', s: 'high' },
   deepsurface_quality: { x: 'high', s: 'high' },
   fur_display_quality: { x: 'medium', s: 'medium' },
-  pom_quality: { x: 'medium' },
-  shadow_alpha_shadow_quality: { x: 'medium' },
-  shadow_grass_shadows: { x: 'medium' },
+  hair_gpu_memory_budget: { x: 'high', s: 'low' },
+  hair_simulation_quality: { x: 'high', s: 'low' },
+  imposter_quality: { x: 'low', s: 'low' },
+  pom_quality: { x: 'medium', s: 'medium' },
+  shadow_alpha_shadow_quality: { x: 'medium', s: 'low' },
+  shadow_alpha_tinted_shadows: { x: 'on', s: 'off' },
+  shadow_grass_shadows: { x: 'medium', s: 'low' },
   shadow_long_shadows: { x: 'off', s: 'off' },
-  shadow_soft_shadows: { x: 'high' },
-  volumetrics_lighting_quality: { x: 'medium' },
-  volumetrics_raymarch_resolution_unclamped: { x: 'off' },
-  map_msaa: { x: 'off' },
-  vrs_enabled: { x: 'off' },
+  shadow_particle_shadows: { x: 'on', s: 'on' },
+  shadow_soft_shadows: { x: 'high', s: 'high' },
+  volumetrics_lighting_quality: { x: 'medium', s: 'low' },
+  volumetrics_raymarch_resolution_unclamped: { x: 'off', s: 'off' },
+  map_msaa: { x: 'off', s: 'off' },
+  vrs_enabled: { x: 'off', s: 'off' },
   tree_quality: { x: 'medium', s: 'low' },
+  tree_tessellation_enabled: { x: 'off', s: 'off' },
+  vehicle_hd_count: { x: '2', s: '0' },
   water_lighting_quality: { x: 'high', s: 'high' },
   water_reflection_ssr: { x: 'on', s: 'on' },
   water_simulation_quality: { x: 'high', s: 'medium' },
@@ -2209,42 +2221,51 @@ function renderRtPresetRow(s: AppState): string {
       : ''
 
   return `
-    <div class="setting-row${s.tab === 'settings' && s.highlightKey === 'rt_preset' ? ' spotlight-hit' : ''}" data-setting-key="rt_preset">
-      <div class="setting-info">
-        <div class="setting-label">
-          Ray Tracing (RT)
-          <span class="pill ${badgeCls}">${badgeTxt}</span>
-          ${toksvigPill}
-          ${s.tab === 'settings' ? renderImpactBadges('rt_preset', false, lang) : ''}
+    <div class="setting-row${showToksvig ? ' setting-row-stack' : ''}${s.tab === 'settings' && s.highlightKey === 'rt_preset' ? ' spotlight-hit' : ''}" data-setting-key="rt_preset">
+      <div class="setting-row-main">
+        <div class="setting-info">
+          <div class="setting-label">
+            Ray Tracing (RT)
+            <span class="pill ${badgeCls}">${badgeTxt}</span>
+            ${toksvigPill}
+            ${s.tab === 'settings' ? renderImpactBadges('rt_preset', false, lang) : ''}
+          </div>
+          <div class="setting-desc">${hint}</div>
         </div>
-        <div class="setting-desc">${hint}</div>
-        ${
-          showToksvig
-            ? `
-        <div class="rt-toksvig-inline">
-          <span><strong>${lang === 'en' ? 'RR Anti-Shimmer Filter (Toksvig):' : 'Filtro Anti-Shimmer do RR (Toksvig):'}</strong> ${
+        <div class="setting-ctrl">
+          ${segButtons('apply-rt-preset', activeBtn, [
+            { value: 'off', label: 'RT Off (Exp.)' },
+            { value: 'light', label: lang === 'en' ? 'RT Light (Exp.)' : 'RT Leve (Exp.)' },
+            { value: 'console', label: lang === 'en' ? 'RT Console (Default)' : 'RT Console (Padrão)' },
+            { value: 'rr', label: 'RT + Ray Recon' },
+          ])}
+        </div>
+      </div>
+      ${
+        showToksvig
+          ? `
+      <div class="rt-toksvig-subrow">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'RR Anti-Shimmer Filter (Toksvig)' : 'Filtro Anti-Shimmer do RR (Toksvig)'}
+          </div>
+          <div class="setting-desc">${
             lang === 'en'
-              ? 'ON by default (1.0) with Ray Recon — eliminates glossy floor/road/paint specular shimmer with zero FPS cost. Use 0.5 for crisper reflections or Off to disable.'
-              : 'Já vem LIGADO por padrão (1.0) com Ray Recon — elimina o micro-brilho/borboleta em pisos, estradas e lataria sem perda de FPS. Use 0.5 para reflexos mais nítidos ou Off para desativar.'
-          }</span>
+              ? 'ON by default (1.0) with Ray Recon — eliminates glossy floor, road, and car-paint shimmer with zero FPS cost. Use 0.5 for crisper reflections or Off to disable.'
+              : 'Já vem ligado por padrão (1.0) com Ray Recon — elimina o micro-brilho/borboleta em pisos, estradas e lataria sem perda de FPS. Use 0.5 para reflexos mais nítidos ou Off para desativar.'
+          }</div>
+        </div>
+        <div class="setting-ctrl">
           ${segButtons('launch-rr-toksvig', toksvigMode, [
             { value: 'off', label: 'Off' },
             { value: '0.5', label: lang === 'en' ? '0.5 (Soft)' : '0.5 (Suave)' },
             { value: '1.0', label: lang === 'en' ? '1.0 (Default)' : '1.0 (Padrão)' },
           ])}
         </div>
-        `
-            : ''
-        }
       </div>
-      <div class="setting-ctrl">
-        ${segButtons('apply-rt-preset', activeBtn, [
-          { value: 'off', label: 'RT Off (Exp.)' },
-          { value: 'light', label: lang === 'en' ? 'RT Light (Exp.)' : 'RT Leve (Exp.)' },
-          { value: 'console', label: lang === 'en' ? 'RT Console (Default)' : 'RT Console (Padrão)' },
-          { value: 'rr', label: 'RT + Ray Recon' },
-        ])}
-      </div>
+      `
+          : ''
+      }
     </div>
   `
 }
@@ -5630,7 +5651,13 @@ export function renderSaveCardsHtml(s: AppState): string {
   const slots = s.saveSlots?.slots ?? []
   const query = s.saveSearch.trim().toLowerCase()
   const filtered = slots.filter((slot) => {
-    if (s.saveFilter !== 'all' && slot.kind !== s.saveFilter) return false
+    if (s.saveFilter === 'pinned') {
+      if (!slot.pinned) return false
+    } else if (s.saveFilter === 'manual') {
+      if (slot.kind === 'checkpoint' || slot.kind === 'auto') return false
+    } else if (s.saveFilter !== 'all' && slot.kind !== s.saveFilter) {
+      return false
+    }
     if (query && !slot.name.toLowerCase().includes(query)) return false
     return true
   })
@@ -5688,9 +5715,18 @@ export function renderSaveCardsHtml(s: AppState): string {
       const gameSaveStr = fmtEpoch(slot.gameSaveEpoch || slot.modifiedEpoch)
 
       return `
-      <div class="save-card kind-${kind}">
+      <div class="save-card kind-${kind}${slot.pinned ? ' is-pinned' : ''}">
         <div class="save-card-top">
           <div class="save-card-badges">
+            ${
+              slot.pinned
+                ? `<span class="pill pin-badge" title="${
+                    lang === 'en'
+                      ? 'Pinned to top for quick restore (protected from automatic pruning)'
+                      : 'Fixado no topo para restauração rápida (protegido contra exclusão automática)'
+                  }">&#9733; ${lang === 'en' ? 'Pinned' : 'Fixado'}</span>`
+                : ''
+            }
             <span class="pill ${kindPillClass}" title="${esc(kindTitle)}">${kindLabel}</span>
             ${slot.hasConfig ? `<span class="pill ok" title="${lang === 'en' ? 'Includes settings.ini, bindings.ini & launcher config' : 'Inclui settings.ini, bindings.ini e config do launcher'}">Config ✓</span>` : ''}
           </div>
@@ -5711,7 +5747,14 @@ export function renderSaveCardsHtml(s: AppState): string {
             : `
           <div class="save-card-title-row">
             <div class="save-card-title">${esc(slot.name)}</div>
-            <button type="button" class="save-edit-btn" data-action="start-rename-slot" data-id="${esc(slot.name)}" title="${lang === 'en' ? 'Rename' : 'Renomear'}">&#9998;</button>
+            <div class="save-card-title-actions">
+              <button type="button" class="save-pin-btn${slot.pinned ? ' active' : ''}" data-action="toggle-pin-slot" data-id="${esc(slot.name)}" title="${
+                slot.pinned
+                  ? lang === 'en' ? 'Unpin from top' : 'Desafixar do topo'
+                  : lang === 'en' ? 'Pin to top (quick restore point)' : 'Fixar no topo (ponto de restauração rápida)'
+              }">${slot.pinned ? '&#9733;' : '&#9734;'}</button>
+              <button type="button" class="save-edit-btn" data-action="start-rename-slot" data-id="${esc(slot.name)}" title="${lang === 'en' ? 'Rename' : 'Renomear'}">&#9998;</button>
+            </div>
           </div>
         `
         }
@@ -5747,6 +5790,7 @@ function renderSavesTab(s: AppState): string {
   const autoCount = cfg.launch.autoSaveBackupCount ?? 20
 
   const countAll = slots.length
+  const countPinned = slots.filter((sl) => sl.pinned).length
   const countCk = slots.filter((sl) => sl.kind === 'checkpoint').length
   const countAuto = slots.filter((sl) => sl.kind === 'auto').length
   const countManual = slots.filter((sl) => sl.kind !== 'checkpoint' && sl.kind !== 'auto').length
@@ -5831,6 +5875,9 @@ function renderSavesTab(s: AppState): string {
         ${(
           [
             ['all', lang === 'en' ? `All (${countAll})` : `Todos (${countAll})`],
+            ...(countPinned > 0 || s.saveFilter === 'pinned'
+              ? ([['pinned', `★ ${lang === 'en' ? 'Pinned' : 'Fixados'} (${countPinned})`]] as const)
+              : []),
             ['checkpoint', `Checkpoints (${countCk})`],
             ['auto', lang === 'en' ? `Automatic (${countAuto})` : `Automáticos (${countAuto})`],
             ['manual', lang === 'en' ? `Manual (${countManual})` : `Manuais (${countManual})`],
@@ -5838,7 +5885,7 @@ function renderSavesTab(s: AppState): string {
         )
           .map(
             ([val, label]) =>
-              `<button type="button" class="save-filter-pill ${s.saveFilter === val ? 'active' : ''}" data-action="save-filter" data-value="${val}">${label}</button>`,
+              `<button type="button" class="save-filter-pill${val === 'pinned' ? ' pinned-pill' : ''} ${s.saveFilter === val ? 'active' : ''}" data-action="save-filter" data-value="${val}">${label}</button>`,
           )
           .join('')}
       </div>

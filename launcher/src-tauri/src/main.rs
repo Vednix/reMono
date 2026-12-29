@@ -626,6 +626,26 @@ fn backup_save_slot(
     })())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TogglePinReply {
+    pinned: bool,
+    payload: saves::SaveSlotsPayload,
+}
+
+#[tauri::command]
+fn toggle_pin_save_slot(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    name: String,
+) -> Reply<TogglePinReply> {
+    let _settings = state.settings_io.lock().unwrap();
+    reply((|| {
+        let (pinned, payload) = saves::toggle_pin_slot(&state.base, &data_dir, &name)?;
+        Ok(TogglePinReply { pinned, payload })
+    })())
+}
+
 #[tauri::command]
 fn rename_save_slot(
     state: State<'_, Launcher>,
@@ -1243,6 +1263,7 @@ fn main() {
             save_mod_config,
             list_save_slots,
             backup_save_slot,
+            toggle_pin_save_slot,
             rename_save_slot,
             restore_save_slot,
             delete_save_slot,

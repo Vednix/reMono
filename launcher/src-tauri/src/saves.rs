@@ -26,6 +26,8 @@ struct SlotMeta {
     kind: String,
     #[serde(default)]
     has_config: bool,
+    #[serde(default)]
+    pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content_hash: Option<String>,
 }
@@ -47,6 +49,9 @@ pub struct SaveSlot {
     pub kind: String,
     /// Whether this slot also bundles `settings.ini` / `bindings.ini` / `launcher-config.json`.
     pub has_config: bool,
+    /// Whether the user pinned/favorited this slot to keep it at the top & protect from auto-pruning.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -478,16 +483,17 @@ pub fn list_slots(base: &Path, data_dir: &Path) -> SaveSlotsPayload {
                 let (files, size_bytes, save_epoch) = save_dir_stats(&p);
                 let meta = read_slot_meta(&p);
                 let has_config = dir_has_bundled_config(&p);
-                let (created_epoch, game_save_epoch, kind) = match meta {
+                let (created_epoch, game_save_epoch, kind, pinned) = match meta {
                     Some(m) => (
                         m.created_epoch,
                         if m.game_save_epoch > 0 { m.game_save_epoch } else { save_epoch },
                         m.kind,
+                        m.pinned,
                     ),
                     None => {
                         let folder_mtime = dir_modified_epoch(&p);
                         let created = if folder_mtime > 0 { folder_mtime } else { save_epoch };
-                        (created, save_epoch, infer_kind(name).to_owned())
+                        (created, save_epoch, infer_kind(name).to_owned(), false)
                     }
                 };
                 slots.push(SaveSlot {
@@ -500,13 +506,15 @@ pub fn list_slots(base: &Path, data_dir: &Path) -> SaveSlotsPayload {
                     game_save_epoch,
                     kind,
                     has_config,
+                    pinned,
                 });
             }
         }
     }
     slots.sort_by(|a, b| {
-        b.created_epoch
-            .cmp(&a.created_epoch)
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.created_epoch.cmp(&a.created_epoch))
             .then_with(|| a.name.cmp(&b.name))
     });
     SaveSlotsPayload {
@@ -538,6 +546,7 @@ fn backup_slot_with_kind(
         "The active saves folder is empty. Create an in-game save before backing up."
     );
     let dst = slots_root(base).join(&clean);
+    let was_pinned = read_slot_meta(&dst).is_some_and(|m| m.pinned);
     if dst.exists() {
         fs::remove_dir_all(&dst).context("Removing previous slot with the same name")?;
     }
@@ -552,6 +561,7 @@ fn backup_slot_with_kind(
             game_save_epoch,
             kind: kind.to_owned(),
             has_config: !bundled.is_empty(),
+            pinned: was_pinned,
             content_hash,
         },
     );
@@ -598,6 +608,7 @@ pub fn rename_slot(
         game_save_epoch: save_epoch,
         kind: infer_kind(&old_clean).to_owned(),
         has_config,
+        pinned: false,
         content_hash: None,
     });
     if meta.kind == "auto" {
@@ -607,6 +618,33 @@ pub fn rename_slot(
     let _ = write_slot_meta(&dst, &meta);
 
     Ok(list_slots(base, data_dir))
+}
+
+/// Toggles the pinned/favorite status of an existing save slot so pinned slots
+/// stay at the top of the list and are protected from automatic exit-backup pruning.
+pub fn toggle_pin_slot(
+    base: &Path,
+    data_dir: &Path,
+    name: &str,
+) -> Result<(bool, SaveSlotsPayload)> {
+    let clean = sanitize_slot_name(name)?;
+    let dir = slots_root(base).join(&clean);
+    ensure!(dir.is_dir(), "Slot not found: {clean}");
+
+    let (_, _, save_epoch) = save_dir_stats(&dir);
+    let has_config = dir_has_bundled_config(&dir);
+    let mut meta = read_slot_meta(&dir).unwrap_or_else(|| SlotMeta {
+        created_epoch: dir_modified_epoch(&dir).max(save_epoch),
+        game_save_epoch: save_epoch,
+        kind: infer_kind(&clean).to_owned(),
+        has_config,
+        pinned: false,
+        content_hash: None,
+    });
+    meta.pinned = !meta.pinned;
+    meta.has_config = has_config;
+    write_slot_meta(&dir, &meta)?;
+    Ok((meta.pinned, list_slots(base, data_dir)))
 }
 
 /// Creates a safety backup of the current active saves (and configs) before destructive restore/import.
@@ -628,6 +666,7 @@ pub(crate) fn write_safety_backup(base: &Path, config: &Config, safety_name: &st
                 game_save_epoch,
                 kind: "auto".to_owned(),
                 has_config: !bundled.is_empty(),
+                pinned: false,
                 content_hash: None,
             },
         );
@@ -701,7 +740,7 @@ pub fn auto_backup_on_exit(base: &Path, config: &Config) -> Result<Option<String
     let root = slots_root(base);
 
     // Collect existing auto-exit backups (`auto-*` with kind == "auto") sorted newest first.
-    let mut existing_autos: Vec<(u64, String, PathBuf, Option<String>)> = Vec::new();
+    let mut existing_autos: Vec<(u64, String, PathBuf, Option<String>, bool)> = Vec::new();
     if let Ok(rd) = fs::read_dir(&root) {
         for e in rd.flatten() {
             let p = e.path();
@@ -721,17 +760,18 @@ pub fn auto_backup_on_exit(base: &Path, config: &Config) -> Result<Option<String
             if !is_auto {
                 continue;
             }
+            let pinned = meta.as_ref().is_some_and(|m| m.pinned);
             let created = meta
                 .as_ref()
                 .map(|m| m.created_epoch)
                 .unwrap_or_else(|| dir_modified_epoch(&p));
             let hash = meta.and_then(|m| m.content_hash);
-            existing_autos.push((created, name, p, hash));
+            existing_autos.push((created, name, p, hash, pinned));
         }
     }
     existing_autos.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-    if let Some((_, _, latest_path, latest_hash)) = existing_autos.first() {
+    if let Some((_, _, latest_path, latest_hash, _)) = existing_autos.first() {
         let same = match latest_hash.as_deref() {
             Some(h) => h == fp,
             None => fingerprint_save_dir(latest_path).ok().as_deref() == Some(fp.as_str()),
@@ -744,10 +784,15 @@ pub fn auto_backup_on_exit(base: &Path, config: &Config) -> Result<Option<String
     let slot_name = unique_timestamp_name(&root, "auto", now_epoch());
     let _ = backup_slot_with_kind(base, config, &slot_name, "auto", Some(fp))?;
 
-    // Prune oldest `auto-*` slots beyond `keep` (counting the new one we just wrote).
-    if existing_autos.len() + 1 > keep {
-        let to_drop = (existing_autos.len() + 1) - keep;
-        for (_, _, old_path, _) in existing_autos.iter().rev().take(to_drop) {
+    // Prune oldest *unpinned* `auto-*` slots beyond `keep` (pinned slots are always protected).
+    let unpinned_autos: Vec<&PathBuf> = existing_autos
+        .iter()
+        .filter(|(_, _, _, _, pinned)| !*pinned)
+        .map(|(_, _, p, _, _)| p)
+        .collect();
+    if unpinned_autos.len() + 1 > keep {
+        let to_drop = (unpinned_autos.len() + 1) - keep;
+        for old_path in unpinned_autos.iter().rev().take(to_drop) {
             let _ = fs::remove_dir_all(old_path);
         }
     }
@@ -1122,6 +1167,7 @@ pub fn reset_active_save(base: &Path, config: &Config) -> Result<(Option<String>
             game_save_epoch: if game_epoch > 0 { game_epoch } else { now },
             kind: "checkpoint".to_owned(),
             has_config: !bundled.is_empty(),
+            pinned: false,
             content_hash: None,
         };
         write_slot_meta(&dst, &meta)?;
@@ -1342,5 +1388,62 @@ mod tests {
         let (_, restored) = restore_slot(&base, &cfg, &backup_name, false).unwrap();
         assert_eq!(restored.active_files, 1);
         assert_eq!(fs::read(active.join("SAVE0000")).unwrap(), b"my-old-progress");
+    }
+
+    #[test]
+    fn pin_save_slot_sorts_first_survives_rename_and_protects_auto_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let data = temp.path().join("data");
+        let game = temp.path().join("game");
+        let mut cfg = test_config(&base, &data, &game);
+        cfg.launch.auto_save_backup_count = 1;
+
+        let active = active_saves_dir(&data);
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("SAVE0000"), b"v1").unwrap();
+        backup_slot(&base, &cfg, "older-slot").unwrap();
+        // Force older timestamp so chronological sort would place it behind newer slots.
+        let older_dir = slots_root(&base).join("older-slot");
+        let mut older_meta = read_slot_meta(&older_dir).unwrap();
+        older_meta.created_epoch = 1_000;
+        write_slot_meta(&older_dir, &older_meta).unwrap();
+
+        fs::write(active.join("SAVE0000"), b"v2").unwrap();
+        backup_slot(&base, &cfg, "newer-slot").unwrap();
+        assert_eq!(list_slots(&base, &data).slots[0].name, "newer-slot");
+
+        // Pinning `older-slot` moves it to the very top above `newer-slot`.
+        let (pinned, payload) = toggle_pin_slot(&base, &data, "older-slot").unwrap();
+        assert!(pinned);
+        assert_eq!(payload.slots[0].name, "older-slot");
+        assert!(payload.slots[0].pinned);
+
+        // Renaming preserves pinned status.
+        let renamed = rename_slot(&base, &data, "older-slot", "favorite-point").unwrap();
+        assert_eq!(renamed.slots[0].name, "favorite-point");
+        assert!(renamed.slots[0].pinned);
+
+        // Unpinning returns it to chronological order.
+        let (pinned_after, unpinned) = toggle_pin_slot(&base, &data, "favorite-point").unwrap();
+        assert!(!pinned_after);
+        assert_eq!(unpinned.slots[0].name, "newer-slot");
+
+        // Pinning an auto-exit backup protects it from retention pruning (`keep = 1`).
+        fs::write(active.join("SAVE0000"), b"auto-1").unwrap();
+        let auto1 = auto_backup_on_exit(&base, &cfg).unwrap().expect("auto1");
+        let (auto_pinned, _) = toggle_pin_slot(&base, &data, &auto1).unwrap();
+        assert!(auto_pinned);
+
+        fs::write(active.join("SAVE0000"), b"auto-2").unwrap();
+        let auto2 = auto_backup_on_exit(&base, &cfg).unwrap().expect("auto2");
+        fs::write(active.join("SAVE0000"), b"auto-3").unwrap();
+        let auto3 = auto_backup_on_exit(&base, &cfg).unwrap().expect("auto3");
+
+        let final_slots = list_slots(&base, &data).slots;
+        assert!(final_slots.iter().any(|s| s.name == auto1 && s.pinned), "pinned auto backup must survive pruning");
+        assert!(!final_slots.iter().any(|s| s.name == auto2), "oldest unpinned auto backup should be pruned");
+        assert!(final_slots.iter().any(|s| s.name == auto3), "newest auto backup should remain");
+        assert_eq!(final_slots[0].name, auto1);
     }
 }

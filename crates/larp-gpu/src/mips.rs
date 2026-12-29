@@ -728,8 +728,16 @@ fn slice_budget(ops: &mut Vec<Op>, budget: usize) -> Vec<Op> {
     if budget == 0 || ops.len() <= budget {
         return std::mem::take(ops);
     }
-    let hard_cap = (budget + 64).min(ops.len());
-    let mut cut = budget;
+    // Scale smoothly when a massive city-arrival burst backlogs >4x budget
+    // (>256 ops queued) so streaming textures do not trail behind for seconds,
+    // while keeping normal frames and moderate bursts paced at `budget`.
+    let effective = if ops.len() > budget.saturating_mul(4) {
+        (ops.len() / 4).clamp(budget, budget.saturating_mul(4))
+    } else {
+        budget
+    };
+    let hard_cap = (effective + 64).min(ops.len());
+    let mut cut = effective;
     while cut < hard_cap {
         if matches!(ops[cut - 1], Op::Shows { .. }) {
             break;
@@ -1403,12 +1411,16 @@ pub(crate) fn prepare_burst_hosted(pending: Vec<Arc<Hosted>>) {
     static HELPERS: OnceLock<Vec<Ahead<Vec<Arc<Hosted>>>>> = OnceLock::new();
     let helpers = HELPERS.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let boosted = opt_early_makers();
+        let depth = if boosted { 2 } else { 1 };
         (0..burst_workers(cpus))
-            .filter_map(|_| Ahead::start("larp-mips-burst", 1, |batch: Vec<Arc<Hosted>>| {
-                for h in batch {
-                    let _ = h.texture(crate::texevents::Maker::Drain);
-                }
-            }))
+            .filter_map(|_| {
+                Ahead::start_with_priority("larp-mips-burst", depth, !boosted, |batch: Vec<Arc<Hosted>>| {
+                    for h in batch {
+                        let _ = h.texture(crate::texevents::Maker::Drain);
+                    }
+                })
+            })
             .collect()
     });
     if helpers.is_empty() {
@@ -1464,15 +1476,62 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
     assert_eq!(burst_workers(64), 3);
 }
 
+/// `LARP_REMONO_EARLY_MAKERS` (default ON): run 2 background `larp-mips-textures`
+/// pre-make workers on >=8-thread CPUs (1,024 total queue depth) to stop `early_full`
+/// drops during dense city streaming bursts, and run `larp-mips-burst` helpers at
+/// NORMAL priority (depth 2) since they only assist while `mips_send` is blocked.
+fn opt_early_makers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_REMONO_EARLY_MAKERS");
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_REMONO_EARLY_MAKERS): 2x background texture pre-makers (>=8T) & NORMAL burst helpers"
+        );
+        on
+    })
+}
+
+fn early_makers_count(cpus: usize, enabled: bool) -> usize {
+    if enabled && cpus >= 8 { 2 } else { 1 }
+}
+
+fn early_undrained_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        EARLY_MOST * early_makers_count(cpus, opt_early_makers()) as u64
+    })
+}
+
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
+/// upload (`Host::mips_send`), on dedicated background worker(s) (`Ahead`).
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
-    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
-    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    static MAKERS: OnceLock<Vec<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let makers = MAKERS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let count = early_makers_count(cpus, opt_early_makers());
+        (0..count)
+            .filter_map(|_| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early))
+            .collect()
+    });
+    let given = if makers.is_empty() {
+        Given::Stopped
+    } else if makers.len() == 1 {
+        makers[0].give(hosted.clone())
+    } else {
+        let start = NEXT.fetch_add(1, Relaxed) % makers.len();
+        let first = makers[start].give(hosted.clone());
+        if first == Given::Full {
+            makers[(start + 1) % makers.len()].give(hosted.clone())
+        } else {
+            first
+        }
+    };
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
@@ -1486,7 +1545,7 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    if crate::texevents::early_undrained().0 >= early_undrained_limit() {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
@@ -1520,18 +1579,30 @@ struct Ahead<T> {
 
 impl<T: Send + 'static> Ahead<T> {
     fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        Self::start_with_priority(name, most, true, work)
+    }
+
+    fn start_with_priority(
+        name: &'static str,
+        most: usize,
+        below_normal: bool,
+        work: impl Fn(T) + Send + 'static,
+    ) -> Option<Ahead<T>> {
         let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
         let run = move || {
             larp_tracy::thread_name(name);
-            // Keep background texture-creation and detiling burst workers below
-            // normal priority so high-speed streaming never preempts active
-            // command-list recording or frame submission.
+            // Keep background texture-creation workers below normal priority so
+            // asynchronous streaming never preempts active command-list recording
+            // or frame submission. Burst helpers wake only while the submit thread
+            // is actively blocked waiting for them, so they may run at NORMAL.
             #[cfg(windows)]
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            if below_normal {
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
             }
             let mut panics = 0u64;
             while let Ok(thing) = from.recv() {
@@ -2360,16 +2431,48 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
-/// Retain more complete textures on large cards only with ample spare room.
-/// Step down in 128 MiB increments before the normal pressure trim kicks in.
-fn adaptive_limit(target: u64, used: u64, reserve: u64, cap: Option<u64>) -> u64 {
+/// `LARP_KEPT_ADAPTIVE_8GB` (default ON): allow 8 GB-class cards
+/// (`target >= 6.25 GiB`, e.g. RX 5700 / RTX 4060 / RTX 5060) to expand the
+/// kept-mip cache up to +192 MiB in 64 MiB steps when ample spare VRAM exists
+/// above `reserve`, cutting repeated texture eviction/re-detile churn during
+/// city traversal while stepping smoothly back down to `base` before pressure
+/// trim ever fires. Leaves 4 GB and 6 GB cards untouched.
+fn opt_adaptive_kept_8gb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_KEPT_ADAPTIVE_8GB");
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_KEPT_ADAPTIVE_8GB): adaptive +64..192 MiB kept-mip headroom on 8 GB GPUs"
+        );
+        on
+    })
+}
+
+const ADAPTIVE_8GB_MIN_TARGET: u64 = (6 << 30) + (256 << 20);
+
+/// Retain more complete textures when ample spare room exists above reserve.
+/// Steps down smoothly before normal pressure trim kicks in.
+fn adaptive_limit_with(target: u64, used: u64, reserve: u64, cap: Option<u64>, allow_8gb: bool) -> u64 {
     let base = kept_limit(target, cap);
-    if cap.is_some() || target < 10 << 30 {
+    if cap.is_some() {
         return base;
     }
-    let spare = target.saturating_sub(used).saturating_sub(reserve);
-    let steps = (spare.saturating_sub(1 << 30) / (512 << 20)).min(4);
-    base + (steps << 27)
+    if target >= 10 << 30 {
+        let spare = target.saturating_sub(used).saturating_sub(reserve);
+        let steps = (spare.saturating_sub(1 << 30) / (512 << 20)).min(4);
+        return base + (steps << 27);
+    }
+    if allow_8gb && target >= ADAPTIVE_8GB_MIN_TARGET {
+        let spare = target.saturating_sub(used).saturating_sub(reserve);
+        let steps = (spare / (128 << 20)).min(3);
+        return base + (steps << 26);
+    }
+    base
+}
+
+fn adaptive_limit(target: u64, used: u64, reserve: u64, cap: Option<u64>) -> u64 {
+    adaptive_limit_with(target, used, reserve, cap, opt_adaptive_kept_8gb())
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -4118,16 +4221,35 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{adaptive_limit, kept_limit};
+    use super::{adaptive_limit_with, early_makers_count, kept_limit};
 
     #[test]
     fn extra_cache_yields_to_reserve_and_user_limit() {
         let gib = 1u64 << 30;
-        assert_eq!(adaptive_limit(14*gib, 9*gib, gib, None), gib);
-        assert_eq!(adaptive_limit(14*gib, 12*gib, gib, None), gib/2);
-        assert_eq!(adaptive_limit(14*gib, 15*gib, gib, None), gib/2);
-        assert_eq!(adaptive_limit(14*gib, 9*gib, gib, Some(0)), 0);
-        assert_eq!(adaptive_limit(8*gib, gib, gib, None), kept_limit(8*gib, None));
+        let mib = 1u64 << 20;
+        assert_eq!(adaptive_limit_with(14*gib, 9*gib, gib, None, true), gib);
+        assert_eq!(adaptive_limit_with(14*gib, 12*gib, gib, None, true), gib/2);
+        assert_eq!(adaptive_limit_with(14*gib, 15*gib, gib, None, true), gib/2);
+        assert_eq!(adaptive_limit_with(14*gib, 9*gib, gib, Some(0), true), 0);
+        // Legacy opt-out (`LARP_KEPT_ADAPTIVE_8GB=0`) keeps 8 GB cards at `base`.
+        assert_eq!(adaptive_limit_with(8*gib, gib, gib, None, false), kept_limit(8*gib, None));
+        // 8 GB-class cards (`target >= 6.25 GiB`) expand by up to +192 MiB with ample spare
+        // and step straight back down to `base` before pressure trim fires.
+        let target8 = 7018 * mib;
+        let reserve8 = 452 * mib;
+        let base8 = kept_limit(target8, None);
+        assert_eq!(adaptive_limit_with(target8, 6150 * mib, reserve8, None, true), base8 + 192 * mib);
+        assert_eq!(adaptive_limit_with(target8, 6350 * mib, reserve8, None, true), base8 + 64 * mib);
+        assert_eq!(adaptive_limit_with(target8, 6460 * mib, reserve8, None, true), base8);
+        assert_eq!(adaptive_limit_with(target8, 6150 * mib, reserve8, Some(0), true), 0);
+        // 4 GB and 6 GB cards (`target < 6.25 GiB`) remain strictly at `base`.
+        assert_eq!(adaptive_limit_with(5000 * mib, 3000 * mib, 320 * mib, None, true), kept_limit(5000 * mib, None));
+        assert_eq!(adaptive_limit_with(3100 * mib, 1500 * mib, 256 * mib, None, true), kept_limit(3100 * mib, None));
+        // Early pre-make worker count respects >=8T gate and opt-out.
+        assert_eq!(early_makers_count(4, true), 1);
+        assert_eq!(early_makers_count(8, true), 2);
+        assert_eq!(early_makers_count(12, true), 2);
+        assert_eq!(early_makers_count(16, false), 1);
     }
     use super::compaction_pressure;
 

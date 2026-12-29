@@ -6,7 +6,7 @@ export type SettingsSubTab = 'principais' | 'upscaling' | 'otimizacoes' | 'desem
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type ShaderTier = 'basic' | 'recommended' | 'complete'
 export type LogFilter = 'all' | 'game' | 'shaders'
-export type SaveKindFilter = 'all' | 'checkpoint' | 'auto' | 'manual'
+export type SaveKindFilter = 'all' | 'pinned' | 'checkpoint' | 'auto' | 'manual'
 
 export interface Paths {
   gameDir: string
@@ -471,6 +471,12 @@ export interface SaveSlot {
   gameSaveEpoch: number
   kind: 'checkpoint' | 'auto' | 'manual' | string
   hasConfig: boolean
+  pinned: boolean
+}
+
+export interface TogglePinReply {
+  pinned: boolean
+  payload: SaveSlotsPayload
 }
 
 export interface SaveSlotsPayload {

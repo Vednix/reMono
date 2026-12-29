@@ -506,7 +506,7 @@ fn build_overlay_summary(opts: &[Opt]) -> larp_gpu::overlay::perf::OverlayConfig
     }
 }
 
-pub(super) fn publish_overlay_summary(opts: &[Opt]) {
+fn publish_overlay_summary(opts: &[Opt]) {
     larp_gpu::overlay::perf::set_config_summary(build_overlay_summary(opts));
 }
 

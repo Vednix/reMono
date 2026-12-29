@@ -40,6 +40,7 @@ import type {
   ShaderProgressEvent,
   ShaderTier,
   Tab,
+  TogglePinReply,
   UpdateInfo,
   UpdateProgress,
   Values,
@@ -2769,6 +2770,28 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'save-filter':
       state.saveFilter = value as SaveKindFilter
+      render()
+      return
+    case 'toggle-pin-slot':
+      try {
+        const res = await invoke<TogglePinReply>('toggle_pin_save_slot', {
+          dataDir: state.config.paths.dataDir,
+          name: id,
+        })
+        state.saveSlots = res.payload
+        const lang = getLang(state)
+        showToast(
+          res.pinned
+            ? lang === 'en'
+              ? `Pinned "${id}" to the top (protected from auto-pruning).`
+              : `Save "${id}" fixado no topo (protegido contra exclusão automática).`
+            : lang === 'en'
+              ? `Unpinned "${id}".`
+              : `Save "${id}" desafixado.`,
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
       render()
       return
     case 'start-rename-slot':

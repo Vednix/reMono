@@ -2,6 +2,33 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.25
+
+Faster dense-city texture streaming & lower CPU detile load on 6–8 GB GPUs (RX 5700 / RTX 5060 / RTX 4060 / GTX 1060), pinned/favorite quick-restore save slots with automatic-pruning protection, complete Series S/X default quality labels, and cleaner Ray Tracing / Toksvig row layout — preserves **`100%` shader & pipeline-cache compatibility** on NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero cache rebuild) and AMD GPUs.
+
+### Engine (`reMono.exe`)
+- **Headroom-Aware GPU Detile Scratch Arenas (`crates/larp-gpu/src/detile_gpu.rs`):**
+  - Added `LARP_DETILE_HEADROOM_ARENAS` (default ON; `=0` opt-out): keeps the full 4-arena (`64 MiB`) GPU detile scratch pool on 6–8 GB GPUs (`budget >= 5 GiB`) whenever `>= 384 MiB` of VRAM remains free below `target()`, instead of clamping to 2 arenas (`32 MiB`) past the 80% compaction threshold and spilling dense-city streaming bursts onto CPU `dstorage` workers. 4 GB-class GPUs (`< 5 GiB`) remain strictly conservative (`3 / 2 / 1` arenas) and `trim_idle()` still releases excess idle arenas automatically.
+- **Adaptive 8 GB Kept-Mip Headroom (`crates/larp-gpu/src/mips.rs`):**
+  - Added `LARP_KEPT_ADAPTIVE_8GB` (default ON; `=0` opt-out): lets 8 GB-class GPUs (`target >= 6.25 GiB`) grow their kept-mip texture cache by `+64..192 MiB` (e.g., `~292 → ~484 MiB`) when ample spare VRAM exists above `reserve`, stepping smoothly back down to `base` before pressure trim ever fires — cutting repeated texture eviction, re-decompression, and re-detiling churn during fast city traversal while leaving 4 GB and 6 GB cards untouched.
+- **2× Background Texture Pre-Makers, `NORMAL` Burst Helpers & Backlog-Aware Drain (`crates/larp-gpu/src/mips.rs`):**
+  - Added `LARP_REMONO_EARLY_MAKERS` (default ON; `=0` opt-out): runs 2 background `larp-mips-textures` pre-make workers (`1,024` total queue capacity) on `>= 8`-thread CPUs to prevent `early_full` queue overflows during large city texture bursts, and runs `larp-mips-burst` helpers at `NORMAL` priority (depth 2) when actively unblocking the submission thread.
+  - Made `slice_budget` (`LARP_REMONO_MIPS_BUDGET`) backlog-aware when `> 4×` budget (`> 256` ops) queues up during sudden area transitions, draining smoothly up to `4×` budget per submission so high-detail textures settle faster without stalling normal frames.
+- **Compiler Warning Cleanup (`crates/larp-hle/src/settings.rs`):**
+  - Narrowed `publish_overlay_summary` visibility to remove the `private_interfaces` build warning.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Pinned / Favorite Quick-Restore Save Slots (`launcher/src-tauri/src/saves.rs`, `main.rs`, `launcher/src/views.ts`, `main.ts`, `types.ts`, `style.css`):**
+  - Added a one-click **★ / ☆ Pin** button on every save card in the **Saves** tab so favorite checkpoints and backups stay pinned at the top for instant restoration, with a dedicated **`★ Pinned / Fixados`** filter pill and gold highlight badge.
+  - Pinned status persists in `.remono-slot.json`, survives renames and overwrites, and **protects pinned automatic exit backups (`auto-*`) from automatic retention pruning**.
+- **Complete Verified Series S & Series X Default Quality Labels (`launcher/src/views.ts`):**
+  - Populated every verified Xbox Series S and Series X engine default from live `first settings apply` probes in `KNOWN_TITLE_DEFAULTS` (including `reflection_quality`, `local_shadow_quality`, `global_illumination_quality`, `rt_directional_shadows`, `lighting_quality`, `texture_quality`, `bvh_quality`, `shadow_*`, `volumetrics_*`, and `water_*`), so Home and Settings dropdowns always show the actual console level (e.g., `Default (Low)` / `Default (Medium)` / `Default (High)`) instead of bare `Default (Series S)` / `Default (Series X)`.
+- **Clean Ray Tracing & Toksvig Sub-Row Layout (`launcher/src/views.ts`, `style.css`):**
+  - Refactored the **Ray Tracing (RT)** row into a clean stacked layout (`.setting-row-stack` + `.setting-row-main` + `.rt-toksvig-subrow`) so the RT segmented buttons align neatly with the **Ray Tracing (RT)** header and the **RR Anti-Shimmer Filter (Toksvig)** control sits in its own subtle indented sub-row with right-aligned `Off | 0.5 (Soft) | 1.0 (Default)` buttons.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.25+`).
+
 ## 1.2.24
 
 6 GB / legacy GPU stability & FPS overhaul (age-gated VRAM trim, live EWMA indirect Mesh Shader packing, 16 GB RAM + 6 GB VRAM Auto-Hardware tuning), F9 Advanced full Home-config telemetry + PS5 Pro profile detection + GPU Power false-alarm fix, custom quick-save graphics profile slots (1–5), and Launcher UI polish — preserves **`100%` shader & pipeline-cache compatibility** on NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero cache rebuild) and AMD GPUs.

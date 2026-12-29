@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.24+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.25+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -21,7 +21,7 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 | **Settings (`Configurações`)** | **Performance, HUD & Logs** | Shader PSO Preload (`Off / Essential / Auto / Full / Max`), Lazy Pipelines (`Off` recommended after compiling shaders), Process Priority (`Normal` safest — avoid raising with Frame Generation), F9 HUD Mode/Corner/Memory Unit/Graph Style, Async Audio DSP, **Save / Restore My Config**, **Factory Defaults**, Lightweight Gameplay Logs (7-day auto-cleanup) |
 | **Settings (`Configurações`)** | **Advanced & Paths** | D3D12 Queue flags, Subrender Workers (`5–8`), Manual Stream / VRAM / RAM Target overrides, Mesh Emulation ring override, Game / Executable / Data / Cache / `shader-replace` Paths, and internal `[untested]` engine options (**Advanced Mode only**) |
 | **Controls (`Controles`)** | Keybinds & DualSense | Rebind keyboard/mouse controls, DualSense Adaptive Triggers, Haptics, Lightbar, and Touchpad |
-| **Saves** | Backups & Transfer | 1-click Checkpoints, automatic exit backups (with settings/keybinds), Export/Import `.zip` |
+| **Saves** | Backups & Transfer | 1-click Checkpoints, **Pin / Favorite saves to top** (protected from auto-pruning, with `★ Pinned` filter), automatic exit backups (with settings/keybinds), Export/Import `.zip` |
 | **Mods** | Mod Manager | Install/update community mods, toggle active mods, edit per-mod `.ini` configuration |
 | **Benchmarks (`Benchmarks & Diagnósticos`)** | Last Session (`.ftbin`) | Automatic zero-overhead per-frame graph (Mean, P5–P95 band, hitches `>= 50 ms`), AVG / 1% Low / 0.1% Low, VRAM & pipeline pills |
 | **Benchmarks (`Benchmarks & Diagnósticos`)** | Local Advisor + AI Export | Automatic offline hardware diagnosis + **Copy Prompt for ChatGPT** + **Export Logs (.zip)** |
@@ -58,11 +58,11 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 ### Built-In `v1.2.18` Automatic Engine Enhancements (Always On, Zero Tuning Needed)
 - **AMD RDNA 1 Sunlight & Window-Glass Fix (`v1.2.18`):** Automatically canonicalizes negated DXIL conditional branches on AMD GPUs (`+canon-br`), eliminating missing outdoor sunlight, `16×16` bright flashing squares, and flickering window-glass blotches on RX 5700 / RDNA 1 hardware (stale AMD shader caches refresh automatically on first launch while NVIDIA keeps its exact `translator-id` with zero cache rebuild).
 - **Host RAM, Save & Input Reliability (`v1.2.18`):** Automatic background host RAM/commit relief (`LARP_RAM_RELIEF`) on 16 GB systems, session-only Windows 5×-Shift Sticky Keys popup suppression (`LARP_ALLOW_STICKY_KEYS=1` opts out; preserves active accessibility Sticky Keys), atomic save transient lock-retry (`LARP_SAVE_RETRY_MS`, up to `1000 ms`) against antivirus/sync handles, and Launcher active-session save-race protection.
-- **VRAM Efficiency (`v1.2.17+`):** `1536`-byte sub-allocated `4 MiB` copy slabs (`LARP_DIRECT_SLAB`, ReBAR CPU-mapped + non-ReBAR GPU-zeroed `DEFAULT` slabs) and the proactive age-tiered `remono-vram-trim` worker (`LARP_VRAM_TRIM`, zero work below 70% VRAM) cut `Title Memory Copies` by `~150 MiB` and total VRAM by up to `~570 MiB` across 4 GB, 6 GB, 8 GB, and 16 GB GPUs.
+- **VRAM Efficiency (`v1.2.17`–`v1.2.25`):** `1536`-byte sub-allocated `4 MiB` copy slabs (`LARP_DIRECT_SLAB`, ReBAR CPU-mapped + non-ReBAR GPU-zeroed `DEFAULT` slabs), age-gated proactive `remono-vram-trim` (`LARP_VRAM_TRIM` + `LARP_VRAM_TRIM_AGE`), and headroom-aware 6–8 GB streaming (`LARP_DETILE_HEADROOM_ARENAS` 4-arena GPU detile + `LARP_KEPT_ADAPTIVE_8GB` +64..192 MiB kept-mip cache + `LARP_REMONO_EARLY_MAKERS` 2× pre-makers) cut `Title Memory Copies`, repeated texture eviction churn, and CPU detile overhead across 4 GB, 6 GB, 8 GB, and 16 GB GPUs.
 - **Visual Quality (`v1.2.17`–`v1.2.18`):** Fixed interior **bathroom mirror reflections** (`mirror_cbv=true`), preserved **underwater glass** (`LARP_WATER_GLASS`), upgraded indoor **specular disocclusion GI** (`34fb51b8a0312e82.compute.dxil`) to smooth sunlit wooden floors even with Ray Reconstruction OFF, and refined **plane-aware Toksvig roughness broadening** (`LARP_RR_TOKSVIG`) + finite/non-negative `albedo`/`specular` sanitization when Ray Reconstruction is ON.
 - **CPU Throughput (`v1.2.17+`):** Native AVX2+FMA / AVX-512 **software occlusion rasterization** (`LARP_OCCLUSION_RECOMP`), 44 `CAS → LOCK ADD/XADD` patches, lock-free per-thread PSO L1 cache, 64-way sharded table locks, fast Padé `tanf`, AVX2 sparse scanning, and paced 256-reset command-allocator retirement.
 
-### GPU & VRAM Tiers (`Auto-Hardware` v1.2.24)
+### GPU & VRAM Tiers (`Auto-Hardware` v1.2.25)
 | GPU Tier | Profile | Output Resolution | Upscaler & Mode | Textures | World (`Draw / Traffic / Crowd`) | RT | ReBAR Direct | Preload | Frame Gen / Reflex |
 |---|---|---|---|---|---|---|---|---|---|
 | **4 GB Native Mesh** (e.g., GTX 1650 Turing) | **Series S** | `1280×720` | **FSR Quality** (`848×480` internal) | `1 level down` (`-1`) | **`50% / 40% / 40%`** (mission-safe) | Auto **Off** (SM 6.6 Non-RT) | **Off** | **`Essential`** (`drawn`) | Off (30 FPS + **Reflex Off**, Latency 2) or **FSR 2× (Auto Low-VRAM FG + Reflex On)** |

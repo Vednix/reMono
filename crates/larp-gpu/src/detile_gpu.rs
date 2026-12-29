@@ -63,6 +63,24 @@ struct Scratch<T> {
 const SCRATCH_ARENAS_MAX: usize = 4;
 const SCRATCH_ARENAS_TIGHT: usize = 3;
 const SCRATCH_IDLE_MS: u64 = 10_000;
+const HEADROOM_ARENA_MIN_BUDGET: u64 = 5 << 30;
+const HEADROOM_ARENA_SPARE: u64 = 384 << 20;
+
+/// `LARP_DETILE_HEADROOM_ARENAS` (default ON): on 6-8 GB GPUs (`budget >= 5 GiB`),
+/// keep full 4-arena (`64 MiB`) GPU detile scratch capacity while `>= 384 MiB` of
+/// VRAM remains free below `target()`, instead of clamping to 2 arenas (`32 MiB`)
+/// at the 80% compaction threshold and spilling city streaming bursts to CPU detile.
+fn opt_detile_headroom_arenas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_DETILE_HEADROOM_ARENAS");
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_DETILE_HEADROOM_ARENAS): keep 4 GPU detile scratch arenas on 6-8 GB cards while >=384 MiB below VRAM target"
+        );
+        on
+    })
+}
 /// Optional per-frame GPU detile burst budget (MiB) on the graphics queue
 /// (`LARP_GPU_DETILE_FRAME_MB`, default `0` = uncapped). A/B testing showed
 /// capping GPU detile on fast GPUs spills bursts onto CPU workers and worsens
@@ -101,11 +119,23 @@ impl<T> ScratchPool<T> {
 
 static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
-fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
+fn arena_limit_for_with(
+    tight: bool,
+    figures: Option<(crate::cardmem::Figures, u64)>,
+    headroom_arenas: bool,
+) -> usize {
     match figures {
         Some((f, _)) if f.over_budget() => 1,
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
+        }
+        Some((f, _))
+            if tight
+                && headroom_arenas
+                && f.budget >= HEADROOM_ARENA_MIN_BUDGET
+                && f.target().saturating_sub(f.used) >= HEADROOM_ARENA_SPARE =>
+        {
+            SCRATCH_ARENAS_MAX
         }
         Some((f, threshold)) if tight && f.budget != 0 && f.used > threshold => 2,
         _ => {
@@ -116,6 +146,10 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
             }
         }
     }
+}
+
+fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
+    arena_limit_for_with(tight, figures, opt_detile_headroom_arenas())
 }
 
 fn current_arena_limit() -> usize {
@@ -630,12 +664,27 @@ mod tests {
         use crate::cardmem::Figures;
         let f = Figures { budget: 7 << 30, system: 8 << 30, used: 4 << 30 };
         let threshold = crate::cardmem::compaction_threshold_for(f, true);
-        assert_eq!(arena_limit_for(false, Some((f, threshold))), SCRATCH_ARENAS_MAX);
-        assert_eq!(arena_limit_for(true, Some((f, threshold))), SCRATCH_ARENAS_TIGHT);
-        assert_eq!(arena_limit_for(true, Some((Figures { used: threshold + 1, ..f }, threshold))), 2);
-        assert_eq!(arena_limit_for(true, Some((Figures { used: f.target() + 1, ..f }, threshold))), 1);
-        assert_eq!(arena_limit_for(false, Some((Figures { used: f.target() + 1, ..f }, threshold))), 2);
-        assert_eq!(arena_limit_for(false, Some((Figures { used: f.budget + 1, ..f }, threshold))), 1);
+        // Legacy / opt-out (`LARP_DETILE_HEADROOM_ARENAS=0`) clamps tightly at threshold:
+        assert_eq!(arena_limit_for_with(false, Some((f, threshold)), false), SCRATCH_ARENAS_MAX);
+        assert_eq!(arena_limit_for_with(true, Some((f, threshold)), false), SCRATCH_ARENAS_TIGHT);
+        assert_eq!(arena_limit_for_with(true, Some((Figures { used: threshold + 1, ..f }, threshold)), false), 2);
+        assert_eq!(arena_limit_for_with(true, Some((Figures { used: f.target() + 1, ..f }, threshold)), false), 1);
+        assert_eq!(arena_limit_for_with(false, Some((Figures { used: f.target() + 1, ..f }, threshold)), false), 2);
+        assert_eq!(arena_limit_for_with(false, Some((Figures { used: f.budget + 1, ..f }, threshold)), false), 1);
+        // Headroom-aware (`LARP_DETILE_HEADROOM_ARENAS=1`) keeps 4 arenas on 6-8 GB
+        // while >=384 MiB below target, then steps down to 2 near target and 1 past target:
+        assert_eq!(arena_limit_for_with(true, Some((Figures { used: threshold + 1, ..f }, threshold)), true), SCRATCH_ARENAS_MAX);
+        assert_eq!(
+            arena_limit_for_with(true, Some((Figures { used: f.target() - (128 << 20), ..f }, threshold)), true),
+            2
+        );
+        assert_eq!(arena_limit_for_with(true, Some((Figures { used: f.target() + 1, ..f }, threshold)), true), 1);
+        assert_eq!(arena_limit_for_with(true, Some((Figures { used: f.budget + 1, ..f }, threshold)), true), 1);
+        // 4 GB-class cards (< 5 GiB budget) stay strictly conservative:
+        let f4 = Figures { budget: 3250 << 20, system: 4 << 30, used: 2000 << 20 };
+        let t4 = crate::cardmem::compaction_threshold_for(f4, true);
+        assert_eq!(arena_limit_for_with(true, Some((f4, t4)), true), SCRATCH_ARENAS_TIGHT);
+        assert_eq!(arena_limit_for_with(true, Some((Figures { used: t4 + 1, ..f4 }, t4)), true), 2);
 
         let pool = Mutex::new(ScratchPool::new());
         let a = output_buffer_in(&pool, SCRATCH_BYTES, 1, 3, Some).unwrap();
