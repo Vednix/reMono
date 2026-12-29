@@ -1885,6 +1885,156 @@ function renderWorldDensityRow(s: AppState, lang: 'pt-BR' | 'en'): string {
   `
 }
 
+function renderFidelityQuickRow(s: AppState, lang: 'pt-BR' | 'en'): string {
+  const rtSupported = s.hardware ? s.hardware.supportsRt : true
+  const keys: [string, string, string][] = [
+    ['reflection_quality', 'Reflections', 'Reflexos'],
+    ['mirror_quality', 'Mirrors', 'Espelhos'],
+    ['directional_shadow_quality', 'Sun Shadows', 'Sombras Sol'],
+    ['local_shadow_quality', 'Local Shadows', 'Sombras Locais'],
+    ['global_illumination_quality', 'Global Illum.', 'Iluminação GI'],
+  ]
+  if (rtSupported) {
+    keys.push(['rt_directional_shadows', 'RT Sun Shadows', 'Sombras RT'])
+  }
+  const defs = keys
+    .map(([k, en, pt]) => {
+      const def = s.definitions.find((d) => d.key === k)
+      return def ? { def, label: lang === 'en' ? en : pt, cur: s.settings[k] ?? 'default' } : null
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+  if (defs.length === 0) return ''
+  const seriesS = s.config?.launch.console === 'series-s'
+  const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
+  const anyCustom = defs.some((x) => x.cur !== 'default')
+  const badgeCls = isPs5Pro ? 'ok' : anyCustom ? 'info' : ''
+  const badgeTxt = isPs5Pro
+    ? 'PS5 Pro (High)'
+    : anyCustom
+      ? lang === 'en'
+        ? 'Custom'
+        : 'Personalizado'
+      : lang === 'en'
+        ? 'Console Default'
+        : 'Padrão Console'
+  return `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'Reflections, Shadows & Lighting Quality' : 'Qualidade de Reflexos, Sombras & Iluminação'}
+            <span class="pill ${badgeCls}">${esc(badgeTxt)}</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Direct control over reflections, mirrors, sun/local shadows, and global illumination (saved to <code>settings.ini</code>; reflection/mirror/shadow changes apply on next game launch).'
+              : 'Controle direto de reflexos, espelhos, sombras do sol/locais e iluminação global (salvo em <code>settings.ini</code>; mudanças em reflexos, espelhos e sombras aplicam ao abrir o jogo).'
+          }</div>
+        </div>
+        <div class="setting-ctrl fidelity-ctrls">
+          ${defs
+            .map(
+              (x) => `
+            <label class="inline-select-lbl">
+              <span>${esc(x.label)}</span>
+              <select data-action="setting-any" data-key="${esc(x.def.key)}">
+                <option value="default" ${x.cur === 'default' ? 'selected' : ''}>${esc(defaultOptionLabel(x.def, seriesS, lang))}</option>
+                ${x.def.choices.map((c) => `<option value="${esc(c)}" ${x.cur === c ? 'selected' : ''}>${esc(formatSettingChoiceLabel(c, lang))}</option>`).join('')}
+              </select>
+            </label>
+          `,
+            )
+            .join('')}
+          ${
+            anyCustom
+              ? `<button type="button" class="btn sm" data-action="reset-fidelity-quick" title="${
+                  lang === 'en' ? 'Restore reflection, shadow, and GI keys to Console Default' : 'Restaurar reflexos, sombras e GI para o Padrão Console'
+                }">${lang === 'en' ? 'Console Default' : 'Padrão Console'}</button>`
+              : ''
+          }
+        </div>
+      </div>
+  `
+}
+
+function renderTextureAndReflexRows(s: AppState, lang: 'pt-BR' | 'en'): string {
+  const hw = s.hardware
+  const gpuLow = (hw?.gpu ?? '').toLowerCase()
+  const isNvidia = !hw || gpuLow.includes('nvidia') || gpuLow.includes('geforce') || gpuLow.includes('rtx') || gpuLow.includes('gtx')
+  const texCur = s.settings['texture_detail'] ?? 'default'
+  const reflexCur = s.settings['reflex'] ?? 'default'
+  const fg = (s.settings['frame_generation'] ?? 'default').toLowerCase()
+  const fgActive = fg === '2x' || fg === '3x' || fg === '4x'
+
+  const texHtml = `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'Texture Detail (VRAM Saver)' : 'Detalhe das Texturas (VRAM)'}
+            <span class="pill ${texCur === 'default' || texCur === 'full' ? 'ok' : 'info'}">${
+              texCur === 'default'
+                ? lang === 'en' ? 'Auto (Full)' : 'Auto (Full)'
+                : texCur === 'full'
+                  ? 'Full'
+                  : texCur === '1 level down'
+                    ? lang === 'en' ? '-1 Level' : '-1 Nível'
+                    : lang === 'en' ? '-2 Levels' : '-2 Níveis'
+            }</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Keep <strong>Full / Auto</strong> on 12 GB+ GPUs. Lower <strong>-1 or -2 levels</strong> on 4–8 GB GPUs to prevent VRAM overflow and stutters (live-synced with F10).'
+              : 'Mantenha <strong>Auto / Full</strong> em GPUs de 12 GB+. Reduza <strong>-1 ou -2 níveis</strong> em GPUs de 4–8 GB para evitar estouro de VRAM e engasgos (sincroniza ao vivo com F10).'
+          }</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('setting-texture_detail', texCur, [
+            { value: 'default', label: 'Auto' },
+            { value: 'full', label: 'Full' },
+            { value: '1 level down', label: lang === 'en' ? '-1 Level' : '-1 Nível' },
+            { value: '2 levels down', label: lang === 'en' ? '-2 Levels' : '-2 Níveis' },
+          ])}
+        </div>
+      </div>
+  `
+
+  const reflexHtml =
+    isNvidia || isAdvanced(s)
+      ? `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'NVIDIA Reflex (Low Latency)' : 'NVIDIA Reflex (Baixa Latência)'}
+            <span class="pill ${reflexCur === 'on' || reflexCur === 'boost' ? 'ok' : fgActive && reflexCur === 'off' ? 'warn' : ''}">${
+              reflexCur === 'default'
+                ? 'Auto'
+                : reflexCur === 'off'
+                  ? 'Off'
+                  : reflexCur === 'boost'
+                    ? 'On + Boost'
+                    : 'On'
+            }</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Reduces mouse/controller input latency — recommended <strong>On</strong> with Frame Generation. <strong>Off</strong> gives slightly higher 1% Low with FG Off; avoid Boost on 8 GB GPUs (live-synced with F10).'
+              : 'Reduz o delay de mouse e controle — recomendado <strong>On</strong> com Frame Generation. <strong>Off</strong> entrega 1% Low ligeiramente maior sem FG; evite Boost em placas de 8 GB (sincroniza ao vivo com F10).'
+          }</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('setting-reflex', reflexCur, [
+            { value: 'default', label: 'Auto' },
+            { value: 'off', label: 'Off' },
+            { value: 'on', label: 'On' },
+            { value: 'boost', label: 'On + Boost' },
+          ])}
+        </div>
+      </div>
+  `
+      : ''
+
+  return texHtml + reflexHtml
+}
+
 function renderRtPresetRow(s: AppState): string {
   const lang = getLang(s)
   const rtSupported = s.hardware ? s.hardware.supportsRt : true
@@ -1956,15 +2106,58 @@ function renderRtPresetRow(s: AppState): string {
             ? '<strong>Recommended default:</strong> original Xbox Series X|S hardware DXR quality (validated 1:1 fidelity).'
             : '<strong>Padrão recomendado:</strong> qualidade original do Xbox Series X|S via Hardware DXR (fidelidade 1:1 testada).'
 
+  const toksvigRaw = (s.config?.launch.rrToksvig ?? '1.0').trim().toLowerCase()
+  const toksvigMode =
+    toksvigRaw === '0' || toksvigRaw === 'off' || toksvigRaw === 'false' || toksvigRaw === 'no'
+      ? 'off'
+      : toksvigRaw === '0.5' || toksvigRaw === 'soft' || toksvigRaw === 'suave'
+        ? '0.5'
+        : '1.0'
+  const supportsDlss = s.hardware ? s.hardware.supportsDlss : true
+  const showToksvig = supportsDlss && (preset === 'rr' || isAdvanced(s))
+  const toksvigPill =
+    preset === 'rr'
+      ? `<span class="pill ${toksvigMode === 'off' ? 'warn' : 'info'}" title="${
+          lang === 'en'
+            ? 'Plane-aware Toksvig roughness filter (LARP_RR_TOKSVIG): active by default at 1.0 when Ray Reconstruction is on (0 FPS cost).'
+            : 'Filtro Toksvig de rugosidade (LARP_RR_TOKSVIG): já vem ativo por padrão em 1.0 quando Ray Recon está ligado (0 perda de FPS).'
+        }">${
+          toksvigMode === 'off'
+            ? 'Toksvig: Off'
+            : toksvigMode === '0.5'
+              ? lang === 'en' ? 'Toksvig: 0.5 (Soft)' : 'Toksvig: 0.5 (Suave)'
+              : lang === 'en' ? 'Toksvig: 1.0 (Default)' : 'Toksvig: 1.0 (Padrão)'
+        }</span>`
+      : ''
+
   return `
     <div class="setting-row${s.tab === 'settings' && s.highlightKey === 'rt_preset' ? ' spotlight-hit' : ''}" data-setting-key="rt_preset">
       <div class="setting-info">
         <div class="setting-label">
           Ray Tracing (RT)
           <span class="pill ${badgeCls}">${badgeTxt}</span>
+          ${toksvigPill}
           ${s.tab === 'settings' ? renderImpactBadges('rt_preset', false, lang) : ''}
         </div>
         <div class="setting-desc">${hint}</div>
+        ${
+          showToksvig
+            ? `
+        <div class="rt-toksvig-inline">
+          <span><strong>${lang === 'en' ? 'RR Anti-Shimmer Filter (Toksvig):' : 'Filtro Anti-Shimmer do RR (Toksvig):'}</strong> ${
+            lang === 'en'
+              ? 'ON by default (1.0) with Ray Recon — eliminates glossy floor/road specular shimmer at 0 FPS cost. Use 0.5 for crisper raw reflections or Off only for A/B tests.'
+              : 'Já vem LIGADO por padrão (1.0) com Ray Recon — elimina o micro-brilho/borboleta em pisos, estradas e lataria com 0 perda de FPS. Use 0.5 para reflexos mais crus ou Off só para teste A/B.'
+          }</span>
+          ${segButtons('launch-rr-toksvig', toksvigMode, [
+            { value: 'off', label: 'Off' },
+            { value: '0.5', label: lang === 'en' ? '0.5 (Soft)' : '0.5 (Suave)' },
+            { value: '1.0', label: lang === 'en' ? '1.0 (Default)' : '1.0 (Padrão)' },
+          ])}
+        </div>
+        `
+            : ''
+        }
       </div>
       <div class="setting-ctrl">
         ${segButtons('apply-rt-preset', preset, [
@@ -2418,7 +2611,11 @@ function renderHome(s: AppState): string {
         </div>
         <div class="banner-actions">
           <button type="button" class="btn sm" data-action="tab" data-value="shaders">${lang === 'en' ? 'Details' : 'Detalhes'}</button>
-          <button type="button" class="btn primary" data-action="update-shaders-now">${lang === 'en' ? 'Update & Clean Shaders' : 'Atualizar e Limpar Shaders'}</button>
+          <button type="button" class="btn primary" data-action="update-shaders-now">${
+            lang === 'en'
+              ? `Update & Clean Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
+              : `Atualizar e Limpar Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
+          }</button>
         </div>
       </div>
     `
@@ -2494,8 +2691,12 @@ function renderHome(s: AppState): string {
                   : `Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS · Preload automático.`
       const maxSummary =
         lang === 'en'
-          ? `Full Series X visuals · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS cap.`
-          : `Visual completo Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · limite 60 FPS.`
+          ? `Console 1:1 Series X · Native ${dw}×${dh} · ${autoUp} ${autoUpMode} · 60 FPS cap.`
+          : `Console 1:1 Series X · Nativa ${dw}×${dh} · ${autoUp} ${autoUpMode} · limite 60 FPS.`
+      const ultraSummary =
+        lang === 'en'
+          ? `PS5 Pro High/Ultra · RT${hw?.supportsDlss ? ' + Ray Recon + Toksvig' : ''} · ${autoUp} ${autoUpMode} · 12 GB+ rec.`
+          : `PS5 Pro High/Ultra · RT${hw?.supportsDlss ? ' + Ray Recon + Toksvig' : ''} · ${autoUp} ${autoUpMode} · 12 GB+ rec.`
       const fpsResLabel = isEntry ? '720p HD' : dw < 1920 || dh < 1080 ? `${dw}×${dh}` : '1080p Full HD'
       const fpsSummary =
         lang === 'en'
@@ -2509,9 +2710,14 @@ function renderHome(s: AppState): string {
         <span>${esc(recSummary)}</span>
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-x">
-        <div class="preset-tag">${lang === 'en' ? 'Max Fidelity' : 'Fidelidade Máxima'}</div>
+        <div class="preset-tag">${lang === 'en' ? 'Console 1:1' : 'Console 1:1'}</div>
         <strong>${lang === 'en' ? 'Series X Quality (60 FPS)' : 'Qualidade Series X (60 FPS)'}</strong>
         <span>${esc(maxSummary)}</span>
+      </button>
+      <button type="button" class="preset-card" data-action="apply-preset" data-value="max-fidelity">
+        <div class="preset-tag">${lang === 'en' ? 'Max Fidelity · PS5 Pro' : 'Fidelidade Máxima · PS5 Pro'}</div>
+        <strong>${lang === 'en' ? 'PS5 Pro + RT + Ray Recon' : 'PS5 Pro + RT + Ray Recon'}</strong>
+        <span>${esc(ultraSummary)}</span>
       </button>
       <button type="button" class="preset-card" data-action="apply-preset" data-value="series-s-fps">
         <div class="preset-tag">${lang === 'en' ? 'Higher Smoothness' : 'Mais Fluidez'}</div>
@@ -2599,6 +2805,8 @@ function renderHome(s: AppState): string {
       ${renderRtPresetRow(s)}
       ${renderInlineDepAlerts(s, missingDeps, 'rt', lang)}
       ${renderWorldDensityRow(s, lang)}
+      ${renderFidelityQuickRow(s, lang)}
+      ${renderTextureAndReflexRows(s, lang)}
 
       ${
         hw && !hw.supportsDlss
@@ -6055,11 +6263,17 @@ function renderDock(s: AppState): string {
         ${
           gameRunning
             ? `<button type="button" class="btn danger play-cta" data-action="stop-game">${ICONS.stop} ${esc(t(lang, 'dock.stop'))}</button>`
-            : needInitialShaders
-              ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${esc(t(lang, 'dock.needShaders'))}</button>`
-              : needOutdatedShaders
-                ? `<button type="button" class="btn warn play-cta" data-action="update-shaders-now">${lang === 'en' ? 'Update & Clean Shaders' : 'Atualizar e Limpar Shaders'}</button>`
-                : `<button type="button" class="btn sunset play-cta" data-action="play-game" ${compiling || checkingCache ? 'disabled' : ''}>${ICONS.play} ${checkingCache ? (lang === 'en' ? 'Checking...' : 'Verificando...') : esc(t(lang, 'dock.play'))}</button>`
+            : compiling
+              ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${lang === 'en' ? 'Compiling Shaders...' : 'Compilando Shaders...'}</button>`
+              : needInitialShaders
+                ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${esc(t(lang, 'dock.needShaders'))}</button>`
+                : needOutdatedShaders
+                  ? `<button type="button" class="btn warn play-cta" data-action="update-shaders-now">${
+                      lang === 'en'
+                        ? `Update & Clean Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
+                        : `Atualizar e Limpar Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
+                    }</button>`
+                  : `<button type="button" class="btn sunset play-cta" data-action="play-game" ${checkingCache ? 'disabled' : ''}>${ICONS.play} ${checkingCache ? (lang === 'en' ? 'Checking...' : 'Verificando...') : esc(t(lang, 'dock.play'))}</button>`
         }
       </div>
     </footer>

@@ -2,6 +2,24 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.23
+
+Launcher Home fidelity controls, persisted shader compilation tier, accurate phase counter, and automatic Windows obsolete blob-cache cleanup — ships on top of the proven `v1.2.22` PGO engine (`100%` shader & pipeline-cache compatibility on NVIDIA `translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` and AMD, zero cache rebuild).
+
+### Launcher (`reMono-Launcher.exe`)
+- **Home (`Início`) Fidelity & Latency Controls (`launcher/src/views.ts`, `main.ts`, `style.css`, `spotlight.ts`):**
+  - Added a 4th 1-click Home preset card: **Max Fidelity · PS5 Pro + RT + Ray Recon** (`PS5 Pro` High/Ultra keys + hardware RT + DLSS Ray Reconstruction + Toksvig `1.0` + 60 FPS + NVIDIA Reflex `On`, with clean VRAM/runtime hints). Switching back to **Series X Quality** cleanly clears PS5 Pro overrides back to 1:1 Xbox Series X defaults.
+  - Added **Reflections, Shadows & Lighting Quality** directly on Home: quick dropdowns for `Reflections`, `Mirrors`, `Sun Shadows`, `Local Shadows`, `Global Illumination`, and `RT Sun Shadows` (when RT is supported), with status badge (`Console Default` / `PS5 Pro` / `Custom`) and a 1-click `Console Default` reset button.
+  - Added **RR Anti-Shimmer Filter (Toksvig · `LARP_RR_TOKSVIG`)** inline inside the Ray Tracing row (`Off` / `0.5 Soft` / `1.0 Default`, persisted in `config.json` and active by default at `1.0` whenever `RT + Ray Recon` is enabled, zero FPS cost).
+  - Added **Texture Detail (VRAM Saver)** (`Auto / Full / -1 Level / -2 Levels`) and **NVIDIA Reflex (Low Latency)** (`Auto / Off / On / On + Boost`, shown on NVIDIA GPUs / Advanced mode) directly on Home, live-synced with `F10`.
+- **Shader Updater, Phase Display & Automatic Disk Cleanup Fixes (`launcher/src/shaderProgress.ts`, `main.ts`, `views.ts`, `launcher/src-tauri/src/shaders.rs`, `config.rs`):**
+  - Fixed shader progress phase denominator displaying `Phase X of 10` even during `Quick` (`basic`, 2 phases) or `Recommended` (6 phases) runs — now accurately displays `Phase 1 of 2` (`Quick`), `Phase 1 of 6` (`Recommended`), or `Phase 1 of 10` (`Complete`).
+  - Persisted the user's selected compilation tier (`shaderTier`: `Quick` / `Recommended` / `Complete`) in `config.json` and stopped `Update & Clean Shaders` from silently overriding the chosen tier back to `Quick`; both the Home banner and bottom dock now display the active tier label and switch to `Compiling Shaders...` while a build is active.
+  - Added automatic Windows dead-blob cleanup (`prune_stale_blobs`) before Stage 2 whenever the GPU driver, translator, or schema changes (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), freeing gigabytes of obsolete files in `cache/pipelines/blobs/` while strictly preserving `created-pipelines.bin` and preserving cached blobs during `shader-replace`-only updates.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.23+`).
+
 ## 1.2.22
 
 Clean-room descriptor-table coalescing, zero-write 2-way shape caching, lock-free ReBAR direct-heap stripe marking, AVX2 `Built` buffer resets, and per-list batched draw/COM tracking optimization release — cuts total profile-guided executed blocks by **`-31.1B (-8.0%)`**, deterministic Downtown 60 s `P95` by **`-1.21 ms (-3.04%)`** and `P99` by **`-2.01 ms (-4.02%)`** (3/3 pairs won on P95 and P99 in balanced 6-run `A-B-B-A-A-B`, `0` errors), and delivers **`+0.58 FPS (+1.72%)`** mean FPS while preserving **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD GPUs.

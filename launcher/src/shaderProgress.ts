@@ -26,6 +26,17 @@ export function tierName(tier: ShaderTier, lang: Lang): string {
   return names[tier][lang === 'en' ? 0 : 1]
 }
 
+export function tierPhaseCount(tier: ShaderTier): number {
+  switch (tier) {
+    case 'basic':
+      return 2
+    case 'recommended':
+      return 6
+    case 'complete':
+      return PHASES.length
+  }
+}
+
 export function progressTitle(sp: ShaderProgressEvent, lang: Lang): string {
   const en = lang === 'en'
   const tier = tierName(sp.tier, lang)
@@ -38,10 +49,12 @@ export function progressTitle(sp: ShaderProgressEvent, lang: Lang): string {
       return en ? `Step 2 of 2 · Building the pipeline list (${tier})` : `Passo 2 de 2 · Montando a lista de pipelines (${tier})`
     case 'warm': {
       if (sp.phase && sp.phase >= 1 && sp.phase <= PHASES.length) {
-        const name = PHASES[sp.phase - 1][en ? 0 : 1]
+        const totalPhases = tierPhaseCount(sp.tier)
+        const shownPhase = Math.min(sp.phase, totalPhases)
+        const name = PHASES[shownPhase - 1][en ? 0 : 1]
         return en
-          ? `Step 2 of 2 · Phase ${sp.phase} of ${PHASES.length}: ${name} (${tier})`
-          : `Passo 2 de 2 · Fase ${sp.phase} de ${PHASES.length}: ${name} (${tier})`
+          ? `Step 2 of 2 · Phase ${shownPhase} of ${totalPhases}: ${name} (${tier})`
+          : `Passo 2 de 2 · Fase ${shownPhase} de ${totalPhases}: ${name} (${tier})`
       }
       return en ? `Step 2 of 2 · Preparing pipelines for your GPU (${tier})` : `Passo 2 de 2 · Preparando pipelines para sua GPU (${tier})`
     }

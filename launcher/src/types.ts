@@ -34,6 +34,7 @@ export interface LaunchOptions {
   dlssPreset: string
   dlssInt8: string
   rt: string
+  rrToksvig: string
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
@@ -41,6 +42,7 @@ export interface LaunchOptions {
   forceMeshEmulation: boolean
   meshRingMb: number | null
   preloadNoDepth: string
+  shaderTier: ShaderTier | string
   shaderWarmProfile: string
   highPriority: boolean
   processPriority: string

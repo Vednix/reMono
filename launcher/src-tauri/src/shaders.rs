@@ -364,6 +364,44 @@ fn prune_stale_shaders(cache_dir: &Path) -> (u64, u64) {
     (files, bytes)
 }
 
+/// Removes obsolete compiled GPU pipeline blobs under `cache/pipelines/blobs*`
+/// and the stale `warm-manifest.bin` ONLY when the GPU driver, translator, or
+/// cache schema changed (where D3D12 invalidates old blobs anyway).
+/// Strictly preserves `created-pipelines.bin`, `created-shaders.bin`,
+/// `drawn-pipelines.txt`, and `quad-pipelines.txt`.
+fn prune_stale_blobs(cache_dir: &Path) -> (u64, u64) {
+    let pipes_dir = cache_dir.join("pipelines");
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for bd in find_blob_dirs(&pipes_dir) {
+        let mut stack = vec![bd];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&p).is_ok() {
+                        files += 1;
+                        bytes += len;
+                    }
+                }
+            }
+        }
+    }
+    let manifest = pipes_dir.join("warm-manifest.bin");
+    if manifest.is_file() {
+        let len = fs::metadata(&manifest).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&manifest).is_ok() {
+            files += 1;
+            bytes += len;
+        }
+    }
+    let _ = fs::remove_file(cache_stats_path(cache_dir));
+    (files, bytes)
+}
+
 fn dir_latest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     let mut newest = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
     let mut stack = vec![dir.to_path_buf()];
@@ -1104,9 +1142,15 @@ impl ShaderCompiler {
                 // STAGE 1: Detect whether base DXIL shaders need clean re-translation (schema/translator changed)
                 // vs fast Stage 2-only pipeline refresh (GPU driver or shader-replace updated only).
                 let sr_dir = resolve_shader_replace(&config, root);
-                let outdated_schema = fs::read_to_string(cache_version_path(cache_dir))
-                    .ok()
+                let saved_version_raw = fs::read_to_string(cache_version_path(cache_dir)).ok();
+                let outdated_schema = saved_version_raw
+                    .as_deref()
                     .is_some_and(|v| v.trim().split('|').next().unwrap_or("") != CACHE_SCHEMA_VERSION);
+                let driver_changed = saved_version_raw
+                    .as_deref()
+                    .and_then(|v| v.trim().split_once('|').map(|(_, g)| g))
+                    .zip(crate::hardware::gpu_driver_signature())
+                    .is_some_and(|(old_gpu, cur_gpu)| old_gpu != cur_gpu);
                 let translator_changed = !translator_matches(cache_dir, Some(exe));
                 let needs_retranslate = outdated_schema || translator_changed;
                 let stamp_valid = !needs_retranslate
@@ -1293,6 +1337,22 @@ impl ShaderCompiler {
                 }
 
                 // STAGE 2: Build tier catalog & warm D3D12 PSO blobs offline via warm-pipelines
+                // When the GPU driver, translator, or schema changed, prune dead blobs first so
+                // Windows' shared `cache/pipelines/blobs/` folder never accumulates gigabytes of
+                // D3D12_ERROR_DRIVER_VERSION_MISMATCH leftovers. Preserve blobs on shader-replace
+                // updates so unchanged pipelines hit disk cache immediately.
+                if needs_retranslate || force_retranslate || driver_changed {
+                    let (removed_blobs, freed_blobs) = prune_stale_blobs(cache_dir);
+                    if removed_blobs > 0 {
+                        emit_console(
+                            &app,
+                            format!(
+                                "[reMono Shaders] Limpeza automática de blobs antigos: {removed_blobs} arquivo(s) obsoleto(s) removido(s) ({:.2} MB liberados).",
+                                freed_blobs as f64 / (1024.0 * 1024.0)
+                            ),
+                        );
+                    }
+                }
                 set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);
                 let _ = app.emit(
                     "shader-progress",
@@ -1702,5 +1762,26 @@ mod tests {
         assert!(!old_blobs.exists());
         assert!(new_blobs.join("fresh.blob").is_file());
         assert!(!new_blobs.join("partial.tmp").exists());
+    }
+
+    #[test]
+    fn prune_stale_blobs_frees_windows_dead_blobs_while_keeping_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let pipes = cache.join("pipelines");
+        let win_blobs = pipes.join("blobs").join("ab");
+        fs::create_dir_all(&win_blobs).unwrap();
+        fs::write(pipes.join("created-pipelines.bin"), b"VICPSOS1").unwrap();
+        fs::write(pipes.join("drawn-pipelines.txt"), b"0001\n").unwrap();
+        fs::write(pipes.join("warm-manifest.bin"), b"manifest-bytes").unwrap();
+        fs::write(win_blobs.join("deadblob1"), b"1234567890abcdef").unwrap();
+
+        let (removed, freed) = prune_stale_blobs(&cache);
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 30);
+        assert!(!win_blobs.join("deadblob1").exists());
+        assert!(!pipes.join("warm-manifest.bin").exists());
+        assert!(pipes.join("created-pipelines.bin").is_file());
+        assert!(pipes.join("drawn-pipelines.txt").is_file());
     }
 }

@@ -152,6 +152,9 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
+    /// Plane-aware Toksvig normal-variance roughness filter for DLSS Ray Reconstruction (`LARP_RR_TOKSVIG`):
+    /// `"1.0"` (default ON, eliminates glossy floor/road/paint specular shimmer at 0 FPS cost), `"0.5"` (soft), `"off"` (`0`).
+    pub rr_toksvig: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
@@ -162,6 +165,8 @@ pub struct LaunchOptions {
     /// Controls how many graphics_no_depth PSOs are preloaded into RAM at startup:
     /// "off" | "drawn" | "auto" | "all" | "force".
     pub preload_no_depth: String,
+    /// Preferred offline shader compilation tier: `"basic"` | `"recommended"` (default) | `"complete"`.
+    pub shader_tier: String,
     /// RAM / batch-size profile for offline shader pre-compilation (`warm-pipelines`):
     /// "auto" | "conservative" | "balanced" | "aggressive" | "max".
     pub shader_warm_profile: String,
@@ -247,6 +252,7 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
+            rr_toksvig: "1.0".into(),
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
@@ -254,6 +260,7 @@ impl Default for LaunchOptions {
             force_mesh_emulation: false,
             mesh_ring_mb: None,
             preload_no_depth: "auto".into(),
+            shader_tier: "recommended".into(),
             shader_warm_profile: "auto".into(),
             high_priority: false,
             process_priority: "normal".into(),

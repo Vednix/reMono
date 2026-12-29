@@ -562,6 +562,24 @@ select[data-action="setting-upscaler_mode"] {
 .world-density-ctrls {
   gap: 10px;
 }
+.fidelity-ctrls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 10px;
+}
+.rt-toksvig-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
 .inline-select-lbl {
   display: inline-flex;
   align-items: center;
@@ -1399,7 +1417,7 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
 
 .preset-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
   margin-bottom: 14px;
 }
@@ -2774,6 +2792,9 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
   animation: remono-page-in 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+@media (max-width: 1120px) {
+  .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 1020px) {
   .save-hero-split { grid-template-columns: 1fr; }
   .save-cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

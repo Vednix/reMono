@@ -1187,6 +1187,27 @@ async function handleClick(el: HTMLElement): Promise<void> {
       scheduleSaveConfig()
       render()
       return
+    case 'launch-rr-toksvig':
+      state.config.launch.rrToksvig = value === 'off' || value === '0.5' ? value : '1.0'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'reset-fidelity-quick': {
+      await saveSettingsBatch({
+        reflection_quality: 'default',
+        mirror_quality: 'default',
+        directional_shadow_quality: 'default',
+        local_shadow_quality: 'default',
+        global_illumination_quality: 'default',
+        rt_directional_shadows: 'default',
+      })
+      showToast(
+        getLang(state) === 'en'
+          ? 'Reflections, shadows, and lighting restored to Console Default.'
+          : 'Reflexos, sombras e iluminação restaurados para o Padrão Console.',
+      )
+      return
+    }
     case 'apply-rt-preset': {
       if (state.hardware && !state.hardware.supportsRt && value !== 'off') {
         showToast(
@@ -1294,6 +1315,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.preloadNoDepth = plan.launch.preloadNoDepth
       state.config.launch.rebarDirectMode = plan.launch.rebarDirectMode
       state.config.launch.rt = plan.launch.rt
+      state.config.launch.rrToksvig = '1.0'
       state.config.launch.streamBudget = plan.launch.streamBudget
       state.config.launch.cardBudget = plan.launch.cardBudget
       state.config.launch.lazyPipelines = plan.launch.lazyPipelines
@@ -1346,6 +1368,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.streamBudget = null
         state.config.launch.cardBudget = null
         state.config.launch.rt = supportsRt ? 'hardware' : 'off'
+        state.config.launch.rrToksvig = '1.0'
         state.config.launch.rebarDirectMode = 'auto'
         state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
         state.config.launch.lazyPipelines = false
@@ -1355,8 +1378,11 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.dlssInt8 = 'off'
         state.config.launch.forceMeshEmulation = false
         state.config.launch.remonoOptOverrides = {}
+        const resetPs5Pro: Record<string, string> = {}
+        for (const k of Object.keys(PS5_PRO_SETTINGS)) resetPs5Pro[k] = 'default'
         await persistConfigNow()
         await saveSettingsBatch({
+          ...resetPs5Pro,
           upscaler,
           upscaler_mode: defaultUpMode,
           texture_detail: 'default',
@@ -1373,8 +1399,60 @@ async function handleClick(el: HTMLElement): Promise<void> {
         })
         showToast(
           lang === 'en'
-            ? `Max Fidelity — Series X applied (Native ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`
-            : `Fidelidade Máxima — Series X aplicado (Nativa ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`,
+            ? `Console 1:1 — Series X applied (Native ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`
+            : `Console 1:1 — Series X aplicado (Nativa ${dw}×${dh} · ${upscaler.toUpperCase()} ${defaultUpMode} · 60 FPS)!`,
+        )
+      } else if (value === 'max-fidelity') {
+        const rrOk = state.runtimes.find((r) => r.id === 'dlss-rr')?.status === 'Verified'
+        state.config.launch.console = 'series-x'
+        state.config.launch.resolution = 'default'
+        state.config.launch.streamBudget = null
+        state.config.launch.cardBudget = null
+        state.config.launch.rt = supportsRt ? 'hardware' : 'off'
+        state.config.launch.rrToksvig = '1.0'
+        state.config.launch.rebarDirectMode = 'auto'
+        state.config.launch.preloadNoDepth = hw?.recommendedPreload ?? 'auto'
+        state.config.launch.lazyPipelines = false
+        state.config.launch.lowVramFg = false
+        state.config.launch.subrenderWorkers = 0
+        state.config.launch.dlssPreset = 'default'
+        state.config.launch.dlssInt8 = 'off'
+        state.config.launch.forceMeshEmulation = false
+        state.config.launch.remonoOptOverrides = {}
+        await persistConfigNow()
+        await saveSettingsBatch({
+          ...RESET_ENTRY_GPU_OPT_SETTINGS,
+          ...PS5_PRO_SETTINGS,
+          upscaler,
+          upscaler_mode: defaultUpMode,
+          texture_detail: 'full',
+          draw_scale: 'default',
+          traffic_density: 'default',
+          crowd_density: 'default',
+          motion_blur: 'default',
+          frame_rate: '60',
+          reflex: isNvidia ? 'on' : 'default',
+          ray_reconstruction: supportsRt && supportsDlss ? 'on' : 'off',
+          neural_rendering: 'off',
+          neural_rendering_scale: '100%',
+          frame_warp: 'default',
+        })
+        const vramNote =
+          vramGb < 11.5
+            ? lang === 'en'
+              ? ' (Note: <12 GB VRAM — lower Texture Detail if VRAM fills)'
+              : ' (Aviso: <12 GB VRAM — reduza Detalhe das Texturas se a VRAM encher)'
+            : ''
+        const rrNote =
+          supportsRt && supportsDlss && !rrOk
+            ? lang === 'en'
+              ? ' · Install DLSS Ray Recon in PC Setup → Runtimes'
+              : ' · Instale DLSS Ray Recon em PC Setup → Runtimes'
+            : ''
+        showToast(
+          lang === 'en'
+            ? `Max Fidelity (PS5 Pro + RT${supportsRt && supportsDlss ? ' + Ray Recon + Toksvig 1.0' : ''}) applied!${rrNote}${vramNote}`
+            : `Fidelidade Máxima (PS5 Pro + RT${supportsRt && supportsDlss ? ' + Ray Recon + Toksvig 1.0' : ''}) aplicado!${rrNote}${vramNote}`,
         )
       } else if (value === 'ref-4k') {
         const { backedUp } = await applyReference4kProfile()
@@ -1641,6 +1719,12 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'setting-frame_rate':
       await saveSetting('frame_rate', value)
       return
+    case 'setting-texture_detail':
+      await saveSetting('texture_detail', value)
+      return
+    case 'setting-reflex':
+      await saveSetting('reflex', value)
+      return
 
     case 'play-game':
       if (!ensureShadersReadyForPlay()) return
@@ -1675,10 +1759,17 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       return
 
-    case 'select-tier':
-      state.shaderTier = value as ShaderTier
+    case 'select-tier': {
+      const nextTier: ShaderTier =
+        value === 'basic' || value === 'recommended' || value === 'complete' ? value : 'recommended'
+      state.shaderTier = nextTier
+      if (state.config) {
+        state.config.launch.shaderTier = nextTier
+        scheduleSaveConfig()
+      }
       render()
       return
+    }
     case 'refresh-shaders':
       await refreshShaderCache()
       showToast('Status do cache atualizado.')
@@ -1938,13 +2029,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
       void refreshShaderCacheQuick()
       return
     case 'update-shaders-now': {
-      // When only shader-replace / GPU driver changed (base DXIL valid), force the fast
-      // observed-pipelines tier (`basic`, ~1-3 min) so users never accidentally kick off
-      // multi-hour predicted phases on a quick shader-replace update.
-      const sc = state.shaderCache
-      if (sc?.cacheOutdated && !sc.cacheNeedsRetranslate) {
-        state.shaderTier = 'basic'
-      }
+      // Preserve the user's selected/persisted shader tier (Quick / Recommended / Complete)
+      // rather than silently overriding it back to Quick.
       state.tab = 'shaders'
       render()
       await startShadersCompilation()
@@ -3116,10 +3202,16 @@ root.addEventListener('keydown', (ev) => {
   }
 })
 
+function normalizeShaderTier(raw?: string | null): ShaderTier {
+  if (raw === 'basic' || raw === 'recommended' || raw === 'complete') return raw
+  return 'recommended'
+}
+
 async function init(): Promise<void> {
   const boot = await invoke<Bootstrap>('bootstrap')
   state.boot = boot
   state.config = boot.config
+  state.shaderTier = normalizeShaderTier(boot.config?.launch?.shaderTier)
   state.definitions = boot.definitions
   state.hardware = boot.hardware
   state.settings = boot.settings

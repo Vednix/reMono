@@ -1,6 +1,6 @@
 # reMono Launcher — Complete User & AI Optimization Guide
 
-This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.22+`).
+This guide documents every tab, setting, hardware preset, diagnostic tool, and recommended tuning rule in **reMono Launcher** (`v1.2.23+`).
 It is designed both for **players** who want a clear map of where every option lives and for **AI assistants (ChatGPT)** analyzing a player's diagnostic `.zip` bundle.
 
 ---
@@ -12,9 +12,9 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 
 | Launcher Tab | Sub-tab / Section | What You Can Configure Here |
 |---|---|---|
-| **Home (`Início`)** | **1-Click Presets** | **Recommended for Your PC (Auto Hardware)** (opens a confirmation preview with optional Frame Generation toggle before applying), **Series X Quality (60 FPS)**, **PS5 Pro**, **More FPS · Series S (720p / 1080p)** |
+| **Home (`Início`)** | **1-Click Presets** | **Recommended for Your PC (Auto Hardware)** (opens a confirmation preview with optional Frame Generation toggle before applying), **Series X Quality (60 FPS)**, **Max Fidelity · PS5 Pro + RT + Ray Recon**, **More FPS · Series S (720p / 1080p)** |
 | **Home (`Início`)** | **Estimated VRAM Bar** | Real-time VRAM estimate vs. your GPU's usable Windows DXGI ceiling |
-| **Home (`Início`)** | **Quick Settings** | Console Profile (`Series X` / `PS5 Pro` / `Series S`), Output Resolution, Upscaler & Quality, Ray Tracing preset, World Draw/Traffic/Crowd %, DLSS 5 Neural Rendering, Frame Generation, FPS Cap, Shader Preload |
+| **Home (`Início`)** | **Quick Settings** | Console Profile (`Series X` / `PS5 Pro` / `Series S`), Output Resolution, Upscaler & Quality, Ray Tracing preset + **Toksvig Anti-Shimmer (`LARP_RR_TOKSVIG`, ON at `1.0` by default)**, World Draw/Traffic/Crowd %, **Reflections / Mirrors / Sun & Local Shadows / GI / RT Shadows**, **Texture Detail (VRAM)**, **NVIDIA Reflex**, DLSS 5 Neural Rendering, Frame Generation, FPS Cap, Shader Preload |
 | **Settings (`Configurações`)** | **Main (`Principais`)** | Console Profile (`Series X` / `PS5 Pro` / `Series S`), Output Resolution (`LARP_RESOLUTION`), Display Mode (`Borderless` / `Windowed`), HDR10, FPS Cap (`20 / 30 / 40 / 60 / 90 / 120`), VSync / Allow Tearing (VRR) / Ultrawide, Ray Tracing (`RT Off / RT Light / RT Console / RT + Ray Recon`), Draw Distance (`20%–125%`), Traffic & Crowd Density (`0%–125%`), Texture Detail (`Full`, `1 level down`, `2 levels down`), 1st-Person Camera & FOV, Camera Post-Effects |
 | **Settings (`Configurações`)** | **Upscaling, DLSS 5 & FG** | Upscaler (`Auto / Off / DLSS / FSR / XeSS`), Upscaler Mode (`Native / Ultra Quality / Quality / Balanced / Performance / Ultra Performance`), DLSS Preset (`M / K / ...`), Sharpening (`RCAS / CAS`), DLSS Ray Reconstruction, NVIDIA Reflex (`Off / On / Boost`), Neural Rendering (DLSS 5), Frame Generation (`Off / 2x / 3x / 4x`), Frame Generator (`DLSS / FSR / XeSS`), **Low-VRAM Frame Generation Mode (4 GB) (`Modo Frame Generation para 4 GB VRAM` · `LARP_LOW_VRAM_FG`)**, Built-in MFG-Unlocker |
 | **Settings (`Configurações`)** | **reMono Optimizations** | **ReBAR Direct Slab (`Auto / Force On / Off`)**, CPU & D3D12 in-memory micro-optimizations (`LARP_OPT_VIEW_MIRROR`, `LARP_OPT_USER_EVENTS`, `LARP_LARGE_PAGES`, `LARP_THIN_TAIL_BOOST`, etc. — per-flag toggles visible in **Advanced Mode**) |
@@ -26,7 +26,7 @@ Use the top-right **`Simple / Advanced`** switch to toggle between everyday grap
 | **Benchmarks (`Benchmarks & Diagnósticos`)** | Last Session (`.ftbin`) | Automatic zero-overhead per-frame graph (Mean, P5–P95 band, hitches `>= 50 ms`), AVG / 1% Low / 0.1% Low, VRAM & pipeline pills |
 | **Benchmarks (`Benchmarks & Diagnósticos`)** | Local Advisor + AI Export | Automatic offline hardware diagnosis + **Copy Prompt for ChatGPT** + **Export Logs (.zip)** |
 | **Benchmarks (`Benchmarks & Diagnósticos`)** | PresentMon & Reference 4K | Timed 65s PresentMon ETW capture on any profile, Reference 4K comparison preset (with automatic backup/restore), and **Play with Diagnostics** |
-| **Shaders & Updates** | Compilation & Updater | Quick / Recommended / Complete shader preparation (Windows Taskbar progress), 1-click shader refresh, Stable / Beta channel, and 1-click **Switch / Rollback Version** |
+| **Shaders & Updates** | Compilation & Updater | Persisted **Quick (2 phases) / Recommended (6 phases) / Complete (10 phases)** shader preparation (Windows Taskbar progress), 1-click shader refresh honoring the user's selected tier, automatic obsolete blob cleanup on driver/translator updates, Stable / Beta channel, and 1-click **Switch / Rollback Version** |
 | **PC Setup** | Health & Runtimes | System readiness checks (**Large Pages** with 1-click SID-safe grant, SMBIOS **Dual-Channel & XMP/DOCP/EXPO RAM**, **NVMe/SSD/HDD/USB Storage**, 1-click **Power Plan**, **VBS/HVCI**, automatic `shader-replace/` hygiene, overlay check) + 1-click installer for DLSS, DLSS-D (Ray Reconstruction), Streamline FG, XeSS, FSR, PresentMon |
 
 ---

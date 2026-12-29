@@ -253,6 +253,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
     "LARP_RT",
+    "LARP_RR_TOKSVIG",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PRELOAD_NO_DEPTH",
@@ -534,8 +535,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         _ => "0",
     };
 
+    let rr_toksvig_val = match launch.rr_toksvig.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => "0",
+        "0.5" | "soft" | "suave" => "0.5",
+        _ => "1.0",
+    };
+
     child
         .env("LARP_RT", &launch.rt)
+        .env("LARP_RR_TOKSVIG", rr_toksvig_val)
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
@@ -2129,5 +2137,30 @@ mod tests {
             resolve_output_resolution("3840x2160", false, "series-x", Some((2560, 1440))).as_deref(),
             Some("3840x2160")
         );
+    }
+
+    #[test]
+    fn rr_toksvig_env_maps_default_soft_and_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        config::write_test_game_dir(&game);
+        let mut config = Config::default();
+        config.paths.game_dir = game;
+        config.paths.larp_exe = root.join("reMono.exe");
+        config.paths.data_dir = temp.path().join("data");
+        config.paths.cache_dir = temp.path().join("cache");
+
+        for (mode, expected) in [("1.0", "1.0"), ("0.5", "0.5"), ("off", "0"), ("invalid", "1.0")] {
+            config.launch.rr_toksvig = mode.into();
+            let cmd = prepare_command(&config, &root, Kind::Play).unwrap();
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == "LARP_RR_TOKSVIG" && v == Some(std::ffi::OsStr::new(expected))),
+                "expected LARP_RR_TOKSVIG={expected} for mode={mode}"
+            );
+        }
     }
 }
