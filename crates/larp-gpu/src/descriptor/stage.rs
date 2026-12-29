@@ -936,24 +936,38 @@ fn long_history_bounds_single_view_checks_without_missing_overlaps() {
 pub(crate) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        let mut rest = bytes;
+        while rest.len() >= 8 {
+            let w = u64::from_ne_bytes([
+                rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+            ]);
+            self.write_u64(w);
+            rest = &rest[8..];
+        }
+        for &b in rest {
             self.write_u64(u64::from(b));
         }
     }
+    #[inline(always)]
     fn write_u64(&mut self, x: u64) {
         let h = (self.0 ^ x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = h ^ (h >> 29);
     }
+    #[inline(always)]
     fn write_usize(&mut self, x: usize) {
         self.write_u64(x as u64);
     }
+    #[inline(always)]
     fn write_u32(&mut self, x: u32) {
         self.write_u64(u64::from(x));
     }
+    #[inline(always)]
     fn write_u8(&mut self, x: u8) {
         self.write_u64(u64::from(x));
     }
@@ -1062,14 +1076,17 @@ impl Table {
     }
 
     /// Entry `i` and its page, if its page is made.
+    #[inline(always)]
     fn made_with_page(&self, i: u32) -> Option<(&Page, &Entry)> {
-        let page = self.0.get(i as usize / PAGE)?.get()?;
-        Some((page, page.entries.get(i as usize % PAGE)?))
+        let page = self.0.get((i as usize) >> 12)?.get()?;
+        Some((page, page.entries.get((i as usize) & (PAGE - 1))?))
     }
 
     /// Entry `i`, if its page is made.
+    #[inline(always)]
     fn made(&self, i: u32) -> Option<&Entry> {
-        Some(self.made_with_page(i)?.1)
+        let page = self.0.get((i as usize) >> 12)?.get()?;
+        page.entries.get((i as usize) & (PAGE - 1))
     }
 }
 

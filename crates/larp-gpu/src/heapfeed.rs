@@ -769,6 +769,12 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Plain non-atomic announcement counts accumulated under `FEED` mutex
+    /// (matching [`Shard::counts`]) and folded into [`line`], eliminating
+    /// per-announcement `LOCK XADD`s on the single-lock `LARP_HEAP_DIRECT` path.
+    counts: [u64; 2 * EVENTS + 6],
+    /// Plain non-atomic `LARP_HEAP_DIRECT` telemetry counts under `FEED` mutex.
+    direct_counts: [u64; 8],
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -795,6 +801,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    counts: [0; 2 * EVENTS + 6],
+    direct_counts: [0; 8],
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -1235,11 +1243,11 @@ impl Feed {
         // Buffered small writes hold older bytes: queue them first (marked
         // pending, so `may` below holds the stripe if they overlap).
         self.flush_pending(made)?;
-        if !direct::may(from - start, to - start) {
+        if !direct::may_counted(from - start, to - start, &mut self.direct_counts) {
             return Ok(false);
         }
         let dst = (self.direct + (from - start)) as *mut u8;
-        direct::wrote(from - start, to - start);
+        direct::wrote_counted(from - start, to - start, &mut self.direct_counts);
         // With the check: take into the model first, then the card buffer
         // (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -2462,8 +2470,13 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
                 {
                     kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
+                    if direct::fast_heapfeed_direct_on() {
+                        feed.counts[2 * event as usize] += 1;
+                        feed.counts[2 * event as usize + 1] += (b - a) as u64;
+                    } else {
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                    }
                     // With the check: the differing runs this covers are stated.
                     #[cfg(feature = "diagnostics")]
                     if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -2474,11 +2487,19 @@ pub fn written(address: usize, len: usize, event: Event) {
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
+                if direct::fast_heapfeed_direct_on() {
+                    if !refused {
+                        feed.counts[REFUSED] += 1;
+                        refused = true;
+                    }
+                    feed.counts[REFUSED + 1] += (passed - kept) as u64;
+                } else {
+                    if !refused {
+                        count(REFUSED, 1);
+                        refused = true;
+                    }
+                    count(REFUSED + 1, (passed - kept) as u64);
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
             }
         }
         // `LARP_HEAP_DIRECT`: the memcpy order taken while the feed's lock
@@ -3451,6 +3472,13 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let direct_counts = {
+        let mut f = feed();
+        for (sum, n) in c.iter_mut().zip(std::mem::replace(&mut f.counts, [0; 2 * EVENTS + 6])) {
+            *sum += n;
+        }
+        std::mem::replace(&mut f.direct_counts, [0; 8])
+    };
     for shard in shards() {
         let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
         for (sum, n) in c.iter_mut().zip(std::mem::replace(&mut s.counts, [0; 2 * EVENTS + 6])) {
@@ -3514,7 +3542,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
-    direct::line(frames);
+    direct::line(frames, direct_counts);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer

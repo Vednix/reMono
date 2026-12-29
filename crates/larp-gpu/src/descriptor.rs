@@ -266,6 +266,16 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
         }
         entries.push(ShaderHeapEntry { start, end: real_end, heap: at, shift });
     }
+    // When all shader-visible heap ranges are pairwise disjoint (the normal case),
+    // sort by descending span size so the large primary CBV/SRV/UAV heap sits at
+    // index 0 and hits on the first comparison in `shader_slot`. If any ranges
+    // overlap, preserve insertion order to match legacy first-match semantics.
+    let disjoint = entries.iter().enumerate().all(|(i, a)| {
+        entries[i + 1..].iter().all(|b| a.end <= b.start || b.end <= a.start)
+    });
+    if disjoint && entries.len() > 1 {
+        entries.sort_by(|a, b| b.end.saturating_sub(b.start).cmp(&a.end.saturating_sub(a.start)));
+    }
     let mut inline = [ShaderHeapEntry { start: 0, end: 0, heap: 0, shift: 0 }; SHADER_SNAP_INLINE];
     let len = entries.len();
     let overflow = if len <= SHADER_SNAP_INLINE {
@@ -838,6 +848,26 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
+/// `LARP_FAST_SHAPE_CACHE` (default ON): borrow-free TLS 2-way `SHAPE_NUMBERS`
+/// cache with zero-write read hits (eliminates 128-byte `ways.swap(0, 1)` on
+/// way-1 hits), unrolled dual-lane CRC32C hashing, and branchless `Shape`
+/// equality.
+#[inline(always)]
+fn opt_fast_shape_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_SHAPE_CACHE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_SHAPE_CACHE): read-only TLS 2-way shape cache + unrolled CRC32C"
+        );
+        on
+    })
+}
+
 /// Dual-lane SSE4.2 hardware CRC32C hash over the 116-byte `Shape`, followed
 /// by a 1-step SplitMix64 avalanche so both the low 12 bits (`SHAPE_NUMBERS`
 /// set + `shape_tag`) and the upper 23 bits (`SHAPE_INDEX` bucket) depend on
@@ -847,23 +877,64 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 #[inline]
 unsafe fn shape_hash_crc32c(shape: &Shape) -> u64 {
     use std::arch::x86_64::_mm_crc32_u64;
-    let a = &shape.1;
-    let b = &shape.2;
+    let ap = shape.1.as_ptr().cast::<u64>();
+    let bp = shape.2.as_ptr().cast::<u64>();
     let mut c0 = u64::from(shape.0);
     let mut c1 = 0x9E37_79B9_u64;
-    let mut i = 0usize;
-    while i < 14 {
-        let q0 = u64::from(a[i]) | (u64::from(a[i + 1]) << 32);
-        let q1 = u64::from(b[i]) | (u64::from(b[i + 1]) << 32);
-        c0 = _mm_crc32_u64(c0, q0);
-        c1 = _mm_crc32_u64(c1, q1);
-        i += 2;
+    // SAFETY: `shape.1` and `shape.2` are `[u32; 14]` = 56 bytes = 7 unaligned `u64`s each.
+    // Little-endian `read_unaligned` produces the exact same value as `a[i] | (a[i+1] << 32)`.
+    unsafe {
+        c0 = _mm_crc32_u64(c0, ap.add(0).read_unaligned());
+        c1 = _mm_crc32_u64(c1, bp.add(0).read_unaligned());
+        c0 = _mm_crc32_u64(c0, ap.add(1).read_unaligned());
+        c1 = _mm_crc32_u64(c1, bp.add(1).read_unaligned());
+        c0 = _mm_crc32_u64(c0, ap.add(2).read_unaligned());
+        c1 = _mm_crc32_u64(c1, bp.add(2).read_unaligned());
+        c0 = _mm_crc32_u64(c0, ap.add(3).read_unaligned());
+        c1 = _mm_crc32_u64(c1, bp.add(3).read_unaligned());
+        c0 = _mm_crc32_u64(c0, ap.add(4).read_unaligned());
+        c1 = _mm_crc32_u64(c1, bp.add(4).read_unaligned());
+        c0 = _mm_crc32_u64(c0, ap.add(5).read_unaligned());
+        c1 = _mm_crc32_u64(c1, bp.add(5).read_unaligned());
+        c0 = _mm_crc32_u64(c0, ap.add(6).read_unaligned());
+        c1 = _mm_crc32_u64(c1, bp.add(6).read_unaligned());
     }
     let mut h = (c1 << 32) | c0;
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= h >> 27;
     h
+}
+
+/// Branchless 64-bit XOR-OR equality for 116-byte [`Shape`] keys, avoiding
+/// out-of-line `memcmp` calls on hot `SHAPE_NUMBERS` hits.
+#[inline(always)]
+fn shape_eq(a: &Shape, b: &Shape) -> bool {
+    if a.0 != b.0 {
+        return false;
+    }
+    let a1 = a.1.as_ptr().cast::<u64>();
+    let b1 = b.1.as_ptr().cast::<u64>();
+    let a2 = a.2.as_ptr().cast::<u64>();
+    let b2 = b.2.as_ptr().cast::<u64>();
+    // SAFETY: `[u32; 14]` = 56 bytes = 7 unaligned `u64`s.
+    unsafe {
+        let mut diff = (a1.add(0).read_unaligned() ^ b1.add(0).read_unaligned())
+            | (a2.add(0).read_unaligned() ^ b2.add(0).read_unaligned());
+        diff |= (a1.add(1).read_unaligned() ^ b1.add(1).read_unaligned())
+            | (a2.add(1).read_unaligned() ^ b2.add(1).read_unaligned());
+        diff |= (a1.add(2).read_unaligned() ^ b1.add(2).read_unaligned())
+            | (a2.add(2).read_unaligned() ^ b2.add(2).read_unaligned());
+        diff |= (a1.add(3).read_unaligned() ^ b1.add(3).read_unaligned())
+            | (a2.add(3).read_unaligned() ^ b2.add(3).read_unaligned());
+        diff |= (a1.add(4).read_unaligned() ^ b1.add(4).read_unaligned())
+            | (a2.add(4).read_unaligned() ^ b2.add(4).read_unaligned());
+        diff |= (a1.add(5).read_unaligned() ^ b1.add(5).read_unaligned())
+            | (a2.add(5).read_unaligned() ^ b2.add(5).read_unaligned());
+        diff |= (a1.add(6).read_unaligned() ^ b1.add(6).read_unaligned())
+            | (a2.add(6).read_unaligned() ^ b2.add(6).read_unaligned());
+        diff == 0
+    }
 }
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
@@ -948,57 +1019,127 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+/// Empty slot sentinel for [`CachedShape::number`] (bits `0..30`, above
+/// `SHAPES = 1 << 22`, leaving bit 31 free on `ways[0].number` as a 1-bit
+/// FIFO victim selector with zero struct bloat).
+const SHAPE_EMPTY: u32 = 0x3FFF_FFFF;
+const SHAPE_NUM_MASK: u32 = 0x3FFF_FFFF;
+const SHAPE_VICTIM_BIT: u32 = 1 << 31;
+
 #[derive(Clone, Copy)]
 struct CachedShape {
     hash: u64,
-    /// `u32::MAX` denotes an empty slot (avoids `Option` discriminant padding).
+    /// `SHAPE_EMPTY` (lower 30 bits) denotes an empty slot; bit 31 of `ways[0]`
+    /// selects which way is evicted on the next miss when `LARP_FAST_SHAPE_CACHE`
+    /// is enabled so read hits never dirty cache lines or swap 128-byte entries.
     number: u32,
     shape: Shape,
 }
 
 impl CachedShape {
-    const EMPTY: Self = Self { hash: 0, number: u32::MAX, shape: (false, [0; 14], [0; 14]) };
+    const EMPTY: Self = Self { hash: 0, number: SHAPE_EMPTY, shape: (false, [0; 14], [0; 14]) };
+}
+
+/// Drop-safe, borrow-free TLS table of 2-way [`CachedShape`] sets (eliminates
+/// `RefCell` borrow-flag writes/checks on every placed SRV/UAV).
+struct ShapeCacheSlot(std::cell::Cell<*mut [CachedShape; 2]>);
+
+impl Drop for ShapeCacheSlot {
+    fn drop(&mut self) {
+        let ptr = self.0.get();
+        if !ptr.is_null() {
+            // SAFETY: allocated via `Vec::into_raw_parts` with `len == cap == SHAPE_NUMBERS_SETS`.
+            unsafe {
+                drop(Vec::from_raw_parts(ptr, SHAPE_NUMBERS_SETS, SHAPE_NUMBERS_SETS));
+            }
+        }
+    }
 }
 
 thread_local! {
     /// The numbers of the shapes the thread named last, 2-way set-associative
-    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
-    /// slashes conflict misses and stays L2-resident (~128 KiB/thread).
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[CachedShape; 2]>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`.
+    static SHAPE_NUMBERS: ShapeCacheSlot = const { ShapeCacheSlot(std::cell::Cell::new(std::ptr::null_mut())) };
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_shape_cache(slot: &ShapeCacheSlot) -> *mut [CachedShape; 2] {
+    let mut v = vec![[CachedShape::EMPTY; 2]; SHAPE_NUMBERS_SETS];
+    let ptr = v.as_mut_ptr();
+    std::mem::forget(v);
+    slot.0.set(ptr);
+    ptr
 }
 
 /// Looks up `shape` (pre-hashed as `h`) in this thread's 2-way
-/// [`SHAPE_NUMBERS`] cache, promoting way-1 hits to MRU.
+/// [`SHAPE_NUMBERS`] cache. With `LARP_FAST_SHAPE_CACHE=1` (default), both
+/// way-0 and way-1 hits are 100% read-only (zero dirty cache lines and zero
+/// 128-byte `swap_nonoverlapping_chunks<8>` copies).
 #[inline]
 fn shape_cached(shape: &Shape, h: u64) -> Option<u32> {
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        let ways = kept.get_mut(set)?;
-        if ways[0].number != u32::MAX && ways[0].hash == h && ways[0].shape == *shape {
-            return Some(ways[0].number);
+    let fast = opt_fast_shape_cache();
+    SHAPE_NUMBERS.with(|slot| {
+        let base = slot.0.get();
+        if base.is_null() {
+            return None;
         }
-        if ways[1].number != u32::MAX && ways[1].hash == h && ways[1].shape == *shape {
-            let number = ways[1].number;
-            ways.swap(0, 1);
-            return Some(number);
+        // SAFETY: `base` points to `SHAPE_NUMBERS_SETS` initialized sets exclusively
+        // owned by this thread for its lifetime (no re-entrant access here).
+        let ways = unsafe { &mut *base.add(set) };
+        let n0 = ways[0].number & SHAPE_NUM_MASK;
+        if n0 != SHAPE_EMPTY && ways[0].hash == h && (if fast { shape_eq(&ways[0].shape, shape) } else { ways[0].shape == *shape }) {
+            return Some(n0);
+        }
+        let n1 = ways[1].number & SHAPE_NUM_MASK;
+        if n1 != SHAPE_EMPTY && ways[1].hash == h && (if fast { shape_eq(&ways[1].shape, shape) } else { ways[1].shape == *shape }) {
+            if !fast {
+                ways.swap(0, 1);
+            }
+            return Some(n1);
         }
         None
     })
 }
 
 /// Inserts `(shape, h) -> number` into this thread's 2-way [`SHAPE_NUMBERS`]
-/// cache as the MRU entry for its set.
+/// cache.
 #[inline]
 fn shape_cache_insert(shape: Shape, h: u64, number: u32) {
+    debug_assert!(number < SHAPE_EMPTY);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_SETS, [CachedShape::EMPTY; 2]);
+    let fast = opt_fast_shape_cache();
+    SHAPE_NUMBERS.with(|slot| {
+        let mut base = slot.0.get();
+        if base.is_null() {
+            base = alloc_shape_cache(slot);
         }
-        let ways = &mut kept[set];
-        ways[1] = ways[0];
-        ways[0] = CachedShape { hash: h, number, shape };
+        // SAFETY: `base` points to `SHAPE_NUMBERS_SETS` initialized sets exclusively
+        // owned by this thread.
+        let ways = unsafe { &mut *base.add(set) };
+        if !fast {
+            ways[1] = ways[0];
+            ways[0] = CachedShape { hash: h, number, shape };
+            return;
+        }
+        let n0 = ways[0].number & SHAPE_NUM_MASK;
+        if n0 == SHAPE_EMPTY {
+            ways[0] = CachedShape { hash: h, number: number | SHAPE_VICTIM_BIT, shape };
+            return;
+        }
+        let n1 = ways[1].number & SHAPE_NUM_MASK;
+        if n1 == SHAPE_EMPTY {
+            ways[1] = CachedShape { hash: h, number, shape };
+            ways[0].number &= !SHAPE_VICTIM_BIT;
+            return;
+        }
+        if ways[0].number & SHAPE_VICTIM_BIT != 0 {
+            ways[1] = CachedShape { hash: h, number, shape };
+            ways[0].number &= !SHAPE_VICTIM_BIT;
+        } else {
+            ways[0] = CachedShape { hash: h, number: number | SHAPE_VICTIM_BIT, shape };
+        }
     });
 }
 
@@ -2603,6 +2744,28 @@ mod placed_view_tests {
         assert_eq!(uav[9..], [0, u32::MAX, u32::MAX, 0, 0, 0, 0]);
     }
 
+    #[test]
+    fn fast_shape_cache_two_way_and_hash_eq_exact() {
+        let s0: Shape = (false, [1, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0], [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 0, 0, 0, 0]);
+        let mut s1 = s0;
+        s1.1[4] = 999;
+        let mut s2 = s0;
+        s2.0 = true;
+        assert!(shape_eq(&s0, &s0));
+        assert!(!shape_eq(&s0, &s1));
+        assert!(!shape_eq(&s0, &s2));
+        // Force all three shapes into the same cache set to verify 2-way FIFO eviction and read-only hits.
+        let h_set = 0x1234_5678_0000_0042u64;
+        shape_cache_insert(s0, h_set, 11);
+        shape_cache_insert(s1, h_set | (1u64 << 40), 22);
+        assert_eq!(shape_cached(&s0, h_set), Some(11));
+        assert_eq!(shape_cached(&s1, h_set | (1u64 << 40)), Some(22));
+        shape_cache_insert(s2, h_set | (2u64 << 40), 33);
+        assert_eq!(shape_cached(&s2, h_set | (2u64 << 40)), Some(33));
+        assert_eq!(shape_cached(&s1, h_set | (1u64 << 40)), Some(22));
+        assert_eq!(shape_cached(&s0, h_set), None);
+    }
+
     fn empty_views() -> Views {
         Views {
             list: Default::default(),
@@ -2865,5 +3028,35 @@ mod placed_view_tests {
         drop(heap);
         drop(zero_heap);
         assert!(shader_slot(0x0000_0080_0000_0000).is_none());
+
+        // Verify disjoint heaps sort descending by size (largest heap at index 0).
+        let small = Box::new(Heap {
+            object: Object::new(&FUNCTIONS),
+            desc: HeapDesc { kind: SAMPLERS, count: 16, flags: SHADER_VISIBLE, nodes: 0 },
+            start: 0x0000_00A0_0000_0000,
+            memory: None,
+            host: Default::default(),
+            pending: Default::default(),
+        });
+        let large = Box::new(Heap {
+            object: Object::new(&FUNCTIONS),
+            desc: HeapDesc { kind: VIEWS_KIND, count: 4096, flags: SHADER_VISIBLE, nodes: 0 },
+            start: 0x0000_00B0_0000_0000,
+            memory: None,
+            host: Default::default(),
+            pending: Default::default(),
+        });
+        let s_at = std::ptr::from_ref::<Heap>(&small) as usize;
+        let l_at = std::ptr::from_ref::<Heap>(&large) as usize;
+        shader_heaps_change(|h| {
+            h.push((small.start, small.end(), s_at));
+            h.push((large.start, large.end(), l_at));
+        });
+        let snap = unsafe { SHADER_HEAPS_SNAP.load(std::sync::atomic::Ordering::Acquire).as_ref().unwrap() };
+        assert_eq!(snap.entries()[0].heap, l_at, "largest disjoint heap must be placed at entries[0]");
+        assert_eq!(shader_slot(large.start + 64).unwrap().1, 2);
+        assert_eq!(shader_slot(small.start + 32).unwrap().1, 2);
+        drop(small);
+        drop(large);
     }
 }

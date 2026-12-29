@@ -14892,6 +14892,11 @@ impl HostList {
     /// What the list's refreshes are at: its number and how often
     /// `refreshed` was emptied since. While the key is the same, a refresh
     /// the list asked for is in `refreshed`.
+    #[inline(always)]
+    pub(crate) fn refresh_epoch(&self) -> u64 {
+        self.refresh_epoch.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
     }

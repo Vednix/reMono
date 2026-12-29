@@ -19,7 +19,7 @@
 //!   `hooks::set_fast_table_fill` with pre-resolved statics, cold dirty
 //!   helpers, and 2-ahead + 1-ahead pointer prefetching.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
@@ -74,6 +74,7 @@ static TABLE_FILL_COMP_CBV: AtomicUsize = AtomicUsize::new(0);
 
 static PSO_GEN: AtomicU64 = AtomicU64::new(1);
 static TABLE_WAS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static FAST_PSO_LOOKUP: AtomicBool = AtomicBool::new(true);
 
 fn env_default_on(name: &str) -> bool {
     !std::env::var(name)
@@ -148,12 +149,13 @@ impl PsoKey {
 
     #[inline(always)]
     fn matches(&self, e: &PsoEntry) -> bool {
-        e.tail_lo_gen == self.tail_lo_gen
-            && e.prog_hash == self.prog_hash
-            && e.blend_hash == self.blend_hash
-            && e.ds_hash == self.ds_hash
-            && e.rs_hash == self.rs_hash
-            && e.tail_hi == self.tail_hi
+        let diff = (e.tail_lo_gen ^ self.tail_lo_gen)
+            | (e.prog_hash ^ self.prog_hash)
+            | (e.blend_hash ^ self.blend_hash)
+            | (e.ds_hash ^ self.ds_hash)
+            | (e.rs_hash ^ self.rs_hash)
+            | (e.tail_hi ^ self.tail_hi);
+        diff == 0
     }
 }
 
@@ -209,8 +211,44 @@ impl PsoCache {
     }
 }
 
+struct PsoCacheSlot(Cell<*mut PsoCache>);
+
+impl PsoCacheSlot {
+    const fn new() -> Self {
+        Self(Cell::new(std::ptr::null_mut()))
+    }
+
+    #[inline(always)]
+    fn get_or_init(&self) -> *mut PsoCache {
+        let p = self.0.get();
+        if !p.is_null() {
+            return p;
+        }
+        self.init_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_cold(&self) -> *mut PsoCache {
+        let p = Box::into_raw(Box::new(PsoCache::new()));
+        self.0.set(p);
+        p
+    }
+}
+
+impl Drop for PsoCacheSlot {
+    fn drop(&mut self) {
+        let p = self.0.replace(std::ptr::null_mut());
+        if !p.is_null() {
+            // SAFETY: allocated exclusively by `Box::into_raw` in `init_cold` on this thread.
+            unsafe { drop(Box::from_raw(p)) };
+        }
+    }
+}
+
 thread_local! {
     static TL_PSO_CACHE: RefCell<Option<Box<PsoCache>>> = const { RefCell::new(None) };
+    static TL_PSO_FAST: PsoCacheSlot = const { PsoCacheSlot::new() };
 }
 
 #[derive(Clone, Copy)]
@@ -259,7 +297,10 @@ impl GuestPsoTables {
                 return None;
             }
         }
-        let blend_slot = usize::from(unsafe { (desc.add(0x10) as *const u16).read_unaligned() });
+        // Read bytes `[0x10..0x18)` in a single 64-bit unaligned load:
+        // bits 0..16 = blend_slot, 16..32 = ds_slot, 32..40 = rs_slot, 40..64 = b15..b17.
+        let packed10 = unsafe { (desc.add(0x10) as *const u64).read_unaligned() };
+        let blend_slot = (packed10 & 0xFFFF) as usize;
         if blend_slot >= BLEND_TBL_CAP {
             return None;
         }
@@ -268,12 +309,12 @@ impl GuestPsoTables {
         let ds_slot = if dsv_format == 0 {
             usize::from(unsafe { self.ds_fallback.read_volatile() })
         } else {
-            usize::from(unsafe { (desc.add(0x12) as *const u16).read_unaligned() })
+            ((packed10 >> 16) & 0xFFFF) as usize
         };
         if ds_slot >= DS_TBL_CAP {
             return None;
         }
-        let rs_slot = usize::from(unsafe { *desc.add(0x14) });
+        let rs_slot = ((packed10 >> 32) & 0xFF) as usize;
         if rs_slot >= RS_TBL_CAP {
             return None;
         }
@@ -287,10 +328,8 @@ impl GuestPsoTables {
         let blend_hash = unsafe { (blend_ptr.add(8) as *const u64).read() };
         let ds_hash = unsafe { (ds_ptr.add(8) as *const u64).read() };
         let rs_hash = unsafe { (rs_ptr.add(8) as *const u64).read() };
-        let b15 = u64::from(unsafe { *desc.add(0x15) & 0x7f });
-        let b16 = u64::from(unsafe { *desc.add(0x16) });
-        let b17 = u64::from(unsafe { *desc.add(0x17) });
-        let tail_lo_gen = b15 | (b16 << 8) | (b17 << 16) | (pso_gen << 24);
+        let tail_lo_24 = (packed10 >> 40) & 0x00FF_FF7F;
+        let tail_lo_gen = tail_lo_24 | (pso_gen << 24);
         Some(PsoKey {
             prog_hash,
             blend_hash,
@@ -373,7 +412,73 @@ unsafe fn pso_lookup_with<C: PsoCacheAccess, FO: FnOnce(*const u8, u8) -> usize>
     pso
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn hook_pso_lookup_miss(
+    orig: unsafe extern "C" fn(*const u8, u8) -> usize,
+    tables: &GuestPsoTables,
+    desc: *const u8,
+    sync_compile: u8,
+    key: PsoKey,
+    gen_before: u64,
+    cache: *mut PsoCache,
+) -> usize {
+    let pso = unsafe { orig(desc, sync_compile) };
+    if pso != 0 && unsafe { tables.table_live() } {
+        let gen_after = load_pso_gen(&PSO_GEN);
+        if gen_after == gen_before
+            && let Some(key_after) = (unsafe { tables.extract_key(desc, gen_after) })
+            && key_after == key
+        {
+            // SAFETY: `cache` is this thread's exclusive `PsoCache` and `orig` cannot re-enter this hook.
+            unsafe { (*cache).insert(&key, pso) };
+        }
+    }
+    pso
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn hook_pso_lookup_passthrough(
+    orig: unsafe extern "C" fn(*const u8, u8) -> usize,
+    desc: *const u8,
+    sync_compile: u8,
+    table_dead: bool,
+) -> usize {
+    if table_dead && TABLE_WAS_NONEMPTY.swap(false, Ordering::AcqRel) {
+        bump_pso_gen(&PSO_GEN);
+    }
+    unsafe { orig(desc, sync_compile) }
+}
+
 unsafe extern "C" fn hook_pso_lookup(desc: *const u8, sync_compile: u8) -> usize {
+    if FAST_PSO_LOOKUP.load(Ordering::Relaxed) {
+        let orig: unsafe extern "C" fn(*const u8, u8) -> usize =
+            unsafe { std::mem::transmute(ORIG_PSO_LOOKUP.load(Ordering::Relaxed)) };
+        let tables = GuestPsoTables::from_base(TITLE_BASE.load(Ordering::Relaxed));
+        if !unsafe { tables.table_live() } {
+            return unsafe { hook_pso_lookup_passthrough(orig, desc, sync_compile, true) };
+        }
+        if sync_compile != 0 {
+            return unsafe { hook_pso_lookup_passthrough(orig, desc, sync_compile, false) };
+        }
+        if !TABLE_WAS_NONEMPTY.load(Ordering::Relaxed) {
+            TABLE_WAS_NONEMPTY.store(true, Ordering::Relaxed);
+        }
+        let gen_before = load_pso_gen(&PSO_GEN);
+        let Some(key) = (unsafe { tables.extract_key(desc, gen_before) }) else {
+            return unsafe { hook_pso_lookup_passthrough(orig, desc, sync_compile, false) };
+        };
+        if let Ok(cache_ptr) = TL_PSO_FAST.try_with(PsoCacheSlot::get_or_init) {
+            // SAFETY: `cache_ptr` is exclusive to this thread and non-null.
+            let hit = unsafe { (*cache_ptr).lookup(&key) };
+            if hit != 0 && load_pso_gen(&PSO_GEN) == gen_before {
+                return hit;
+            }
+            return unsafe { hook_pso_lookup_miss(orig, &tables, desc, sync_compile, key, gen_before, cache_ptr) };
+        }
+        return unsafe { hook_pso_lookup_passthrough(orig, desc, sync_compile, false) };
+    }
     let orig: unsafe extern "C" fn(*const u8, u8) -> usize =
         unsafe { std::mem::transmute(ORIG_PSO_LOOKUP.load(Ordering::Acquire)) };
     let tables = GuestPsoTables::from_base(TITLE_BASE.load(Ordering::Relaxed));
@@ -1390,6 +1495,8 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         return;
     }
     let pso_on = env_default_on("LARP_PSO_CACHE");
+    let fast_pso = env_default_on("LARP_FAST_PSO_LOOKUP");
+    FAST_PSO_LOOKUP.store(fast_pso, Ordering::Release);
     let cas_on = env_default_on("LARP_CAS_TO_LOCK_ADD");
     let div4_on = env_default_on("LARP_DIV4_PATCH");
     let tanf_on = env_default_on("LARP_FAST_TANF");

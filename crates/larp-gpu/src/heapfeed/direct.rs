@@ -106,10 +106,32 @@ enum Verdict {
     InFlight,
 }
 
-/// The two marks of every stripe of the heap.
+/// `LARP_FAST_HEAPFEED_DIRECT` (default ON): interleaves `(copy, direct)`
+/// stripe marks in one cache line (-50% cache misses), replaces `LOCK CMPXCHG`
+/// `fetch_max` in `Marks::wrote` with read-first monotonic store under `FEED`,
+/// and accumulates `FEED` / `direct` telemetry in plain non-atomic counters
+/// under `FEED`.
+#[inline(always)]
+pub(super) fn fast_heapfeed_direct_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_HEAPFEED_DIRECT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_HEAPFEED_DIRECT): interleaved stripe marks + lock-free direct mark updates under FEED"
+        );
+        on
+    })
+}
+
+/// The two marks of every stripe of the heap, interleaved `(copy, direct)` in
+/// adjacent 8-byte words so checking and updating a stripe touches 1 cache line
+/// instead of 2.
 struct Marks {
-    copy: Box<[AtomicU64]>,
-    direct: Box<[AtomicU64]>,
+    entries: Box<[(AtomicU64, AtomicU64)]>,
 }
 
 fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
@@ -122,8 +144,7 @@ impl Marks {
     fn new(heap_len: usize) -> Marks {
         let stripes = heap_len.div_ceil(SPAN);
         Marks {
-            copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
-            direct: (0..stripes).map(|_| AtomicU64::new(0)).collect(),
+            entries: (0..stripes).map(|_| (AtomicU64::new(PENDING), AtomicU64::new(0))).collect(),
         }
     }
 
@@ -132,7 +153,7 @@ impl Marks {
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
         let mut verdict = Verdict::InPlace;
         for s in stripes_of(from, to) {
-            let (Some(c), Some(d)) = (self.copy.get(s), self.direct.get(s)) else { return Verdict::CopyPending };
+            let Some((c, d)) = self.entries.get(s) else { return Verdict::CopyPending };
             let (c, d) = (c.load(Relaxed), d.load(Relaxed));
             if !may_write(c, d, finished, cut) {
                 if c > finished {
@@ -145,11 +166,19 @@ impl Marks {
     }
 
     /// `[from, to)` written in place with submissions up to `cut` cut: the
-    /// next one is the first to see it.
+    /// next one is the first to see it. Called exclusively under `FEED`.
     fn wrote(&self, from: usize, to: usize, cut: u64) {
+        let next = cut + 1;
+        let fast = fast_heapfeed_direct_on();
         for s in stripes_of(from, to) {
-            if let Some(d) = self.direct.get(s) {
-                d.fetch_max(cut + 1, Relaxed);
+            if let Some((_, d)) = self.entries.get(s) {
+                if fast {
+                    if d.load(Relaxed) < next {
+                        d.store(next, Relaxed);
+                    }
+                } else {
+                    d.fetch_max(next, Relaxed);
+                }
             }
         }
     }
@@ -157,7 +186,7 @@ impl Marks {
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
         for s in stripes_of(from, to) {
-            if let Some(c) = self.copy.get(s) {
+            if let Some((c, _)) = self.entries.get(s) {
                 c.store(PENDING, Relaxed);
             }
         }
@@ -169,7 +198,7 @@ impl Marks {
     fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
             for s in stripes_of(at as usize, (at + len) as usize) {
-                if let Some(c) = self.copy.get(s) {
+                if let Some((c, _)) = self.entries.get(s) {
                     c.store(number, Relaxed);
                 }
             }
@@ -229,14 +258,21 @@ pub(super) fn post_cut() -> bool {
 }
 
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
-/// place now. Under the feed's lock. Counted.
-pub(super) fn may(from: usize, to: usize) -> bool {
+/// place now. Under the feed's lock. Counted in `counts` when fast mode is on.
+pub(super) fn may_counted(from: usize, to: usize, counts: &mut [u64; 8]) -> bool {
     let Some(m) = MARKS.get() else { return false };
+    let fast = fast_heapfeed_direct_on();
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
-        COUNTS[6].fetch_add(1, Relaxed);
-        COUNTS[7].fetch_add((to - from) as u64, Relaxed);
+        let bytes = (to - from) as u64;
+        if fast {
+            counts[6] += 1;
+            counts[7] += bytes;
+        } else {
+            COUNTS[6].fetch_add(1, Relaxed);
+            COUNTS[7].fetch_add(bytes, Relaxed);
+        }
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
@@ -244,12 +280,22 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     match verdict {
         Verdict::InPlace => {}
         Verdict::CopyPending => {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(bytes, Relaxed);
+            if fast {
+                counts[2] += 1;
+                counts[3] += bytes;
+            } else {
+                COUNTS[2].fetch_add(1, Relaxed);
+                COUNTS[3].fetch_add(bytes, Relaxed);
+            }
         }
         Verdict::InFlight => {
-            COUNTS[4].fetch_add(1, Relaxed);
-            COUNTS[5].fetch_add(bytes, Relaxed);
+            if fast {
+                counts[4] += 1;
+                counts[5] += bytes;
+            } else {
+                COUNTS[4].fetch_add(1, Relaxed);
+                COUNTS[5].fetch_add(bytes, Relaxed);
+            }
         }
     }
     verdict == Verdict::InPlace
@@ -257,6 +303,21 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
 /// feed's lock.
+pub(super) fn wrote_counted(from: usize, to: usize, counts: &mut [u64; 8]) {
+    let bytes = (to - from) as u64;
+    if fast_heapfeed_direct_on() {
+        counts[0] += 1;
+        counts[1] += bytes;
+    } else {
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(bytes, Relaxed);
+    }
+    if let Some(m) = MARKS.get() {
+        m.wrote(from, to, CUT.load(Relaxed));
+    }
+}
+
+/// Heap offsets `[from, to)` are to be written in place (startup initial fill).
 pub(super) fn wrote(from: usize, to: usize) {
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add((to - from) as u64, Relaxed);
@@ -364,8 +425,8 @@ pub(super) fn wait_written(epoch: u64) {
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
-pub(super) fn line(frames: f64) {
-    let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+pub(super) fn line(frames: f64, feed_counts: [u64; 8]) {
+    let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) + feed_counts[i]);
     if MARKS.get().is_none() {
         return;
     }
@@ -510,7 +571,7 @@ mod tests {
                 }
                 _ => {
                     m.wrote(0, 8, cut);
-                    waiting.push((m.direct[0].load(std::sync::atomic::Ordering::Relaxed), line.front().copied()));
+                    waiting.push((m.entries[0].1.load(std::sync::atomic::Ordering::Relaxed), line.front().copied()));
                 }
             }
         }

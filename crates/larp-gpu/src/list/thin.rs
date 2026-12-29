@@ -190,38 +190,101 @@ pub(crate) fn empty_lists_elided() -> u64 {
     EMPTY_LISTS_ELIDED.load(Relaxed)
 }
 
-const RETAIN_SLOTS: usize = 32;
+const RETAIN_SLOTS: usize = 64;
+const RETAIN_SLOTS_LEGACY: usize = 32;
+
+#[inline(always)]
+fn opt_fast_retained() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_RETAINED").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_RETAINED): 1-entry MRU + 64-slot multiplicative COM retain dedup"
+        );
+        on
+    })
+}
 
 /// Non-owning membership index for COM refs already pinned on this recording.
 /// Pins move to Inner at each handover and stay live through CLOSE.
-#[derive(Default)]
 struct Retained {
+    last: usize,
+    used: u8,
+    overflow_active: bool,
     slots: [usize; RETAIN_SLOTS],
     overflow: Option<Box<crate::host::FastSet<usize>>>,
-    overflow_active: bool,
+}
+
+impl Default for Retained {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            used: 0,
+            overflow_active: false,
+            slots: [0; RETAIN_SLOTS],
+            overflow: None,
+        }
+    }
 }
 
 impl Retained {
     #[inline]
     fn insert(&mut self, addr: usize) -> bool {
         debug_assert_ne!(addr, 0);
+        let fast = opt_fast_retained();
+        if fast && self.last == addr {
+            return false;
+        }
         if self.overflow_active {
-            return self.overflow.as_mut().expect("active overflow set").insert(addr);
-        }
-        let start = addr >> 5;
-        for i in 0..RETAIN_SLOTS {
-            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
-            if *slot == addr {
-                return false;
+            let inserted = self.overflow.as_mut().expect("active overflow set").insert(addr);
+            if fast {
+                self.last = addr;
             }
-            if *slot == 0 {
-                *slot = addr;
-                return true;
-            }
+            return inserted;
         }
+        if fast {
+            self.last = addr;
+            let start = (addr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+            for i in 0..RETAIN_SLOTS {
+                let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+                let cur = *slot;
+                if cur == addr {
+                    return false;
+                }
+                if cur == 0 {
+                    *slot = addr;
+                    self.used = self.used.saturating_add(1);
+                    return true;
+                }
+            }
+            self.spill_to_overflow(addr, RETAIN_SLOTS)
+        } else {
+            let start = addr >> 5;
+            for i in 0..RETAIN_SLOTS_LEGACY {
+                let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS_LEGACY - 1)];
+                if *slot == addr {
+                    return false;
+                }
+                if *slot == 0 {
+                    *slot = addr;
+                    self.used = self.used.saturating_add(1);
+                    return true;
+                }
+            }
+            self.spill_to_overflow(addr, RETAIN_SLOTS_LEGACY)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_to_overflow(&mut self, addr: usize, n: usize) -> bool {
         let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
         set.clear();
-        set.extend(self.slots);
+        set.extend(self.slots[..n].iter().copied());
         set.insert(addr);
         self.overflow_active = true;
         true
@@ -229,12 +292,17 @@ impl Retained {
 
     #[inline]
     fn clear(&mut self) {
-        self.slots = [0; RETAIN_SLOTS];
-        self.overflow_active = false;
-        if let Some(set) = &mut self.overflow {
-            set.clear();
-            if set.capacity() > 512 {
-                self.overflow = None;
+        self.last = 0;
+        if self.used != 0 || self.overflow_active {
+            self.slots = [0; RETAIN_SLOTS];
+            self.used = 0;
+            self.overflow_active = false;
+            if let Some(set) = &mut self.overflow {
+                set.clear();
+                let cap_limit = if opt_fast_retained() { 2048 } else { 512 };
+                if set.capacity() > cap_limit {
+                    self.overflow = None;
+                }
             }
         }
     }
@@ -2199,11 +2267,13 @@ thread_local! {
     static SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_THREADS) };
     /// A rewrite is under way on this thread (what it hands over then goes to
     /// threads of ours, whatever [`adapt`] says), the tables it has locked,
+    /// the tables whose write-count was already bumped once during this rewrite,
     /// and their locks.
     static REWRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(windows)]
     static REWRITE_PREV_PRIO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static LOCKED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+    static WRITTEN_BUMPED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
     static HELD: std::cell::RefCell<Vec<std::sync::RwLockWriteGuard<'static, ()>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -2230,6 +2300,13 @@ impl Rewriting {
 
 impl Drop for Rewriting {
     fn drop(&mut self) {
+        let bumped = WRITTEN_BUMPED.replace(0);
+        if bumped != 0 {
+            // Bump each rewritten persistent table's write count once more while
+            // still holding all write guards in `HELD`, guaranteeing strictly
+            // monotonic post-rewrite visibility before readers unblock.
+            crate::tablefill::bump_writes_mask(bumped);
+        }
         REWRITING.set(false);
         REWRITING_ACTIVE.0.fetch_sub(1, Relaxed);
         LOCKED.set(0);
@@ -2264,6 +2341,36 @@ fn elevate_writer() {
 #[inline(always)]
 pub(crate) fn rewriting() -> bool {
     REWRITING_ACTIVE.0.load(Relaxed) != 0 && REWRITING.get()
+}
+
+/// Whether this thread already holds the rewrite write-lock for persistent table `i`.
+#[inline(always)]
+pub(crate) fn table_already_locked(i: u32) -> bool {
+    let table = i as usize % TABLES;
+    LOCKED.get() >> table & 1 != 0
+}
+
+/// Returns `true` if this thread holds table `i`'s rewrite lock (`i < TABLES`)
+/// AND has already bumped its persistent write counter once during this rewrite.
+#[inline(always)]
+pub(crate) fn table_write_already_bumped(i: u32) -> bool {
+    if (i as usize) >= TABLES {
+        return false;
+    }
+    let bit = 1u128 << i;
+    (LOCKED.get() & WRITTEN_BUMPED.get() & bit) != 0
+}
+
+/// Records that this thread has bumped table `i`'s write counter once during
+/// the current rewrite (only when `i < TABLES` and `LOCKED` holds its lock).
+#[inline(always)]
+pub(crate) fn note_table_write_bumped(i: u32) {
+    if (i as usize) < TABLES {
+        let bit = 1u128 << i;
+        if LOCKED.get() & bit != 0 {
+            WRITTEN_BUMPED.set(WRITTEN_BUMPED.get() | bit);
+        }
+    }
 }
 
 /// Persistent table `i` is about to be written on this thread: in a rewrite,
@@ -4161,6 +4268,24 @@ mod table_lock_tests {
         drop(rewrite);
         assert!(!rewriting());
         assert_eq!(REWRITING_ACTIVE.0.load(Relaxed), before);
+    }
+
+    #[test]
+    fn table_write_bump_coalescing_requires_lock_and_resets_on_drop() {
+        assert!(!table_already_locked(7));
+        assert!(!table_write_already_bumped(7));
+        let rewrite = Rewriting::begin();
+        table_writing(7);
+        assert!(table_already_locked(7));
+        assert!(!table_write_already_bumped(7));
+        note_table_write_bumped(7);
+        assert!(table_write_already_bumped(7));
+        // Tables >= TABLES (128) must never be coalesced.
+        note_table_write_bumped(128);
+        assert!(!table_write_already_bumped(128));
+        drop(rewrite);
+        assert!(!table_already_locked(7));
+        assert!(!table_write_already_bumped(7));
     }
 }
 

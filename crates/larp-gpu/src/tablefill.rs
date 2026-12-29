@@ -73,21 +73,50 @@ thread_local! {
 /// writer adds +10 and +12 to those runs. A transient layout with either
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
+#[inline(always)]
+fn opt_fast_tablefill_note() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_TABLEFILL_NOTE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_TABLEFILL_NOTE): single-TLS noted() + cold-reserve raw-pointer layout entry decode"
+        );
+        on
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn warn_odd_layout(layout: u64) {
+    add(N::OddLayouts, 1);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            layout = format_args!("{layout:#x}"),
+            "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
+             (said once; counted)"
+        )
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_entries_cold(out: &mut Vec<u32>, len: usize) {
+    out.reserve(len);
+}
+
+#[inline]
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
         if a | b != 0 {
-            add(N::OddLayouts, 1);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    layout = format_args!("{layout:#x}"),
-                    "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
-                     (said once; counted)"
-                )
-            });
+            warn_odd_layout(layout);
         }
     }
     NOTE.set((table, layout));
@@ -96,12 +125,25 @@ pub fn filled(table: u64, layout: u64) {
 /// The layout of the calling thread's last fill, if it filled the table at
 /// `table`, which the thread binds now: the note is taken. A table with a
 /// note is a table just filled, whatever was bound at its address before.
+#[inline]
 pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
-    (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
-        layout
-    })
+    if opt_fast_tablefill_note() {
+        NOTE.with(|note| {
+            let (at, layout) = note.get();
+            if at == table && layout != 0 {
+                note.set((0, 0));
+                Some(layout)
+            } else {
+                None
+            }
+        })
+    } else {
+        let (at, layout) = NOTE.get();
+        (at == table && layout != 0).then(|| {
+            NOTE.set((0, 0));
+            layout
+        })
+    }
 }
 
 /// What describes `table`, bound with no fill of the calling thread's
@@ -122,6 +164,55 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     };
     if layout == 0 {
         return None;
+    }
+    if opt_fast_tablefill_note() {
+        // Single 64-bit load covers +8..+16: u16 count (+8..+9) and bytes +10..+15.
+        // SAFETY: a layout the title's fill or table object names, title data.
+        let hdr = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+        let count = (hdr & 0xFFFF) as u32;
+        let b10 = ((hdr >> 16) & 0xFF) as usize;
+        let b11 = ((hdr >> 24) & 0xFF) as usize;
+        let b12 = ((hdr >> 32) & 0xFF) as usize;
+        let b13 = ((hdr >> 40) & 0xFF) as usize;
+        let b15 = ((hdr >> 56) & 0xFF) as usize;
+        let runs = if persistent {
+            [b10 + b11, b12 + b13, b15]
+        } else {
+            [b11, b13, b15]
+        };
+        let len = runs[0] + runs[1] + runs[2];
+        if len == 0 {
+            return Some(count);
+        }
+        let start = out.len();
+        if out.capacity() - start < len {
+            reserve_entries_cold(out, len);
+        }
+        // SAFETY: capacity >= start + len; layout's `len` u32 words begin at +24.
+        let mut dst = unsafe { out.as_mut_ptr().add(start) };
+        let mut src = (layout + 24) as *const u32;
+        let mut highest = 0u32;
+        for (class_bits, n) in [(SRV << CLASS_SHIFT, runs[0]), (UAV << CLASS_SHIFT, runs[1]), (CBV << CLASS_SHIFT, runs[2])] {
+            for _ in 0..n {
+                let word = unsafe { src.read_unaligned() };
+                src = unsafe { src.add(1) };
+                let index = (word >> 16) & 0x3FF;
+                if index > highest {
+                    highest = index;
+                }
+                unsafe {
+                    dst.write(index | class_bits);
+                    dst = dst.add(1);
+                }
+            }
+        }
+        if highest < count {
+            // SAFETY: all `len` entries in `[start, start + len)` were written.
+            unsafe { out.set_len(start + len) };
+        } else {
+            append_valid_entries(layout, count, runs, out);
+        }
+        return Some(count);
     }
     let byte = |at: u64| -> usize {
         // SAFETY: a layout the title's fill or table object names, title
@@ -226,6 +317,12 @@ mod layout_tests {
         layout[13] = 2;
         assert_eq!(decode(&layout, &mut decoded), Some(4));
         assert_eq!(decoded, [uav | 3]);
+
+        // Single-TLS noted() takes matching table once and ignores mismatched addresses.
+        filled(0x5000, layout.as_ptr() as u64);
+        assert_eq!(noted(0x6000), None);
+        assert_eq!(noted(0x5000), Some(layout.as_ptr() as u64));
+        assert_eq!(noted(0x5000), None);
     }
 
     #[test]
@@ -306,6 +403,29 @@ fn fast_tablefill_range_on() -> bool {
     )
 }
 
+#[inline(always)]
+fn opt_fast_tablefill_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_TABLEFILL_COALESCE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_TABLEFILL_COALESCE): thread-local persistent table cache and per-rewrite write coalescing"
+        );
+        on
+    })
+}
+
+thread_local! {
+    /// Per-thread 1-entry MRU of the last persistent table `(start, end, index)`
+    /// hit by `will_write` or `written`, avoiding repeated binary searches across
+    /// sequential descriptor copies into the same persistent table.
+    static LAST_PERSISTENT: Cell<(u64, u64, u32)> = const { Cell::new((0, 0, 0)) };
+}
+
 /// The persistent tables, read from the title's array once the title has
 /// made its objects; none before (or without the front end's place of it).
 fn persistent() -> Option<&'static Persistent> {
@@ -365,6 +485,21 @@ pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
 }
 
+/// Bumps the write counter of every persistent table whose bit is set in `mask`
+/// (`0..128`), called by `thin::Rewriting::drop` before releasing write guards.
+pub(crate) fn bump_writes_mask(mut mask: u128) {
+    let Some(p) = PERSISTENT.get() else {
+        return;
+    };
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(w) = p.writes.get(idx) {
+            w.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// The device is about to write the view descriptors `[dst, dst + len)`
 /// (bytes): in a rewrite of a global table, each persistent table they meet is
 /// kept from draws until the rewrite ends.
@@ -373,22 +508,38 @@ pub(crate) fn will_write(dst: u64, len: u64) {
     if !crate::list::tables_rewriting() {
         return;
     }
-    will_write_slow(dst, len);
+    will_write_active(dst, len);
 }
 
-#[cold]
+#[inline]
+fn will_write_active(dst: u64, len: u64) {
+    let end = dst + len;
+    if opt_fast_tablefill_coalesce() {
+        let (c_start, c_end, c_idx) = LAST_PERSISTENT.get();
+        if dst >= c_start && end <= c_end && c_end > c_start {
+            if !crate::list::table_already_locked(c_idx) {
+                crate::list::table_writing(c_idx);
+            }
+            return;
+        }
+    }
+    will_write_lookup(dst, end);
+}
+
 #[inline(never)]
-fn will_write_slow(dst: u64, len: u64) {
+fn will_write_lookup(dst: u64, end: u64) {
     let Some(p) = persistent() else {
         return;
     };
-    let end = dst + len;
     if end <= p.low || dst >= p.high {
         return;
     }
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
+            if dst >= t.start && end <= t.end {
+                LAST_PERSISTENT.set((t.start, t.end, t.index));
+            }
             crate::list::table_writing(t.index);
         }
     }
@@ -402,24 +553,63 @@ pub(crate) fn written(dst: u64, len: u64) {
     if dst >= high || dst.saturating_add(len) <= PERSISTENT_RANGE.low.load(Relaxed) {
         return;
     }
-    written_slow(dst, len);
+    written_active(dst, len);
 }
 
-#[cold]
+#[inline]
+fn written_active(dst: u64, len: u64) {
+    let end = dst + len;
+    let coalesce = opt_fast_tablefill_coalesce();
+    if coalesce {
+        let (c_start, c_end, c_idx) = LAST_PERSISTENT.get();
+        if dst >= c_start && end <= c_end && c_end > c_start {
+            if crate::list::tables_rewriting() {
+                if crate::list::table_write_already_bumped(c_idx) {
+                    return;
+                }
+                if let Some(p) = PERSISTENT.get()
+                    && let Some(w) = p.writes.get(c_idx as usize)
+                {
+                    w.fetch_add(1, Relaxed);
+                    crate::list::note_table_write_bumped(c_idx);
+                }
+                return;
+            }
+            if let Some(p) = PERSISTENT.get()
+                && let Some(w) = p.writes.get(c_idx as usize)
+            {
+                w.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+    }
+    written_lookup(dst, end, coalesce);
+}
+
 #[inline(never)]
-fn written_slow(dst: u64, len: u64) {
+fn written_lookup(dst: u64, end: u64, coalesce: bool) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst + len;
     if end <= p.low || dst >= p.high {
         return;
     }
+    let rewriting = coalesce && crate::list::tables_rewriting();
     // Tables are disjoint: from the last that begins at or before `dst`.
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+            if coalesce && dst >= t.start && end <= t.end {
+                LAST_PERSISTENT.set((t.start, t.end, t.index));
+            }
+            if rewriting {
+                if !crate::list::table_write_already_bumped(t.index) {
+                    p.writes[t.index as usize].fetch_add(1, Relaxed);
+                    crate::list::note_table_write_bumped(t.index);
+                }
+            } else {
+                p.writes[t.index as usize].fetch_add(1, Relaxed);
+            }
         }
     }
 }

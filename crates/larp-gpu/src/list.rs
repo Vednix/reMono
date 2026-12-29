@@ -3140,6 +3140,25 @@ pub(crate) fn tables_rewriting() -> bool {
     thin::rewriting()
 }
 
+/// Whether this thread already holds the rewrite write-lock for persistent table `i`.
+#[inline(always)]
+pub(crate) fn table_already_locked(i: u32) -> bool {
+    thin::table_already_locked(i)
+}
+
+/// Whether persistent table `i` is write-locked by this thread and has already had
+/// its write counter bumped once during the active rewrite.
+#[inline(always)]
+pub(crate) fn table_write_already_bumped(i: u32) -> bool {
+    thin::table_write_already_bumped(i)
+}
+
+/// Marks persistent table `i` as having bumped its write counter during the active rewrite.
+#[inline(always)]
+pub(crate) fn note_table_write_bumped(i: u32) {
+    thin::note_table_write_bumped(i);
+}
+
 /// Persistent table `i` is about to be written (`crate::tablefill`).
 pub(crate) fn table_writing(i: u32) {
     thin::table_writing(i);

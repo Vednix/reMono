@@ -2,6 +2,34 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.22
+
+Clean-room descriptor-table coalescing, zero-write 2-way shape caching, lock-free ReBAR direct-heap stripe marking, AVX2 `Built` buffer resets, and per-list batched draw/COM tracking optimization release — cuts total profile-guided executed blocks by **`-31.1B (-8.0%)`**, deterministic Downtown 60 s `P95` by **`-1.21 ms (-3.04%)`** and `P99` by **`-2.01 ms (-4.02%)`** (3/3 pairs won on P95 and P99 in balanced 6-run `A-B-B-A-A-B`, `0` errors), and delivers **`+0.58 FPS (+1.72%)`** mean FPS while preserving **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD GPUs.
+
+### Engine (`reMono.exe`)
+- **Persistent Descriptor-Table Write Coalescing & Single-TLS Fill Tracking (`crates/larp-gpu/src/tablefill.rs`, `list.rs`, `list/thin.rs`):**
+  - Added `LARP_FAST_TABLEFILL_COALESCE` (default ON): adds a thread-local 1-entry MRU persistent-table cache and `WRITTEN_BUMPED: Cell<u128>` per-rewrite write coalescing inside `Rewriting` (`written_lookup` calls `-99.975%` / `4,022×` fewer, `will_write_lookup` `-99.0%` / `100×` fewer), flushing the final generation bump before releasing write locks in `Rewriting::drop()`.
+  - Added `LARP_FAST_TABLEFILL_NOTE` (default ON): cuts `noted()` to a single TLS access, outlines odd-layout warnings cold, and decodes layout entries from a single 64-bit header load with a cold `Vec::reserve` fallback and raw-pointer scalar loop (zero YMM spilling).
+- **Read-Only 2-Way Placed-Shape TLS Cache & Disjoint Size-Sorted Shader Heaps (`crates/larp-gpu/src/descriptor.rs`, `descriptor/stage.rs`):**
+  - Added `LARP_FAST_SHAPE_CACHE` (default ON): replaces `RefCell<Vec<[CachedShape; 2]>>` and 128-byte `ways.swap(0, 1)` copies on way-1 hits with a drop-safe borrow-free TLS cache (`ShapeCacheSlot`) using a 1-bit victim flag on `ways[0].number` so all read hits are 100% read-only (zero dirty cache lines), plus unrolled dual-lane SSE4.2 CRC32C hashing and branchless 64-bit XOR-OR `shape_eq` (`words_for_placed_inner` eliminated from Top 40 PGO hotspots).
+  - Updated `LARP_FAST_SHADER_SLOT` to sort pairwise-disjoint shader heaps descending by span size in `shader_heaps_change()`, bringing the primary shader heap to `entries[0]` (`4.5 → 1.0001` iterations/hit, `99.99%` first-slot hit).
+  - Inlined `stage::Table::made` / `made_with_page` and `KeyHasher` leaf methods (`stage::Table::made` and `KeyHasher::hash_one` eliminated from Top 40 PGO hotspots).
+- **Interleaved Direct-Heap Stripe Marks & Lock-Free `FEED` Accounting (`crates/larp-gpu/src/heapfeed/direct.rs`, `heapfeed.rs`):**
+  - Added `LARP_FAST_HEAPFEED_DIRECT` (default ON): interleaves `(copy, direct)` 4 KiB stripe marks into adjacent 8-byte words (`-50%` cache misses per stripe), replaces `LOCK CMPXCHG` `fetch_max` in `Marks::wrote` with a read-first monotonic store under `FEED` (eliminating `LOCK CMPXCHG` and redundant dirty stores within a submission), and accumulates `Feed` and `direct` telemetry in plain non-atomic counters under `FEED` (`-4` `LOCK XADD`s per announcement).
+- **AVX2 `Built` Fills, Bitmask `State::clear`, Batched Draw Counters, Fast COM Retain & Lock-Free PSO L1 Lookup (`crates/larp-gpu/src/draw.rs`, `host.rs`, `list/thin.rs`, `apps/larp/src/title_opt.rs`):**
+  - Added `LARP_FAST_BUILT_FILL` (default ON): inline AVX2 `fill_u32_raw` + `ptr::write_bytes` replacing `Vec::extend_with` on `Built` and `stage_lists` scratch vectors.
+  - Added `LARP_FAST_STATE_CLEAR` (default ON): `vertex_dirty: u32` and `persistent_fast_live: [u64; 4]` bitmasks so `State::clear()` and `State::flush_tables()` touch only active slots.
+  - Added `LARP_FAST_DRAW_COUNTERS` (default ON): batches per-draw/dispatch increments into `State` and flushes once per command-list close/clear (`-93%` TLS + `LOCK XADD` ops).
+  - Added `LARP_FAST_RETAINED` (default ON): 1-entry MRU + 64-slot multiplicative-hashed COM pointer dedup table in `list::thin::Retained` with fast empty `clear()` (`Front::retain` eliminated from Top 40 PGO hotspots).
+  - Added `LARP_FAST_PSO_LOOKUP` (default ON): borrow-free drop-safe `PsoCacheSlot` TLS, single 64-bit descriptor load, and branchless 6-qword `PsoKey::matches`.
+- **Fresh 3-Pass Steady-State MSVC `x86-64-v3` Fat-LTO + PGO Build & Controlled Verification (`0` errors, `0` MinGW DLLs, 3 consecutive full-res visual frames verified):**
+  - **Downtown 60 s · `2560×1440` Series X RT · DLSS Quality (K) (`v1.2.21 → v1.2.22`, 6-run balanced `A-B-B-A-A-B` under live background load tracking):** `33.908 → 34.491 FPS (+0.583 FPS / +1.72%)`, **`P50 29.15 → 28.76 ms (-1.34%)`**, **`P95 39.79 → 38.58 ms (-1.21 ms / -3.04%, 3/3 pairs won)`**, **`P99 49.99 → 47.98 ms (-2.01 ms / -4.02%, 3/3 pairs won)`**, `cpu_ms/f 370.07 → 366.80 (-0.89%)`.
+  - **6 GB Tier-1 (`--card-budget 5200`, `1280×720` Series S FSR Quality):** `39.44 FPS`, `P50 25.10 ms`, `P95 31.75 ms`, `P99 35.80 ms`, `vram 4,503 / 5,037 MiB`, `refused_total=0`, `0` errors.
+  - **4 GB Low-VRAM (`--card-budget 3250`, `1280×720` Series S FSR Quality, `LARP_LOW_VRAM=1`):** `35.73 FPS`, `P50 27.55 ms`, `P95 37.49 ms`, `P99 45.45 ms`, `vram 3,081 / 3,090 MiB`, `refused_total=0`, `0` errors.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.22+`).
+
 ## 1.2.21
 
 Clean-room TLS elimination, lock-free descriptor-table range & shader-heap snapshot, bounded vertex-buffer bit-scan, and material-bind hot-path optimization release — cuts deterministic Downtown 60 s `P99` frametime by **`-3.19 ms (-7.71%)`**, worker command-list close time by **`-5.32%`**, and open time by **`-2.93%`**, delivering **`+0.65 FPS (+1.83%)`** mean FPS (3/3 pairs won in balanced 6-run `A-B-B-A-A-B`, `0` errors) while preserving **`100%` shader & pipeline-cache compatibility** on both NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero rebuild) and AMD GPUs.

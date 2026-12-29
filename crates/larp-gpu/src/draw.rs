@@ -583,6 +583,16 @@ pub(crate) struct State {
     /// Snapshot of `(blend, stencil, depth_bounds)` when the current wave began,
     /// so `flush_replay` replays pre-wave fixed state before Draw 0.
     pending_mesh_init_fixed: (Option<[f32; 4]>, Option<u32>, Option<[f32; 2]>),
+    /// Bitmask of vertex buffer slots (`0..32`) written since last `State::clear`
+    /// (`LARP_FAST_STATE_CLEAR`).
+    vertex_dirty: u32,
+    /// Bitset of live `persistent_fast` slots (`0..256`) since last `State::clear`
+    /// / `flush_tables` (`LARP_FAST_STATE_CLEAR`).
+    persistent_fast_live: [u64; 4],
+    /// Batched per-list draw/dispatch counts flushed once on list close/clear
+    /// (`LARP_FAST_DRAW_COUNTERS`, eliminates ~6,000 TLS + `LOCK XADD`/frame).
+    pending_drawn: u32,
+    pending_dispatched: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1274,6 +1284,138 @@ fn opt_multi_own_cache() -> bool {
     })
 }
 
+/// `LARP_FAST_BUILT_FILL` (default ON): replaces scalar `Vec::extend_with`
+/// fills on `Built.words` / `Built.at` / `Built.found` / `Built.owing` and
+/// `stage_lists` scratch `words` with AVX2 `u32` fills and `write_bytes` zeroes.
+#[inline(always)]
+fn opt_fast_built_fill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_BUILT_FILL").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_BUILT_FILL): AVX2 Built.words fill and write_bytes zeroing"
+        );
+        on
+    })
+}
+
+/// `LARP_FAST_STATE_CLEAR` (default ON): uses dirty bitmasks (`vertex_dirty`,
+/// `persistent_fast_live`) in `State::clear()` and `State::flush_tables()` to
+/// skip scanning untouched vertex-buffer and persistent-table slots.
+#[inline(always)]
+fn opt_fast_state_clear() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_STATE_CLEAR").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_STATE_CLEAR): bitmask-bounded State::clear and flush_tables"
+        );
+        on
+    })
+}
+
+#[inline(always)]
+unsafe fn fill_u32_raw(dst: *mut u32, len: usize, val: u32) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{_mm256_set1_epi32, _mm256_storeu_si256};
+        unsafe {
+            let v = _mm256_set1_epi32(val as i32);
+            let mut p = dst;
+            let mut rem = len;
+            while rem >= 8 {
+                _mm256_storeu_si256(p.cast(), v);
+                p = p.add(8);
+                rem -= 8;
+            }
+            while rem > 0 {
+                p.write(val);
+                p = p.add(1);
+                rem -= 1;
+            }
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        // SAFETY: caller guarantees `dst` is valid for `len` writes.
+        unsafe { std::slice::from_raw_parts_mut(dst, len).fill(val) };
+    }
+}
+
+#[inline(always)]
+fn reset_fill_u32(v: &mut Vec<u32>, n: usize, val: u32) {
+    v.clear();
+    if opt_fast_built_fill() {
+        v.reserve(n);
+        // SAFETY: `reserve(n)` guarantees room for `n` `u32` elements.
+        unsafe {
+            fill_u32_raw(v.as_mut_ptr(), n, val);
+            v.set_len(n);
+        }
+    } else {
+        v.resize(n, val);
+    }
+}
+
+#[inline(always)]
+fn extend_fill_u32(v: &mut Vec<u32>, target_len: usize, val: u32) {
+    if opt_fast_built_fill() {
+        let cur = v.len();
+        if target_len > cur {
+            let add = target_len - cur;
+            v.reserve(add);
+            // SAFETY: `reserve(add)` guarantees room for `cur..target_len`.
+            unsafe {
+                fill_u32_raw(v.as_mut_ptr().add(cur), add, val);
+                v.set_len(target_len);
+            }
+        } else {
+            v.truncate(target_len);
+        }
+    } else {
+        v.resize(target_len, val);
+    }
+}
+
+#[inline(always)]
+fn reset_zero_u16(v: &mut Vec<u16>, n: usize) {
+    v.clear();
+    if opt_fast_built_fill() {
+        v.reserve(n);
+        // SAFETY: `u16` is valid for all-zero bytes and `reserve(n)` ensures capacity.
+        unsafe {
+            std::ptr::write_bytes(v.as_mut_ptr(), 0, n);
+            v.set_len(n);
+        }
+    } else {
+        v.resize(n, 0);
+    }
+}
+
+#[inline(always)]
+fn reset_zero_u64(v: &mut Vec<u64>, n: usize) {
+    v.clear();
+    if opt_fast_built_fill() {
+        v.reserve(n);
+        // SAFETY: `u64` is valid for all-zero bytes and `reserve(n)` ensures capacity.
+        unsafe {
+            std::ptr::write_bytes(v.as_mut_ptr(), 0, n);
+            v.set_len(n);
+        }
+    } else {
+        v.resize(n, 0);
+    }
+}
+
 /// `LARP_FAST_VB_SCAN` (default ON): bounds vertex-buffer view array zeroing
 /// and iteration in `State::inputs()` to active bits in `slots` via `lzcnt`/
 /// `tzcnt` instead of zeroing 512 bytes and looping all 32 slots on every VB bind.
@@ -1411,6 +1553,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_draw_counters();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -1424,6 +1567,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.flush_draw_counters();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -1445,10 +1589,27 @@ impl State {
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
-        for slot in &mut self.persistent_fast {
-            if let Some(built) = slot.take() {
-                self.built_pool.recycle(built);
+        if opt_fast_state_clear() {
+            for (word_idx, word) in self.persistent_fast_live.iter_mut().enumerate() {
+                let mut m = std::mem::replace(word, 0);
+                let base = word_idx * 64;
+                while m != 0 {
+                    let idx = base + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if let Some(slot) = self.persistent_fast.get_mut(idx)
+                        && let Some(built) = slot.take()
+                    {
+                        self.built_pool.recycle(built);
+                    }
+                }
             }
+        } else {
+            for slot in &mut self.persistent_fast {
+                if let Some(built) = slot.take() {
+                    self.built_pool.recycle(built);
+                }
+            }
+            self.persistent_fast_live = [0; 4];
         }
         for (_, built) in self.persistent.drain() {
             self.built_pool.recycle(built);
@@ -2029,7 +2190,7 @@ impl Seen {
     }
 
     fn refreshes_now(&mut self, list: &HostList) {
-        let epoch = list.refresh_key().1;
+        let epoch = list.refresh_epoch();
         if epoch != self.refresh {
             self.refresh = epoch;
             self.read.clear();
@@ -2385,14 +2546,40 @@ fn my_counter_shard() -> &'static DrawCounterShard {
     &DRAW_COUNTERS[idx]
 }
 
+#[inline(always)]
+fn opt_fast_draw_counters() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FAST_DRAW_COUNTERS").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        tracing::info!(
+            enabled = on,
+            "reMono (LARP_FAST_DRAW_COUNTERS): per-list batched draw/dispatch counter flushes"
+        );
+        on
+    })
+}
+
+#[inline]
+fn inc_drawn_by(n: u64) {
+    my_counter_shard().drawn.fetch_add(n, Ordering::Relaxed);
+}
+
+#[inline]
+fn inc_dispatched_by(n: u64) {
+    my_counter_shard().dispatched.fetch_add(n, Ordering::Relaxed);
+}
+
 #[inline]
 fn inc_drawn() {
-    my_counter_shard().drawn.fetch_add(1, Ordering::Relaxed);
+    inc_drawn_by(1);
 }
 
 #[inline]
 fn inc_dispatched() {
-    my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
+    inc_dispatched_by(1);
 }
 
 /// Draws run on the host so far.
@@ -3525,7 +3712,17 @@ impl State {
             pending_mesh_init_scs,
             pending_mesh_init_vp_captured,
             pending_mesh_init_fixed,
+            vertex_dirty,
+            persistent_fast_live,
+            pending_drawn,
+            pending_dispatched,
         } = self;
+        if *pending_drawn != 0 {
+            inc_drawn_by(u64::from(std::mem::replace(pending_drawn, 0)));
+        }
+        if *pending_dispatched != 0 {
+            inc_dispatched_by(u64::from(std::mem::replace(pending_dispatched, 0)));
+        }
         pending_mesh.clear();
         *pending_mesh_start_slab = 0;
         *pending_mesh_packed = false;
@@ -3548,7 +3745,18 @@ impl State {
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
-        *vertex = [VertexView::default(); 32];
+        let fast_clear = opt_fast_state_clear();
+        if fast_clear {
+            let mut m = std::mem::replace(vertex_dirty, 0);
+            while m != 0 {
+                let slot = m.trailing_zeros() as usize;
+                m &= m - 1;
+                vertex[slot] = VertexView::default();
+            }
+        } else {
+            *vertex = [VertexView::default(); 32];
+            *vertex_dirty = 0;
+        }
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
@@ -3590,10 +3798,27 @@ impl State {
         seen.clear();
         root_uav_slots.reuse();
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        for slot in persistent_fast.iter_mut() {
-            if let Some(built) = slot.take() {
-                built_pool.recycle(built);
+        if fast_clear {
+            for (word_idx, word) in persistent_fast_live.iter_mut().enumerate() {
+                let mut m = std::mem::replace(word, 0);
+                let base = word_idx * 64;
+                while m != 0 {
+                    let idx = base + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if let Some(slot) = persistent_fast.get_mut(idx)
+                        && let Some(built) = slot.take()
+                    {
+                        built_pool.recycle(built);
+                    }
+                }
             }
+        } else {
+            for slot in persistent_fast.iter_mut() {
+                if let Some(built) = slot.take() {
+                    built_pool.recycle(built);
+                }
+            }
+            *persistent_fast_live = [0; 4];
         }
         for (_, built) in persistent.drain() {
             built_pool.recycle(built);
@@ -3628,9 +3853,38 @@ impl State {
         *last_indirect_counter = None;
     }
 
+    #[inline(always)]
+    fn note_drawn(&mut self) {
+        if opt_fast_draw_counters() {
+            self.pending_drawn = self.pending_drawn.wrapping_add(1);
+        } else {
+            inc_drawn();
+        }
+    }
+
+    #[inline(always)]
+    fn note_dispatched(&mut self) {
+        if opt_fast_draw_counters() {
+            self.pending_dispatched = self.pending_dispatched.wrapping_add(1);
+        } else {
+            inc_dispatched();
+        }
+    }
+
+    #[inline]
+    fn flush_draw_counters(&mut self) {
+        if self.pending_drawn != 0 {
+            inc_drawn_by(u64::from(std::mem::replace(&mut self.pending_drawn, 0)));
+        }
+        if self.pending_dispatched != 0 {
+            inc_dispatched_by(u64::from(std::mem::replace(&mut self.pending_dispatched, 0)));
+        }
+    }
+
     /// Flushes buffered COM holds and any queued wave-batched emulated mesh
     /// draws into `list` before `list` is checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        self.flush_draw_counters();
         if !self.pending_mesh.is_empty() {
             crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::CloseOrOther);
             self.flush_mesh_wave(list);
@@ -3918,11 +4172,18 @@ impl State {
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         let mut changed = false;
+        let zero = VertexView::default();
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+            let idx = start as usize + i;
+            if let Some(slot) = self.vertex.get_mut(idx)
                 && *slot != *v
             {
                 *slot = *v;
+                if *v == zero {
+                    self.vertex_dirty &= !(1u32 << idx);
+                } else {
+                    self.vertex_dirty |= 1u32 << idx;
+                }
                 changed = true;
             }
         }
@@ -3934,9 +4195,11 @@ impl State {
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let mut changed = false;
         let zero = VertexView::default();
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
+        let start = start as usize;
+        for (off, slot) in self.vertex.iter_mut().skip(start).take(count as usize).enumerate() {
             if *slot != zero {
                 *slot = zero;
+                self.vertex_dirty &= !(1u32 << (start + off));
                 changed = true;
             }
         }
@@ -6256,7 +6519,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        inc_dispatched();
+        self.note_dispatched();
         if ![x, y, z].contains(&0) {
             self.ambient_after_dispatch(list, p);
         }
@@ -7519,7 +7782,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            inc_drawn();
+            self.note_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -8207,7 +8470,7 @@ impl State {
                 return false;
             }
             crate::mesh_emu::note_direct(x, 1);
-            inc_drawn();
+            self.note_drawn();
             return true;
         }
         if !self.pending_mesh.is_empty() {
@@ -8292,7 +8555,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, false, None);
         crate::mesh_emu::note_direct(x, windows);
-        inc_drawn();
+        self.note_drawn();
         true
     }
 
@@ -9216,7 +9479,7 @@ impl State {
                 let own_start = if stood.is_some() && !fast_table {
                     let start = words.len();
                     words.extend_from_slice(&built.words);
-                    words.resize(start + len.max(reach as usize), host.title_null());
+                    extend_fill_u32(words, start + len.max(reach as usize), host.title_null());
                     kinds.clear();
                     kinds.extend(twins.iter().map(|(k, ..)| {
                         built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).copied().map(entry_kind)
@@ -9520,10 +9783,9 @@ impl State {
                 && built.entries.len() == built.before.len()
                 && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
             if !from_before {
-                built.words.clear();
-                built.words.resize(count.max(1) as usize, host.title_null());
-                built.at.clear();
-                built.at.resize(built.words.len(), 0);
+                let words_len = count.max(1) as usize;
+                reset_fill_u32(&mut built.words, words_len, host.title_null());
+                reset_zero_u16(&mut built.at, words_len);
                 built.prepare_snapshots(layout);
             }
             // What lasted until a count that moved is owed again by a
@@ -9536,9 +9798,10 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
-            built.found.clear();
             if from_before {
-                built.found.resize(built.words.len().div_ceil(64), 0);
+                reset_zero_u64(&mut built.found, built.words.len().div_ceil(64));
+            } else {
+                built.found.clear();
             }
             let rc_stamp = if cfg!(not(feature = "diagnostics")) {
                 self.record_cache.begin((list.id(), self.live.serial(), heap_key, now.moved, staged_here))
@@ -10002,6 +10265,7 @@ impl State {
                     if self.persistent_fast.len() <= idx {
                         self.persistent_fast.resize_with(idx + 1, || None);
                     }
+                    self.persistent_fast_live[idx >> 6] |= 1u64 << (idx & 63);
                     let pool = &mut self.built_pool;
                     self.persistent_fast[idx].get_or_insert_with(|| pool.take())
                 } else {
@@ -10595,7 +10859,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            inc_drawn();
+            self.note_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -10779,7 +11043,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            inc_drawn();
+            self.note_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -11173,12 +11437,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            inc_dispatched();
+            self.note_dispatched();
             if max != 0 && counter.is_none() {
                 self.ambient_after_dispatch(list, p);
             }
         } else {
-            inc_drawn();
+            self.note_drawn();
         }
         if let IndirectShadow::Cached(c) = args_slot {
             self.last_indirect_args = Some(c);
@@ -11248,7 +11512,7 @@ impl State {
                 ) && self.enqueue_mesh_draw_packed(list, p, PendingMeshKind::IndirectPacked { job })
                 {
                     crate::mesh_emu::note_indirect(1);
-                    inc_drawn();
+                    self.note_drawn();
                     return true;
                 }
             }
@@ -11280,7 +11544,7 @@ impl State {
                     return false;
                 }
                 crate::mesh_emu::note_indirect(1);
-                inc_drawn();
+                self.note_drawn();
                 return true;
             }
         }
@@ -11396,7 +11660,7 @@ impl State {
             first += records;
         }
         crate::mesh_emu::note_indirect(max);
-        inc_drawn();
+        self.note_drawn();
         true
     }
 }
@@ -11677,8 +11941,7 @@ impl Built {
 
     #[inline(always)]
     fn begin_owe(&mut self) {
-        self.owing.clear();
-        self.owing.resize(self.words.len().div_ceil(64), 0);
+        reset_zero_u64(&mut self.owing, self.words.len().div_ceil(64));
         self.owed = 0;
         self.lasts_mask = 0;
     }
@@ -13054,5 +13317,59 @@ mod lasts_tests {
             };
             assert_eq!(fast_slice, &ref_views[..ref_count], "views mismatch for slots={slots:#x}");
         }
+    }
+
+    #[test]
+    fn fast_built_fill_and_state_clear_match_reference() {
+        use super::{At, State, VertexView, extend_fill_u32, reset_fill_u32, reset_zero_u16, reset_zero_u64};
+        let mut u32v = vec![0xDEAD_BEEFu32; 5];
+        let mut u16v = vec![0xBEEFu16; 5];
+        let mut u64v = vec![0xCAFE_BABEu64; 5];
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257] {
+            reset_fill_u32(&mut u32v, n, 0x1234_5678);
+            assert_eq!(u32v.len(), n);
+            assert!(u32v.iter().all(|&x| x == 0x1234_5678));
+
+            let mut ext = vec![0xAAAA_AAAAu32; 3];
+            extend_fill_u32(&mut ext, n, 0x7777_8888);
+            let mut expected = vec![0xAAAA_AAAAu32; 3];
+            expected.resize(n, 0x7777_8888);
+            assert_eq!(ext, expected);
+
+            reset_zero_u16(&mut u16v, n);
+            assert_eq!(u16v.len(), n);
+            assert!(u16v.iter().all(|&x| x == 0));
+
+            reset_zero_u64(&mut u64v, n);
+            assert_eq!(u64v.len(), n);
+            assert!(u64v.iter().all(|&x| x == 0));
+        }
+
+        // State::clear dirty bitmasks clear every touched vertex and persistent_fast slot.
+        let mut st = State::default();
+        st.set_vertex_buffers(3, &[VertexView { address: 0x4000, size: 64, stride: 16 }]);
+        st.set_vertex_buffers(31, &[VertexView { address: 0x8000, size: 128, stride: 32 }]);
+        assert_eq!(st.vertex_dirty, (1u32 << 3) | (1u32 << 31));
+        let _ = st.built_mut(false, At::Persistent(0));
+        let _ = st.built_mut(false, At::Persistent(65));
+        let _ = st.built_mut(false, At::Persistent(255));
+        assert_eq!(st.persistent_fast_live[0], 1u64 << 0);
+        assert_eq!(st.persistent_fast_live[1], 1u64 << 1);
+        assert_eq!(st.persistent_fast_live[3], 1u64 << 63);
+        st.clear();
+        assert_eq!(st.vertex_dirty, 0);
+        assert!(st.vertex.iter().all(|&v| v == VertexView::default()));
+        assert_eq!(st.persistent_fast_live, [0; 4]);
+        assert!(st.persistent_fast.iter().all(Option::is_none));
+
+        // Batched draw/dispatch counters flush accurately on clear().
+        let before_d = super::drawn();
+        let before_c = super::dispatched();
+        st.note_drawn();
+        st.note_drawn();
+        st.note_dispatched();
+        st.clear();
+        assert!(super::drawn() >= before_d + 2);
+        assert!(super::dispatched() >= before_c + 1);
     }
 }
