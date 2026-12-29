@@ -18706,6 +18706,8 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
         switch_borderless(HWND(hwnd));
+        let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        crate::overlay::notify_display_mode(is_borderless);
     }
     true
 }

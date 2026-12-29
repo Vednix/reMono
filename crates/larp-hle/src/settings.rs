@@ -404,6 +404,112 @@ fn save_choice(
     Ok(())
 }
 
+/// Core PS5 Pro settings signature matching the Launcher's `PS5_PRO_SETTINGS`
+/// preset (used so the F9 Advanced overlay reports `PS5 Pro` whenever the user
+/// runs the PS5 Pro profile — even after tweaking 1–3 individual keys such as
+/// raising `rt_directional_shadows` from `low` to `high`).
+const PS5_PRO_SIGNATURE: &[(&str, &str)] = &[
+    ("bvh_quality", "ultra"),
+    ("reflection_quality", "high"),
+    ("global_illumination_quality", "high"),
+    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("map_msaa", "on"),
+    ("vrs_enabled", "on"),
+    ("shadow_long_shadows", "on"),
+    ("rt_lod_light_shadows", "on"),
+    ("pom_quality", "high"),
+    ("fur_display_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("directional_screen_space_shadow_quality", "2"),
+];
+
+fn opt_effective_text(opts: &[Opt], key: &str) -> String {
+    let Some(o) = opts.iter().find(|o| o.def.key == key) else {
+        return String::new();
+    };
+    if let Some(v) = o.written() {
+        return o.number(v);
+    }
+    if let Some(v) = o.title {
+        return o.number(v);
+    }
+    o.def.target.layer_default().unwrap_or_default().to_owned()
+}
+
+fn is_ps5_pro_active(opts: &[Opt]) -> bool {
+    if larp_gpu::console::current() != larp_gpu::console::Console::SeriesX {
+        return false;
+    }
+    let matched = PS5_PRO_SIGNATURE
+        .iter()
+        .filter(|&&(key, expected)| {
+            opts.iter()
+                .find(|o| o.def.key == key)
+                .and_then(Opt::written)
+                .is_some_and(|v| {
+                    opts.iter()
+                        .find(|o| o.def.key == key)
+                        .is_some_and(|o| o.number(v).eq_ignore_ascii_case(expected))
+                })
+        })
+        .count();
+    matched >= PS5_PRO_SIGNATURE.len() - 3
+}
+
+fn build_overlay_summary(opts: &[Opt]) -> larp_gpu::overlay::perf::OverlayConfigSummary {
+    let eff = |k: &str| opt_effective_text(opts, k);
+    let upscaler_mode = match eff("upscaler_mode").trim().to_ascii_lowercase().as_str() {
+        "native" => "Native",
+        "ultra quality" | "ultra-quality" => "Ultra Q",
+        "quality" => "Quality",
+        "balanced" => "Balanced",
+        "performance" => "Perf",
+        "ultra performance" | "ultra-performance" => "Ultra P",
+        _ => "",
+    }
+    .to_owned();
+    let fg_gen = match eff("frame_generator").trim().to_ascii_lowercase().as_str() {
+        "dlss" => "DLSS",
+        "fsr" => "FSR",
+        "xess" => "XeSS",
+        _ => "",
+    }
+    .to_owned();
+    let rr_on = eff("ray_reconstruction").eq_ignore_ascii_case("on");
+    let nr_on = eff("neural_rendering").eq_ignore_ascii_case("on");
+    let nr_scale = {
+        let s = eff("neural_rendering_scale");
+        if s.is_empty() { "100%".to_owned() } else { s }
+    };
+    let rt_light = !rr_on
+        && eff("bvh_quality").eq_ignore_ascii_case("low")
+        && eff("rt_directional_shadows").eq_ignore_ascii_case("low")
+        && eff("global_illumination_quality").eq_ignore_ascii_case("low");
+    larp_gpu::overlay::perf::OverlayConfigSummary {
+        ps5_pro: is_ps5_pro_active(opts),
+        upscaler_mode,
+        rr_on,
+        rt_light,
+        nr_on,
+        nr_scale,
+        fg_generator: fg_gen,
+        texture_detail: eff("texture_detail"),
+        draw_scale: eff("draw_scale"),
+        traffic_density: eff("traffic_density"),
+        crowd_density: eff("crowd_density"),
+        reflection_quality: eff("reflection_quality"),
+        mirror_quality: eff("mirror_quality"),
+        gi_quality: eff("global_illumination_quality"),
+        sun_shadow_quality: eff("directional_shadow_quality"),
+        local_shadow_quality: eff("local_shadow_quality"),
+        rt_shadow_quality: eff("rt_directional_shadows"),
+    }
+}
+
+pub(super) fn publish_overlay_summary(opts: &[Opt]) {
+    larp_gpu::overlay::perf::set_config_summary(build_overlay_summary(opts));
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
@@ -489,6 +595,7 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
+    publish_overlay_summary(&opts);
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -896,6 +1003,7 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    publish_overlay_summary(&s.opts);
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1153,6 +1261,7 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    publish_overlay_summary(&s.opts);
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1500,5 +1609,52 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn overlay_summary_detects_ps5_pro_even_with_tweaked_rt_shadows() {
+        let mut opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .collect();
+        // Stock defaults -> not PS5 Pro.
+        assert!(!build_overlay_summary(&opts).ps5_pro);
+
+        // Apply PS5 Pro signature + tweak rt_directional_shadows to high + DLSS Native + RR.
+        let pairs = [
+            ("bvh_quality", "ultra"),
+            ("reflection_quality", "high"),
+            ("mirror_quality", "high"),
+            ("global_illumination_quality", "high"),
+            ("directional_shadow_quality", "high"),
+            ("local_shadow_quality", "high"),
+            ("rt_directional_shadows", "high"),
+            ("volumetrics_raymarch_resolution_unclamped", "on"),
+            ("map_msaa", "on"),
+            ("vrs_enabled", "on"),
+            ("shadow_long_shadows", "on"),
+            ("rt_lod_light_shadows", "on"),
+            ("pom_quality", "high"),
+            ("fur_display_quality", "high"),
+            ("vehicle_max_texture_quality", "ultra"),
+            ("directional_screen_space_shadow_quality", "2"),
+            ("upscaler_mode", "native"),
+            ("ray_reconstruction", "on"),
+            ("frame_generator", "dlss"),
+            ("texture_detail", "full"),
+        ];
+        for (k, v) in pairs {
+            let o = opts.iter_mut().find(|o| o.def.key == k).unwrap();
+            let pick = parse(o.def, v).unwrap();
+            o.wanted = pick;
+            o.running = pick;
+        }
+        let summary = build_overlay_summary(&opts);
+        assert!(summary.ps5_pro);
+        assert_eq!(summary.upscaler_mode, "Native");
+        assert!(summary.rr_on);
+        assert_eq!(summary.fg_generator, "DLSS");
+        assert_eq!(summary.reflection_quality, "high");
+        assert_eq!(summary.rt_shadow_quality, "high");
     }
 }

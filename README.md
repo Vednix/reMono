@@ -89,12 +89,11 @@
 |---|---|
 | `F10` | Open compact Settings, Live DualSense & Keyboard/Mouse Overlay |
 | `F9` | Cycle Performance HUD (`Off → Mini Top Strip → Compact → Summary → Detailed → Advanced`) |
-| `F7` | Toggle First-Person Camera |
-| `F8` | Cycle Vehicle Auto-Center Camera (`Auto` / `Off` / `On`) |
-| `F6` | Lock / Unlock Mouse Cursor |
-| `F5` | Toggle On-Foot Control Layer |
-| `[` / `]` | Adjust Mouse Aim Sensitivity Live |
-| `Alt + Enter` | Toggle Borderless Fullscreen / Windowed |
+| `F7` | Toggle First-Person Camera (with live Neon Sunset Glass toast notification) |
+| `[` / `]` | Adjust Mouse Aim Sensitivity Live (with live Neon Sunset Glass toast notification) |
+| `Alt + Enter` | Toggle Borderless Fullscreen (Direct Flip) / Windowed (with live toast notification) |
+
+> Legacy diagnostic keys (`F5`, `F6`, `F8`) are disabled by default to prevent accidental presses during play (opt in via `LARP_DEBUG_HOTKEYS=1`; vehicle camera auto-center remains configurable in `F10 → Controls` and `Launcher → Controls`).
 
 ---
 

@@ -65,6 +65,16 @@ pub struct PipelineToast {
     pub tick: u32,
 }
 
+/// Top-of-screen Neon Sunset Glass translucent toast for live hotkey feedback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoticeToast {
+    pub keycap: String,
+    pub label: String,
+    pub status: String,
+    pub active_tone: bool,
+    pub fraction: f32,
+}
+
 const NOTE_FONT: f32 = 11.2;
 const NOTE_STEP: f32 = 12.6;
 /// The tip sits closer to its row than the next row would.
@@ -672,6 +682,128 @@ pub(crate) fn render_toast(toast: &PipelineToast, output_w: u32, output_h: u32) 
     c.into_floating()
 }
 
+/// Renders a top-center Neon Sunset Glass hotkey notification pill styled to
+/// match the `"Compiling Pipelines"` toast, with a glowing keycap badge, label,
+/// status pill (emerald when active/ON, pink when OFF/windowed), and smooth
+/// bottom countdown bar.
+pub(crate) fn render_notice_toast(
+    toast: &NoticeToast,
+    output_w: u32,
+    output_h: u32,
+) -> FloatingPicture {
+    const BG_DARK: [u8; 3] = [10, 15, 27];
+    const TRACK: [u8; 3] = [26, 36, 58];
+    const CYAN: [u8; 3] = [56, 189, 248];
+    const PINK: [u8; 3] = [244, 114, 182];
+    const OK: [u8; 3] = [52, 211, 153];
+    const OK_TXT: [u8; 3] = [209, 250, 229];
+    const OFF_TXT: [u8; 3] = [251, 207, 232];
+    const KEY_TXT: [u8; 3] = [224, 242, 254];
+    const FG: [u8; 3] = [241, 245, 249];
+
+    let key_fs = 10.6;
+    let lbl_fs = 12.8;
+    let st_fs = 10.6;
+    let key_w = (Canvas::measure_ink(Face::Ui, key_fs, 800, &toast.keycap).0 + 14.0).max(32.0);
+    let lbl_w = Canvas::measure_ink(Face::Ui, lbl_fs, 600, &toast.label).0;
+    let st_w = (Canvas::measure_ink(Face::Ui, st_fs, 800, &toast.status).0 + 16.0).max(52.0);
+    let design_w: f32 = (14.0 + key_w + 10.0 + lbl_w + 12.0 + st_w + 14.0).clamp(312.0, 520.0);
+    let design_h: f32 = 44.0;
+
+    let k = (output_h as f32 / 1080.0)
+        .clamp(0.72, 2.15)
+        .min((output_w as f32 * 0.56) / design_w);
+    let pw = (design_w * k).round().max(1.0) as u32;
+    let ph = (design_h * k).round().max(1.0) as u32;
+
+    let mut c = Canvas::new(pw, ph);
+    c.k = k;
+
+    let r = 13.0 * k;
+    let right_accent = if toast.active_tone { OK } else { PINK };
+    c.fill_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r, BG_DARK, 0.90);
+    c.radial_glow(pw as f32 * 0.12, ph as f32 * 0.5, 74.0 * k, CYAN, 0.16, r);
+    c.radial_glow(pw as f32 * 0.90, ph as f32 * 0.5, 74.0 * k, right_accent, 0.14, r);
+    c.stroke_rounded_rect(
+        0.0,
+        0.0,
+        pw as f32,
+        ph as f32,
+        r,
+        (1.0 * k).max(1.0),
+        CYAN,
+        PINK,
+        0.36,
+    );
+
+    // Keycap badge on the left
+    let pad = 13.0;
+    let pill_h = 19.5;
+    let pill_y = 8.5;
+    c.pill(
+        pad * k,
+        pill_y * k,
+        key_w * k,
+        pill_h * k,
+        CYAN,
+        0.20,
+        CYAN,
+        0.78,
+        KEY_TXT,
+        key_fs * k,
+        800,
+        &toast.keycap,
+    );
+
+    // Status pill on the right
+    let (st_accent, st_txt) = if toast.active_tone { (OK, OK_TXT) } else { (PINK, OFF_TXT) };
+    let st_x = design_w - pad - st_w;
+    c.pill(
+        st_x * k,
+        pill_y * k,
+        st_w * k,
+        pill_h * k,
+        st_accent,
+        0.20,
+        st_accent,
+        0.78,
+        st_txt,
+        st_fs * k,
+        800,
+        &toast.status,
+    );
+
+    // Main descriptive label between keycap and status pill
+    let lbl_x = pad + key_w + 10.0;
+    let lbl_max_w = (st_x - 10.0 - lbl_x).max(60.0);
+    let lbl_fit = Canvas::fit_text(Face::Ui, lbl_fs * k, 600, &toast.label, lbl_max_w * k);
+    c.text_ui(
+        Face::Ui,
+        lbl_x * k,
+        10.5 * k,
+        lbl_fs * k,
+        600,
+        FG,
+        1.0,
+        Align::Left,
+        &lbl_fit,
+    );
+
+    // Smooth countdown progress bar along the bottom edge (same Cyan -> Pink gradient)
+    let bar_x = 14.0 * k;
+    let bar_y = 34.5 * k;
+    let bar_w = (design_w - 28.0) * k;
+    let bar_h = (3.0 * k).max(2.0);
+    c.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, TRACK, 0.90);
+    let fill_w = (bar_w * toast.fraction.clamp(0.0, 1.0))
+        .max(if toast.fraction > 0.0 { bar_h } else { 0.0 });
+    if fill_w > 0.5 {
+        c.fill_rounded_gradient_h(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, CYAN, PINK, 0.98);
+    }
+
+    c.into_floating()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,6 +973,40 @@ mod tests {
             v.gpu_vendor = vendor;
             let pic = render(&v, 2560, 1440, 100);
             assert!(pic.width > 0 && pic.height > 0);
+        }
+    }
+
+    #[test]
+    fn notice_toast_renders_cleanly_across_resolutions() {
+        let samples = [
+            NoticeToast {
+                keycap: "F7".into(),
+                label: "Câmera 1ª Pessoa · F7 p/ sair".into(),
+                status: "ATIVADA".into(),
+                active_tone: true,
+                fraction: 0.85,
+            },
+            NoticeToast {
+                keycap: "ALT+ENTER".into(),
+                label: "Modo de Tela".into(),
+                status: "JANELA".into(),
+                active_tone: false,
+                fraction: 0.42,
+            },
+            NoticeToast {
+                keycap: "[ / ]".into(),
+                label: "Sensibilidade Mira".into(),
+                status: "0.0018".into(),
+                active_tone: true,
+                fraction: 1.0,
+            },
+        ];
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for t in &samples {
+                let pic = render_notice_toast(t, w, h);
+                assert!(pic.width > 0 && pic.width <= (w * 3) / 5);
+                assert!(pic.height > 0 && pic.height < h / 7);
+            }
         }
     }
 }

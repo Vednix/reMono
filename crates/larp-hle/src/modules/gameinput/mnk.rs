@@ -2802,11 +2802,18 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
             let is_repeat = (lparam & (1 << 30)) != 0;
             if !is_repeat && !MENU_OPEN.load(Relaxed) {
                 match wparam {
-                    0x74 /* VK_F5 */ => {
+                    0x74 /* VK_F5 */ if debug_hotkeys_enabled() => {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
+                        let pt = toast_portuguese();
+                        larp_gpu::overlay::show_hotkey_toast(
+                            "F5",
+                            if pt { "Camada A Pé Forçada (Debug)" } else { "Force On-Foot Layer (Debug)" },
+                            if next { if pt { "ATIVADA" } else { "ON" } } else { if pt { "DESATIVADA" } else { "OFF" } },
+                            next,
+                        );
                     }
-                    0x75 /* VK_F6 */ => {
+                    0x75 /* VK_F6 */ if debug_hotkeys_enabled() => {
                         let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         if unlocked {
                             crate::mouselook::set_captured(hwnd, false);
@@ -2815,15 +2822,47 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                             unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
                         }
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
+                        let pt = toast_portuguese();
+                        larp_gpu::overlay::show_hotkey_toast(
+                            "F6",
+                            if pt { "Cursor do Mouse (Debug)" } else { "Mouse Cursor (Debug)" },
+                            if unlocked { if pt { "LIVRE" } else { "UNLOCKED" } } else { if pt { "TRAVADO" } else { "LOCKED" } },
+                            !unlocked,
+                        );
                     }
-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
+                    0x77 /* VK_F8 */ if debug_hotkeys_enabled() && crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
+                        let pt = toast_portuguese();
+                        let st = match (pt, next) {
+                            (true, crate::vehicle::AutoCenterMode::Auto) => "AUTO",
+                            (true, crate::vehicle::AutoCenterMode::Off) => "DESLIGADO",
+                            (true, crate::vehicle::AutoCenterMode::On) => "LIGADO",
+                            (false, crate::vehicle::AutoCenterMode::Auto) => "AUTO",
+                            (false, crate::vehicle::AutoCenterMode::Off) => "OFF",
+                            (false, crate::vehicle::AutoCenterMode::On) => "ON",
+                        };
+                        larp_gpu::overlay::show_hotkey_toast(
+                            "F8",
+                            if pt { "Centralizar Câmera Veículo" } else { "Vehicle Auto-Center" },
+                            st,
+                            !matches!(next, crate::vehicle::AutoCenterMode::Off),
+                        );
                     }
                     0xDB | 0xDD if crate::mouselook::captured() => {
                         let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
                         match step_aim_sensitivity(factor) {
-                            Ok(_) => tracing::info!(aim_sensitivity = aim_sensitivity(), "mouse and keyboard: AimSensitivity adjusted"),
+                            Ok(_) => {
+                                let sens = aim_sensitivity();
+                                tracing::info!(aim_sensitivity = sens, "mouse and keyboard: AimSensitivity adjusted");
+                                let pt = toast_portuguese();
+                                larp_gpu::overlay::show_hotkey_toast(
+                                    if wparam == 0xDB { "[" } else { "]" },
+                                    if pt { "Sensibilidade da Mira · [ / ] ajusta" } else { "Aim Sensitivity · [ / ] adjusts" },
+                                    &format!("{sens:.4}"),
+                                    true,
+                                );
+                            }
                             Err(error) => tracing::warn!(%error, "mouse and keyboard: could not save AimSensitivity"),
                         }
                     }
@@ -2851,9 +2890,38 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     None
 }
 
+fn parse_debug_hotkeys(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Legacy diagnostic hotkeys (`F5` force on-foot, `F6` cursor unlock, `F8`
+/// vehicle auto-center cycle) are disabled by default to prevent accidental
+/// presses during play; opt in via `LARP_DEBUG_HOTKEYS=1`.
+fn debug_hotkeys_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_debug_hotkeys(std::env::var("LARP_DEBUG_HOTKEYS").ok().as_deref()))
+}
+
+fn toast_portuguese() -> bool {
+    std::env::var("LARP_LANGUAGE")
+        .ok()
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("pt"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_hotkeys_parser_defaults_off() {
+        assert!(!parse_debug_hotkeys(None));
+        assert!(!parse_debug_hotkeys(Some("")));
+        assert!(!parse_debug_hotkeys(Some("0")));
+        assert!(!parse_debug_hotkeys(Some("off")));
+        assert!(parse_debug_hotkeys(Some("1")));
+        assert!(parse_debug_hotkeys(Some("on")));
+        assert!(parse_debug_hotkeys(Some("true")));
+    }
 
     #[test]
     fn old_single_key_lists_keep_the_rest_of_the_map_active() {

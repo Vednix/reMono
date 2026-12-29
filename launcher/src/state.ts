@@ -5,6 +5,7 @@ import type {
   CacheVerifyReport,
   Config,
   ConfigSnapshotInfo,
+  CustomProfileInfo,
   Definition,
   Hardware,
   Lang,
@@ -136,6 +137,10 @@ export interface AppState {
   diagIncludePresentmon: boolean
   benchmarkNotice: { text: string; tone: 'ok' | 'info' } | null
   configSnapshot: ConfigSnapshotInfo | null
+  customProfiles: (CustomProfileInfo | null)[]
+  savingProfileSlot: number | null
+  profileNameDraft: string
+  activeCustomProfileSlot: number | null
 }
 
 export function createInitialState(): AppState {
@@ -222,6 +227,10 @@ export function createInitialState(): AppState {
     diagIncludePresentmon: false,
     benchmarkNotice: null,
     configSnapshot: null,
+    customProfiles: [null, null, null, null, null],
+    savingProfileSlot: null,
+    profileNameDraft: '',
+    activeCustomProfileSlot: null,
   }
 }
 

@@ -89,6 +89,7 @@ struct Bootstrap {
     settings: Values,
     settings_mtime: u64,
     shader_cache: shaders::ShaderCacheStatus,
+    custom_profiles: Vec<Option<config::CustomProfileInfo>>,
 }
 
 #[tauri::command]
@@ -117,6 +118,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         settings: pre.settings,
         settings_mtime: pre.settings_mtime,
         shader_cache: pre.shader_cache,
+        custom_profiles: config::list_custom_profiles(&state.base),
     }
 }
 
@@ -886,6 +888,84 @@ struct RestoredConfig {
     info: config::ConfigSnapshotInfo,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadedCustomProfile {
+    config: Config,
+    settings: Values,
+    profile: config::CustomProfileInfo,
+}
+
+#[tauri::command]
+fn list_custom_profiles(state: State<'_, Launcher>) -> Vec<Option<config::CustomProfileInfo>> {
+    config::list_custom_profiles(&state.base)
+}
+
+#[tauri::command]
+fn save_custom_profile(
+    state: State<'_, Launcher>,
+    slot: u8,
+    name: String,
+    config: Config,
+    settings: Values,
+) -> Reply<Vec<Option<config::CustomProfileInfo>>> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::save_custom_profile(
+        &state.base,
+        slot,
+        &name,
+        &config.launch,
+        &settings,
+    ))
+}
+
+#[tauri::command]
+fn load_custom_profile(
+    state: State<'_, Launcher>,
+    slot: u8,
+    mut config: Config,
+) -> Reply<LoadedCustomProfile> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        let prof = config::load_custom_profile(&state.base, slot)?;
+        let info = prof.info();
+        let keep_first_boot = config.launch.first_boot_done;
+        let keep_ui_mode = config.launch.ui_mode.clone();
+        let keep_lang = config.launch.language.clone();
+        let keep_logs = config.launch.keep_gameplay_logs;
+        config.launch = prof.launch;
+        config.launch.first_boot_done = keep_first_boot;
+        config.launch.keep_gameplay_logs = keep_logs;
+        if config.launch.ui_mode.is_empty() {
+            config.launch.ui_mode = keep_ui_mode;
+        }
+        if config.launch.language.is_empty() {
+            config.launch.language = keep_lang;
+        }
+        config.save(&state.base)?;
+        let dir = config::data_dir(&config.paths.data_dir)?;
+        let reset = settings::reset_to_defaults(&dir)?;
+        let mut merged = reset;
+        if !prof.settings.is_empty() {
+            merged = settings::save(&dir, &prof.settings)?;
+        }
+        Ok(LoadedCustomProfile {
+            config,
+            settings: merged,
+            profile: info,
+        })
+    })())
+}
+
+#[tauri::command]
+fn delete_custom_profile(
+    state: State<'_, Launcher>,
+    slot: u8,
+) -> Reply<Vec<Option<config::CustomProfileInfo>>> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::delete_custom_profile(&state.base, slot))
+}
+
 #[tauri::command]
 fn config_snapshot_info(state: State<'_, Launcher>) -> Option<config::ConfigSnapshotInfo> {
     config::snapshot_info(&state.base)
@@ -1186,6 +1266,10 @@ fn main() {
             save_config_snapshot,
             restore_config_snapshot,
             reset_factory_config,
+            list_custom_profiles,
+            save_custom_profile,
+            load_custom_profile,
+            delete_custom_profile,
             pc_checks,
             pc_fix,
             find_saves,

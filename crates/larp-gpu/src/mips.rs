@@ -2096,9 +2096,32 @@ struct Stored {
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
+    kept_at_frame: u64,
+    kept_at_ms: u64,
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+}
+
+/// Recent proactively-trimmed kept-mip names re-entered shortly after eviction
+/// (real thrash feedback consumed by `cardmem::trim` `stretch`).
+static TRIM_THRASH_BACK: AtomicU64 = AtomicU64::new(0);
+const RECENT_TRIM_DROPPED_CAP: usize = 256;
+
+/// `LARP_VRAM_TRIM_AGE` (default ON): enforces minimum idle `(ms, frames)` before
+/// `cardmem::trim` evicts a kept mip texture so active textures are never thrashed.
+fn trim_age_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_VRAM_TRIM_AGE").ok().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+pub(crate) fn take_trim_thrash_back() -> u64 {
+    TRIM_THRASH_BACK.swap(0, Relaxed)
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -2110,6 +2133,8 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
+    /// Ring of names recently evicted by proactive `trim_kept_goal` to detect thrash.
+    recent_trim_dropped: VecDeque<Name>,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -2166,7 +2191,23 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(pos) = self.recent_trim_dropped.iter().position(|n| *n == name) {
+            self.recent_trim_dropped.remove(pos);
+            TRIM_THRASH_BACK.fetch_add(1, Relaxed);
+        }
+        self.by_name.insert(
+            name,
+            Stored {
+                hosted: hosted.clone(),
+                key,
+                users: 1,
+                since: 0,
+                kept_at_frame: 0,
+                kept_at_ms: 0,
+                bytes: 0,
+                hashes,
+            },
+        );
         true
     }
 
@@ -2185,6 +2226,8 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        s.kept_at_frame = crate::frame::current();
+        s.kept_at_ms = crate::host::now_ms();
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -2274,6 +2317,29 @@ impl Store {
         self.drop_named(frame, name)
     }
 
+    /// Drops the oldest kept mip only if it has sat unused for at least
+    /// `(min_ms, min_frames)`. Because `kept` is ordered by release tick, the
+    /// first younger entry stops the scan in O(1).
+    fn drop_oldest_if_idle(&mut self, frame: u64, now_ms: u64, min_ms: u64, min_frames: u64) -> Option<u64> {
+        let (&since, &name) = self.kept.first_key_value()?;
+        if trim_age_guard_on() {
+            if let Some(s) = self.by_name.get(&name) {
+                let age_ms = now_ms.saturating_sub(s.kept_at_ms);
+                let age_frames = frame.saturating_sub(s.kept_at_frame);
+                if age_ms < min_ms || age_frames < min_frames {
+                    return None;
+                }
+            }
+        }
+        self.kept.remove(&since);
+        let dropped = self.drop_named(frame, name)?;
+        if self.recent_trim_dropped.len() >= RECENT_TRIM_DROPPED_CAP {
+            self.recent_trim_dropped.pop_front();
+        }
+        self.recent_trim_dropped.push_back(name);
+        Some(dropped)
+    }
+
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
     /// (counted): its bytes.
     /// (upstream PR #5691: heap compaction.)
@@ -2334,17 +2400,19 @@ pub(crate) fn trim_all_kept() {
 }
 
 /// Non-blocking proactive kept-mip eviction for `cardmem::trim`: tries the
-/// `MIPS` lock and drops up to `goal` bytes / `most` oldest kept mip textures.
-pub(crate) fn trim_kept_goal(goal: u64, most: usize) -> (u64, u64) {
+/// `MIPS` lock and drops up to `goal` bytes / `most` oldest kept mip textures
+/// that have sat unused for at least `(min_ms, min_frames)`.
+pub(crate) fn trim_kept_goal(min_ms: u64, min_frames: u64, goal: u64, most: usize) -> (u64, u64) {
     if goal == 0 || most == 0 {
         return (0, 0);
     }
     let Ok(mut guard) = MIPS.try_lock() else { return (0, 0) };
     let Some(m) = guard.as_mut() else { return (0, 0) };
     let frame = crate::frame::current();
+    let now_ms = crate::host::now_ms();
     let (mut objs, mut bytes) = (0u64, 0u64);
     while (objs as usize) < most && bytes < goal {
-        let Some(dropped) = m.store.drop_oldest(frame) else { break };
+        let Some(dropped) = m.store.drop_oldest_if_idle(frame, now_ms, min_ms, min_frames) else { break };
         objs += 1;
         bytes = bytes.saturating_add(dropped);
     }
@@ -4081,6 +4149,46 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn age_gated_trim_protects_hot_kept_mips_and_records_thrash() {
+        use super::{Hosted, Name, Store, Stored, take_trim_thrash_back};
+        use std::sync::Arc;
+
+        let mut store = Store::default();
+        let name = Name { path: 0xAA, index: 1, first: 0 };
+        let hosted = Arc::new(Hosted::for_test());
+        store.tick = 1;
+        store.kept.insert(1, name);
+        store.kept_bytes = 4 << 20;
+        store.by_name.insert(
+            name,
+            Stored {
+                hosted: hosted.clone(),
+                key: [0; 14],
+                users: 0,
+                since: 1,
+                kept_at_frame: 100,
+                kept_at_ms: 10_000,
+                bytes: 4 << 20,
+                hashes: None,
+            },
+        );
+        // Too young in both ms and frames -> protected (O(1) stop).
+        assert_eq!(store.drop_oldest_if_idle(150, 12_000, 30_000, 900), None);
+        assert_eq!(store.kept.len(), 1);
+        // Old in ms, too young in frames -> still protected.
+        assert_eq!(store.drop_oldest_if_idle(500, 50_000, 30_000, 900), None);
+        assert_eq!(store.kept.len(), 1);
+        // Old in both ms and frames -> cleanly evicted and tracked in `recent_trim_dropped`.
+        assert_eq!(store.drop_oldest_if_idle(1200, 50_000, 30_000, 900), Some(4 << 20));
+        assert!(store.kept.is_empty());
+        assert_eq!(store.recent_trim_dropped.back(), Some(&name));
+        // Re-entering the trimmed name increments thrash feedback for `cardmem::trim`.
+        let _ = take_trim_thrash_back();
+        assert!(store.enter(name, [0; 14], &hosted, None));
+        assert_eq!(take_trim_thrash_back(), 1);
     }
 }
 

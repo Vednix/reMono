@@ -257,6 +257,12 @@ pub(crate) fn on() -> bool {
     !off() && !simulate_no_rt() && ready().is_some()
 }
 
+/// Non-initializing check for the F9 overlay worker: true iff hardware RT is
+/// enabled and initialized without lazily probing D3D12 off-thread.
+pub(crate) fn overlay_active() -> bool {
+    !off() && !simulate_no_rt() && made().is_some()
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)

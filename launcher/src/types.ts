@@ -111,6 +111,25 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface CustomProfileInfo {
+  slot: number
+  name: string
+  savedAt: number
+  console: string
+  ps5Pro: boolean
+  resolution: string
+  rt: string
+  upscaler: string
+  fg: string
+  fpsCap: string
+}
+
+export interface LoadedCustomProfile {
+  config: Config
+  settings: Values
+  profile: CustomProfileInfo
+}
+
 export interface Bootstrap {
   appVersion: string
   baseDir: string
@@ -123,6 +142,7 @@ export interface Bootstrap {
   settings: Values
   settingsMtime: number
   shaderCache: ShaderCacheStatus
+  customProfiles: (CustomProfileInfo | null)[]
 }
 
 export interface Hardware {

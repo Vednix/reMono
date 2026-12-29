@@ -22,6 +22,48 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static BUILD_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Live snapshot of active graphics & engine settings published by `larp-hle::settings`
+/// (at boot, after the title's first settings apply, and on every F10 change) so the
+/// F9 Advanced overlay displays the full active profile (including PS5 Pro) and every
+/// Home-screen graphics setting with zero per-frame overhead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayConfigSummary {
+    pub ps5_pro: bool,
+    pub upscaler_mode: String,
+    pub rr_on: bool,
+    pub rt_light: bool,
+    pub nr_on: bool,
+    pub nr_scale: String,
+    pub fg_generator: String,
+    pub texture_detail: String,
+    pub draw_scale: String,
+    pub traffic_density: String,
+    pub crowd_density: String,
+    pub reflection_quality: String,
+    pub mirror_quality: String,
+    pub gi_quality: String,
+    pub sun_shadow_quality: String,
+    pub local_shadow_quality: String,
+    pub rt_shadow_quality: String,
+}
+
+static CONFIG_SUMMARY: std::sync::RwLock<Option<OverlayConfigSummary>> = std::sync::RwLock::new(None);
+
+/// Publishes the latest active graphics configuration for the F9 Advanced panel.
+pub fn set_config_summary(summary: OverlayConfigSummary) {
+    if let Ok(mut guard) = CONFIG_SUMMARY.write() {
+        *guard = Some(summary);
+    }
+}
+
+fn config_summary() -> OverlayConfigSummary {
+    CONFIG_SUMMARY
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// The executable supplies its build ID before the title starts. The GPU
 /// crate may be reused across builds with different release numbers.
 pub fn set_build_id(id: &'static str) {
@@ -1115,9 +1157,16 @@ mod sampler {
             }
         }
         rows.push(row(tr("CONFIGURATION", "CONFIGURAÇÃO"), String::new(), PerfTone::Accent));
-        let profile = crate::console::current().name().trim_start_matches("Xbox ");
+        let cfg = super::config_summary();
+        let console = crate::console::current();
+        let profile = if cfg.ps5_pro && console == crate::console::Console::SeriesX {
+            "PS5 Pro"
+        } else {
+            console.name().trim_start_matches("Xbox ")
+        };
         let cap = crate::frame::cap_fps().map_or_else(|| "—".to_owned(), |v| format!("{v:.0} FPS"));
         rows.push(row(tr("Profile / cap", "Perfil / limite"), format!("{profile}  ·  {cap}"), PerfTone::Normal));
+
         let method = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS",
             crate::dlss::FSR => "FSR",
@@ -1125,13 +1174,208 @@ mod sampler {
             _ => tr("Game default", "Padrão do jogo"),
         };
         let scale = match crate::dlss::dispatch_sizes() {
-            Some([w, _, ow, _]) if ow != 0 && w != 0 => format!("{method}  {:.1}%", 100.0 * w as f32 / ow as f32),
-            _ => method.to_owned(),
+            Some([w, _, ow, _]) if ow != 0 && w != 0 => {
+                let pct = 100.0 * w as f32 / ow as f32;
+                if !cfg.upscaler_mode.is_empty() && method != tr("Game default", "Padrão do jogo") {
+                    format!("{method} {} ({pct:.0}%)", cfg.upscaler_mode)
+                } else {
+                    format!("{method}  {pct:.1}%")
+                }
+            }
+            _ => {
+                if !cfg.upscaler_mode.is_empty() && method != tr("Game default", "Padrão do jogo") {
+                    format!("{method} {}", cfg.upscaler_mode)
+                } else {
+                    method.to_owned()
+                }
+            }
         };
         rows.push(row("Upscaling", scale, PerfTone::Normal));
+
+        let rt_on = crate::rt::overlay_active();
+        let rt_text = format_rt_summary(rt_on, &cfg, pt);
+        rows.push(row("Ray Tracing", rt_text, if rt_on { PerfTone::Normal } else { PerfTone::Muted }));
+
+        let is_nvidia = super::gpu_vendor() == Some(super::super::perf_ui::GpuVendor::Nvidia);
+        if is_nvidia || cfg.nr_on {
+            let nr_val = if cfg.nr_on {
+                let sc = if cfg.nr_scale.is_empty() { "100%" } else { &cfg.nr_scale };
+                format!("On ({sc})")
+            } else {
+                tr("Off", "Desligado").to_owned()
+            };
+            rows.push(row("DLSS 5 Neural", nr_val, if cfg.nr_on { PerfTone::Accent } else { PerfTone::Muted }));
+        }
+
         let off = tr("Off", "Desligado");
+        let fg_val = format_fg_summary(fg, &cfg.fg_generator, off);
+        rows.push(row(tr("Frame Gen", "Geração quadros"), fg_val, if fg.is_some() { PerfTone::Ok } else { PerfTone::Normal }));
         rows.push(row("Reflex", crate::reflex::overlay_mode().unwrap_or(off).into(), PerfTone::Normal));
-        rows.push(row(tr("Frame generation", "Geração de quadros"), fg.unwrap_or(off).into(), PerfTone::Normal));
+
+        let tex_val = format_texture_detail(&cfg.texture_detail, pt);
+        rows.push(row(tr("Textures", "Texturas"), tex_val, PerfTone::Normal));
+
+        let draw = if cfg.draw_scale.is_empty() { "100%" } else { &cfg.draw_scale };
+        let traf = if cfg.traffic_density.is_empty() { "100%" } else { &cfg.traffic_density };
+        let crowd = if cfg.crowd_density.is_empty() { "100%" } else { &cfg.crowd_density };
+        rows.push(row(
+            tr("Draw / Traf / Crowd", "Dist / Trâns / Mult"),
+            format!("{draw} / {traf} / {crowd}"),
+            PerfTone::Normal,
+        ));
+
+        let fmt_q = |q: &str| format_quality_short(q, pt);
+        if !cfg.reflection_quality.is_empty()
+            || !cfg.mirror_quality.is_empty()
+            || !cfg.gi_quality.is_empty()
+        {
+            rows.push(row(
+                tr("Refl / Mir / GI", "Refl / Esp / GI"),
+                format!(
+                    "{} / {} / {}",
+                    fmt_q(&cfg.reflection_quality),
+                    fmt_q(&cfg.mirror_quality),
+                    fmt_q(&cfg.gi_quality),
+                ),
+                PerfTone::Normal,
+            ));
+        }
+
+        if !cfg.sun_shadow_quality.is_empty()
+            || !cfg.local_shadow_quality.is_empty()
+            || !cfg.rt_shadow_quality.is_empty()
+        {
+            let rt_sh = if rt_on {
+                fmt_q(&cfg.rt_shadow_quality)
+            } else {
+                tr("Off", "Off")
+            };
+            rows.push(row(
+                tr("Shadows (S/L/RT)", "Sombras (S/L/RT)"),
+                format!(
+                    "{} / {} / {rt_sh}",
+                    fmt_q(&cfg.sun_shadow_quality),
+                    fmt_q(&cfg.local_shadow_quality),
+                ),
+                PerfTone::Normal,
+            ));
+        }
+
+        rows.push(row(tr("Engine / RAM", "Motor / RAM"), format_engine_flags(pt), PerfTone::Muted));
+    }
+
+    fn toksvig_overlay_label() -> &'static str {
+        static LABEL: OnceLock<&'static str> = OnceLock::new();
+        *LABEL.get_or_init(|| {
+            match std::env::var("LARP_RR_TOKSVIG")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "0" | "off" | "false" | "no" => "Off",
+                "0.5" | "soft" | "suave" => "0.5",
+                _ => "1.0",
+            }
+        })
+    }
+
+    fn format_rt_summary(rt_on: bool, cfg: &super::OverlayConfigSummary, pt: bool) -> String {
+        if !rt_on {
+            return if crate::rt::off() {
+                if pt { "Desligado".into() } else { "Off".into() }
+            } else {
+                "Off (SM 6.6)".into()
+            };
+        }
+        if cfg.rr_on || crate::rr::asked() {
+            format!("RT + RR (Toksvig {})", toksvig_overlay_label())
+        } else if cfg.rt_light {
+            if pt { "RT Leve".into() } else { "RT Light".into() }
+        } else {
+            "RT Console".into()
+        }
+    }
+
+    fn format_fg_summary(fg_pill: Option<&str>, generator: &str, off_label: &str) -> String {
+        let Some(pill) = fg_pill else {
+            return off_label.to_owned();
+        };
+        if generator.is_empty() {
+            return pill.to_owned();
+        }
+        let mult = pill.strip_prefix("FG ").unwrap_or(pill);
+        format!("{generator} {mult}")
+    }
+
+    fn format_texture_detail(raw: &str, pt: bool) -> String {
+        let k = raw.trim().to_ascii_lowercase();
+        if k.contains('2') {
+            if pt { "-2 Níveis".into() } else { "-2 Levels".into() }
+        } else if k.contains('1') {
+            if pt { "-1 Nível".into() } else { "-1 Level".into() }
+        } else {
+            if pt { "Máximo (Full)".into() } else { "Full".into() }
+        }
+    }
+
+    fn format_quality_short(raw: &str, pt: bool) -> &'static str {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "0" => if pt { "Baixo" } else { "Low" },
+            "medium" | "med" | "1" => if pt { "Médio" } else { "Med" },
+            "high" | "2" => if pt { "Alto" } else { "High" },
+            "ultra" | "3" => "Ultra",
+            _ => if pt { "Padrão" } else { "Def" },
+        }
+    }
+
+    fn format_engine_flags(pt: bool) -> String {
+        let rebar = std::env::var("LARP_HEAP_DIRECT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        let preload_raw = std::env::var("LARP_PRELOAD_NO_DEPTH")
+            .unwrap_or_else(|_| "auto".to_owned());
+        let preload = match preload_raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" => "Off",
+            "drawn" => if pt { "Essenc." } else { "Drawn" },
+            "all" => if pt { "Compl." } else { "All" },
+            "force" => "Max",
+            _ => "Auto",
+        };
+        let lazy = std::env::var("LARP_LAZY_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        let low_vram_fg = std::env::var("LARP_LOW_VRAM_FG")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        let mut s = format!("ReBAR {} · Preload {preload}", if rebar { "ON" } else { "Off" });
+        if lazy {
+            s.push_str(" · Lazy");
+        }
+        if low_vram_fg {
+            s.push_str(" · 4GB FG");
+        }
+        s
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn overlay_config_formatters_cover_ps5_pro_rt_fg_and_quality_triads() {
+        let mut cfg = super::OverlayConfigSummary {
+            ps5_pro: true,
+            rr_on: true,
+            fg_generator: "DLSS".into(),
+            texture_detail: "1 level down".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_rt_summary(true, &cfg, false), "RT + RR (Toksvig 1.0)");
+        cfg.rr_on = false;
+        cfg.rt_light = true;
+        assert_eq!(format_rt_summary(true, &cfg, true), "RT Leve");
+        assert_eq!(format_rt_summary(false, &cfg, false), "Off (SM 6.6)");
+        assert_eq!(format_fg_summary(Some("FG 2x"), "DLSS", "Off"), "DLSS 2x");
+        assert_eq!(format_fg_summary(None, "DLSS", "Desligado"), "Desligado");
+        assert_eq!(format_texture_detail("1 level down", true), "-1 Nível");
+        assert_eq!(format_texture_detail("full", false), "Full");
+        assert_eq!(format_quality_short("high", true), "Alto");
+        assert_eq!(format_quality_short("medium", false), "Med");
     }
 
     #[cfg(test)]
@@ -1248,7 +1492,7 @@ mod sampler {
             match s.overlay_item() {
                 OverlayItem::Classic(p) => super::super::show_in_corner(p),
                 OverlayItem::Perf(v) => super::super::show_perf_in_corner(v),
-                OverlayItem::Menu(_) | OverlayItem::Toast(_) => {}
+                OverlayItem::Menu(_) | OverlayItem::Toast(_) | OverlayItem::Notice(_) => {}
             }
         }
     }

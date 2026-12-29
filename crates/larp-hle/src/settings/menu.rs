@@ -638,7 +638,15 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        let next_on = !crate::firstperson::on();
+        change(s, o, Some(usize::from(next_on)));
+        let (label, status) = match (Lang::current(), next_on) {
+            (Lang::PtBr, true) => ("Câmera 1ª Pessoa · F7 p/ sair", "ATIVADA"),
+            (Lang::PtBr, false) => ("Câmera 3ª Pessoa · F7 alterna", "RESTAURADA"),
+            (Lang::En, true) => ("First-Person Camera · F7 to exit", "ON"),
+            (Lang::En, false) => ("Third-Person Camera · F7 toggles", "RESTORED"),
+        };
+        larp_gpu::overlay::show_hotkey_toast("F7", label, status, next_on);
         if s.menu.open {
             show(s);
         }
@@ -2134,6 +2142,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    super::publish_overlay_summary(&s.opts);
 }
 
 fn when_badge(when: When) -> RowBadge {

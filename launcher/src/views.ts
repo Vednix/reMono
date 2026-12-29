@@ -121,8 +121,8 @@ function threadOptions(logicalCores: number): number[] {
   return list
 }
 const PRELOAD_MODES: { id: string; labelPt: string; labelEn: string; hintPt: string; hintEn: string }[] = [
-  { id: 'off', labelPt: 'Desligado', labelEn: 'Off', hintPt: 'Menor RAM (~0 MB extra)', hintEn: 'Lowest RAM (~0 MB)' },
-  { id: 'drawn', labelPt: 'Essenciais (Rec.)', labelEn: 'Essential (Rec.)', hintPt: 'Somente usados em jogo (<=8 GB VRAM / 16 GB RAM)', hintEn: 'Gameplay-only shaders (<=8 GB VRAM / 16 GB RAM)' },
+  { id: 'off', labelPt: 'Desligado', labelEn: 'Off', hintPt: 'Sem pré-carga — causa travadas e objetos carregando ao entrar no mundo', hintEn: 'No preload — causes world-entry stalls & pop-in while shaders load' },
+  { id: 'drawn', labelPt: 'Essenciais (Rec.)', labelEn: 'Essential (Rec.)', hintPt: 'Somente usados em jogo (~200 MB RAM · ideal para ≤8 GB VRAM / 16 GB RAM)', hintEn: 'Gameplay-only shaders (~200 MB RAM · ideal for ≤8 GB VRAM / 16 GB RAM)' },
   { id: 'auto', labelPt: 'Auto', labelEn: 'Auto', hintPt: 'Equilibrado (24–32 GB RAM)', hintEn: 'Balanced (24–32 GB RAM)' },
   { id: 'all', labelPt: 'Completo', labelEn: 'Full', hintPt: 'Zero stutter (32–64 GB RAM)', hintEn: 'Zero stutter (32–64 GB RAM)' },
   { id: 'force', labelPt: 'Máximo', labelEn: 'Max', hintPt: 'Máximo (64 GB+ RAM)', hintEn: 'Maximum (64 GB+ RAM)' },
@@ -493,6 +493,7 @@ export interface RecommendedPresetPlan {
     cardBudget: null
     lazyPipelines: false
     lowVramFg: boolean
+    frameLatency: number
   }
   settings: Values
   rows: { label: string; value: string; note?: string }[]
@@ -617,10 +618,11 @@ export function computeRecommendedPresetPlan(
   includeFg = false,
 ): RecommendedPresetPlan {
   const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+  const ramGb = hw?.totalRamBytes ? hw.totalRamBytes / 1073741824 : 32
   const logicalCores = hw?.logicalCores ?? 16
   const computeTier = classifyGpuComputeTier(hw)
   const gpuLower = (hw?.gpu ?? '').toLowerCase()
-  const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx')
+  const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx') || gpuLower.includes('gtx')
   const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
   const supportsDlss = hw ? hw.supportsDlss : gpuLower.includes('rtx')
   const supportsRt = hw ? hw.supportsRt : true
@@ -658,6 +660,9 @@ export function computeRecommendedPresetPlan(
     const crowdVal = isLegacy4Gb ? '50%' : '40%'
     const densityDisp = isLegacy4Gb ? '70% / 50% / 50%' : '50% / 40% / 40%'
     const entryLowVramFg = is4Gb && includeFg
+    const entryPreload = 'drawn'
+    const entryReflex = includeFg ? (isNvidia ? 'on' : 'off') : 'off'
+    const entryLatency = includeFg ? 1 : 2
     const entryFgRowValue = entryLowVramFg
       ? `2× (${fgGenDisp} · Low-VRAM FG)`
       : fgRowValue
@@ -670,25 +675,26 @@ export function computeRecommendedPresetPlan(
           : en ? 'Entry / Legacy GPU · Balanced 720p (-1 Textures)' : 'GPU de Entrada / Legada · 720p Equilibrado (Texturas -1)',
       tierNote: isLegacy4Gb
         ? en
-          ? '720p + Performance upscaling (640×368 internal) cuts GPU pixel load by 42% vs Quality, disables heavy Motion Blur/Water SSR, and automatically enables Low-VRAM FG headroom + 4K UI downsample if you opt into FG 2×.'
-          : '720p + upscaling Performance (640×368 interno) reduz em 42% a carga de pixels na GPU frente ao Quality, desliga Motion Blur/Water SSR pesados e ativa automaticamente o Modo Low-VRAM FG + redução de overlays 4K caso você ligue o FG 2×.'
+          ? '720p + Performance upscaling (640×368 internal) cuts GPU pixel load by 42% vs Quality, disables heavy Motion Blur/Water SSR, keeps Reflex Off + Frame Latency 2 for native FPS, and enables Low-VRAM FG headroom automatically if you opt into FG 2×.'
+          : '720p + upscaling Performance (640×368 interno) reduz em 42% a carga de pixels na GPU frente ao Quality, desliga Motion Blur/Water SSR pesados, deixa Reflex Off + Frame Latency 2 em nativo para mais FPS e ativa o Modo Low-VRAM FG caso você ligue o FG 2×.'
         : is4Gb
           ? en
-            ? '720p + Quality upscaling (848×480 internal) with Textures -1 keeps active meshes and textures in fast local VRAM with compact 16 MiB pools, and automatically enables Low-VRAM FG headroom + 4K UI downsample if you opt into FG 2×.'
-            : '720p + upscaling Quality (848×480 interno) com Texturas -1 mantém geometria e texturas ativas em VRAM local rápida com blocos compactos de 16 MiB, e ativa automaticamente o Modo Low-VRAM FG caso você ligue o FG 2×.'
+            ? '720p + Quality upscaling (848×480 internal) with Textures -1 keeps active meshes and textures in fast local VRAM with compact 16 MiB pools, leaves Reflex Off in native mode for higher FPS, and enables Low-VRAM FG headroom if you opt into FG 2×.'
+            : '720p + upscaling Quality (848×480 interno) com Texturas -1 mantém geometria e texturas ativas em VRAM local rápida com blocos compactos de 16 MiB, deixa Reflex Off em nativo para mais FPS e ativa o Modo Low-VRAM FG caso você ligue o FG 2×.'
           : en
-            ? '720p output + Quality upscaling (848×480 internal) with Textures -1, lighter traffic/draw, and Motion Blur/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs (even on 1080p–4K monitors).'
-            : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, densidade reduzida e Motion Blur/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas (mesmo em monitores 1080p–4K).',
+            ? '720p output + Quality upscaling (848×480 internal) with Textures -1, lighter traffic/draw, Reflex Off + Frame Latency 2 (native), and Motion Blur/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs.'
+            : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, densidade reduzida, Reflex Off + Frame Latency 2 (nativo) e Motion Blur/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas.',
       launch: {
         console: 'series-s',
         resolution: res,
-        preloadNoDepth: 'drawn',
+        preloadNoDepth: entryPreload,
         rebarDirectMode: 'auto',
         rt: rtVal,
         streamBudget: null,
         cardBudget: null,
         lazyPipelines: false,
         lowVramFg: entryLowVramFg,
+        frameLatency: entryLatency,
       },
       settings: {
         upscaler,
@@ -707,7 +713,7 @@ export function computeRecommendedPresetPlan(
         frame_rate: '30',
         frame_generation: fgMode,
         frame_generator: fgGen,
-        reflex: isNvidia ? 'on' : 'off',
+        reflex: entryReflex,
         ray_reconstruction: 'off',
         neural_rendering: 'off',
         neural_rendering_scale: '100%',
@@ -733,8 +739,16 @@ export function computeRecommendedPresetPlan(
         },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '30 FPS' },
         { label: 'Frame Generation', value: entryFgRowValue },
+        {
+          label: en ? 'Reflex / Latency' : 'Reflex / Latência',
+          value: includeFg
+            ? `${entryReflex === 'on' ? 'Reflex On' : 'Reflex Off'} · Frame Latency 1`
+            : en
+              ? 'Reflex Off · Frame Latency 2 (Max Native FPS)'
+              : 'Reflex Off · Frame Latency 2 (Máx. FPS Nativo)',
+        },
         { label: en ? 'DLSS 5 / Heavy PostFX' : 'DLSS 5 / Efeitos Pesados', value: en ? 'Off + Entry GPU Opts (Geom/Vol/Water · ~13% GPU)' : 'Desligado + Opts GPU Entrada (Geom/Vol/Água · ~13% GPU)' },
-        { label: en ? 'Shader Preload (RAM) / ReBAR' : 'Pré-carga na RAM / ReBAR', value: `${formatPreloadLabel('drawn', lang)} · ReBAR Auto (Off)` },
+        { label: en ? 'Shader Preload (RAM) / ReBAR' : 'Pré-carga na RAM / ReBAR', value: `${formatPreloadLabel(entryPreload, lang)} · ReBAR Auto (Off)` },
       ],
       toastMsg: en
         ? `Entry GPU Recommended Preset applied (Series S · 720p · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`
@@ -777,7 +791,9 @@ export function computeRecommendedPresetPlan(
           ? '1920×1080 (Full HD)'
           : '2560×1440 (1440p)'
     const resDisp = intHint ? `${baseResDisp} · ${intHint}` : baseResDisp
-    const preload = vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
+    const preload = vramGb < 9.5 || ramGb <= 16.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
+    const midReflex = !includeFg && is6Gb ? 'off' : isNvidia ? 'on' : 'off'
+    const midLatency = !includeFg && is6Gb ? 2 : 1
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const rebarPill = is12GbMid ? 'ReBAR Auto (On)' : 'ReBAR Auto (Off < 12 GB)'
     const tierLabel = is12GbMid
@@ -828,6 +844,7 @@ export function computeRecommendedPresetPlan(
         cardBudget: null,
         lazyPipelines: false,
         lowVramFg: false,
+        frameLatency: midLatency,
       },
       settings: {
         upscaler,
@@ -846,7 +863,7 @@ export function computeRecommendedPresetPlan(
         frame_rate: '60',
         frame_generation: fgMode,
         frame_generator: fgGen,
-        reflex: isNvidia ? 'on' : 'off',
+        reflex: midReflex,
         ray_reconstruction: 'off',
         neural_rendering: 'off',
         neural_rendering_scale: '100%',
@@ -920,6 +937,7 @@ export function computeRecommendedPresetPlan(
       cardBudget: null,
       lazyPipelines: false,
       lowVramFg: false,
+      frameLatency: 1,
     },
     settings: {
       upscaler,
@@ -1398,10 +1416,15 @@ function isAdvanced(s: AppState): boolean {
 }
 
 type RtPreset = 'off' | 'light' | 'console' | 'rr' | 'custom'
+interface RtPresetState {
+  activeBtn: 'off' | 'light' | 'console' | 'rr'
+  preset: RtPreset
+  customized: boolean
+}
 
-function detectRtPreset(s: AppState): RtPreset {
+function detectRtPresetState(s: AppState): RtPresetState {
   const cfg = s.config!
-  if (cfg.launch.rt === 'off') return 'off'
+  if (cfg.launch.rt === 'off') return { activeBtn: 'off', preset: 'off', customized: false }
   const bvh = s.settings['bvh_quality'] ?? 'default'
   const rtd = s.settings['rt_directional_shadows'] ?? 'default'
   const rtl = s.settings['rt_local_shadows'] ?? 'default'
@@ -1410,7 +1433,7 @@ function detectRtPreset(s: AppState): RtPreset {
   const gi = s.settings['global_illumination_quality'] ?? 'default'
   const rr = s.settings['ray_reconstruction'] ?? 'default'
   if (bvh === 'low' && rtd === 'low' && rtl === 'low' && gi === 'low' && rr !== 'on') {
-    return 'light'
+    return { activeBtn: 'light', preset: 'light', customized: false }
   }
   const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
   const matchesConsole = isPs5Pro
@@ -1421,9 +1444,14 @@ function detectRtPreset(s: AppState): RtPreset {
       rtf === PS5_PRO_SETTINGS['rt_lod_light_shadows'] &&
       gi === PS5_PRO_SETTINGS['global_illumination_quality']
     : [bvh, rtd, rtl, rtm, rtf, gi].every((v) => v === 'default')
-  if (matchesConsole && rr === 'on') return 'rr'
-  if (matchesConsole && rr !== 'on') return 'console'
-  return 'custom'
+  if (rr === 'on') {
+    return { activeBtn: 'rr', preset: matchesConsole ? 'rr' : 'custom', customized: !matchesConsole }
+  }
+  return { activeBtn: 'console', preset: matchesConsole ? 'console' : 'custom', customized: !matchesConsole }
+}
+
+function detectRtPreset(s: AppState): RtPreset {
+  return detectRtPresetState(s).preset
 }
 
 type ImpactKind = 'gpu' | 'cpu' | 'vram' | 'ram' | 'lat' | 'exp'
@@ -1760,7 +1788,7 @@ function renderVramEstimator(s: AppState, lang: Lang): string {
   `
 }
 
-const KNOWN_TITLE_DEFAULTS: Record<string, { x: string; s: string }> = {
+const KNOWN_TITLE_DEFAULTS: Record<string, { x?: string; s?: string }> = {
   taa: { x: '1', s: '1' },
   motion_blur: { x: 'on', s: 'on' },
   motion_blur_limit: { x: '16', s: '16' },
@@ -1769,9 +1797,34 @@ const KNOWN_TITLE_DEFAULTS: Record<string, { x: string; s: string }> = {
   sync_interval: { x: '1', s: '1' },
   scaling_mode: { x: 'Auto', s: 'Auto' },
   desired_fps: { x: '30', s: '30' },
-  directional_shadow_quality: { x: 'high', s: 'medium' },
+  // Verified from live `first settings apply` logs on Series X / Series S:
+  reflection_quality: { x: 'low' },
   mirror_quality: { x: 'high', s: 'high' },
+  directional_shadow_quality: { x: 'high', s: 'medium' },
+  local_shadow_quality: { x: 'high' },
+  global_illumination_quality: { x: 'medium' },
+  rt_directional_shadows: { x: 'low' },
+  rt_lod_light_shadows: { x: 'off' },
+  rt_dynamic_shadows: { x: 'on' },
+  bvh_quality: { x: 'high' },
+  lighting_quality: { x: 'medium' },
+  particle_quality: { x: 'medium', s: 'medium' },
+  subsurface_scatter_quality: { x: 'medium', s: 'medium' },
+  tessellation: { x: 'high', s: 'low' },
+  texture_quality: { x: 'high' },
+  alpha_transmission: { s: 'high' },
+  decal_quality: { x: 'high', s: 'high' },
+  deepsurface_quality: { x: 'high', s: 'high' },
+  fur_display_quality: { x: 'medium', s: 'medium' },
+  pom_quality: { x: 'medium' },
+  shadow_alpha_shadow_quality: { x: 'medium' },
+  shadow_grass_shadows: { x: 'medium' },
   shadow_long_shadows: { x: 'off', s: 'off' },
+  shadow_soft_shadows: { x: 'high' },
+  volumetrics_lighting_quality: { x: 'medium' },
+  volumetrics_raymarch_resolution_unclamped: { x: 'off' },
+  map_msaa: { x: 'off' },
+  vrs_enabled: { x: 'off' },
   tree_quality: { x: 'medium', s: 'low' },
   water_lighting_quality: { x: 'high', s: 'high' },
   water_reflection_ssr: { x: 'on', s: 'on' },
@@ -1830,8 +1883,8 @@ function defaultOptionLabel(
     return `${base} (${formatSettingChoiceLabel(d.defaultDetail, lang)})`
   }
   const known = KNOWN_TITLE_DEFAULTS[d.key]
-  if (known) {
-    const raw = seriesS ? known.s : known.x
+  const raw = known ? (seriesS ? known.s : known.x) : undefined
+  if (raw) {
     return `${base} (${formatSettingChoiceLabel(raw, lang)})`
   }
   return `${base} (${seriesS ? 'Series S' : 'Series X'})`
@@ -1997,6 +2050,11 @@ function renderTextureAndReflexRows(s: AppState, lang: 'pt-BR' | 'en'): string {
       </div>
   `
 
+  const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
+  const reflexNoFgWarn =
+    !fgActive &&
+    (reflexCur === 'on' || reflexCur === 'boost' || (vramGb <= 6.5 && reflexCur === 'default'))
+  const reflexFgOffWarn = fgActive && reflexCur === 'off'
   const reflexHtml =
     isNvidia || isAdvanced(s)
       ? `
@@ -2004,7 +2062,7 @@ function renderTextureAndReflexRows(s: AppState, lang: 'pt-BR' | 'en'): string {
         <div class="setting-info">
           <div class="setting-label">
             ${lang === 'en' ? 'NVIDIA Reflex (Low Latency)' : 'NVIDIA Reflex (Baixa Latência)'}
-            <span class="pill ${reflexCur === 'on' || reflexCur === 'boost' ? 'ok' : fgActive && reflexCur === 'off' ? 'warn' : ''}">${
+            <span class="pill ${reflexFgOffWarn || reflexNoFgWarn ? 'warn' : reflexCur === 'on' || reflexCur === 'boost' ? 'ok' : ''}">${
               reflexCur === 'default'
                 ? 'Auto'
                 : reflexCur === 'off'
@@ -2013,11 +2071,26 @@ function renderTextureAndReflexRows(s: AppState, lang: 'pt-BR' | 'en'): string {
                     ? 'On + Boost'
                     : 'On'
             }</span>
+            ${
+              reflexNoFgWarn
+                ? `<span class="pill warn">${
+                    lang === 'en'
+                      ? 'FG Off: set Off for higher FPS'
+                      : 'Sem Frame Gen: deixe Off p/ mais FPS'
+                  }</span>`
+                : reflexFgOffWarn
+                  ? `<span class="pill warn">${
+                      lang === 'en'
+                        ? 'FG On: set On for lower input delay'
+                        : 'Com Frame Gen: recomendado On p/ menor delay'
+                    }</span>`
+                  : ''
+            }
           </div>
           <div class="setting-desc">${
             lang === 'en'
-              ? 'Reduces mouse/controller input latency — recommended <strong>On</strong> with Frame Generation. <strong>Off</strong> gives slightly higher 1% Low with FG Off; avoid Boost on 8 GB GPUs (live-synced with F10).'
-              : 'Reduz o delay de mouse e controle — recomendado <strong>On</strong> com Frame Generation. <strong>Off</strong> entrega 1% Low ligeiramente maior sem FG; evite Boost em placas de 8 GB (sincroniza ao vivo com F10).'
+              ? 'Reduces mouse/controller input latency — recommended <strong>On</strong> with Frame Generation. Without Frame Gen, <strong>Off</strong> avoids CPU/GPU pacing stalls and improves FPS (especially on 4–6 GB GPUs; live-synced with F10).'
+              : 'Reduz o delay de mouse e controle — recomendado <strong>On</strong> com Frame Generation. Sem Frame Gen, deixar em <strong>Off</strong> evita esperas desnecessárias e melhora o FPS e 1% Low (especialmente em GPUs de 4–6 GB; sincroniza ao vivo com F10).'
           }</div>
         </div>
         <div class="setting-ctrl">
@@ -2071,34 +2144,39 @@ function renderRtPresetRow(s: AppState): string {
       </div>
     `
   }
-  const preset = detectRtPreset(s)
+  const rtState = detectRtPresetState(s)
+  const activeBtn = rtState.activeBtn
   const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
   const rrOk = s.runtimes.find((r) => r.id === 'dlss-rr')?.status === 'Verified'
-  const badgeCls = preset === 'off' ? 'warn' : preset === 'rr' && !rrOk ? 'warn' : 'ok'
+  const badgeCls = activeBtn === 'off' ? 'warn' : activeBtn === 'rr' && !rrOk ? 'warn' : 'ok'
   const badgeTxt =
-    preset === 'off'
+    activeBtn === 'off'
       ? 'RT OFF · Experimental'
-      : preset === 'light'
+      : activeBtn === 'light'
         ? lang === 'en' ? 'RT Light · Experimental' : 'RT Leve · Experimental'
-        : preset === 'rr'
-          ? rrOk
-            ? isPs5Pro ? 'RT ON · Ray Recon (PS5 Pro)' : 'RT ON · Ray Recon'
-            : lang === 'en' ? 'RT ON · Missing nvngx_dlssd.dll' : 'RT ON · Falta nvngx_dlssd.dll'
-          : preset === 'console'
-            ? isPs5Pro
+        : activeBtn === 'rr'
+          ? !rrOk
+            ? lang === 'en' ? 'RT ON · Missing nvngx_dlssd.dll' : 'RT ON · Falta nvngx_dlssd.dll'
+            : rtState.customized
+              ? lang === 'en' ? 'RT ON · Ray Recon (Custom)' : 'RT ON · Ray Recon (Personalizado)'
+              : isPs5Pro
+                ? 'RT ON · Ray Recon (PS5 Pro)'
+                : 'RT ON · Ray Recon'
+          : rtState.customized
+            ? lang === 'en' ? 'RT ON · Custom' : 'RT ON · Personalizado'
+            : isPs5Pro
               ? lang === 'en' ? 'RT ON · PS5 Pro Default' : 'RT ON · Padrão PS5 Pro'
               : lang === 'en' ? 'RT ON · Console Default' : 'RT ON · Padrão Console'
-            : lang === 'en' ? 'RT ON · Custom' : 'RT ON · Personalizado'
   const hint =
-    preset === 'off'
+    activeBtn === 'off'
       ? lang === 'en'
         ? '<strong>Experimental (unvalidated):</strong> disables DXR/BVH hardware acceleration (higher FPS on weak GPUs or RT OFF testing, but interiors and global illumination may look darker because the game engine relies on RTGI).'
         : '<strong>Experimental (não validado):</strong> desliga aceleração DXR/BVH (máximo FPS em GPUs fracas ou testes RT OFF, mas interiores e iluminação global ficam mais escuros pois a engine do jogo depende de RTGI).'
-      : preset === 'light'
+      : activeBtn === 'light'
         ? lang === 'en'
           ? '<strong>Experimental (in testing):</strong> keeps DXR global illumination active while lowering BVH, GI, and RT shadows for extra FPS — may need visual tuning.'
           : '<strong>Experimental (em validação):</strong> mantém a iluminação global DXR ativa, mas reduz BVH, GI e sombras RT para tentar ganhar FPS — pode exigir ajustes visuais.'
-        : preset === 'rr'
+        : activeBtn === 'rr'
           ? lang === 'en'
             ? 'Console-standard Ray Tracing + NVIDIA DLSS Ray Reconstruction denoiser (cleaner shadows and reflections on GeForce RTX).'
             : 'Ray Tracing padrão do console + denoiser DLSS Ray Reconstruction (NVIDIA RTX — sombras e reflexos mais limpos).'
@@ -2114,9 +2192,9 @@ function renderRtPresetRow(s: AppState): string {
         ? '0.5'
         : '1.0'
   const supportsDlss = s.hardware ? s.hardware.supportsDlss : true
-  const showToksvig = supportsDlss && (preset === 'rr' || isAdvanced(s))
+  const showToksvig = supportsDlss && (activeBtn === 'rr' || isAdvanced(s))
   const toksvigPill =
-    preset === 'rr'
+    activeBtn === 'rr'
       ? `<span class="pill ${toksvigMode === 'off' ? 'warn' : 'info'}" title="${
           lang === 'en'
             ? 'Plane-aware Toksvig roughness filter (LARP_RR_TOKSVIG): active by default at 1.0 when Ray Reconstruction is on (0 FPS cost).'
@@ -2146,8 +2224,8 @@ function renderRtPresetRow(s: AppState): string {
         <div class="rt-toksvig-inline">
           <span><strong>${lang === 'en' ? 'RR Anti-Shimmer Filter (Toksvig):' : 'Filtro Anti-Shimmer do RR (Toksvig):'}</strong> ${
             lang === 'en'
-              ? 'ON by default (1.0) with Ray Recon — eliminates glossy floor/road specular shimmer at 0 FPS cost. Use 0.5 for crisper raw reflections or Off only for A/B tests.'
-              : 'Já vem LIGADO por padrão (1.0) com Ray Recon — elimina o micro-brilho/borboleta em pisos, estradas e lataria com 0 perda de FPS. Use 0.5 para reflexos mais crus ou Off só para teste A/B.'
+              ? 'ON by default (1.0) with Ray Recon — eliminates glossy floor/road/paint specular shimmer with zero FPS cost. Use 0.5 for crisper reflections or Off to disable.'
+              : 'Já vem LIGADO por padrão (1.0) com Ray Recon — elimina o micro-brilho/borboleta em pisos, estradas e lataria sem perda de FPS. Use 0.5 para reflexos mais nítidos ou Off para desativar.'
           }</span>
           ${segButtons('launch-rr-toksvig', toksvigMode, [
             { value: 'off', label: 'Off' },
@@ -2160,7 +2238,7 @@ function renderRtPresetRow(s: AppState): string {
         }
       </div>
       <div class="setting-ctrl">
-        ${segButtons('apply-rt-preset', preset, [
+        ${segButtons('apply-rt-preset', activeBtn, [
           { value: 'off', label: 'RT Off (Exp.)' },
           { value: 'light', label: lang === 'en' ? 'RT Light (Exp.)' : 'RT Leve (Exp.)' },
           { value: 'console', label: lang === 'en' ? 'RT Console (Default)' : 'RT Console (Padrão)' },
@@ -2448,6 +2526,94 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
   return banners.join('')
 }
 
+function renderCustomProfilesBar(s: AppState, lang: Lang): string {
+  const en = lang === 'en'
+  const slots = [1, 2, 3, 4, 5].map((num, idx) => ({
+    slot: num,
+    info: s.customProfiles[idx] ?? null,
+  }))
+  const savedCount = slots.filter((x) => x.info != null).length
+  const saving = s.savingProfileSlot
+
+  return `
+    <div class="custom-profiles-bar">
+      <div class="custom-profiles-head">
+        <div class="custom-profiles-title">
+          <strong>${en ? 'My Quick-Save Profiles (Slots 1–5)' : 'Meus Perfis Rápidos (Slots 1–5)'}</strong>
+          <span class="pill ${savedCount > 0 ? 'info' : ''}">${savedCount}/5</span>
+          <span class="custom-profiles-sub">${
+            en
+              ? 'Save & load your own graphics + launcher presets in 1 click'
+              : 'Salve e carregue suas próprias combinações gráficas em 1 clique'
+          }</span>
+        </div>
+      </div>
+      ${
+        saving != null
+          ? `
+        <div class="profile-save-inline">
+          <span class="profile-slot-num">${saving}</span>
+          <input type="text" id="profile-name-input" maxlength="32" value="${esc(s.profileNameDraft)}" placeholder="${
+            en ? `Profile ${saving} name (e.g. PS5 Pro 1440p)` : `Nome do Perfil ${saving} (ex: PS5 Pro 1440p)`
+          }">
+          <button type="button" class="btn sm primary" data-action="commit-save-profile" data-value="${saving}">${
+            en ? 'Save Slot' : 'Salvar Slot'
+          }</button>
+          <button type="button" class="btn sm" data-action="cancel-save-profile">${en ? 'Cancel' : 'Cancelar'}</button>
+        </div>
+      `
+          : ''
+      }
+      <div class="profile-slots-grid">
+        ${slots
+          .map(({ slot, info }) => {
+            const isActive = s.activeCustomProfileSlot === slot && info != null
+            if (!info) {
+              return `
+                <div class="profile-slot empty">
+                  <button type="button" class="profile-slot-main" data-action="open-save-profile" data-value="${slot}" title="${
+                    en ? `Save current graphics & launcher config to Slot ${slot}` : `Salvar configuração atual no Slot ${slot}`
+                  }">
+                    <span class="profile-slot-top">
+                      <span class="profile-slot-num">${slot}</span>
+                      <span class="profile-slot-empty-lbl">${en ? 'Empty' : 'Vazio'}</span>
+                    </span>
+                    <span class="profile-slot-cta">+ ${en ? 'Save current' : 'Salvar atual'}</span>
+                  </button>
+                </div>
+              `
+            }
+            const profConsole = info.ps5Pro ? 'PS5 Pro' : info.console === 'series-s' ? 'Series S' : 'Series X'
+            const resTxt = info.resolution === 'default' ? 'Auto' : info.resolution.replace('x', '×')
+            const spec = `${profConsole} · ${resTxt} · ${info.rt} · ${info.fg}`
+            return `
+              <div class="profile-slot saved${isActive ? ' active' : ''}">
+                <button type="button" class="profile-slot-main" data-action="load-custom-profile" data-value="${slot}" title="${
+                  en ? `Load "${info.name}" (${spec})` : `Carregar "${info.name}" (${spec})`
+                }">
+                  <span class="profile-slot-top">
+                    <span class="profile-slot-num">${slot}</span>
+                    <strong class="profile-slot-name">${esc(info.name)}</strong>
+                  </span>
+                  <span class="profile-slot-spec">${esc(spec)}</span>
+                </button>
+                <div class="profile-slot-actions">
+                  <button type="button" class="profile-mini-btn" data-action="open-save-profile" data-value="${slot}" title="${
+                    en ? 'Overwrite / rename with current config' : 'Sobrescrever / renomear com a config atual'
+                  }">&#9998;</button>
+                  <button type="button" class="profile-mini-btn danger" data-action="delete-custom-profile" data-value="${slot}" title="${
+                    en ? 'Clear slot' : 'Limpar slot'
+                  }">&times;</button>
+                </div>
+              </div>
+            `
+          })
+          .join('')}
+      </div>
+    </div>
+  `
+}
+
 function renderHome(s: AppState): string {
   const lang = getLang(s)
   const cfg = s.config!
@@ -2462,6 +2628,7 @@ function renderHome(s: AppState): string {
   const fg = s.settings['frame_generation'] ?? 'default'
   const fgGen = s.settings['frame_generator'] ?? 'default'
   const fpsCap = s.settings['frame_rate'] ?? 'default'
+  const displayMode = s.settings['display_mode'] ?? 'default'
   const nrMode = s.settings['neural_rendering'] ?? 'off'
   const nrScale = s.settings['neural_rendering_scale'] ?? '100%'
   const nrRuntimeOk = s.runtimes.some((r) => (r.id === 'dlss-nr' || r.id === 'dlss-nr-compat') && r.status === 'Verified')
@@ -2728,6 +2895,8 @@ function renderHome(s: AppState): string {
       `
     })()}
 
+    ${renderCustomProfilesBar(s, lang)}
+
     ${renderVramEstimator(s, lang)}
 
     <div class="card">
@@ -2774,6 +2943,20 @@ function renderHome(s: AppState): string {
           <select data-action="launch-resolution">
             ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang, resolvedAutoRes))}</option>`).join('')}
           </select>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">${lang === 'en' ? 'Display Mode' : 'Modo de Tela'}</div>
+          <div class="setting-desc">${lang === 'en' ? 'In DirectX 12, Borderless Fullscreen uses Direct Flip (same zero-latency presentation as fullscreen + instant Alt+Tab). Press Alt+Enter in-game to toggle.' : 'No DirectX 12, Tela Cheia sem Bordas usa Direct Flip (mesma latência zero da tela cheia + Alt+Tab instantâneo). Alt+Enter alterna ao vivo no jogo.'}</div>
+        </div>
+        <div class="setting-ctrl">
+          ${segButtons('setting-display_mode', displayMode, [
+            { value: 'default', label: lang === 'en' ? 'Default (Fullscreen)' : 'Padrão (Tela Cheia)' },
+            { value: 'borderless', label: lang === 'en' ? 'Borderless Fullscreen' : 'Tela Cheia sem Bordas' },
+            { value: 'windowed', label: lang === 'en' ? 'Windowed' : 'Janela' },
+          ])}
         </div>
       </div>
 
@@ -3013,6 +3196,23 @@ function renderHome(s: AppState): string {
           <div class="setting-label">
             ${esc(t(lang, 'home.ramPreload'))}
             <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(formatPreloadLabel(preloadRec, lang))}</span>
+            ${
+              preloadSelected === 'off'
+                ? `<span class="pill warn">${
+                    lang === 'en'
+                      ? 'Off causes world-entry stalls & pop-in — Essential recommended'
+                      : 'Desligado causa travadas/pop-in ao entrar — use Essenciais'
+                  }</span>`
+                : hw?.totalRamBytes &&
+                    hw.totalRamBytes / 1073741824 <= 16.5 &&
+                    (preloadSelected === 'auto' || preloadSelected === 'all')
+                  ? `<span class="pill warn">${
+                      lang === 'en'
+                        ? '16 GB RAM: Essential recommended (~200 MB)'
+                        : '16 GB RAM: recomendado Essenciais (~200 MB)'
+                    }</span>`
+                  : ''
+            }
           </div>
           <div class="setting-desc">
             ${esc(t(lang, 'home.ramPreloadDesc'))}
@@ -3174,7 +3374,7 @@ function renderShadersTab(s: AppState): string {
   const u = s.updateInfo
   const up = s.updateProgress
   const threadsList = threadOptions(s.hardware?.logicalCores ?? 16)
-  const indet = Boolean(prog?.active && prog.total === 0)
+  const indet = Boolean(prog?.active && (prog.total === 0 || prog.stage === 'finalizing'))
   const vr = s.verifyReport
   const selectedTierObj = tiers.find((x) => x.id === s.shaderTier) ?? tiers[1]
   const needInitial = sc != null && !sc.hasMinimumShaders
@@ -3474,9 +3674,19 @@ function renderShadersTab(s: AppState): string {
         <div id="shader-prog-box" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
           <div style="display:flex;justify-content:space-between;font-weight:700;font-size:13px">
             <span id="shader-prog-title">${esc(progressTitle(prog, lang))}</span>
-            <span id="shader-prog-pct" style="font-family:var(--font-mono);color:var(--accent)">${indet ? (lang === 'en' ? 'Reading...' : 'Lendo...') : `${pct}%`}</span>
+            <span id="shader-prog-pct" style="font-family:var(--font-mono);color:var(--accent)">${
+              prog.stage === 'finalizing'
+                ? lang === 'en'
+                  ? 'Saving...'
+                  : 'Salvando...'
+                : indet
+                  ? lang === 'en'
+                    ? 'Reading...'
+                    : 'Lendo...'
+                  : `${pct}%`
+            }</span>
           </div>
-          <div class="progress-track"><div id="shader-prog-fill" class="progress-fill ${indet ? 'indeterminate' : ''}" style="width:${pct}%"></div></div>
+          <div class="progress-track"><div id="shader-prog-fill" class="progress-fill ${indet ? 'indeterminate' : ''}" style="width:${prog.stage === 'finalizing' ? 100 : pct}%"></div></div>
           <div class="progress-meta" id="shader-prog-meta">${progressMeta(prog, lang, adv)}</div>
           <div id="shader-prog-error" style="margin-top:8px;color:var(--danger);font-size:12.5px;display:${prog.error ? 'block' : 'none'}">${prog.error ? esc(prog.error) : ''}</div>
         </div>
@@ -5061,7 +5271,23 @@ function renderSettingsTab(s: AppState): string {
         <div class="card-title"><span>${lang === 'en' ? 'Memory, Pipelines &amp; F9 HUD' : 'Memória, Pipelines &amp; HUD F9'}</span></div>
         <div class="setting-row${hitCls('preloadNoDepth')}" data-setting-key="preloadNoDepth">
           <div class="setting-info">
-            <div class="setting-label">${esc(t(lang, 'home.ramPreload'))} <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(formatPreloadLabel(preloadRec, lang))}</span> ${renderImpactBadges('preload', false, lang)}</div>
+            <div class="setting-label">${esc(t(lang, 'home.ramPreload'))} <span class="pill info">${lang === 'en' ? 'Recommended' : 'Recomendado'}: ${esc(formatPreloadLabel(preloadRec, lang))}</span> ${
+              preloadSelected === 'off'
+                ? `<span class="pill warn">${
+                    lang === 'en'
+                      ? 'Off causes world-entry stalls & pop-in — Essential recommended'
+                      : 'Desligado causa travadas/pop-in ao entrar — use Essenciais'
+                  }</span>`
+                : hw?.totalRamBytes &&
+                    hw.totalRamBytes / 1073741824 <= 16.5 &&
+                    (preloadSelected === 'auto' || preloadSelected === 'all')
+                  ? `<span class="pill warn">${
+                      lang === 'en'
+                        ? '16 GB RAM: Essential recommended (~200 MB)'
+                        : '16 GB RAM: recomendado Essenciais (~200 MB)'
+                    }</span>`
+                  : ''
+            } ${renderImpactBadges('preload', false, lang)}</div>
             <div class="setting-desc">${esc(t(lang, 'home.ramPreloadDesc'))}</div>
           </div>
           <div class="setting-ctrl">
@@ -5391,6 +5617,8 @@ function renderSettingsTab(s: AppState): string {
       <button type="button" class="subtab ${s.settingsSub === 'desempenho' ? 'active' : ''}" data-action="settings-sub" data-value="desempenho">${lang === 'en' ? 'Performance, HUD & Logs' : 'Desempenho, HUD & Logs'}</button>
       <button type="button" class="subtab ${s.settingsSub === 'avancado' ? 'active' : ''}" data-action="settings-sub" data-value="avancado">${lang === 'en' ? 'Advanced & Paths' : 'Avançado & Caminhos'}</button>
     </div>
+    ${renderCustomProfilesBar(s, lang)}
+
     ${renderVramEstimator(s, lang)}
     ${s.settingsSub !== 'otimizacoes' ? renderImpactLegend(lang, isAdvanced(s)) : ''}
     ${body}

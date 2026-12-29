@@ -1169,6 +1169,213 @@ pub fn snapshot_info(base: &Path) -> Option<ConfigSnapshotInfo> {
     load_snapshot(base).ok().map(|s| s.info())
 }
 
+pub const CUSTOM_PROFILE_SLOTS: u8 = 5;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProfile {
+    pub slot: u8,
+    pub name: String,
+    pub saved_at: u64,
+    pub launch: LaunchOptions,
+    pub settings: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProfileInfo {
+    pub slot: u8,
+    pub name: String,
+    pub saved_at: u64,
+    pub console: String,
+    pub ps5_pro: bool,
+    pub resolution: String,
+    pub rt: String,
+    pub upscaler: String,
+    pub fg: String,
+    pub fps_cap: String,
+}
+
+fn looks_like_ps5_pro(console: &str, settings: &BTreeMap<String, String>) -> bool {
+    if console != "series-x" {
+        return false;
+    }
+    const SIG: &[(&str, &str)] = &[
+        ("bvh_quality", "ultra"),
+        ("reflection_quality", "high"),
+        ("global_illumination_quality", "high"),
+        ("volumetrics_raymarch_resolution_unclamped", "on"),
+        ("map_msaa", "on"),
+        ("vrs_enabled", "on"),
+        ("shadow_long_shadows", "on"),
+        ("rt_lod_light_shadows", "on"),
+    ];
+    let matched = SIG
+        .iter()
+        .filter(|&&(k, v)| {
+            settings
+                .get(k)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(v))
+        })
+        .count();
+    matched >= SIG.len() - 2
+}
+
+impl CustomProfile {
+    pub fn info(&self) -> CustomProfileInfo {
+        let up = self
+            .settings
+            .get("upscaler")
+            .cloned()
+            .unwrap_or_else(|| "default".to_owned());
+        let up_mode = self
+            .settings
+            .get("upscaler_mode")
+            .cloned()
+            .unwrap_or_else(|| "default".to_owned());
+        let upscaler = if up == "off" {
+            "TAAU".to_owned()
+        } else {
+            let u = if up == "default" { "Auto" } else { up.as_str() };
+            if up_mode == "default" {
+                u.to_ascii_uppercase()
+            } else {
+                format!("{} {up_mode}", u.to_ascii_uppercase())
+            }
+        };
+        let rr_on = self
+            .settings
+            .get("ray_reconstruction")
+            .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+        let rt = if self.launch.rt == "off" {
+            "RT Off".to_owned()
+        } else if rr_on {
+            "RT+RR".to_owned()
+        } else {
+            "RT".to_owned()
+        };
+        let fg = self
+            .settings
+            .get("frame_generation")
+            .filter(|v| !v.eq_ignore_ascii_case("default") && !v.eq_ignore_ascii_case("off"))
+            .map(|v| format!("FG {}", v.to_ascii_uppercase()))
+            .unwrap_or_else(|| "FG Off".to_owned());
+        let fps_cap = self
+            .settings
+            .get("frame_rate")
+            .filter(|v| !v.eq_ignore_ascii_case("default"))
+            .map(|v| format!("{v} FPS"))
+            .unwrap_or_else(|| "30 FPS".to_owned());
+        CustomProfileInfo {
+            slot: self.slot,
+            name: self.name.clone(),
+            saved_at: self.saved_at,
+            console: self.launch.console.clone(),
+            ps5_pro: looks_like_ps5_pro(&self.launch.console, &self.settings),
+            resolution: self.launch.resolution.clone(),
+            rt,
+            upscaler,
+            fg,
+            fps_cap,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CustomProfilesStore {
+    profiles: BTreeMap<u8, CustomProfile>,
+}
+
+pub fn custom_profiles_path(base: &Path) -> PathBuf {
+    base.join("custom-profiles.json")
+}
+
+fn load_custom_profiles_store(base: &Path) -> CustomProfilesStore {
+    let path = custom_profiles_path(base);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<CustomProfilesStore>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_custom_profiles_store(base: &Path, store: &CustomProfilesStore) -> Result<()> {
+    let path = custom_profiles_path(base);
+    let mut bytes = serde_json::to_vec_pretty(store)?;
+    bytes.push(b'\n');
+    settings::atomic_write(&path, &bytes)
+}
+
+pub fn list_custom_profiles(base: &Path) -> Vec<Option<CustomProfileInfo>> {
+    let store = load_custom_profiles_store(base);
+    (1..=CUSTOM_PROFILE_SLOTS)
+        .map(|slot| store.profiles.get(&slot).map(CustomProfile::info))
+        .collect()
+}
+
+pub fn save_custom_profile(
+    base: &Path,
+    slot: u8,
+    name: &str,
+    launch: &LaunchOptions,
+    settings_map: &BTreeMap<String, String>,
+) -> Result<Vec<Option<CustomProfileInfo>>> {
+    ensure!(
+        (1..=CUSTOM_PROFILE_SLOTS).contains(&slot),
+        "Profile slot must be between 1 and {CUSTOM_PROFILE_SLOTS}"
+    );
+    let trimmed = name.trim();
+    let final_name: String = if trimmed.is_empty() {
+        format!("Profile {slot}")
+    } else {
+        trimmed.chars().take(32).collect()
+    };
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut store = load_custom_profiles_store(base);
+    store.profiles.insert(
+        slot,
+        CustomProfile {
+            slot,
+            name: final_name,
+            saved_at,
+            launch: launch.clone(),
+            settings: settings_map.clone(),
+        },
+    );
+    save_custom_profiles_store(base, &store)?;
+    Ok((1..=CUSTOM_PROFILE_SLOTS)
+        .map(|s| store.profiles.get(&s).map(CustomProfile::info))
+        .collect())
+}
+
+pub fn load_custom_profile(base: &Path, slot: u8) -> Result<CustomProfile> {
+    ensure!(
+        (1..=CUSTOM_PROFILE_SLOTS).contains(&slot),
+        "Profile slot must be between 1 and {CUSTOM_PROFILE_SLOTS}"
+    );
+    let store = load_custom_profiles_store(base);
+    store
+        .profiles
+        .get(&slot)
+        .cloned()
+        .with_context(|| format!("Profile slot {slot} is empty"))
+}
+
+pub fn delete_custom_profile(base: &Path, slot: u8) -> Result<Vec<Option<CustomProfileInfo>>> {
+    ensure!(
+        (1..=CUSTOM_PROFILE_SLOTS).contains(&slot),
+        "Profile slot must be between 1 and {CUSTOM_PROFILE_SLOTS}"
+    );
+    let mut store = load_custom_profiles_store(base);
+    store.profiles.remove(&slot);
+    save_custom_profiles_store(base, &store)?;
+    Ok((1..=CUSTOM_PROFILE_SLOTS)
+        .map(|s| store.profiles.get(&s).map(CustomProfile::info))
+        .collect())
+}
+
 /// Builds clean factory-default `LaunchOptions` tailored to detected hardware,
 /// preserving `first_boot_done` and the user's selected UI language.
 pub fn factory_reset_launch(prev: &LaunchOptions, hw: &crate::hardware::Hardware) -> LaunchOptions {
@@ -1340,5 +1547,60 @@ mod tests {
         let reset40 = factory_reset_launch(&prev, &hw_40);
         assert!(reset40.use_mfg_unlocker);
         assert_eq!(reset40.preload_no_depth, "auto");
+    }
+
+    #[test]
+    fn custom_profile_slots_round_trip_detect_ps5_pro_and_validate_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(list_custom_profiles(tmp.path()), vec![None; 5]);
+
+        let mut launch = LaunchOptions::default();
+        launch.console = "series-x".into();
+        launch.resolution = "2560x1440".into();
+        launch.rt = "hardware".into();
+        let mut settings_map = BTreeMap::new();
+        for (k, v) in [
+            ("bvh_quality", "ultra"),
+            ("reflection_quality", "high"),
+            ("global_illumination_quality", "high"),
+            ("volumetrics_raymarch_resolution_unclamped", "on"),
+            ("map_msaa", "on"),
+            ("vrs_enabled", "on"),
+            ("shadow_long_shadows", "on"),
+            ("rt_lod_light_shadows", "on"),
+            ("ray_reconstruction", "on"),
+            ("upscaler", "dlss"),
+            ("upscaler_mode", "quality"),
+            ("frame_generation", "2x"),
+            ("frame_rate", "60"),
+        ] {
+            settings_map.insert(k.to_owned(), v.to_owned());
+        }
+
+        // Invalid slots rejected
+        assert!(save_custom_profile(tmp.path(), 0, "Bad", &launch, &settings_map).is_err());
+        assert!(save_custom_profile(tmp.path(), 6, "Bad", &launch, &settings_map).is_err());
+
+        // Save slot 2 and verify summary + PS5 Pro detection
+        let list = save_custom_profile(tmp.path(), 2, "  My PS5 Pro  ", &launch, &settings_map).unwrap();
+        assert_eq!(list.len(), 5);
+        assert!(list[0].is_none());
+        let info = list[1].as_ref().unwrap();
+        assert_eq!(info.slot, 2);
+        assert_eq!(info.name, "My PS5 Pro");
+        assert!(info.ps5_pro);
+        assert_eq!(info.rt, "RT+RR");
+        assert_eq!(info.fg, "FG 2X");
+        assert_eq!(info.fps_cap, "60 FPS");
+
+        // Load slot 2 round-trips exact launch + settings
+        let loaded = load_custom_profile(tmp.path(), 2).unwrap();
+        assert_eq!(loaded.launch.resolution, "2560x1440");
+        assert_eq!(loaded.settings.get("bvh_quality").map(String::as_str), Some("ultra"));
+
+        // Delete slot 2 clears it cleanly
+        let after = delete_custom_profile(tmp.path(), 2).unwrap();
+        assert!(after[1].is_none());
+        assert!(load_custom_profile(tmp.path(), 2).is_err());
     }
 }

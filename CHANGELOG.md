@@ -2,6 +2,45 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.2.24
+
+6 GB / legacy GPU stability & FPS overhaul (age-gated VRAM trim, live EWMA indirect Mesh Shader packing, 16 GB RAM + 6 GB VRAM Auto-Hardware tuning), F9 Advanced full Home-config telemetry + PS5 Pro profile detection + GPU Power false-alarm fix, custom quick-save graphics profile slots (1–5), and Launcher UI polish — preserves **`100%` shader & pipeline-cache compatibility** on NVIDIA (`translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce`, zero cache rebuild) and AMD GPUs.
+
+### Engine (`reMono.exe`)
+- **Age-Gated Kept-Mip VRAM Trim & Real Thrash Feedback (`crates/larp-gpu/src/cardmem/trim.rs`, `trim/rules.rs`, `mips.rs`):**
+  - Added `LARP_VRAM_TRIM_AGE` (default ON; `=0` opt-out): records `kept_at_frame` and `kept_at_ms` when textures enter the kept-mip cache and stops proactive eviction in O(1) as soon as the oldest kept mip is younger than the tier's idle threshold (`Steady >= 75%` `60 s`, `Warm >= 85%` `30 s / 900 fr`, `Critical >= 95%` `5 s / 150 fr`), preventing healthy 6–16 GB GPUs from panic-evicting active working-set textures and re-detiling gigabytes per minute.
+  - Gated `Tier::Critical` escalation on `used >= target` so healthy 6–8 GB cards sitting below target stay gently in `Tier::Warm` while 4 GB cards with tighter targets still escalate safely.
+  - Wired real re-entry thrash feedback (`take_trim_thrash_back()`) into `cardmem::trim::step()` so `stretch` backs off automatically whenever trimmed textures are immediately re-requested.
+- **Live Per-Program EWMA Indirect Mesh-Emulation Wave Packing (`crates/larp-gpu/src/mesh_emu.rs`):**
+  - Added `LARP_MESH_EMU_EWMA` (default ON; `=0` opt-out): expands the indirect helper GPU stats UAV to track live per-program wrapping `raw_x` sum and call counts alongside `pipe_max`, updating an EWMA (`1/16`-group fixed-point) every `100 ms` with zero extra root-signature slots and zero GPU clears.
+  - Sizes packed waves from `2× live mean + 2 groups` (capped by historical peak and `arena_cap / 3`, with `16 KiB` for 100%-culled slots and debounced `PACK_OVERFLOW_MULT` escalation), eliminating the `flushes=ring` / barrier storm caused by stale landmark peaks in `mesh-emu-rooms-v1.bin` on 6 GB non-Mesh-Shader GPUs (Pascal / RDNA 1).
+- **F9 Advanced Overlay — PS5 Pro Profile, Complete Home Graphics Telemetry & GPU Power Fix (`crates/larp-gpu/src/overlay/perf.rs`, `sensors.rs`, `rt.rs`, `crates/larp-hle/src/settings.rs`, `settings/menu.rs`):**
+  - Fixed `Profile / cap` showing `Series X` when the **PS5 Pro** preset is active — now detects the active PS5 Pro profile live (even after tweaking individual keys) and displays **`PS5 Pro · <cap>`**.
+  - Expanded the F9 Advanced **`CONFIGURATION`** section to display all Launcher Home graphics & engine settings live (synced with `F10`): `Profile / cap`, `Upscaling` (method + mode + %), `Ray Tracing` (`RT Console` / `RT Light` / `RT + RR (Toksvig)` / `Off (SM 6.6)`), `DLSS 5 Neural`, `Frame Gen` (generator + multiplier), `Reflex`, `Textures`, `Draw / Traf / Crowd`, `Refl / Mir / GI`, `Shadows (S/L/RT)`, and `Engine / RAM` (`ReBAR`, `Preload`, `Lazy`, `4GB FG`).
+  - Fixed false-positive `GPU POWER` alerts in Limiter / `Clock limit` when NVML's transient `NVML_SW_POWER` bit pulsed well below TDP (e.g., `195 / 300 W`): software power-cap reporting now requires board draw `>= 90%` of the enforced power limit while `NVML_HW_POWER_BRAKE` remains unconditional.
+- **In-World Requested-Pipeline Backlog Burst (`crates/larp-gpu/src/pipeline/make.rs`):**
+  - Added `LARP_REQUESTED_BURST` (default ON; `=0` opt-out): when an active in-world burst of drawn `REQUESTED` pipelines queues up (`>= 12` pending, e.g., when running with `Preload = Off` or entering a brand-new area), temporarily raises `REQUESTED` worker concurrency up to `min(6, steady * 3/4)` and boosts those workers to `THREAD_PRIORITY_NORMAL` until the backlog drains (`<= 2`), preventing multi-minute `BELOW_NORMAL` starvation and missing-geometry pop-in on 6C/12T CPUs while keeping steady gameplay at `0%` overhead.
+- **Neon Sunset Glass Hotkey Toast Notifications & Clean Default Hotkeys (`crates/larp-gpu/src/overlay/perf_ui.rs`, `overlay.rs`, `host.rs`, `crates/larp-hle/src/settings/menu.rs`, `modules/gameinput/mnk.rs`):**
+  - Added persistent (~3.5 s) top-center **Neon Sunset Glass** pill toasts (matching the `"Compiling Pipelines"` card design with keycap badge, localized PT/EN status pill, and smooth Cyan→Pink countdown bar) for every live non-menu hotkey on both ON and OFF transitions: **`F7`** (First-Person / Third-Person Camera), **`Alt + Enter`** (Borderless Fullscreen / Windowed), and **`[` / `]`** (live Aim Sensitivity readout). Coexists cleanly with pipeline progress toasts and uses zero CPU while idle.
+  - Retired legacy diagnostic keys **`F5`** (Force On-Foot), **`F6`** (Unlock Cursor), and **`F8`** (Vehicle Auto-Center cycle — already in `F10 → Controls` and `Launcher → Controls`) from default bindings behind opt-in `LARP_DEBUG_HOTKEYS=1` to eliminate accidental presses during gameplay.
+- **Faster Offline Compute Shader Skip & Finalizing Stage Signal (`crates/larp-gpu/src/pipeline/blobs.rs`, `make.rs`):**
+  - Added `LARP_WARM_SKIP_COMPUTE` (default ON; `=0` opt-out) so offline `warm-pipelines` skips compute blobs already cached on disk without affecting live gameplay boot, and emits `WARM_FINALIZING` before disk flush / manifest writing.
+
+### Launcher (`reMono-Launcher.exe`)
+- **Custom Quick-Save Graphics Profiles — Slots 1–5 (`launcher/src-tauri/src/config.rs`, `main.rs`, `launcher/src/views.ts`, `main.ts`, `style.css`):**
+  - Added 5 MSI-Afterburner-style quick-save slots right below the Home preset cards (`custom-profiles.json`) so players can save, name, overwrite, load in 1 click, or clear complete Launcher + `settings.ini` graphics profiles (showing console/PS5 Pro, resolution, RT, and FG badges).
+- **Home Display Mode & Entry / 6 GB Auto-Hardware Tuning (`launcher/src-tauri/src/hardware.rs`, `launcher/src/views.ts`, `main.ts`):**
+  - Added **Display Mode** (`Default (Fullscreen)` / `Borderless Fullscreen (Direct Flip)` / `Windowed`) directly on Home (`Início`) beneath Output Resolution, with a clear note that DX12 Borderless Fullscreen uses Direct Flip zero-latency presentation and `Alt+Enter` toggles live.
+  - Kept **Shader Preload = `Essential` (`drawn`)** as the recommended default on `<= 16 GB RAM` / `<= 8 GB VRAM` systems (`~200 MB RAM`, built-in `2 GiB` free-RAM floor, prevents world-entry stalls and missing geometry caused by `Off`), while updating Entry GPUs with `FG = Off` to **NVIDIA Reflex = `Off`** + **`Frame Latency = 2`** (switching to `Reflex On` + `Frame Latency = 1` when opting into Frame Gen).
+  - Added clear amber warning pills on **NVIDIA Reflex** (when `On`/`Boost` with `FG = Off`, or `Off` with `FG = On`) and **Shader Preload** (warning when set to `Off`, or when `Auto`/`Full` is used on `<= 16 GB RAM`).
+- **UI & Shader Progress Polish (`launcher/src-tauri/src/shaders.rs`, `launcher/src/shaderProgress.ts`, `views.ts`, `main.ts`, `style.css`):**
+  - Added **Step 3 of 3 (`Saving cache to disk & finalizing manifest...`)** so shader compilation never appears frozen at `100%` while writing manifests and cleaning obsolete blobs.
+  - Fixed Ray Tracing segmented buttons all deselecting when choosing **PS5 Pro** or editing `RT Sun Shadows` — keeps `RT + Ray Recon` / `RT Console` highlighted alongside a `(Custom)` badge, and resets `rt_local_shadows` in `apply-preset('max-fidelity')`.
+  - Populated verified Xbox Series X / Series S default labels (`KNOWN_TITLE_DEFAULTS`) for Home reflection, mirror, shadow, GI, and RT shadow selectors, removed technical `"A/B test"` phrasing from the Toksvig description, and fixed `.setting-ctrl` flex wrapping so `RT + Ray Recon` never clips at the right edge.
+
+### Documentation
+- Synced `docs/LAUNCHER-GUIDE.md` (`v1.2.24+`).
+
 ## 1.2.23
 
 Launcher Home fidelity controls, persisted shader compilation tier, accurate phase counter, and automatic Windows obsolete blob-cache cleanup — ships on top of the proven `v1.2.22` PGO engine (`100%` shader & pipeline-cache compatibility on NVIDIA `translator-id: c24bbe5c9a028f2d6c7ce4f5c31475ce` and AMD, zero cache rebuild).

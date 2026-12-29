@@ -125,8 +125,8 @@ pub(crate) fn on() -> bool {
         let on = parse_enabled(std::env::var("LARP_VRAM_TRIM").ok().as_deref());
         tracing::info!(
             on,
-            "card memory: proactive age-tiered VRAM trim {} (LARP_VRAM_TRIM: calm <70% [0 work], \
-             >=70% 60s, >=80% 20s, >=88% 5s, >=100% 2s)",
+            "card memory: proactive age-tiered VRAM trim {} (LARP_VRAM_TRIM: calm <75% [0 work], \
+             >=75% 60s, >=85% 30s, >=95%/target 5s, >=100% 2s)",
             if on { "on" } else { "off" }
         );
         on
@@ -134,8 +134,8 @@ pub(crate) fn on() -> bool {
 }
 
 pub(crate) trait Sources {
-    /// Trims kept mip cache up to `(goal, most)` and returns `(dropped_count, dropped_bytes)`.
-    fn trim_mips(&mut self, goal: u64, most: usize) -> (u64, u64);
+    /// Trims kept mip cache older than `(ms, frames)` up to `(goal, most)` and returns `(dropped_count, dropped_bytes)`.
+    fn trim_mips(&mut self, ms: u64, frames: u64, goal: u64, most: usize) -> (u64, u64);
     /// Trims idle loose shadow windows older than `(ms, frames)` up to `(goal, most)`.
     fn trim_windows(&mut self, ms: u64, frames: u64, goal: u64, most: usize) -> (u64, u64);
     /// Releases empty spare slabs/heaps and returns bytes reclaimed (`0` when no-op).
@@ -255,7 +255,12 @@ pub(crate) fn step(
     let cap_bytes = goal.min(pass.most_bytes);
     let stretch = rules::effective_stretch(state.stretch);
 
-    let (m_obj, m_bytes) = sources.trim_mips(cap_bytes, pass.most);
+    let (m_obj, m_bytes) = sources.trim_mips(
+        pass.idle_ms.saturating_mul(stretch),
+        pass.idle_frames.saturating_mul(stretch),
+        cap_bytes,
+        pass.most,
+    );
     out.mips_gone = [m_obj, m_bytes];
     let left_bytes = cap_bytes.saturating_sub(m_bytes);
     let left_obj = pass.most.saturating_sub(m_obj as usize);
@@ -333,10 +338,10 @@ impl Drop for Raised {
 struct Live;
 
 impl Sources for Live {
-    fn trim_mips(&mut self, goal: u64, most: usize) -> (u64, u64) {
+    fn trim_mips(&mut self, ms: u64, frames: u64, goal: u64, most: usize) -> (u64, u64) {
         #[cfg(windows)]
         let _raised = Raised::enter();
-        crate::mips::trim_kept_goal(goal, most)
+        crate::mips::trim_kept_goal(ms, frames, goal, most)
     }
 
     fn trim_windows(&mut self, ms: u64, frames: u64, goal: u64, most: usize) -> (u64, u64) {
@@ -412,11 +417,12 @@ fn live_tick(at_once: bool, ticks_since_log: &mut u64) {
         return;
     }
     let load = Load { used: f.used, budget: f.budget, target: f.target() };
+    let back = crate::mips::take_trim_thrash_back();
     let began = Instant::now();
     let (tick, stretch) = {
         let Ok(mut state) = STATE.try_lock() else { return };
         let mut sources = Live;
-        let tick = step(&mut state, Some(load), &mut sources, at_once, 0);
+        let tick = step(&mut state, Some(load), &mut sources, at_once, back);
         (tick, state.stretch())
     };
     let elapsed_us = began.elapsed().as_micros() as u64;
@@ -496,7 +502,7 @@ mod tests {
     }
 
     impl Sources for MockSources {
-        fn trim_mips(&mut self, goal: u64, most: usize) -> (u64, u64) {
+        fn trim_mips(&mut self, _ms: u64, _frames: u64, goal: u64, most: usize) -> (u64, u64) {
             self.mips_calls += 1;
             let bytes = self.mips_free.min(goal);
             let objs = if bytes > 0 { (most as u64).min(2) } else { 0 };
@@ -543,8 +549,8 @@ mod tests {
         };
         let budget = 4u64 << 30;
         let target = budget - (budget / 32).max(256 << 20);
-        // 82% -> Warm, immediate reclaim on escalation.
-        let warm = Load { used: (budget * 82) / 100, budget, target };
+        // 86% -> Warm, immediate reclaim on escalation.
+        let warm = Load { used: (budget * 86) / 100, budget, target };
         let tick = step(&mut state, Some(warm), &mut src, false, 0);
         assert_eq!(tick.tier, Some(Tier::Warm));
         assert!(tick.passed);
@@ -552,12 +558,19 @@ mod tests {
         assert_eq!(tick.windows_gone[1], 16 << 20);
         assert_eq!(tick.heaps_reclaimed, 8 << 20);
 
-        // Drop to 78% (within 4% GAP of 80%) -> holds Warm without chattering.
-        let hold = Load { used: (budget * 78) / 100, budget, target };
+        // Drop to 82% (within 4% GAP of 85%) -> holds Warm without chattering.
+        let hold = Load { used: (budget * 82) / 100, budget, target };
         assert_eq!(rules::tier(&hold, Tier::Warm), Tier::Warm);
-        // Drop to 75% -> drops cleanly to Steady.
-        let drop_steady = Load { used: (budget * 75) / 100, budget, target };
+        // Drop to 79% -> drops cleanly to Steady.
+        let drop_steady = Load { used: (budget * 79) / 100, budget, target };
         assert_eq!(rules::tier(&drop_steady, Tier::Warm), Tier::Steady);
+
+        // Healthy 6 GB card at 92% (below target 5,093 MiB / 5,257 MiB) stays Warm, never Critical!
+        let gtx6 = Load { used: 4860 << 20, budget: 5257 << 20, target: 5093 << 20 };
+        assert_eq!(rules::tier(&gtx6, Tier::Warm), Tier::Warm);
+        // Crossing target enters Critical cleanly.
+        let gtx6_target = Load { used: 5100 << 20, budget: 5257 << 20, target: 5093 << 20 };
+        assert_eq!(rules::tier(&gtx6_target, Tier::Warm), Tier::Critical);
     }
 
     #[test]

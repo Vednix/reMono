@@ -261,9 +261,11 @@ pub fn detect_rebar_bios(_vendor_id: u32, _device_id: u32) -> (Option<bool>, Opt
 }
 
 fn recommend_preload(ram_bytes: Option<u64>, vram_bytes: Option<usize>) -> String {
-    // On 4-8 GB VRAM cards (< 9.5 GiB), keeping tens of thousands of unseen graphics PSOs
-    // resident inflates driver unpooled VRAM (~200-400 MB) and commit charge even with 24-32 GB RAM.
-    // Prefer Essential ("drawn") automatically on <= 8 GB VRAM GPUs.
+    // On 4-8 GB VRAM cards (< 9.5 GiB) or <= 16 GB RAM PCs, keeping tens of thousands
+    // of unseen graphics PSOs resident inflates driver unpooled VRAM and commit charge.
+    // Essential ("drawn") only keeps previously drawn gameplay shaders (~150-250 MB RAM,
+    // ~100-130 MB VRAM) with an automatic 2 GiB free-RAM safety floor, preventing the
+    // multi-second world-entry stalls and missing geometry caused by "off".
     const UNDER_9_5_GIB: usize = (9 << 30) + (512 << 20);
     if vram_bytes.is_some_and(|b| b < UNDER_9_5_GIB) {
         return "drawn".to_owned();
@@ -676,7 +678,17 @@ mod tests {
         assert!(gpu_supports_mesh_shaders(Some("Intel(R) Arc(TM) B580 Graphics")));
         assert!(gpu_supports_rebar(Some("Intel(R) Arc(TM) B580 Graphics")));
         assert!(gpu_is_intel_arc(Some("Intel(R) Arc(TM) B580 Graphics")));
-        // Preload recommendations: <= 8 GB VRAM always uses "drawn" (Essential) even with 24-32 GB RAM
+        // Preload recommendations:
+        // - <= 16 GB RAM or <= 8 GB VRAM -> "drawn" (Essential: ~190 MB RAM, zero world-entry stalls)
+        // - 32 GB+ RAM + 16 GB VRAM -> "all"
+        assert_eq!(
+            recommend_preload(Some(16u64 << 30), Some(6usize << 30)),
+            "drawn"
+        );
+        assert_eq!(
+            recommend_preload(Some(16u64 << 30), Some(4usize << 30)),
+            "drawn"
+        );
         assert_eq!(
             recommend_preload(Some(32u64 << 30), Some(4usize << 30)),
             "drawn"

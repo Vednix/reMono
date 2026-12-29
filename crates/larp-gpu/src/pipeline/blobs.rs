@@ -437,9 +437,11 @@ fn invalidate_indexed(name: &str) {
 }
 
 thread_local! {
-    /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
-    /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// `(warming, allow_compute_skip, passed_over)`:
+    /// `warming`: skip graphics/mesh PSOs whose blob is already on disk.
+    /// `allow_compute_skip`: also skip compute PSOs on disk strictly during
+    /// offline `warm-pipelines` (never during live gameplay boot).
+    static WARMING: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -463,9 +465,26 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+    WARMING.set((warming, false, false));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let (_, _, passed) = WARMING.replace((false, false, false));
+    (made, passed)
+}
+
+/// Offline `warm-pipelines` variant of [`unless_on_disk`]: also skips compute
+/// pipelines whose blob is already present on disk (`LARP_WARM_SKIP_COMPUTE=0`
+/// opts out), cutting shader-replace update times from minutes to seconds.
+pub(crate) fn unless_on_disk_offline<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    static SKIP_COMPUTE: OnceLock<bool> = OnceLock::new();
+    let allow_compute = *SKIP_COMPUTE.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_WARM_SKIP_COMPUTE").ok().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    });
+    WARMING.set((warming, warming && allow_compute, false));
+    let made = make();
+    let (_, _, passed) = WARMING.replace((false, false, false));
     (made, passed)
 }
 
@@ -478,7 +497,8 @@ pub(super) fn is_warming() -> bool {
 /// `name` for the warm manifest (`take_last_name`).
 pub(super) fn mark_passed_over(name: &str) {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    WARMING.set((true, true));
+    let (w, c, _) = WARMING.get();
+    WARMING.set((w, c, true));
 }
 
 /// Records `name` as the manifest blob name for the current thread's pipeline.
@@ -490,18 +510,24 @@ pub(super) fn record_last_name(name: &str) {
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
 pub(crate) fn passed_over() -> bool {
-    WARMING.get().1
+    WARMING.get().2
 }
 
 /// Record the name once for the manifest and check the cache when warming.
-/// A compute pipeline always needs its host object and never uses the manifest.
+/// Compute pipelines need their host object during live boot, but offline
+/// `warm-pipelines` (`allow_compute_skip`) can pass over cached compute blobs.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+    let (warming, allow_compute, _) = WARMING.get();
     if kind == "compute" {
+        if allow_compute && on_disk(name) {
+            WARMING.set((warming, allow_compute, true));
+            return true;
+        }
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && on_disk(name) {
-        WARMING.set((true, true));
+    if warming && on_disk(name) {
+        WARMING.set((warming, allow_compute, true));
         return true;
     }
     false

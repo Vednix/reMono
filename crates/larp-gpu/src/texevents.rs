@@ -671,6 +671,11 @@ impl Hosted {
         Some(Self::described(desc, shape.desc, kind))
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Hosted {
+        Self::described(D3D12_RESOURCE_DESC::default(), [0; 14], 0)
+    }
+
     fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
         Hosted {
             desc,

@@ -6,13 +6,13 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub(crate) enum Tier {
-    /// `< 70%` of budget (below target: `goal == 0`, zero work).
+    /// `< 75%` of budget (below target: `goal == 0`, zero work).
     Calm = 0,
-    /// `>= 70%` of budget: trim items untouched for `60 s`.
+    /// `>= 75%` of budget: trim items untouched for `60 s`.
     Steady,
-    /// `>= 80%` of budget: trim items untouched for `20 s`.
+    /// `>= 85%` of budget (below target): trim items untouched for `30 s`.
     Warm,
-    /// `>= 88%` of budget: trim items untouched for `5 s`.
+    /// `>= 95%` of budget or `used >= target`: trim items untouched for `5 s`.
     Critical,
     /// `>= 100%` of budget (or draining back to target): trim items untouched
     /// for `2 s`.
@@ -45,9 +45,9 @@ impl Tier {
     pub(crate) const fn entry(self) -> u64 {
         match self {
             Tier::Calm => 0,
-            Tier::Steady => 70,
-            Tier::Warm => 80,
-            Tier::Critical => 88,
+            Tier::Steady => 75,
+            Tier::Warm => 85,
+            Tier::Critical => 95,
             Tier::Over => 100,
         }
     }
@@ -70,8 +70,8 @@ impl Tier {
                 every: 4,
             },
             Tier::Warm => Pass {
-                idle_ms: 20_000,
-                idle_frames: 600,
+                idle_ms: 30_000,
+                idle_frames: 900,
                 most: 16,
                 most_bytes: 128 * MB,
                 every: 2,
@@ -139,10 +139,17 @@ pub(crate) fn tier(load: &Load, was: Tier) -> Tier {
         return Tier::Over;
     }
     let pct = load.used_pct();
-    let reached = [Tier::Critical, Tier::Warm, Tier::Steady]
-        .into_iter()
-        .find(|t| pct >= t.entry())
-        .unwrap_or(Tier::Calm);
+    // Respect `load.target` so 4 GB cards with tighter target ratios still escalate
+    // to Critical once VRAM reaches target, while healthy 6–8 GB cards at 88–94%
+    // (still hundreds of MiB below target) stay gently in Warm instead of panic-evicting.
+    let reached = if load.target > 0 && load.used >= load.target {
+        Tier::Critical
+    } else {
+        [Tier::Critical, Tier::Warm, Tier::Steady]
+            .into_iter()
+            .find(|t| pct >= t.entry())
+            .unwrap_or(Tier::Calm)
+    };
     let held = was.min(Tier::Critical);
     if reached < held && pct.saturating_add(GAP) >= held.entry() {
         held

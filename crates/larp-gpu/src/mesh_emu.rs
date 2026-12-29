@@ -443,15 +443,54 @@ fn room_for(slot: u32, seen: u32, group_bytes: u32) -> u32 {
     need
 }
 
-/// Estimated byte contribution of a single-record indirect draw toward a
-/// GPU-packed wave's CPU split heuristic. Unlike fixed CPU reservations, this
-/// does NOT reserve ring space — the GPU helper still packs each draw tightly
-/// by its exact `raw_x` — it only keeps mega-draws from sharing a single arena
-/// while letting normal small draws (mean ~7 groups) pack 48–64 per wave.
-pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: u64) -> u64 {
-    let seen = seen_groups(slot).max(rooms().kept[slot.min(PIPE_STAT_SLOTS - 1) as usize].load(Ordering::Relaxed));
+/// `LARP_MESH_EMU_EWMA` (default ON): sizes GPU-packed indirect wave splits from
+/// each program's live EWMA group count (1/16-group fixed point) instead of its
+/// un-decayed all-time historical peak, preventing 6–22k `flushes=ring` storms
+/// when a common shader had one historical landmark spike (`O-11`).
+fn ewma_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = !std::env::var("LARP_MESH_EMU_EWMA")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"));
+        if enabled {
+            tracing::info!("reMono (LARP_MESH_EMU_EWMA): live EWMA per-program GPU-pack wave estimation enabled");
+        }
+        enabled
+    })
+}
+
+/// Core estimator separated for unit testing (`avg_enc`: `0 = unseen`, `1 = 0 groups/draw`,
+/// `1 + avg_x16` = fixed-point `1/16` group EWMA).
+fn est_packed_indirect_bytes_inner(
+    seen: u32,
+    avg_enc: u32,
+    group_bytes: u32,
+    arena_cap: u64,
+    mult: u64,
+    use_ewma: bool,
+) -> u64 {
     let gb = u64::from(group_bytes.max(256));
-    let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 4));
+    let mult = mult.clamp(1, 4);
+    if use_ewma && avg_enc != 0 {
+        let avg_x16 = u64::from(avg_enc - 1);
+        if avg_x16 == 0 {
+            // Live calls in the current scene are 100% culled (0 groups): pack up to 256/wave.
+            return ((16 << 10) * mult).min((arena_cap / 256).max(PLACE_ALIGN));
+        }
+        // 2x live mean + 2 groups cushion, bounded by historical peak (if known) and 1/3 slab.
+        let raw_est = (((avg_x16.saturating_mul(2).saturating_add(32)).saturating_mul(gb).saturating_mul(mult)) >> 4)
+            .next_multiple_of(PLACE_ALIGN);
+        let peak_cap = if seen > 1 {
+            (u64::from(seen - 1).saturating_add(2).saturating_mul(gb)).next_multiple_of(PLACE_ALIGN)
+        } else {
+            arena_cap / 3
+        };
+        let lo = ((24 << 10) * mult).min((arena_cap / 128).max(PLACE_ALIGN));
+        let hi = (arena_cap / 3).min(peak_cap.max(lo)).max(lo);
+        return raw_est.clamp(lo, hi);
+    }
     if seen == 1 {
         // Observed only empty/culled (0 groups) so far: tiny estimate so waves pack up to 256.
         return ((32 << 10) * mult).min((arena_cap / 128).max(PLACE_ALIGN));
@@ -463,11 +502,11 @@ pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: 
     }
     let most = u64::from(seen - 1);
     if most > 1024 {
-        // Genuine mega-draws (>1024 groups, e.g. 1400-1700 groups): reserve enough slab
-        // room so multiple landmark draws split cleanly without GPU arena overflows.
-        let lo = (arena_cap / 12).max(256 << 10);
+        // Cold fallback before EWMA warms: leaner 1/48..1/3 slab bounds so historical
+        // landmark peaks do not immediately thrash 64 MiB slabs on world entry.
+        let lo = (arena_cap / 48).max(256 << 10);
         let hi = (arena_cap / 3).max(lo);
-        return (((most / 4 + 16) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi);
+        return (((most / 8 + 16) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi);
     }
     if most > 512 {
         // Large-peak shaders (513..=1024 groups): moderate slice capped at 1/32 slab.
@@ -476,11 +515,23 @@ pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: 
         return (((most / 8 + 8) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi);
     }
     // Common indirect draws (1..=512 peak): 1/8 peak + 4 groups with a 64 KiB
-    // floor and 1/64 slab cap (~1 MiB on 64 MiB slabs) so open-world indirect
-    // waves pack efficiently without triggering 10k-overflow storms.
+    // floor and 1/64 slab cap (~1 MiB on 64 MiB slabs).
     let lo = (64 << 10) * mult;
     let hi = (arena_cap / 64).max(lo);
     (((most / 8 + 4) * gb * mult).next_multiple_of(PLACE_ALIGN)).clamp(lo, hi)
+}
+
+/// Estimated byte contribution of a single-record indirect draw toward a
+/// GPU-packed wave's CPU split heuristic. Unlike fixed CPU reservations, this
+/// does NOT reserve ring space — the GPU helper still packs each draw tightly
+/// by its exact `raw_x` — it only keeps mega-draws from sharing a single arena
+/// while letting normal small draws pack efficiently per wave.
+pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: u64) -> u64 {
+    let idx = slot.min(PIPE_STAT_SLOTS - 1) as usize;
+    let seen = seen_groups(slot).max(rooms().kept[idx].load(Ordering::Relaxed));
+    let avg_enc = PROGRAM_AVG_X16[idx].load(Ordering::Relaxed);
+    let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 4));
+    est_packed_indirect_bytes_inner(seen, avg_enc, group_bytes, arena_cap, mult, ewma_enabled())
 }
 
 /// Whether `slot`'s largest observed indirect group count fits in one GPU-packed
@@ -775,6 +826,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             }
             uint was;
             InterlockedMax(pipe_max[slot], raw_x + 1u, was);
+            InterlockedAdd(pipe_max[slot + 16384u], raw_x, was);
+            InterlockedAdd(pipe_max[slot + 32768u], 1u, was);
             if (raw_x != 0u) {
                 InterlockedMax(gpu_stats[0], raw_x, was);
                 InterlockedAdd(gpu_stats[3], raw_x, was);
@@ -1031,7 +1084,8 @@ fn indirect_helper() -> Option<&'static IndirectHelper> {
             crate::host::name(&stats_gpu, || "mesh emu gpu stats".to_owned());
             // SAFETY: live D3D12 buffer.
             let stats_gpu_va = unsafe { stats_gpu.GetGPUVirtualAddress() };
-            let pipe_bytes = u64::from(PIPE_STAT_SLOTS) * 4;
+            // 3x PIPE_STAT_SLOTS words: [0..N] max+1, [N..2N] wrapping group sum, [2N..3N] wrapping call count.
+            let pipe_bytes = u64::from(PIPE_STAT_SLOTS) * 3 * 4;
             let pipe_gpu = h.uav_buffer(Pool::Bind, pipe_bytes)?;
             crate::host::name(&pipe_gpu, || "mesh emu group counts by program".to_owned());
             // SAFETY: live D3D12 buffer.
@@ -1102,7 +1156,12 @@ fn create_stats_readback(device: &ID3D12Device, bytes: u64) -> Option<(ID3D12Res
 static SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GPU_COUNTS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static PROGRAM_COUNTS: [AtomicU32; PIPE_STAT_SLOTS as usize] = [const { AtomicU32::new(0) }; PIPE_STAT_SLOTS as usize];
-const SAMPLE_BYTES: u64 = 16 + PIPE_STAT_SLOTS as u64 * 4;
+/// Live EWMA group count per program slot (`0 = unseen`, `1 + avg_x16` in 1/16 group units).
+static PROGRAM_AVG_X16: [AtomicU32; PIPE_STAT_SLOTS as usize] = [const { AtomicU32::new(0) }; PIPE_STAT_SLOTS as usize];
+static PREV_PIPE_SUMS: [AtomicU32; PIPE_STAT_SLOTS as usize] = [const { AtomicU32::new(0) }; PIPE_STAT_SLOTS as usize];
+static PREV_PIPE_CALLS: [AtomicU32; PIPE_STAT_SLOTS as usize] = [const { AtomicU32::new(0) }; PIPE_STAT_SLOTS as usize];
+const PIPE_GPU_BYTES: u64 = PIPE_STAT_SLOTS as u64 * 3 * 4;
+const SAMPLE_BYTES: u64 = 16 + PIPE_GPU_BYTES;
 
 pub(crate) struct Sample {
     buffer: ID3D12Resource,
@@ -1122,8 +1181,44 @@ impl Sample {
         let words = unsafe {
             std::slice::from_raw_parts(self.address as *const u32, SAMPLE_BYTES as usize / 4)
         };
-        for (dst, &word) in GPU_COUNTS.iter().chain(PROGRAM_COUNTS.iter()).zip(words) {
+        let n = PIPE_STAT_SLOTS as usize;
+        for (dst, &word) in GPU_COUNTS.iter().zip(&words[..4]) {
             dst.store(word, Ordering::Relaxed);
+        }
+        let max_slice = &words[4..4 + n];
+        let sum_slice = &words[4 + n..4 + 2 * n];
+        let call_slice = &words[4 + 2 * n..4 + 3 * n];
+        for i in 0..n {
+            let max_w = max_slice[i];
+            if max_w != 0 {
+                PROGRAM_COUNTS[i].store(max_w, Ordering::Relaxed);
+            }
+            let cur_calls = call_slice[i];
+            let prev_calls = PREV_PIPE_CALLS[i].load(Ordering::Relaxed);
+            if cur_calls != prev_calls {
+                let cur_sum = sum_slice[i];
+                let prev_sum = PREV_PIPE_SUMS[i].load(Ordering::Relaxed);
+                PREV_PIPE_CALLS[i].store(cur_calls, Ordering::Relaxed);
+                PREV_PIPE_SUMS[i].store(cur_sum, Ordering::Relaxed);
+                let dc = cur_calls.wrapping_sub(prev_calls);
+                let dg = cur_sum.wrapping_sub(prev_sum);
+                if dc > 0 {
+                    let sample_x16 = ((u64::from(dg) << 4) / u64::from(dc)).min(u64::from(MAX_DISPATCH_GROUPS) << 4) as u32;
+                    let prev_enc = PROGRAM_AVG_X16[i].load(Ordering::Relaxed);
+                    let next_x16 = if prev_enc == 0 {
+                        sample_x16
+                    } else {
+                        let prev_x16 = prev_enc - 1;
+                        // Fast rise when scene load increases, smooth 3/4 decay when load drops.
+                        if sample_x16 > prev_x16 {
+                            (prev_x16 + sample_x16) >> 1
+                        } else {
+                            (prev_x16.saturating_mul(3).saturating_add(sample_x16)) >> 2
+                        }
+                    };
+                    PROGRAM_AVG_X16[i].store(next_x16.saturating_add(1), Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -1200,14 +1295,19 @@ fn maybe_adapt_indirect_splits() {
         return;
     }
     let next = if gpu_overflows > prev_ovf {
+        let delta_ovf = gpu_overflows.saturating_sub(prev_ovf);
+        let prev_bump_ms = LAST_OVERFLOW_MS.load(Ordering::Relaxed);
         LAST_OVERFLOWS.store(gpu_overflows, Ordering::Relaxed);
-        LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
-        if gpu_pack_enabled() {
+        // Debounce rapid double-escalation (1 -> 2 -> 4 in <300ms from the same in-flight wave burst).
+        if gpu_pack_enabled() && (now_ms >= prev_bump_ms.saturating_add(300) || delta_ovf >= 64) {
+            LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
             let prev_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
             let next_m = (prev_m * 2).min(4);
             if next_m > prev_m && PACK_OVERFLOW_MULT.compare_exchange(prev_m, next_m, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 tracing::info!(prev_mult = prev_m, new_mult = next_m, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
             }
+        } else {
+            LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
         }
         // Sized by program, a program that asked for more has its own room
         // raised from its count; the target only covers programs not seen yet.
@@ -2178,6 +2278,27 @@ mod tests {
                 .expect("passthrough VS graphics PSO should create cleanly on D3D12")
         };
         std::mem::forget(pso_desc.pRootSignature);
+    }
+
+    #[test]
+    fn ewma_indirect_estimator_packs_normal_draws_despite_stale_historical_peak() {
+        let cap64 = 64u64 << 20;
+        let gb = 16_384u32; // ~16 KiB/group
+        // Program once saw a 2,520-group peak (`seen = 2521`), but current scene EWMA is 5.0 groups (`avg_enc = 1 + 80`).
+        let ewma_small = est_packed_indirect_bytes_inner(2521, 1 + 80, gb, cap64, 1, true);
+        let peak_only = est_packed_indirect_bytes_inner(2521, 0, gb, cap64, 1, false);
+        assert!(ewma_small <= 256 << 10, "expected <= 256 KiB for 5-group EWMA, got {ewma_small}");
+        assert!(ewma_small * 4 < peak_only, "EWMA ({ewma_small}) must stay far smaller than stale peak ({peak_only})");
+
+        // 100%-culled live calls (`avg_enc = 1` => 0 groups/draw) pack tightly at 16 KiB.
+        assert_eq!(est_packed_indirect_bytes_inner(2521, 1, gb, cap64, 1, true), 16 << 10);
+
+        // Truly heavy live EWMA (1,200 groups/draw) still reserves a large slice cleanly up to arena_cap / 3.
+        let ewma_heavy = est_packed_indirect_bytes_inner(2521, 1 + 1200 * 16, gb, cap64, 1, true);
+        assert!(ewma_heavy >= 16 << 20 && ewma_heavy <= cap64 / 3, "got {ewma_heavy}");
+
+        // Opt-out (`use_ewma = false`) ignores `avg_enc` and falls back to historical peak bounds.
+        assert_eq!(est_packed_indirect_bytes_inner(2521, 1 + 80, gb, cap64, 1, false), peak_only);
     }
 
     #[test]

@@ -1456,6 +1456,29 @@ impl ShaderCompiler {
                 if let Some(out) = wout {
                     let reader = BufReader::new(out);
                     for line in reader.lines().map_while(Result::ok) {
+                        if line.trim() == "WARM_FINALIZING" {
+                            set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);
+                            let _ = app.emit(
+                                "shader-progress",
+                                ShaderProgressEvent {
+                                    active: true,
+                                    phase: None,
+                                    tier,
+                                    stage: "finalizing".into(),
+                                    phase_title: "Passo 3 de 3 · Salvando cache no disco e finalizando manifesto...".into(),
+                                    done: last_done,
+                                    total: last_total,
+                                    made: last_made,
+                                    cached: last_cached,
+                                    failed: last_failed,
+                                    rate_per_sec: 0.0,
+                                    eta_seconds: None,
+                                    finished: false,
+                                    error: None,
+                                },
+                            );
+                            continue;
+                        }
                         if let Some(rest) = line.strip_prefix("WARM_PROGRESS ") {
                             let mut parts = rest.split_whitespace();
                             if let Some(frac) = parts.next()
@@ -1551,6 +1574,26 @@ impl ShaderCompiler {
                     ensure!(
                         wstatus.is_some_and(|s| s.success()),
                         "warm-pipelines encerrou com erro"
+                    );
+                    set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);
+                    let _ = app.emit(
+                        "shader-progress",
+                        ShaderProgressEvent {
+                            active: true,
+                            phase: None,
+                            tier,
+                            stage: "finalizing".into(),
+                            phase_title: "Passo 3 de 3 · Limpando arquivos obsoletos e finalizando cache...".into(),
+                            done: last_done,
+                            total: last_total,
+                            made: last_made,
+                            cached: last_cached,
+                            failed: last_failed,
+                            rate_per_sec: 0.0,
+                            eta_seconds: None,
+                            finished: false,
+                            error: None,
+                        },
                     );
                     let (pruned_dirs, pruned_bytes) = prune_obsolete_blob_dirs(cache_dir);
                     if pruned_dirs > 0 || pruned_bytes > 0 {

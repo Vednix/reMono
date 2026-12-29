@@ -60,10 +60,10 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
     },
     {
       id: 'nav-home',
-      title: en ? 'Home Dashboard & 1-Click Presets' : 'Início & Presets em 1 Clique',
-      subtitle: en ? 'Recommended for your PC, Series X Quality, Series S More FPS, quick graphics toggles' : 'Recomendado p/ seu PC, Qualidade Series X, Mais FPS Series S e atalhos rápidos',
+      title: en ? 'Home Dashboard, 1-Click Presets & Quick-Save Profiles (1–5)' : 'Início, Presets em 1 Clique & Perfis Rápidos (1–5)',
+      subtitle: en ? 'Recommended for your PC, Series X Quality, PS5 Pro Max Fidelity, Series S More FPS, and 5 custom quick-save slots' : 'Recomendado p/ seu PC, Qualidade Series X, PS5 Pro Fidelidade Máxima, Mais FPS Series S e 5 slots de perfis rápidos',
       category: en ? 'Tab' : 'Aba',
-      keywords: 'inicio home presets recomendado series x series s 1080p 4k',
+      keywords: 'inicio home presets recomendado series x series s ps5 pro 1080p 4k perfil rapido slot salvar carregar custom profile',
       tab: 'home',
     },
     {

@@ -1210,12 +1210,16 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    if state == REQUESTED {
+        queue.requested_live = queue.requested_live.saturating_sub(1);
+        queue.sync_requested_burst();
+    }
     true
 }
 
@@ -1767,6 +1771,46 @@ const MAKING: u8 = 3;
 /// run to more than 64 in the world's load.
 const GRAPHICS_SCAN: usize = 256;
 
+/// Active `REQUESTED` backlog thresholds for temporary in-world worker burst
+/// recovery (prevents multi-minute starvation when `LARP_PRELOAD_NO_DEPTH=off`
+/// or first-time world entry queues hundreds of actively-drawn pipelines).
+const REQUESTED_BURST_ENTER: usize = 12;
+const REQUESTED_BURST_EXIT: usize = 2;
+
+/// True while an in-world backlog of actively-drawn `REQUESTED` pipelines is
+/// draining at elevated concurrency and `NORMAL` priority.
+static REQUESTED_BURST: AtomicBool = AtomicBool::new(false);
+
+/// Opt-out flag (`LARP_REQUESTED_BURST=0`) for dynamic in-world `REQUESTED`
+/// burst recovery.
+fn requested_burst_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REQUESTED_BURST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Computes the next `REQUESTED_BURST` state with enter/exit hysteresis.
+fn next_requested_burst(active: bool, requested_live: usize, enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    if active {
+        requested_live > REQUESTED_BURST_EXIT
+    } else {
+        requested_live >= REQUESTED_BURST_ENTER
+    }
+}
+
+/// Worker concurrency cap for actively-drawn `REQUESTED` pipelines during a
+/// backlog burst (`!bulk_building()`), leaving cores free for render threads.
+fn requested_burst_cap(steady: usize, in_world_req: usize) -> usize {
+    let steady = steady.max(1);
+    (steady * 3 / 4).clamp(in_world_req, 6).min(steady)
+}
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few.
@@ -1780,6 +1824,8 @@ struct Queue {
     preload_other: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Live pipelines currently in `REQUESTED` state awaiting a worker or claim.
+    requested_live: usize,
     /// Shaders whose first pipeline is still being made, and by which
     /// worker, until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
@@ -1795,8 +1841,30 @@ impl Queue {
             preload_other: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            requested_live: 0,
             compiling: Vec::new(),
             bulk_limit: BulkLimit::Full,
+        }
+    }
+
+    fn sync_requested_burst(&self) {
+        let was = REQUESTED_BURST.load(Ordering::Relaxed);
+        let now = next_requested_burst(was, self.requested_live, requested_burst_enabled());
+        if now != was {
+            REQUESTED_BURST.store(now, Ordering::Relaxed);
+            if now {
+                Work::Requested.signal().notify_all();
+                Work::Parked.signal().notify_all();
+                tracing::info!(
+                    requested_live = self.requested_live,
+                    "pipelines: active in-world requested backlog burst engaged (boosting requested workers to NORMAL priority)"
+                );
+            } else {
+                tracing::info!(
+                    requested_live = self.requested_live,
+                    "pipelines: requested backlog drained, returning workers to steady in-world mode"
+                );
+            }
         }
     }
 
@@ -1846,6 +1914,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+            self.requested_live = self.requested_live.saturating_add(1);
+            self.sync_requested_burst();
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
@@ -1870,7 +1940,11 @@ impl Queue {
                 self.compiling.push((worker, key));
             }
         }
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let was_requested = p.queue_state.swap(MAKING, Ordering::Relaxed) == REQUESTED;
+        if was_requested {
+            self.requested_live = self.requested_live.saturating_sub(1);
+            self.sync_requested_burst();
+        }
     }
 
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -2065,7 +2139,12 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
                 .unwrap_or_else(|e| e.into_inner()).0;
             continue;
         }
-        let work = Work::for_worker(worker, cap, req_cap, bulk);
+        let eff_req_cap = if REQUESTED_BURST.load(Ordering::Relaxed) {
+            requested_burst_cap(steady, req_cap)
+        } else {
+            req_cap
+        };
+        let work = Work::for_worker(worker, cap, eff_req_cap, bulk);
         let popped = match work {
             Work::Any => queue.pop(worker),
             Work::Requested => queue.pop_requested(worker),
@@ -2572,7 +2651,8 @@ fn workers() -> bool {
                             return;
                         }
                         let bulk = bulk_building();
-                        sync_worker_priority(bulk, &mut current_bulk);
+                        let high_prio = bulk || REQUESTED_BURST.load(Ordering::Relaxed);
+                        sync_worker_priority(high_prio, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
                         }
@@ -2581,6 +2661,8 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
+                        let high_prio_now = bulk_building() || REQUESTED_BURST.load(Ordering::Relaxed);
+                        sync_worker_priority(high_prio_now, &mut current_bulk);
                         worker_makes(&p, asked, |p| p.make(prebind_on_worker));
                     }
                 });
@@ -2658,6 +2740,21 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_burst_hysteresis_and_cap() {
+        assert!(!next_requested_burst(false, 0, true));
+        assert!(!next_requested_burst(false, 11, true));
+        assert!(next_requested_burst(false, 12, true));
+        assert!(next_requested_burst(true, 11, true));
+        assert!(next_requested_burst(true, 3, true));
+        assert!(!next_requested_burst(true, 2, true));
+        assert!(!next_requested_burst(true, 100, false));
+        // 6C/12T steady=8, in_world_req=3 -> burst 6; 4C/8T steady=4, in_world_req=2 -> burst 3.
+        assert_eq!(requested_burst_cap(8, 3), 6);
+        assert_eq!(requested_burst_cap(4, 2), 3);
+        assert_eq!(requested_burst_cap(16, 3), 6);
+    }
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
@@ -3295,7 +3392,7 @@ pub(crate) fn warm_listed(
                                 None => HostPipeline::new(&p.shaders, p.graphics.as_deref(), false),
                                 Some(base) => HostPipeline::new(&p.shaders, base.graphics.as_deref(), true),
                             };
-                            let (made, passed) = super::blobs::unless_on_disk(true, host_make);
+                            let (made, passed) = super::blobs::unless_on_disk_offline(true, host_make);
                             let name = super::blobs::take_last_name();
                             let run_own = super::samplers::take_run_own();
                             if !is_compute && (made.is_some() || passed) {
@@ -3331,6 +3428,8 @@ pub(crate) fn warm_listed(
         }
     }
 
+    println!("WARM_FINALIZING");
+    let _ = std::io::stdout().flush();
     super::blobs::end();
     if let Some(Err(e)) = super::manifest::flush() {
         tracing::warn!(error = %e, "pipeline warm manifest: not saved after warm_listed");

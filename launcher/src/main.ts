@@ -13,9 +13,11 @@ import type {
   CacheVerifyReport,
   Config,
   ConfigSnapshotInfo,
+  CustomProfileInfo,
   ExportZipReply,
   Hardware,
   ImportZipReply,
+  LoadedCustomProfile,
   LogFilter,
   LogLine,
   ModConfigPayload,
@@ -222,7 +224,7 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
   if (!box) return false
   const adv = state.config?.launch.uiMode === 'advanced'
   const pct = sp.total > 0 ? Math.min(100, Math.round((sp.done / sp.total) * 100)) : 0
-  const indet = Boolean(sp.active && sp.total === 0)
+  const indet = Boolean(sp.active && (sp.total === 0 || sp.stage === 'finalizing'))
   const titleEl = document.getElementById('shader-prog-title')
   const pctEl = document.getElementById('shader-prog-pct')
   const fillEl = document.getElementById('shader-prog-fill')
@@ -230,9 +232,20 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
   const errEl = document.getElementById('shader-prog-error')
   const lang = getLang(state)
   if (titleEl) titleEl.textContent = progressTitle(sp, lang)
-  if (pctEl) pctEl.textContent = indet ? (lang === 'en' ? 'Reading...' : 'Lendo...') : `${pct}%`
+  if (pctEl) {
+    pctEl.textContent =
+      sp.stage === 'finalizing'
+        ? lang === 'en'
+          ? 'Saving...'
+          : 'Salvando...'
+        : indet
+          ? lang === 'en'
+            ? 'Reading...'
+            : 'Lendo...'
+          : `${pct}%`
+  }
   if (fillEl) {
-    fillEl.style.width = `${pct}%`
+    fillEl.style.width = `${sp.stage === 'finalizing' ? 100 : pct}%`
     fillEl.classList.toggle('indeterminate', indet)
   }
   if (metaEl) {
@@ -1288,6 +1301,98 @@ async function handleClick(el: HTMLElement): Promise<void> {
       scheduleSaveConfig()
       render()
       return
+    case 'open-save-profile': {
+      const slot = Number(value)
+      if (!Number.isInteger(slot) || slot < 1 || slot > 5) return
+      const existing = state.customProfiles[slot - 1]
+      state.savingProfileSlot = slot
+      state.profileNameDraft =
+        existing?.name ?? (getLang(state) === 'en' ? `Profile ${slot}` : `Perfil ${slot}`)
+      render()
+      requestAnimationFrame(() => {
+        const inp = document.getElementById('profile-name-input') as HTMLInputElement | null
+        inp?.focus()
+        inp?.select()
+      })
+      return
+    }
+    case 'cancel-save-profile':
+      state.savingProfileSlot = null
+      state.profileNameDraft = ''
+      render()
+      return
+    case 'commit-save-profile': {
+      const slot = Number(value)
+      if (!Number.isInteger(slot) || slot < 1 || slot > 5) return
+      const lang = getLang(state)
+      const name = state.profileNameDraft.trim() || (lang === 'en' ? `Profile ${slot}` : `Perfil ${slot}`)
+      try {
+        await persistConfigNow()
+        state.customProfiles = await invoke<(CustomProfileInfo | null)[]>('save_custom_profile', {
+          slot,
+          name,
+          config: state.config,
+          settings: state.settings,
+        })
+        state.activeCustomProfileSlot = slot
+        state.savingProfileSlot = null
+        state.profileNameDraft = ''
+        showToast(
+          lang === 'en'
+            ? `Saved "${name}" to Quick-Save Slot ${slot}!`
+            : `Perfil "${name}" salvo no Slot ${slot}!`,
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'load-custom-profile': {
+      const slot = Number(value)
+      if (!Number.isInteger(slot) || slot < 1 || slot > 5) return
+      const lang = getLang(state)
+      try {
+        const res = await invoke<LoadedCustomProfile>('load_custom_profile', {
+          slot,
+          config: state.config,
+        })
+        state.config = res.config
+        state.settings = res.settings
+        state.shaderTier = normalizeShaderTier(res.config.launch.shaderTier)
+        state.activeCustomProfileSlot = slot
+        state.savingProfileSlot = null
+        state.lastSettingsMtime = await invoke<number>('settings_mtime', {
+          dataDir: state.config.paths.dataDir,
+        }).catch(() => state.lastSettingsMtime)
+        showToast(
+          lang === 'en'
+            ? `Loaded "${res.profile.name}" (Slot ${slot})!`
+            : `Perfil "${res.profile.name}" (Slot ${slot}) carregado!`,
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'delete-custom-profile': {
+      const slot = Number(value)
+      if (!Number.isInteger(slot) || slot < 1 || slot > 5) return
+      const lang = getLang(state)
+      try {
+        state.customProfiles = await invoke<(CustomProfileInfo | null)[]>('delete_custom_profile', {
+          slot,
+        })
+        if (state.activeCustomProfileSlot === slot) state.activeCustomProfileSlot = null
+        if (state.savingProfileSlot === slot) state.savingProfileSlot = null
+        showToast(lang === 'en' ? `Slot ${slot} cleared.` : `Slot ${slot} limpo.`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
     case 'open-preset-preview':
       state.presetPreviewFg = false
       state.showPresetPreviewModal = true
@@ -1321,7 +1426,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.lazyPipelines = plan.launch.lazyPipelines
       state.config.launch.lowVramFg = plan.launch.lowVramFg
       state.config.launch.subrenderWorkers = 0
-      state.config.launch.frameLatency = 1
+      state.config.launch.frameLatency = plan.launch.frameLatency
       // Reset manual/experimental overrides so old settings never leak into Auto-Hardware
       state.config.launch.dlssPreset = 'default'
       state.config.launch.dlssInt8 = 'off'
@@ -1423,6 +1528,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         await saveSettingsBatch({
           ...RESET_ENTRY_GPU_OPT_SETTINGS,
           ...PS5_PRO_SETTINGS,
+          rt_local_shadows: 'default',
           upscaler,
           upscaler_mode: defaultUpMode,
           texture_detail: 'full',
@@ -1470,6 +1576,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
         const isEntry = classifyGpuComputeTier(hw) === 'entry'
         const is4Gb = vramGb < 5.5
         const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
+        const ramGb = hw?.totalRamBytes ? hw.totalRamBytes / 1073741824 : 32
+        const tightRamVram = ramGb <= 16.5 && vramGb < 6.5
         state.config.launch.console = 'series-s'
         state.config.launch.resolution = isEntry
           ? '1280x720'
@@ -1479,11 +1587,12 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
         state.config.launch.cardBudget = null
         state.config.launch.rebarDirectMode = 'auto'
-        state.config.launch.preloadNoDepth = vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
+        state.config.launch.preloadNoDepth = tightRamVram ? 'off' : vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
         state.config.launch.rt = supportsRt ? state.config.launch.rt : 'off'
         state.config.launch.lazyPipelines = false
         state.config.launch.lowVramFg = false
         state.config.launch.subrenderWorkers = 0
+        state.config.launch.frameLatency = isEntry ? 2 : 1
         state.config.launch.dlssPreset = 'default'
         state.config.launch.dlssInt8 = 'off'
         state.config.launch.forceMeshEmulation = false
@@ -1505,7 +1614,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           water_reflection_ssr: 'off',
           frame_generator: supportsDlss ? 'dlss' : 'fsr',
           frame_rate: fps,
-          reflex: isNv ? 'on' : 'off',
+          reflex: isEntry ? 'off' : isNv ? 'on' : 'off',
           ray_reconstruction: 'off',
           neural_rendering: 'off',
           neural_rendering_scale: '100%',
@@ -3176,6 +3285,8 @@ root.addEventListener('input', (ev) => {
     if (listEl) listEl.innerHTML = renderSaveCardsHtml(state)
   } else if (target.id === 'rename-slot-input') {
     state.renameDraft = target.value
+  } else if (target.id === 'profile-name-input') {
+    state.profileNameDraft = target.value
   } else if (target.id === 'spotlight-search-input') {
     state.spotlightQuery = target.value
     state.spotlightIndex = 0
@@ -3199,6 +3310,19 @@ root.addEventListener('keydown', (ev) => {
       state.renameDraft = ''
       render()
     }
+  } else if (target instanceof HTMLInputElement && target.id === 'profile-name-input') {
+    if (ev.key === 'Enter' && state.savingProfileSlot != null) {
+      ev.preventDefault()
+      const btn = root.querySelector<HTMLElement>(
+        `[data-action="commit-save-profile"][data-value="${state.savingProfileSlot}"]`,
+      )
+      if (btn) void handleClick(btn)
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      state.savingProfileSlot = null
+      state.profileNameDraft = ''
+      render()
+    }
   }
 })
 
@@ -3217,6 +3341,10 @@ async function init(): Promise<void> {
   state.settings = boot.settings
   state.lastSettingsMtime = boot.settingsMtime
   state.shaderCache = boot.shaderCache
+  state.customProfiles =
+    Array.isArray(boot.customProfiles) && boot.customProfiles.length === 5
+      ? boot.customProfiles
+      : [null, null, null, null, null]
 
   // First paint immediately shows hardware, settings, and live shader gate (< 50 ms).
   render()

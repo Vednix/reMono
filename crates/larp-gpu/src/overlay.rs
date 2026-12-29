@@ -24,8 +24,9 @@ pub mod perf;
 pub mod perf_ui;
 pub(crate) mod sensors;
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,13 +113,14 @@ enum Place {
 const PLACES: [Place; 4] = [Place::Start, Place::Top, Place::Corner, Place::Middle];
 
 /// Content stored in an overlay slot: classic grid `Panel`, Neon Sunset Glass
-/// F10 `MenuView`, F9 `PerfView`, or top-center `PipelineToast`.
+/// F10 `MenuView`, F9 `PerfView`, top-center `PipelineToast`, or hotkey `NoticeToast`.
 #[derive(Clone)]
 pub(crate) enum OverlayItem {
     Classic(Panel),
     Menu(menu_ui::MenuView),
     Perf(perf_ui::PerfView),
     Toast(perf_ui::PipelineToast),
+    Notice(perf_ui::NoticeToast),
 }
 
 /// A place's panel: whether it shows, and the panel with its number (one
@@ -233,14 +235,142 @@ fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], d
     None
 }
 
+/// Whether the `"Compiling Pipelines"` progress pill currently owns `Place::Top`.
+/// Hotkey toasts never overwrite or clear `Place::Top` while this is active.
+static PIPELINE_TOAST_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const HOTKEY_TOAST_DURATION: Duration = Duration::from_millis(3500);
+const HOTKEY_TOAST_TICK: Duration = Duration::from_millis(75);
+
+#[derive(Clone)]
+struct ActiveNotice {
+    keycap: String,
+    label: String,
+    status: String,
+    active_tone: bool,
+    expires: Instant,
+    duration: Duration,
+}
+
+impl ActiveNotice {
+    fn to_toast(&self, now: Instant) -> Option<perf_ui::NoticeToast> {
+        let left = self.expires.checked_duration_since(now)?;
+        let total = self.duration.as_secs_f32().max(0.001);
+        Some(perf_ui::NoticeToast {
+            keycap: self.keycap.clone(),
+            label: self.label.clone(),
+            status: self.status.clone(),
+            active_tone: self.active_tone,
+            fraction: (left.as_secs_f32() / total).clamp(0.0, 1.0),
+        })
+    }
+}
+
+static HOTKEY_NOTICE: (Mutex<Option<ActiveNotice>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+fn ensure_hotkey_toast_thread() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("remono-hotkey-toast".into())
+            .spawn(|| {
+                let (lock, cv) = &HOTKEY_NOTICE;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let Some(active) = guard.clone() else {
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if let Some(toast) = active.to_toast(now) {
+                        drop(guard);
+                        if !PIPELINE_TOAST_ACTIVE.load(Ordering::Acquire) {
+                            put_item(Place::Top, OverlayItem::Notice(toast));
+                        }
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let wait = active
+                            .expires
+                            .saturating_duration_since(Instant::now())
+                            .min(HOTKEY_TOAST_TICK);
+                        if !wait.is_zero() {
+                            guard = cv
+                                .wait_timeout(guard, wait)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    } else {
+                        *guard = None;
+                        drop(guard);
+                        if !PIPELINE_TOAST_ACTIVE.load(Ordering::Acquire) {
+                            take_away(Place::Top);
+                        }
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            });
+    });
+}
+
+/// Shows a persistent (~3.5 s) Neon Sunset Glass hotkey notification pill at
+/// top center, matching the `"Compiling Pipelines"` card style with a smooth
+/// countdown bar. Coexists cleanly with pipeline compilation progress.
+pub fn show_hotkey_toast(keycap: &str, label: &str, status: &str, active_tone: bool) {
+    ensure_hotkey_toast_thread();
+    let now = Instant::now();
+    let active = ActiveNotice {
+        keycap: keycap.to_owned(),
+        label: label.to_owned(),
+        status: status.to_owned(),
+        active_tone,
+        expires: now + HOTKEY_TOAST_DURATION,
+        duration: HOTKEY_TOAST_DURATION,
+    };
+    let immediate = active.to_toast(now);
+    {
+        let (lock, cv) = &HOTKEY_NOTICE;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(active);
+        cv.notify_one();
+    }
+    if !PIPELINE_TOAST_ACTIVE.load(Ordering::Acquire)
+        && let Some(toast) = immediate
+    {
+        put_item(Place::Top, OverlayItem::Notice(toast));
+    }
+}
+
+/// Localized `Alt + Enter` display-mode notification toast.
+pub(crate) fn notify_display_mode(borderless: bool) {
+    let pt = limiter::portuguese();
+    let (label, status) = match (pt, borderless) {
+        (true, true) => ("Modo de Tela · Alt+Enter alterna", "TELA CHEIA"),
+        (true, false) => ("Modo de Tela · Alt+Enter alterna", "JANELA"),
+        (false, true) => ("Display Mode · Alt+Enter toggles", "FULLSCREEN"),
+        (false, false) => ("Display Mode · Alt+Enter toggles", "WINDOWED"),
+    };
+    show_hotkey_toast("ALT+ENTER", label, status, borderless);
+}
+
 /// Shows a modern Neon Sunset Glass progress pill at top center.
 pub(crate) fn show_toast_at_top(toast: perf_ui::PipelineToast) {
+    PIPELINE_TOAST_ACTIVE.store(true, Ordering::Release);
     put_item(Place::Top, OverlayItem::Toast(toast));
 }
 
-/// Shows no panel at the top from the next present on.
+/// Shows no pipeline toast at the top from the next present on (restoring any
+/// unexpired hotkey notification pill).
 pub(crate) fn hide_top() {
-    take_away(Place::Top);
+    PIPELINE_TOAST_ACTIVE.store(false, Ordering::Release);
+    let restored = HOTKEY_NOTICE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|n| n.to_toast(Instant::now()));
+    if let Some(toast) = restored {
+        put_item(Place::Top, OverlayItem::Notice(toast));
+    } else {
+        take_away(Place::Top);
+    }
 }
 
 fn start_panel() -> Panel {
@@ -1170,6 +1300,11 @@ fn picture(
             let inset = ((18.0 * height as f32 / 1080.0).round() as u32).clamp(10, 36);
             Some((number, DrawnContent::Floating(pic, false), inset))
         }
+        OverlayItem::Notice(toast) => {
+            let pic = perf_ui::render_notice_toast(&toast, width, height);
+            let inset = ((18.0 * height as f32 / 1080.0).round() as u32).clamp(10, 36);
+            Some((number, DrawnContent::Floating(pic, false), inset))
+        }
         OverlayItem::Classic(panel) => {
             let look = look_of(&panel)?;
             let inset = if place == Place::Middle { 0 } else { look.px(16) };
@@ -1386,7 +1521,7 @@ mod copy {
                     prepare(host, &picture, format, texel(format)?, inset)
                 }
             }
-            OverlayItem::Menu(_) | OverlayItem::Toast(_) => None,
+            OverlayItem::Menu(_) | OverlayItem::Toast(_) | OverlayItem::Notice(_) => None,
         }
     }
 

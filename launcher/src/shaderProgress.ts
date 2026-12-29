@@ -44,20 +44,24 @@ export function progressTitle(sp: ShaderProgressEvent, lang: Lang): string {
     case 'preparing':
       return en ? 'Checking the local cache...' : 'Verificando o cache local...'
     case 'translate':
-      return en ? `Step 1 of 2 · Translating the game's shaders (${tier})` : `Passo 1 de 2 · Traduzindo os shaders do jogo (${tier})`
+      return en ? `Step 1 of 3 · Translating the game's shaders (${tier})` : `Passo 1 de 3 · Traduzindo os shaders do jogo (${tier})`
     case 'catalog':
-      return en ? `Step 2 of 2 · Building the pipeline list (${tier})` : `Passo 2 de 2 · Montando a lista de pipelines (${tier})`
+      return en ? `Step 2 of 3 · Building the pipeline list (${tier})` : `Passo 2 de 3 · Montando a lista de pipelines (${tier})`
     case 'warm': {
       if (sp.phase && sp.phase >= 1 && sp.phase <= PHASES.length) {
         const totalPhases = tierPhaseCount(sp.tier)
         const shownPhase = Math.min(sp.phase, totalPhases)
         const name = PHASES[shownPhase - 1][en ? 0 : 1]
         return en
-          ? `Step 2 of 2 · Phase ${shownPhase} of ${totalPhases}: ${name} (${tier})`
-          : `Passo 2 de 2 · Fase ${shownPhase} de ${totalPhases}: ${name} (${tier})`
+          ? `Step 2 of 3 · Phase ${shownPhase} of ${totalPhases}: ${name} (${tier})`
+          : `Passo 2 de 3 · Fase ${shownPhase} de ${totalPhases}: ${name} (${tier})`
       }
-      return en ? `Step 2 of 2 · Preparing pipelines for your GPU (${tier})` : `Passo 2 de 2 · Preparando pipelines para sua GPU (${tier})`
+      return en ? `Step 2 of 3 · Preparing pipelines for your GPU (${tier})` : `Passo 2 de 3 · Preparando pipelines para sua GPU (${tier})`
     }
+    case 'finalizing':
+      return en
+        ? 'Step 3 of 3 · Saving cache to disk & finalizing manifest...'
+        : 'Passo 3 de 3 · Salvando cache no disco e finalizando manifesto...'
     case 'done':
       return en ? 'Shaders compiled and ready to play!' : 'Shaders compilados e prontos para jogar!'
     case 'paused':
@@ -70,6 +74,9 @@ export function progressTitle(sp: ShaderProgressEvent, lang: Lang): string {
 }
 
 export function dockText(sp: ShaderProgressEvent, lang: Lang): string {
+  if (sp.stage === 'finalizing') {
+    return progressTitle(sp, lang)
+  }
   const pct = sp.total > 0 ? Math.round((sp.done / sp.total) * 100) : 0
   return `${progressTitle(sp, lang)} (${pct}% · ETA ${fmtEta(sp.etaSeconds)})`
 }

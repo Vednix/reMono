@@ -90,9 +90,22 @@ impl GpuSensors {
         self.throttle & (NVML_HW_THERMAL | NVML_SW_THERMAL) != 0
     }
 
-    /// True when the GPU driver reports a hardware power brake or software power cap.
+    /// True when board power is genuinely near the enforced TDP limit (>= 90%),
+    /// preventing transient sub-millisecond `NVML_SW_POWER` pulses from
+    /// false-alarming `GPU POWER` when average draw is well below TDP
+    /// (e.g. 195 / 300 W).
+    pub(crate) fn power_near_limit(&self) -> bool {
+        match (self.power_w, self.limit_w) {
+            (Some(p), Some(lim)) if lim > 0.0 => p >= lim * 0.90,
+            _ => true,
+        }
+    }
+
+    /// True when the GPU driver reports a hardware power brake or a software
+    /// power cap while actually drawing >= 90% of the enforced power limit.
     pub(crate) fn is_power_throttling(&self) -> bool {
-        self.throttle & (NVML_SW_POWER | NVML_HW_POWER_BRAKE) != 0
+        (self.throttle & NVML_HW_POWER_BRAKE != 0)
+            || ((self.throttle & NVML_SW_POWER != 0) && self.power_near_limit())
     }
 
     /// True when hardware thermal or power-brake protection is engaged.
@@ -107,7 +120,7 @@ impl GpuSensors {
             Some("Temperature")
         } else if self.throttle & NVML_HW_POWER_BRAKE != 0 {
             Some("Power brake")
-        } else if self.throttle & NVML_SW_POWER != 0 {
+        } else if (self.throttle & NVML_SW_POWER != 0) && self.power_near_limit() {
             Some("Power limit")
         } else if self.throttle & NVML_HW_SLOWDOWN != 0 {
             Some("Hardware slowdown")
@@ -1041,6 +1054,25 @@ mod tests {
         assert_eq!(with(0x1).throttle_text(), None);
         assert!(with(0x40).is_thermal_throttling());
         assert!(with(0x4).is_power_throttling());
+
+        // Transient NVML_SW_POWER bit well below TDP (e.g. 195 / 300 W) must NOT false-alarm.
+        let low_draw = GpuSensors {
+            throttle: NVML_SW_POWER,
+            power_w: Some(195.0),
+            limit_w: Some(300.0),
+            ..GpuSensors::default()
+        };
+        assert!(!low_draw.is_power_throttling());
+        assert_eq!(low_draw.throttle_text(), None);
+
+        // Real power cap at >= 90% TDP or hardware power brake MUST still report.
+        let real_cap = GpuSensors { power_w: Some(285.0), ..low_draw };
+        assert!(real_cap.is_power_throttling());
+        assert_eq!(real_cap.throttle_text(), Some("Power limit"));
+
+        let hw_brake = GpuSensors { throttle: NVML_HW_POWER_BRAKE, ..low_draw };
+        assert!(hw_brake.is_power_throttling());
+        assert_eq!(hw_brake.throttle_text(), Some("Power brake"));
     }
 
     #[test]
