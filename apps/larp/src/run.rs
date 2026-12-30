@@ -329,6 +329,9 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::tree_fade(&hash, image.base());
+    crate::gi_ultra::install(&hash, image.base());
+    crate::quick_wins::install(&hash, image.base());
+    unsafe { larp_hle::pause_menu::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

@@ -8,6 +8,7 @@ import type {
   CustomProfileInfo,
   Definition,
   Hardware,
+  InspectedGitMod,
   Lang,
   LogFilter,
   ModConfigPayload,
@@ -93,6 +94,9 @@ export interface AppState {
   forceRetranslate: boolean
   promptShaderTierChoice: boolean
   shaderProgress: ShaderProgressEvent | null
+  gitModUrl?: string
+  gitModAsset?: string
+  inspectedGitMod?: InspectedGitMod | null
   verifyReport: CacheVerifyReport | null
   /** Cache maintenance running now; its button shows progress and both are locked. */
   cacheTask: 'verify' | 'repair' | null

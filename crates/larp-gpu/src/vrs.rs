@@ -162,7 +162,10 @@ pub(crate) fn init(device: &ID3D12Device, vram_bytes: u64) {
     let req = parse_requested(std::env::var("LARP_VRS").ok().as_deref());
     let mode = resolve_mode(req, tier, tile_size, vram_bytes);
     let vertex = crate::enabled_by_default("LARP_VRS_VERTEX");
-    let distant_windows = crate::enabled_by_default("LARP_VRS_DISTANT_WINDOWS");
+    let distant_windows = crate::remono_enabled_by_default(
+        "LARP_REMONO_VRS_DISTANT_WINDOWS",
+        Some("LARP_VRS_DISTANT_WINDOWS"),
+    );
 
     TILE_SIZE.store(tile_size, Relaxed);
     VERTEX_ON.store(vertex, Relaxed);

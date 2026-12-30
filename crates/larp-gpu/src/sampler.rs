@@ -112,8 +112,7 @@ fn parse_aniso_16x_policy(raw: Option<&str>, ultra_tight: bool) -> bool {
 fn aniso_16x_env_override() -> Option<bool> {
     static ENV_OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ENV_OVERRIDE.get_or_init(|| {
-        match std::env::var("LARP_ANISO_16X")
-            .ok()
+        match crate::remono_env("LARP_REMONO_ANISO_16X", Some("LARP_ANISO_16X"))
             .as_deref()
             .map(str::trim)
             .map(str::to_ascii_lowercase)

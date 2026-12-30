@@ -260,11 +260,34 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
-pub(crate) fn enabled_by_default(name: &str) -> bool {
-    !std::env::var(name).is_ok_and(|value| {
+pub(crate) fn remono_env(canonical: &str, legacy: Option<&str>) -> Option<String> {
+    std::env::var(canonical)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            legacy
+                .and_then(|k| std::env::var(k).ok())
+                .filter(|v| !v.trim().is_empty())
+        })
+}
+
+pub(crate) fn remono_enabled_by_default(canonical: &str, legacy: Option<&str>) -> bool {
+    !remono_env(canonical, legacy).is_some_and(|value| {
         let value = value.trim();
-        value == "0" || value.eq_ignore_ascii_case("off")
+        value == "0"
+            || value.eq_ignore_ascii_case("off")
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("no")
     })
+}
+
+pub(crate) fn enabled_by_default(name: &str) -> bool {
+    remono_enabled_by_default(name, None)
+}
+
+/// True when host ray tracing is currently disabled (e.g. `LARP_RT=off` or non-RT GPU).
+pub fn rt_off() -> bool {
+    rt::off()
 }
 
 /// The identity of the shader translator's sources (the translation cache's

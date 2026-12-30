@@ -33,8 +33,8 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_keys,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MODE_TOGGLE, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP,
+    input, input_with_keys, open_from_pause_menu,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -134,6 +134,15 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+
+// Tracks whether the effective settings block has Global Illumination set to Ultra (3)
+// so `gi_ultra` only clears the half-grid upscale flag while Ultra is actually active.
+static ACTIVE_GI_ULTRA: AtomicBool = AtomicBool::new(false);
+
+/// True when the last applied settings block has `global_illumination_quality == Ultra (3)`.
+pub fn gi_ultra_active() -> bool {
+    ACTIVE_GI_ULTRA.load(Ordering::Relaxed)
+}
 
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
 pub fn first_person_fov() -> Option<f32> {
@@ -266,7 +275,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingColorTone => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -307,6 +316,7 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlss::nr::ask(on);
         }
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NeuralRenderingColorTone => larp_gpu::dlss::nr::ask_color_tone(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -345,7 +355,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingColorTone => larp_gpu::dlss::nr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -836,6 +846,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingColorTone
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::DlssPreset
@@ -878,6 +889,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingColorTone
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::DlssPreset
@@ -1021,6 +1033,9 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    // SAFETY: block is BLOCK_SIZE bytes and global_illumination_quality sits at +0x4A8.
+    let gi_level = unsafe { block.add(0x4A8).cast::<i32>().read_unaligned() };
+    ACTIVE_GI_ULTRA.store(gi_level == 3, Ordering::Relaxed);
     publish_overlay_summary(&s.opts);
     if first {
         println!(

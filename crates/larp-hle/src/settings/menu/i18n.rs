@@ -573,85 +573,208 @@ pub(super) fn no_hooks_note(lang: Lang) -> String {
     }
 }
 
-pub(super) fn hints_browse(lang: Lang) -> Vec<(String, String)> {
-    match lang {
-        Lang::En => vec![
-            ("Up/Down".into(), "Move".into()),
-            ("Left/Right".into(), "Change".into()),
-            ("Tab / LB RB".into(), "Category".into()),
-            ("Esc / F10".into(), "Close".into()),
-            ("Mouse".into(), "Click Value for List · Scroll · Right-Click".into()),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HintDevice {
+    KeyboardMouse,
+    PlayStation,
+    Xbox,
+}
+
+pub(super) fn hints_browse(device: HintDevice, lang: Lang) -> Vec<(String, String)> {
+    match (device, lang) {
+        (HintDevice::PlayStation, Lang::En) => vec![
+            ("D-Pad".into(), "Move".into()),
+            ("◀▶".into(), "Change".into()),
+            ("L1 R1".into(), "Tab".into()),
+            ("△".into(), "Simple".into()),
+            ("○".into(), "Close".into()),
         ],
-        Lang::PtBr => vec![
-            ("Cima/Baixo".into(), "Mover".into()),
-            ("Esq./Dir.".into(), "Alterar".into()),
-            ("Tab / LB RB".into(), "Aba".into()),
-            ("Esc / F10".into(), "Fechar".into()),
-            ("Mouse".into(), "Clique no Valor p/ Lista · Scroll · Botão Dir.".into()),
+        (HintDevice::PlayStation, Lang::PtBr) => vec![
+            ("D-Pad".into(), "Mover".into()),
+            ("◀▶".into(), "Alterar".into()),
+            ("L1 R1".into(), "Aba".into()),
+            ("△".into(), "Simples".into()),
+            ("○".into(), "Fechar".into()),
+        ],
+        (HintDevice::Xbox, Lang::En) => vec![
+            ("D-Pad".into(), "Move".into()),
+            ("◀▶".into(), "Change".into()),
+            ("LB RB".into(), "Tab".into()),
+            ("Y".into(), "Simple".into()),
+            ("B".into(), "Close".into()),
+        ],
+        (HintDevice::Xbox, Lang::PtBr) => vec![
+            ("D-Pad".into(), "Mover".into()),
+            ("◀▶".into(), "Alterar".into()),
+            ("LB RB".into(), "Aba".into()),
+            ("Y".into(), "Simples".into()),
+            ("B".into(), "Fechar".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::En) => vec![
+            ("↑↓".into(), "Move".into()),
+            ("←→".into(), "Change".into()),
+            ("Tab".into(), "Tab".into()),
+            ("M".into(), "Simple".into()),
+            ("Esc · F10".into(), "Close".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::PtBr) => vec![
+            ("↑↓".into(), "Mover".into()),
+            ("←→".into(), "Alterar".into()),
+            ("Tab".into(), "Aba".into()),
+            ("M".into(), "Simples".into()),
+            ("Esc · F10".into(), "Fechar".into()),
         ],
     }
 }
 
-pub(super) fn hints_simple(lang: Lang) -> Vec<(String, String)> {
-    match lang {
-        Lang::En => vec![
+pub(super) fn hints_simple(device: HintDevice, lang: Lang) -> Vec<(String, String)> {
+    match (device, lang) {
+        (HintDevice::PlayStation, Lang::En) => vec![
+            ("✕".into(), "Change".into()),
+            ("L1 R1".into(), "Tabs".into()),
+            ("△".into(), "Adv".into()),
+            ("○".into(), "Close".into()),
+        ],
+        (HintDevice::PlayStation, Lang::PtBr) => vec![
+            ("✕".into(), "Alterar".into()),
+            ("L1 R1".into(), "Abas".into()),
+            ("△".into(), "Avançado".into()),
+            ("○".into(), "Fechar".into()),
+        ],
+        (HintDevice::Xbox, Lang::En) => vec![
+            ("A".into(), "Change".into()),
+            ("LB RB".into(), "Tabs".into()),
+            ("Y".into(), "Adv".into()),
+            ("B".into(), "Close".into()),
+        ],
+        (HintDevice::Xbox, Lang::PtBr) => vec![
+            ("A".into(), "Alterar".into()),
+            ("LB RB".into(), "Abas".into()),
+            ("Y".into(), "Avançado".into()),
+            ("B".into(), "Fechar".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::En) => vec![
             ("Enter".into(), "Change".into()),
-            ("Esc".into(), "Close".into()),
-            ("M".into(), "Simple / Adv".into()),
             ("Tab".into(), "Tabs".into()),
+            ("M".into(), "Adv".into()),
+            ("Esc · F10".into(), "Close".into()),
         ],
-        Lang::PtBr => vec![
+        (HintDevice::KeyboardMouse, Lang::PtBr) => vec![
             ("Enter".into(), "Alterar".into()),
-            ("Esc".into(), "Fechar".into()),
-            ("M".into(), "Modo".into()),
             ("Tab".into(), "Abas".into()),
+            ("M".into(), "Avançado".into()),
+            ("Esc · F10".into(), "Fechar".into()),
         ],
     }
 }
 
-pub(super) fn hints_dropdown(lang: Lang) -> Vec<(String, String)> {
-    match lang {
-        Lang::En => vec![
-            ("Up/Down / Wheel".into(), "Browse List".into()),
+pub(super) fn hints_dropdown(device: HintDevice, lang: Lang) -> Vec<(String, String)> {
+    match (device, lang) {
+        (HintDevice::PlayStation, Lang::En) => vec![
+            ("D-Pad".into(), "Browse".into()),
+            ("✕".into(), "Select".into()),
+            ("○".into(), "Cancel".into()),
+        ],
+        (HintDevice::PlayStation, Lang::PtBr) => vec![
+            ("D-Pad".into(), "Navegar".into()),
+            ("✕".into(), "Selecionar".into()),
+            ("○".into(), "Cancelar".into()),
+        ],
+        (HintDevice::Xbox, Lang::En) => vec![
+            ("D-Pad".into(), "Browse".into()),
+            ("A".into(), "Select".into()),
+            ("B".into(), "Cancel".into()),
+        ],
+        (HintDevice::Xbox, Lang::PtBr) => vec![
+            ("D-Pad".into(), "Navegar".into()),
+            ("A".into(), "Selecionar".into()),
+            ("B".into(), "Cancelar".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::En) => vec![
+            ("↑↓ / Wheel".into(), "Browse".into()),
             ("Click / Enter".into(), "Select".into()),
             ("Esc / Right-Click".into(), "Cancel".into()),
         ],
-        Lang::PtBr => vec![
-            ("Cima/Baixo / Scroll".into(), "Navegar".into()),
+        (HintDevice::KeyboardMouse, Lang::PtBr) => vec![
+            ("↑↓ / Scroll".into(), "Navegar".into()),
             ("Clique / Enter".into(), "Selecionar".into()),
             ("Esc / Botão Dir.".into(), "Cancelar".into()),
         ],
     }
 }
 
-pub(super) fn hints_edit(lang: Lang) -> Vec<(String, String)> {
-    match lang {
-        Lang::En => vec![
-            ("Left/Right".into(), "Choose".into()),
-            ("Enter / A".into(), "Apply".into()),
-            ("Esc / B".into(), "Cancel".into()),
+pub(super) fn hints_edit(device: HintDevice, lang: Lang) -> Vec<(String, String)> {
+    match (device, lang) {
+        (HintDevice::PlayStation, Lang::En) => vec![
+            ("◀▶".into(), "Choose".into()),
+            ("✕".into(), "Apply".into()),
+            ("○".into(), "Cancel".into()),
         ],
-        Lang::PtBr => vec![
-            ("Esq./Dir.".into(), "Escolher".into()),
-            ("Enter / A".into(), "Aplicar".into()),
-            ("Esc / B".into(), "Cancelar".into()),
+        (HintDevice::PlayStation, Lang::PtBr) => vec![
+            ("◀▶".into(), "Escolher".into()),
+            ("✕".into(), "Aplicar".into()),
+            ("○".into(), "Cancelar".into()),
+        ],
+        (HintDevice::Xbox, Lang::En) => vec![
+            ("◀▶".into(), "Choose".into()),
+            ("A".into(), "Apply".into()),
+            ("B".into(), "Cancel".into()),
+        ],
+        (HintDevice::Xbox, Lang::PtBr) => vec![
+            ("◀▶".into(), "Escolher".into()),
+            ("A".into(), "Aplicar".into()),
+            ("B".into(), "Cancelar".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::En) => vec![
+            ("←→".into(), "Choose".into()),
+            ("Enter".into(), "Apply".into()),
+            ("Esc".into(), "Cancel".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::PtBr) => vec![
+            ("←→".into(), "Escolher".into()),
+            ("Enter".into(), "Aplicar".into()),
+            ("Esc".into(), "Cancelar".into()),
         ],
     }
 }
 
-pub(super) fn hints_fov(lang: Lang) -> Vec<(String, String)> {
-    match lang {
-        Lang::En => vec![
-            ("Left/Right".into(), "Adjust".into()),
-            ("Down".into(), "Reset".into()),
-            ("Enter / A".into(), "Save".into()),
-            ("Esc / B".into(), "Cancel".into()),
+pub(super) fn hints_fov(device: HintDevice, lang: Lang) -> Vec<(String, String)> {
+    match (device, lang) {
+        (HintDevice::PlayStation, Lang::En) => vec![
+            ("◀▶".into(), "Adjust".into()),
+            ("▼".into(), "Reset".into()),
+            ("✕".into(), "Save".into()),
+            ("○".into(), "Cancel".into()),
         ],
-        Lang::PtBr => vec![
-            ("Esq./Dir.".into(), "Ajustar".into()),
+        (HintDevice::PlayStation, Lang::PtBr) => vec![
+            ("◀▶".into(), "Ajustar".into()),
+            ("▼".into(), "Padrão".into()),
+            ("✕".into(), "Salvar".into()),
+            ("○".into(), "Cancelar".into()),
+        ],
+        (HintDevice::Xbox, Lang::En) => vec![
+            ("◀▶".into(), "Adjust".into()),
+            ("▼".into(), "Reset".into()),
+            ("A".into(), "Save".into()),
+            ("B".into(), "Cancel".into()),
+        ],
+        (HintDevice::Xbox, Lang::PtBr) => vec![
+            ("◀▶".into(), "Ajustar".into()),
+            ("▼".into(), "Padrão".into()),
+            ("A".into(), "Salvar".into()),
+            ("B".into(), "Cancelar".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::En) => vec![
+            ("←→".into(), "Adjust".into()),
+            ("Down".into(), "Reset".into()),
+            ("Enter".into(), "Save".into()),
+            ("Esc".into(), "Cancel".into()),
+        ],
+        (HintDevice::KeyboardMouse, Lang::PtBr) => vec![
+            ("←→".into(), "Ajustar".into()),
             ("Baixo".into(), "Padrão".into()),
-            ("Enter / A".into(), "Salvar".into()),
-            ("Esc / B".into(), "Cancelar".into()),
+            ("Enter".into(), "Salvar".into()),
+            ("Esc".into(), "Cancelar".into()),
         ],
     }
 }
@@ -674,6 +797,16 @@ pub(super) fn hints_rebind(lang: Lang) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_adapt_to_keyboard_playstation_and_xbox() {
+        let kbd = hints_simple(HintDevice::KeyboardMouse, Lang::PtBr);
+        let ps = hints_simple(HintDevice::PlayStation, Lang::PtBr);
+        let xb = hints_simple(HintDevice::Xbox, Lang::PtBr);
+        assert!(kbd.iter().any(|(k, _)| k == "M"));
+        assert!(ps.iter().any(|(k, _)| k == "✕") && ps.iter().any(|(k, _)| k == "△"));
+        assert!(xb.iter().any(|(k, _)| k == "A") && xb.iter().any(|(k, _)| k == "Y"));
+    }
 
     #[test]
     fn title_case_preserves_technical_acronyms() {

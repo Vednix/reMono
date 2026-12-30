@@ -457,13 +457,14 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
     ];
-    const BUTTONS: [(u32, u32); 8] = [
+    const BUTTONS: [(u32, u32); 9] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
         (RIGHT, menu::RIGHT),
         (A, menu::CONFIRM),
         (B, menu::BACK),
+        (Y, menu::MODE_TOGGLE),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
@@ -480,6 +481,19 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     }
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    // Intercept a fresh Confirm press on our injected native Pause Menu row
+    // ("Menu reMono" / "reMono Menu") so it opens F10 instead of Settings.
+    static PAUSE_CONFIRM_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let confirm_down = (held & menu::CONFIRM) != 0;
+    let confirm_pressed = confirm_down && !PAUSE_CONFIRM_HELD.swap(confirm_down, Ordering::Relaxed);
+    if !confirm_down {
+        PAUSE_CONFIRM_HELD.store(false, Ordering::Relaxed);
+    }
+    if confirm_pressed && !mnk::MENU_OPEN.load(Ordering::Relaxed) && crate::pause_menu::confirm() {
+        menu::open_from_pause_menu();
+        mnk::MENU_OPEN.store(true, Ordering::Relaxed);
+        return (PadState::default(), Vec::new());
+    }
     let taken = menu::input_with_keys(held, anything, &raw_vks);
     keys.retain(|key| key.virtual_key != 0x76);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);

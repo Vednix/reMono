@@ -53,6 +53,9 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
+    /// Original chrominance blend for DLSS 5 neural rendering
+    /// (`larp_gpu::dlss::nr::ask_color_tone`): 0.0..=1.0.
+    NeuralRenderingColorTone,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -107,6 +110,7 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralRenderingColorTone => Some("0%"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -138,6 +142,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingColorTone
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::DlssPreset
@@ -560,6 +565,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "neural_rendering_color_tone",
+        page: Page::Picture,
+        label: "Neural Rendering color tone",
+        about: "Preserves original surface color while keeping DLSS 5 lighting and micro-detail (helps wet roads and skin).",
+        target: Target::NeuralRenderingColorTone,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("LARP_REMONO_NR_COLOR_TONE"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -855,6 +870,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
+    untested("volumetrics_raymarch_quality", "Volumetric raymarch quality", "Quality of volumetric fog raymarching (real GPU cost on 4-6 GB GPUs).", 0x5e4, Kind::I32, QUALITY, When::Reset),
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),

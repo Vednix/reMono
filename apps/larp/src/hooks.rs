@@ -1240,6 +1240,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    crate::gi_ultra::frame_begins();
     original(token)
 }
 
@@ -2516,10 +2517,12 @@ fn parse_tree_fade_choice(raw: Option<&str>) -> Option<(usize, f32)> {
 /// Extends tree LOD crossfade distance from 5 m to 10 m (default) or 15 m on
 /// retail build 1.0.2.1 (`LARP_TREE_FADE=0|5` keeps stock 5 m; `=15` uses 15 m).
 pub fn tree_fade(blake3_hex: &str, base: usize) {
-    let Some((target_rva, meters)) =
-        parse_tree_fade_choice(std::env::var("LARP_TREE_FADE").ok().as_deref())
-    else {
-        tracing::info!("hook: tree LOD crossfade kept at stock 5 m (LARP_TREE_FADE)");
+    let raw_fade = std::env::var("LARP_REMONO_TREE_FADE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("LARP_TREE_FADE").ok().filter(|v| !v.trim().is_empty()));
+    let Some((target_rva, meters)) = parse_tree_fade_choice(raw_fade.as_deref()) else {
+        tracing::info!("hook: tree LOD crossfade kept at stock 5 m (LARP_REMONO_TREE_FADE)");
         return;
     };
     if larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()).is_none() {

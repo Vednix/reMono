@@ -89,11 +89,55 @@ pub struct ModReleaseNotes {
     pub html_url: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CustomModLayout {
+    DllAsi,
+    ViseBundle,
+    CompanionFolder,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomModEntry {
+    pub id: String,
+    pub name: String,
+    pub repo_url: String,
+    pub layout: CustomModLayout,
+    pub version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub enabled: bool,
+    pub files: Vec<String>,
+    pub folder: Option<PathBuf>,
+    pub asset_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedGitAsset {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedGitMod {
+    pub slug: String,
+    pub suggested_name: String,
+    pub repo_url: String,
+    pub tag_name: String,
+    pub body: String,
+    pub html_url: Option<String>,
+    pub assets: Vec<InspectedGitAsset>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModsPayload {
     pub mods_dir: PathBuf,
     pub curated: Vec<ModEntry>,
+    pub custom: Vec<CustomModEntry>,
     pub local_files: Vec<LocalModFile>,
     pub root_proxy_files: Vec<RootProxyMod>,
     pub fastermp_detected: bool,
@@ -138,6 +182,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: u64,
 }
 
 struct CuratedSpec {
@@ -404,10 +450,20 @@ pub fn list(base: &Path, config: &Config) -> ModsPayload {
         }
     });
     let root_proxy_files = scan_root_proxy_files(base);
+    let custom = load_custom_mods(base)
+        .into_iter()
+        .map(|mut cm| {
+            cm.latest_version = latest_map.get(&cm.id).cloned();
+            cm.update_available =
+                is_mod_update_available(cm.version.as_deref(), cm.latest_version.as_deref());
+            cm
+        })
+        .collect();
 
     ModsPayload {
         mods_dir: mdir,
         curated,
+        custom,
         local_files,
         root_proxy_files,
         fastermp_detected,
@@ -489,20 +545,22 @@ pub fn disable_root_proxy_mods(base: &Path, config: &Config) -> Result<ModsPaylo
     Ok(list(base, config))
 }
 
-/// Fetches the latest release notes for a curated mod before the user confirms updating.
+/// Fetches the latest release notes for a curated or user-imported mod before updating.
 pub fn fetch_mod_release_notes(base: &Path, config: &Config, id: &str) -> Result<ModReleaseNotes> {
-    let spec = CURATED
-        .iter()
-        .find(|s| s.id == id)
-        .context("Mod desconhecido")?;
-    let remote = load_remote_registry(base);
-    let repo_url = config
-        .mod_repo_overrides
-        .get(id)
-        .cloned()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| remote.mods.get(id).cloned().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| spec.default_repo.to_owned());
+    let repo_url = if let Some(spec) = CURATED.iter().find(|s| s.id == id) {
+        let remote = load_remote_registry(base);
+        config
+            .mod_repo_overrides
+            .get(id)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| remote.mods.get(id).cloned().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| spec.default_repo.to_owned())
+    } else if let Some(cm) = load_custom_mods(base).into_iter().find(|m| m.id == id) {
+        cm.repo_url
+    } else {
+        bail!("Mod desconhecido: {id}");
+    };
     let api_url = release_api_from_url(&repo_url)?;
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(12))
@@ -665,6 +723,28 @@ pub fn check_updates(base: &Path, config: &Config) -> Result<ModsPayload> {
             && !rel.tag_name.trim().is_empty()
         {
             cache.insert(spec.id.to_owned(), rel.tag_name.trim().to_owned());
+        }
+    }
+
+    for cm in load_custom_mods(base) {
+        let Ok(api_url) = release_api_from_url(&cm.repo_url) else {
+            continue;
+        };
+        let Ok(resp) = client
+            .get(&api_url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(body) = resp.text()
+            && let Ok(rel) = serde_json::from_str::<GhRelease>(&body)
+            && !rel.tag_name.trim().is_empty()
+        {
+            cache.insert(cm.id, rel.tag_name.trim().to_owned());
         }
     }
 
@@ -1012,9 +1092,349 @@ pub fn save_mod_config(base: &Path, id: &str, updates: Vec<ModConfigEntry>) -> R
     load_mod_config(base, id)
 }
 
+fn custom_mods_path(base: &Path) -> PathBuf {
+    base.join("mods-custom.json")
+}
+
+fn load_custom_mods(base: &Path) -> Vec<CustomModEntry> {
+    fs::read_to_string(custom_mods_path(base))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_custom_mods(base: &Path, items: &[CustomModEntry]) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(items)?;
+    crate::settings::atomic_write(&custom_mods_path(base), &bytes)
+}
+
+/// Normalizes a user-supplied GitHub/Git URL into a safe filesystem slug (`owner-repo`).
+pub fn repo_slug_from_url(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    if let Some(slug) = updater::parse_github_repo(trimmed) {
+        let name = slug.rsplit('/').next().unwrap_or(&slug).to_owned();
+        let safe = slug
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+            .collect::<String>();
+        let clean = safe.trim_matches('-').to_owned();
+        ensure!(!clean.is_empty(), "Slug inválido");
+        return Ok((clean, name));
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 3 && !parts[1].is_empty() && !parts[2].is_empty() {
+            let safe = format!("{}-{}", parts[1], parts[2])
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect::<String>();
+            let clean = safe.trim_matches('-').to_owned();
+            if !clean.is_empty() {
+                return Ok((clean, parts[2].to_owned()));
+            }
+        }
+    }
+    bail!("Use uma URL válida do GitHub ou Git HTTPS (ex.: https://github.com/usuario/repo).")
+}
+
+/// Classifies a zip archive's entry names into `ViseBundle`, `CompanionFolder`, or `DllAsi`.
+pub fn classify_zip_layout(entries: &[String]) -> CustomModLayout {
+    if entries.iter().any(|e| {
+        e.rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("vise.mod.json"))
+    }) {
+        return CustomModLayout::ViseBundle;
+    }
+    if entries.iter().any(|e| {
+        let l = e.to_ascii_lowercase();
+        l.ends_with(".cmd") || l.ends_with(".bat") || l.ends_with(".exe") || l.ends_with(".py")
+    }) {
+        return CustomModLayout::CompanionFolder;
+    }
+    CustomModLayout::DllAsi
+}
+
+/// Inspects the latest release of any user-provided GitHub/Git repository URL
+/// (zero hardcoded third-party repos or game names).
+pub fn inspect_git_mod(repo_url: &str) -> Result<InspectedGitMod> {
+    let (slug, suggested_name) = repo_slug_from_url(repo_url)?;
+    let api_url = release_api_from_url(repo_url)?;
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
+        .user_agent(format!("reMono-Launcher/{}", updater::CURRENT_VERSION))
+        .build()?;
+    let resp = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .with_context(|| format!("Consultando {api_url}"))?;
+    ensure!(resp.status().is_success(), "Servidor Git retornou HTTP {}", resp.status());
+    let body = resp.text().context("Lendo JSON da release")?;
+    let rel: GhRelease = serde_json::from_str(&body).context("Parseando release")?;
+    let assets: Vec<InspectedGitAsset> = rel
+        .assets
+        .into_iter()
+        .filter(|a| {
+            let l = a.name.to_ascii_lowercase();
+            !l.contains("source")
+                && !l.contains("sha256")
+                && (l.ends_with(".zip") || l.ends_with(".dll") || l.ends_with(".asi"))
+        })
+        .map(|a| InspectedGitAsset {
+            name: a.name,
+            size_bytes: a.size,
+        })
+        .collect();
+    Ok(InspectedGitMod {
+        slug,
+        suggested_name,
+        repo_url: repo_url.trim().trim_end_matches('/').to_owned(),
+        tag_name: rel.tag_name,
+        body: rel.body.unwrap_or_default(),
+        html_url: rel.html_url,
+        assets,
+    })
+}
+
+/// Downloads and installs a user-imported mod from any GitHub/Git release URL.
+/// Verifies `SHA256SUMS.txt` when shipped. Pure `.dll`/`.asi` mods install into `mods/`;
+/// bundles (`vise.mod.json` or companion apps/scripts) extract safely into `mods/custom/<slug>/`.
+pub fn install_custom_mod(
+    app: &AppHandle,
+    base: &Path,
+    config: &Config,
+    repo_url: &str,
+    asset_name: Option<&str>,
+    custom_name: Option<&str>,
+) -> Result<ModsPayload> {
+    let (slug, default_name) = repo_slug_from_url(repo_url)?;
+    let id = format!("custom-{slug}");
+    let display_name = custom_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_name)
+        .to_owned();
+    let clean_repo = repo_url.trim().trim_end_matches('/').to_owned();
+
+    emit_mod(app, &id, "fetch", format!("Consultando release em {clean_repo}..."));
+    let api_url = release_api_from_url(&clean_repo)?;
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .user_agent(format!("reMono-Launcher/{}", updater::CURRENT_VERSION))
+        .build()?;
+    let resp = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .with_context(|| format!("Consultando {api_url}"))?;
+    ensure!(resp.status().is_success(), "Servidor Git retornou HTTP {}", resp.status());
+    let body = resp.text().context("Lendo JSON da release")?;
+    let release: GhRelease = serde_json::from_str(&body).context("Parseando release")?;
+
+    let asset = if let Some(wanted) = asset_name.map(str::trim).filter(|s| !s.is_empty()) {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(wanted))
+            .with_context(|| format!("Asset '{wanted}' não encontrado na release {}", release.tag_name))?
+    } else {
+        select_release_asset(&id, &release.assets)
+            .context("Nenhum asset instalável (.zip, .dll ou .asi) encontrado nesta release")?
+    };
+
+    emit_mod(app, &id, "download", format!("Baixando {} ({})...", asset.name, release.tag_name));
+    let mut dl = client.get(&asset.browser_download_url).send()?.error_for_status()?;
+    let mut bytes = Vec::new();
+    dl.read_to_end(&mut bytes)?;
+
+    if let Some(sums_asset) = release.assets.iter().find(|a| {
+        let l = a.name.to_ascii_lowercase();
+        l.contains("sha256") && l.ends_with(".txt")
+    }) {
+        emit_mod(app, &id, "verify", format!("Verificando SHA-256 ({})...", sums_asset.name));
+        if let Ok(r) = client.get(&sums_asset.browser_download_url).send()
+            && r.status().is_success()
+            && let Ok(sums_text) = r.text()
+        {
+            verify_sha256sums(&bytes, &asset.name, &sums_text)?;
+        }
+    }
+
+    let mdir = mods_root(base);
+    fs::create_dir_all(&mdir)?;
+    let lower_name = asset.name.to_ascii_lowercase();
+    let mut files = Vec::new();
+    let mut folder = None;
+    let layout;
+
+    if lower_name.ends_with(".zip") {
+        let mut zf = ZipArchive::new(std::io::Cursor::new(bytes))?;
+        let names: Vec<String> = (0..zf.len())
+            .filter_map(|i| zf.by_index(i).ok().map(|e| e.name().to_owned()))
+            .collect();
+        layout = classify_zip_layout(&names);
+        if layout == CustomModLayout::DllAsi {
+            for i in 0..zf.len() {
+                let mut entry = zf.by_index(i)?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let Some(rel) = safe_rel(entry.name()) else { continue };
+                let fname = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if ext.eq_ignore_ascii_case("dll")
+                    || ext.eq_ignore_ascii_case("asi")
+                    || ext.eq_ignore_ascii_case("ini")
+                    || ext.eq_ignore_ascii_case("json")
+                {
+                    let target = mdir.join(fname);
+                    if !(ext.eq_ignore_ascii_case("ini") && target.is_file()) {
+                        let mut out = File::create(&target)?;
+                        std::io::copy(&mut entry, &mut out)?;
+                    }
+                    files.push(fname.to_owned());
+                }
+            }
+        } else {
+            let dest = mdir.join("custom").join(&slug);
+            fs::create_dir_all(&dest)?;
+            for i in 0..zf.len() {
+                let mut entry = zf.by_index(i)?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let Some(rel) = safe_rel(entry.name()) else { continue };
+                let target = dest.join(&rel);
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                if !(rel.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+                    && target.is_file())
+                {
+                    let mut out = File::create(&target)?;
+                    std::io::copy(&mut entry, &mut out)?;
+                }
+                files.push(format!("custom/{slug}/{}", rel.to_string_lossy()));
+            }
+            folder = Some(dest);
+        }
+    } else {
+        layout = CustomModLayout::DllAsi;
+        let target = mdir.join(&asset.name);
+        fs::write(&target, &bytes)?;
+        files.push(asset.name.clone());
+    }
+
+    let mut items = load_custom_mods(base);
+    items.retain(|m| m.id != id);
+    items.push(CustomModEntry {
+        id: id.clone(),
+        name: display_name.clone(),
+        repo_url: clean_repo,
+        layout,
+        version: Some(release.tag_name.clone()),
+        latest_version: Some(release.tag_name.clone()),
+        update_available: false,
+        enabled: true,
+        files,
+        folder,
+        asset_name: Some(asset.name.clone()),
+    });
+    items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    save_custom_mods(base, &items)?;
+    let mut updates = load_updates_cache(base);
+    updates.insert(id.clone(), release.tag_name.clone());
+    save_updates_cache(base, &updates);
+    emit_mod(app, &id, "done", format!("{display_name} {} instalado!", release.tag_name));
+    Ok(list(base, config))
+}
+
+pub fn toggle_custom_mod(base: &Path, config: &Config, id: &str, enable: bool) -> Result<ModsPayload> {
+    let mut items = load_custom_mods(base);
+    let mdir = mods_root(base);
+    let ddir = mods_disabled_root(base);
+    fs::create_dir_all(&mdir)?;
+    fs::create_dir_all(&ddir)?;
+    if let Some(cm) = items.iter_mut().find(|m| m.id == id) {
+        if cm.layout == CustomModLayout::DllAsi {
+            for f in &cm.files {
+                if f.contains('/') || f.contains('\\') {
+                    continue;
+                }
+                let (src, dst) = if enable {
+                    (ddir.join(f), mdir.join(f))
+                } else {
+                    (mdir.join(f), ddir.join(f))
+                };
+                if src.is_file() {
+                    let _ = fs::rename(&src, &dst);
+                }
+            }
+        }
+        cm.enabled = enable;
+        save_custom_mods(base, &items)?;
+    }
+    Ok(list(base, config))
+}
+
+pub fn uninstall_custom_mod(base: &Path, config: &Config, id: &str) -> Result<ModsPayload> {
+    let mut items = load_custom_mods(base);
+    let mdir = mods_root(base);
+    let ddir = mods_disabled_root(base);
+    if let Some(pos) = items.iter().position(|m| m.id == id) {
+        let cm = items.remove(pos);
+        if let Some(folder) = cm.folder
+            && folder.starts_with(mdir.join("custom"))
+            && folder.is_dir()
+        {
+            let _ = fs::remove_dir_all(&folder);
+        }
+        for f in cm.files {
+            if !f.contains('/') && !f.contains('\\') {
+                let _ = fs::remove_file(mdir.join(&f));
+                let _ = fs::remove_file(ddir.join(&f));
+            }
+        }
+        save_custom_mods(base, &items)?;
+    }
+    Ok(list(base, config))
+}
+
+pub fn custom_mod_dir(base: &Path, id: &str) -> Option<PathBuf> {
+    load_custom_mods(base)
+        .into_iter()
+        .find(|m| m.id == id)
+        .and_then(|m| m.folder)
+        .or_else(|| Some(mods_root(base)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_repo_slug_and_layout_classification_work() {
+        let (slug, name) = repo_slug_from_url("https://github.com/example-org/sample-addon.git").unwrap();
+        assert_eq!(slug, "example-org-sample-addon");
+        assert_eq!(name, "sample-addon");
+        assert_eq!(
+            classify_zip_layout(&["sub/my_mod.dll".into(), "sub/my_mod.ini".into()]),
+            CustomModLayout::DllAsi
+        );
+        assert_eq!(
+            classify_zip_layout(&["pkg/vise.mod.json".into(), "pkg/scripts/main.luau".into()]),
+            CustomModLayout::ViseBundle
+        );
+        assert_eq!(
+            classify_zip_layout(&["tool/run.cmd".into(), "tool/bridge.py".into()]),
+            CustomModLayout::CompanionFolder
+        );
+    }
 
     #[test]
     fn kerosene_selects_larp_zip_and_never_victory_darner() {
@@ -1022,14 +1442,17 @@ mod tests {
             GhAsset {
                 name: "Kerosene-0.13.5-alpha-victory-darner.zip".into(),
                 browser_download_url: "https://example.invalid/vd.zip".into(),
+                size: 0,
             },
             GhAsset {
                 name: "Kerosene-0.13.5-alpha-SHA256SUMS.txt".into(),
                 browser_download_url: "https://example.invalid/sums.txt".into(),
+                size: 0,
             },
             GhAsset {
                 name: "Kerosene-0.13.5-alpha-larp.zip".into(),
                 browser_download_url: "https://example.invalid/larp.zip".into(),
+                size: 0,
             },
         ];
         let picked = select_release_asset("kerosene", &assets).expect("asset");

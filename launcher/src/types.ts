@@ -88,6 +88,8 @@ export interface LaunchOptions {
   uiMode: 'simple' | 'advanced' | string
   autoSaveBackupCount: number
   includePrereleases: boolean
+  discordRpc?: boolean
+  discordRpcAppId?: string
 }
 
 export interface Theme {
@@ -447,9 +449,39 @@ export interface ModReleaseNotes {
   htmlUrl: string | null
 }
 
+export interface CustomModEntry {
+  id: string
+  name: string
+  repoUrl: string
+  layout: 'dllAsi' | 'viseBundle' | 'companionFolder'
+  version: string | null
+  latestVersion: string | null
+  updateAvailable: boolean
+  enabled: boolean
+  files: string[]
+  folder: string | null
+  assetName: string | null
+}
+
+export interface InspectedGitAsset {
+  name: string
+  sizeBytes: number
+}
+
+export interface InspectedGitMod {
+  slug: string
+  suggestedName: string
+  repoUrl: string
+  tagName: string
+  body: string
+  htmlUrl: string | null
+  assets: InspectedGitAsset[]
+}
+
 export interface ModsPayload {
   modsDir: string
   curated: ModEntry[]
+  custom?: CustomModEntry[]
   localFiles: LocalModFile[]
   rootProxyFiles?: RootProxyMod[]
   fastermpDetected?: boolean

@@ -670,9 +670,9 @@ export function computeRecommendedPresetPlan(
         : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
     const entryStreamBudget = is4Gb ? null : 2800
     const drawVal = isLegacy4Gb ? '50%' : is4Gb ? 'default' : '50%'
-    const trafficVal = isLegacy4Gb ? '35%' : is4Gb ? '25%' : '40%'
-    const crowdVal = isLegacy4Gb ? '35%' : is4Gb ? '25%' : '40%'
-    const densityDisp = isLegacy4Gb ? '50% / 35% / 35%' : is4Gb ? '100% / 25% / 25%' : '50% / 40% / 40%'
+    const trafficVal = isLegacy4Gb ? '40%' : is4Gb ? '25%' : '40%'
+    const crowdVal = isLegacy4Gb ? '40%' : is4Gb ? '25%' : '40%'
+    const densityDisp = isLegacy4Gb ? '50% / 40% / 40%' : is4Gb ? '100% / 25% / 25%' : '50% / 40% / 40%'
     const entryLowVramFg = is4Gb && includeFg
     const entryPreload = 'drawn'
     const entryReflex = includeFg ? (isNvidia ? 'on' : 'off') : 'off'
@@ -3677,6 +3677,21 @@ function renderShadersTab(s: AppState): string {
       <div class="setting-row" style="margin-top:8px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
         <div class="setting-info">
           <div class="setting-label">
+            ${lang === 'en' ? 'Discord Rich Presence (Clean-Room)' : 'Discord Rich Presence (Integrado)'}
+            <span class="pill ${s.config?.launch.discordRpc ? 'ok' : ''}">${s.config?.launch.discordRpc ? (lang === 'en' ? 'On' : 'Ativo') : (lang === 'en' ? 'Off' : 'Desligado')}</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Optional native IPC status showing only generic reMono runtime info (version, profile, resolution, GPU). Paste your own free Discord Application ID below.'
+              : 'Status opcional nativo exibindo apenas dados genéricos do reMono (versão, perfil, resolução e GPU). Cole abaixo seu próprio Discord Application ID gratuito.'
+          }</div>
+          <input type="text" class="input" style="margin-top:6px;max-width:280px;font-family:var(--font-mono);font-size:12px" placeholder="${lang === 'en' ? 'Discord Application ID (digits)' : 'Discord Application ID (dígitos)'}" value="${esc(s.config?.launch.discordRpcAppId ?? '')}" data-input="discord-rpc-app-id" />
+        </div>
+        <div class="setting-ctrl">${toggleBtn('toggle-discord-rpc', Boolean(s.config?.launch.discordRpc), 'discordRpc')}</div>
+      </div>
+      <div class="setting-row" style="margin-top:8px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
+        <div class="setting-info">
+          <div class="setting-label">
             ${lang === 'en' ? 'Switch / Rollback Version' : 'Trocar / Voltar Versão (Downgrade)'}
             <span class="pill info">SHA-256</span>
           </div>
@@ -4395,6 +4410,69 @@ function renderModsTab(s: AppState): string {
     }
 
     ${payload ? payload.curated.map((m) => renderModCard(s, m)).join('') : '<div class="card">Carregando catálogo de mods...</div>'}
+
+    <div class="card">
+      <div class="card-title">
+        <span>${lang === 'en' ? 'Import Mod from GitHub / Git URL' : 'Importar Mod via Link (GitHub / Git)'}</span>
+        <span class="pill info">SHA-256</span>
+      </div>
+      <div style="font-size:12.5px;color:var(--fg-muted);margin-bottom:8px">${
+        lang === 'en'
+          ? 'Paste any public GitHub or Forgejo/Gitea repository URL to inspect its latest release, preview release notes, and install safely (DLL/ASI plugins go to mods/; script/companion bundles extract to mods/custom/).'
+          : 'Cole o link de qualquer repositório público GitHub ou Forgejo/Gitea para inspecionar a release mais recente, ver notas e instalar com segurança (plugins DLL/ASI vão para mods/; pacotes com script/app vão para mods/custom/).'
+      }</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <input type="text" class="input" style="flex:1;min-width:240px;font-family:var(--font-mono);font-size:12px" placeholder="https://github.com/owner/repository" value="${esc(s.gitModUrl ?? '')}" data-input="git-mod-url" />
+        <button type="button" class="btn sm" data-action="inspect-git-mod">${lang === 'en' ? 'Inspect Release' : 'Inspecionar Release'}</button>
+      </div>
+      ${
+        s.inspectedGitMod
+          ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--border);background:var(--bg-elevated)">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong>${esc(s.inspectedGitMod.suggestedName)} <span class="pill ok">${esc(s.inspectedGitMod.tagName)}</span></strong>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  ${
+                    s.inspectedGitMod.assets.length > 0
+                      ? `<select class="select" data-select="git-mod-asset">${s.inspectedGitMod.assets
+                          .map((a) => `<option value="${esc(a.name)}" ${(s.gitModAsset ?? s.inspectedGitMod?.assets[0]?.name) === a.name ? 'selected' : ''}>${esc(a.name)} (${fmtBytes(a.sizeBytes)})</option>`)
+                          .join('')}</select>
+                         <button type="button" class="btn sm primary" data-action="install-custom-mod">${lang === 'en' ? 'Install' : 'Instalar'}</button>`
+                      : `<span class="pill warn">${lang === 'en' ? 'No installable assets' : 'Sem assets instaláveis'}</span>`
+                  }
+                </div>
+              </div>
+              ${s.inspectedGitMod.body ? `<div style="margin-top:6px;font-size:12px;color:var(--fg-muted);max-height:80px;overflow:auto;white-space:pre-wrap">${esc(s.inspectedGitMod.body.slice(0, 600))}</div>` : ''}
+            </div>`
+          : ''
+      }
+      ${
+        payload?.custom && payload.custom.length > 0
+          ? `<div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+              ${payload.custom
+                .map(
+                  (cm) => `<div class="setting-row">
+                    <div class="setting-info">
+                      <div class="setting-label">
+                        ${esc(cm.name)}
+                        <span class="pill ${cm.enabled ? 'ok' : ''}">${esc(cm.version ?? '?')}</span>
+                        <span class="pill info">${cm.layout === 'viseBundle' ? 'Bundle / Script' : cm.layout === 'companionFolder' ? 'Companion' : 'DLL / ASI'}</span>
+                        ${cm.updateAvailable ? `<span class="pill warn">${lang === 'en' ? 'Update' : 'Atualização'}: ${esc(cm.latestVersion ?? '')}</span>` : ''}
+                      </div>
+                      <div class="setting-desc" style="font-family:var(--font-mono);font-size:11.5px">${esc(cm.repoUrl)}</div>
+                    </div>
+                    <div class="setting-ctrl" style="gap:6px;flex-wrap:wrap">
+                      ${cm.layout === 'dllAsi' ? toggleBtn('toggle-custom-mod', cm.enabled, cm.id) : ''}
+                      ${cm.updateAvailable ? `<button type="button" class="btn sm primary" data-action="update-custom-mod" data-id="${esc(cm.id)}" data-repo="${esc(cm.repoUrl)}" data-asset="${esc(cm.assetName ?? '')}" data-name="${esc(cm.name)}">${lang === 'en' ? 'Update' : 'Atualizar'}</button>` : ''}
+                      <button type="button" class="btn sm" data-action="open-custom-mod-dir" data-id="${esc(cm.id)}">${lang === 'en' ? 'Open Folder' : 'Abrir Pasta'}</button>
+                      <button type="button" class="btn sm danger" data-action="uninstall-custom-mod" data-id="${esc(cm.id)}">${lang === 'en' ? 'Remove' : 'Remover'}</button>
+                    </div>
+                  </div>`,
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+    </div>
 
     <div class="card">
       <div class="card-title">

@@ -625,16 +625,37 @@ fn check_mesh_shaders(facts: &Facts) -> Option<Check> {
 }
 
 fn check_rebar(facts: &Facts) -> Option<Check> {
-    if !facts.supports_rebar {
+    let detected_large = facts.rebar_bios_enabled == Some(true)
+        || facts.rebar_bar_bytes.is_some_and(|b| b >= 512 * 1024 * 1024);
+    if !facts.supports_rebar && !detected_large {
+        // Show informational UEFI BAR1 guidance on Turing / RX 400-5000 (never GTX 1060).
+        let gpu_l = facts.gpu.to_ascii_lowercase();
+        let uefi_candidate = gpu_l.contains("gtx 16")
+            || gpu_l.contains("rtx 20")
+            || gpu_l.contains("rx 5")
+            || gpu_l.contains("rx 4");
+        if uefi_candidate && facts.rebar_bios_enabled == Some(false) {
+            return Some(Check::new(
+                "rebar",
+                "Resizable BAR (BIOS)",
+                Status::Info,
+                "256 MB BAR1 detected. Desktop Turing/RX 400–5000 cards may benefit from UEFI BAR1 resize (not supported on GTX 1060; avoid on laptops due to RTD3 BSOD risk; disable Fast Startup & keep BitLocker recovery key handy).",
+            ));
+        }
         return None;
     }
-    let enabled = facts.rebar_bios_enabled?;
+    let enabled = detected_large || facts.rebar_bios_enabled?;
     let title = "Resizable BAR (BIOS)";
     let bar_label = facts
         .rebar_bar_bytes
         .map(|b| {
+            let gb = b as f64 / (1u64 << 30) as f64;
             if b >= (1u64 << 30) {
-                format!("{:.0} GB BAR", b as f64 / (1u64 << 30) as f64)
+                if facts.vram_gb > 0.0 && gb + 0.5 < facts.vram_gb {
+                    format!("{gb:.0} GB BAR (Partial)")
+                } else {
+                    format!("{gb:.0} GB BAR (Full)")
+                }
             } else {
                 format!("{:.0} MB BAR", b as f64 / (1u64 << 20) as f64)
             }
@@ -657,7 +678,7 @@ fn check_rebar(facts: &Facts) -> Option<Check> {
                 title,
                 Status::Ok,
                 format!(
-                    "Active in BIOS ({bar_label}). Works fine with 6-core and 8-core+ CPUs. On 6–10 GB GPUs, reMono keeps Direct Slab off in Auto to preserve VRAM headroom."
+                    "Active in BIOS ({bar_label}). Works fine with 6-core and 8-core+ CPUs. On 4–10 GB GPUs, reMono keeps Direct Slab off in Auto to preserve VRAM headroom."
                 ),
             )
         }

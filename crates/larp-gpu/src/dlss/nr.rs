@@ -92,6 +92,8 @@ const GIVE_UP_AFTER: u32 = 8;
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+const TONE_UNSET: u32 = u32::MAX;
+static ASKED_COLOR_TONE: AtomicU32 = AtomicU32::new(TONE_UNSET);
 static FORCE_ON: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
@@ -169,6 +171,39 @@ fn nearest_scale(v: f32) -> f32 {
 
 pub fn scale() -> f32 {
     f32::from_bits(ASKED_SCALE.load(Relaxed))
+}
+
+/// Sets how much original color tone (`0.0..=1.0`) to preserve under DLSS 5 NR
+/// so wet roads and skin keep natural hues while retaining neural micro-detail.
+pub fn ask_color_tone(tone: Option<f64>) {
+    let bits = tone
+        .filter(|x| x.is_finite())
+        .map(|x| (x as f32).clamp(0.0, 1.0).to_bits())
+        .unwrap_or(TONE_UNSET);
+    ASKED_COLOR_TONE.store(bits, Relaxed);
+}
+
+fn color_tone_env() -> f32 {
+    static ENV: OnceLock<f32> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("LARP_REMONO_NR_COLOR_TONE")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim().trim_end_matches('%');
+                let v = t.parse::<f32>().ok()?;
+                Some(if s.contains('%') || v > 1.0 { v / 100.0 } else { v }.clamp(0.0, 1.0))
+            })
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn color_tone() -> f32 {
+    let bits = ASKED_COLOR_TONE.load(Relaxed);
+    if bits == TONE_UNSET {
+        color_tone_env()
+    } else {
+        f32::from_bits(bits)
+    }
 }
 
 /// Keep using the current feature while a sequence of scale edits settles.
@@ -1313,7 +1348,7 @@ fn evaluate(
         work,
         white: crate::hdr::paper_white(),
         max_ratio: MAX_RATIO,
-        pad: [0.0; 2],
+        pad: [color_tone(), 0.0],
     };
     // Each frame's descriptors in a slot of the ring of its own.
     let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;

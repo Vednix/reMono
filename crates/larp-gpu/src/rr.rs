@@ -8,6 +8,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+mod motion;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -425,6 +426,7 @@ pub(crate) fn creation_failed() {
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
+    motion::reset_history();
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
@@ -432,6 +434,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
 pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();
+    motion::release();
 }
 
 pub(crate) fn eval_failed(code: u32) {
@@ -561,8 +564,12 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
+    vectors: Option<&ID3D12Resource>,
+    mv_scale: [f32; 2],
     planes: [f32; 2],
+    fov_y: f32,
     depth_inverted: bool,
+    reset: bool,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -664,6 +671,27 @@ pub(crate) fn gather(
         };
         // The hit distance and reactive mask are made only where their input is.
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        if reset {
+            motion::reset_history();
+        }
+        let specular_mv = specular_mv.or_else(|| {
+            hit.as_ref().and_then(|hit_r| {
+                motion::record(
+                    list,
+                    render,
+                    &normals,
+                    hit_r,
+                    depth,
+                    vectors,
+                    mv_scale,
+                    planes,
+                    fov_y,
+                    depth_inverted,
+                    view,
+                    now,
+                )
+            })
+        });
         return Some(Guides {
             albedo,
             specular,

@@ -1927,9 +1927,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         std::env::var("LARP_AMBIENT_PITCH_HOLD").ok().as_deref().map(str::trim),
         Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
     );
-    let canyon_recovery = !matches!(
-        std::env::var("LARP_AMBIENT_CANYON_RECOVERY").ok().as_deref().map(str::trim),
-        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+    let canyon_recovery = crate::remono_enabled_by_default(
+        "LARP_REMONO_AMBIENT_CANYON_RECOVERY",
+        Some("LARP_AMBIENT_CANYON_RECOVERY"),
     );
     let mut compact_def = String::from("COMPACT_CELLS");
     if pitch_hold {

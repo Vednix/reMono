@@ -552,7 +552,12 @@ include!("retired_shaders.rs");
 /// `LARP_FOLIAGE_PBR_REPLACE=0` to fall back to translated shaders for A/B testing.
 fn foliage_pbr_replace_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_FOLIAGE_PBR_REPLACE"))
+    *ON.get_or_init(|| {
+        crate::remono_enabled_by_default(
+            "LARP_REMONO_FOLIAGE_PBR_REPLACE",
+            Some("LARP_FOLIAGE_PBR_REPLACE"),
+        )
+    })
 }
 
 fn is_foliage_pbr_pixel(hash: &str, stage: &str) -> bool {

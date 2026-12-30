@@ -4,6 +4,7 @@ mod benchmark;
 mod bindings;
 mod catalog_predictor;
 mod config;
+mod discord_rpc;
 mod hardware;
 mod mods;
 mod pcsetup;
@@ -33,6 +34,7 @@ struct Launcher {
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
     shader_compiler: shaders::ShaderCompiler,
+    discord_rpc: discord_rpc::DiscordRpc,
     prewarmed: Arc<Mutex<Option<std::thread::JoinHandle<Prewarmed>>>>,
 }
 
@@ -218,11 +220,35 @@ fn start_process(
         reply(ensure_play_ready(&state.base, &config))?;
     }
     let _settings = state.settings_io.lock().unwrap();
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    let res = state.runner.start(app, &state.base, config.clone(), kind, changes);
+    if res.is_ok() {
+        let details = format!(
+            "reMono v{} · {} · {}",
+            updater::CURRENT_VERSION,
+            config.launch.console.to_uppercase(),
+            config.launch.resolution
+        );
+        let st_txt = match kind {
+            process::Kind::Play => {
+                let gpu = hardware::detect().gpu.unwrap_or_else(|| "PC".into());
+                format!("Running · {gpu}")
+            }
+            process::Kind::Shaders => "Preparing Shaders".into(),
+            process::Kind::Profile => "Configuring Profile".into(),
+        };
+        state.discord_rpc.update_status(
+            config.launch.discord_rpc,
+            &config.launch.discord_rpc_app_id,
+            &details,
+            &st_txt,
+        );
+    }
+    reply(res)
 }
 
 #[tauri::command]
 fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
+    state.discord_rpc.clear();
     reply(state.runner.stop())
 }
 
@@ -1169,6 +1195,65 @@ fn fetch_mod_release_notes(
 }
 
 #[tauri::command]
+async fn inspect_git_mod(repo_url: String) -> Reply<mods::InspectedGitMod> {
+    async_runtime::spawn_blocking(move || reply(mods::inspect_git_mod(&repo_url)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn install_custom_mod(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+    repo_url: String,
+    asset_name: Option<String>,
+    custom_name: Option<String>,
+) -> Reply<mods::ModsPayload> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mods::install_custom_mod(
+            &app,
+            &base,
+            &config,
+            &repo_url,
+            asset_name.as_deref(),
+            custom_name.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn toggle_custom_mod(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    enable: bool,
+) -> Reply<mods::ModsPayload> {
+    reply(mods::toggle_custom_mod(&state.base, &config, &id, enable))
+}
+
+#[tauri::command]
+fn uninstall_custom_mod(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+) -> Reply<mods::ModsPayload> {
+    reply(mods::uninstall_custom_mod(&state.base, &config, &id))
+}
+
+#[tauri::command]
+fn open_custom_mod_dir(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    reply((|| {
+        let dir = mods::custom_mod_dir(&state.base, &id).context("Pasta do mod não encontrada")?;
+        fs::create_dir_all(&dir)?;
+        spawn_explorer(dir.as_os_str())
+    })())
+}
+
+#[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
         let url = FIXED_LINKS
@@ -1248,6 +1333,7 @@ fn main() {
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
                 shader_compiler: shaders::ShaderCompiler::default(),
+                discord_rpc: discord_rpc::DiscordRpc::default(),
                 prewarmed: Arc::new(Mutex::new(prewarm_handle)),
             });
             let window = &app.config().app.windows[0];
@@ -1261,6 +1347,7 @@ fn main() {
                 let st = window.state::<Launcher>();
                 let _ = st.runner.stop();
                 let _ = st.shader_compiler.stop();
+                st.discord_rpc.clear();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1304,6 +1391,11 @@ fn main() {
             uninstall_mod,
             disable_root_proxy_mods,
             fetch_mod_release_notes,
+            inspect_git_mod,
+            install_custom_mod,
+            toggle_custom_mod,
+            uninstall_custom_mod,
+            open_custom_mod_dir,
             launch_coop,
             load_mod_config,
             save_mod_config,

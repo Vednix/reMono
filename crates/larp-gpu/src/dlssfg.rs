@@ -1329,7 +1329,16 @@ impl Presenting {
         }
         // The queue may have accepted the list before signaling failed.
         // Its resources cannot be reclaimed without a completion fence.
-        if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
+        let use_sync = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_FG_SYNC", None))
+        };
+        let submitted = if use_sync {
+            host.run_own_over_picture(&own.list, &self.fence, self.sent + 1)
+        } else {
+            host.run_own(&own.list, &self.fence, self.sent + 1)
+        };
+        if let Err(error) = submitted {
             crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent += 1;
@@ -2001,7 +2010,9 @@ impl HitchDetector {
 
 fn fg_no_hitch_reset() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| crate::enabled_by_default("LARP_FG_NO_HITCH")) {
+    if !*ON.get_or_init(|| {
+        crate::remono_enabled_by_default("LARP_REMONO_FG_RESET_CUTS", Some("LARP_FG_NO_HITCH"))
+    }) {
         return false;
     }
     static STATE: Mutex<(Option<Instant>, HitchDetector)> = Mutex::new((None, HitchDetector { ema_ms: 0.0, new_pace_streak: 0, new_pace_sum: 0.0 }));
@@ -2013,20 +2024,28 @@ fn fg_no_hitch_reset() -> bool {
     g.1.observe(dt_ms)
 }
 
-/// Streamline's frame generation off and VRAM resources (~300 MB) released
-/// when the player disables FG or switches to another generator.
+/// Streamline's frame generation off and VRAM resources (~300-700 MB) released
+/// safely once in-flight lists have retired (`LARP_REMONO_FG_DEFERRED_FREE=0`
+/// restores immediate release).
 fn streamline_off() {
+    let deferred = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_FG_DEFERRED_FREE", None))
+    };
+    if let Some(side) = held(&SL_SIDE).as_mut() {
+        if deferred {
+            side.wait();
+        }
+        side.reap();
+    }
     crate::streamline::dlssg_off_release();
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
-    if let Some(side) = held(&SL_SIDE).as_mut() {
-        side.reap();
-    }
     forget_inputs();
     *held(&SL_EARLIER) = None;
-    tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
+    tracing::info!(deferred, "DLSS frame generation: off; the title's frames are presented as they are");
 }
 
 /// The HUD-less picture for Streamline where the title's picture is

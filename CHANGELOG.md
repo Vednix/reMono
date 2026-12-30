@@ -2,6 +2,35 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.5
+
+**`GI = Ultra` Water Fix, Native Pause Menu, Dynamic F10 Hints, `LARP_REMONO_*` Naming, Quick Wins, GitHub Mod Importer & Clean-Room Discord RPC** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.0–v1.3.4`). Fixes all 5 `GI = Ultra` ocean/water specular & reflection defects, adds a native Pause Menu entry (`"Menu reMono"` / `"reMono Menu"`), dynamic Keyboard/PlayStation/Xbox `F10` footer prompts + `Y`/`△` mode toggle, standardized `LARP_REMONO_*` env-flag naming (keeping legacy `LARP_*` fallbacks), `rr/motion` specular reflection MV shader infrastructure, `NR Color Tone` blending, `volumetrics_raymarch_quality`, `quick_wins` byte-verified runtime patches (`rt_absent_scene` `+3.86%` on 4 GB 720p), a generic GitHub/Git URL Mod Importer, and an opt-in clean-room Discord Rich Presence Windows Named Pipe client.
+
+### Engine GPU, Visual & Runtime Improvements (`reMono.exe`)
+- **`GI = Ultra` Ocean & Water Specular Fixes (`apps/larp/src/gi_ultra.rs` · `LARP_REMONO_GI_ULTRA_FIX`):**
+  - Applies 5 byte-verified runtime fixes when `GI = Ultra` is active: half-grid upscale flag driven live from `settings::gi_ultra_active()`, Ultra reflection range table (`[0.75, 1, 0.75, 0.75]`), reflection cell count `32 → 16`, probe spacing limit + 16-bit overflow guard, and reflection tile-list 2 slot separation.
+- **Byte-Verified `quick_wins` & Audio Fix (`apps/larp/src/quick_wins.rs`, `crates/larp-formats/src/xma.rs`, `crates/larp-game/src/settings.rs`):**
+  - Adds independent `LARP_REMONO_*`-gated runtime patches: `hair_shadow`, `named_room_60k`, `tree_reflections`, `near_tex_detail`, `rt_absent_scene` (skips CPU ray-scene prep when RT is off — **`+1.60 FPS (+3.86%) / -0.84 ms/f`** in 4 GB 720p A/B vs `v1.3.4`), and opt-in `car_detail_distance` (`LARP_REMONO_CAR_DETAIL`).
+  - Clamps XMA2 stereo bit-count to `data.len() * 8` (`xma.rs`).
+  - Adds `volumetrics_raymarch_quality` (`0x5e4`, `QUALITY`, `When::Reset`).
+- **Ray Reconstruction Specular MVs, `NR Color Tone` & FG Controls (`crates/larp-gpu/src/rr/motion.{hlsl,rs}`, `dlss/nr*`, `dlssfg.rs`):**
+  - Adds `rr/motion` compute shader (`cs_5_1`, `LARP_REMONO_RR_SPEC_MV=0` opt-out) ready to generate virtual mirror-image specular reflection motion vectors whenever a hit-distance guide texture is provided (zero cost when absent).
+  - Adds chrominance-preserving `neural_rendering_color_tone` (`0%–100%`, `When::Now`, `LARP_REMONO_NR_COLOR_TONE`) in DLSS 5 Neural Rendering.
+  - Adds opt-in/out `LARP_REMONO_FG_SYNC`, `LARP_REMONO_FG_DEFERRED_FREE` (waits & reaps before releasing DLSS-G), and `LARP_REMONO_FG_RESET_CUTS`.
+- **Native Pause Menu & Dynamic `LastInput` `F10` Hints (`crates/larp-hle/src/pause_menu.rs`, `settings/menu.rs`, `settings/menu/i18n.rs`, `modules/gameinput.rs`):**
+  - Adds `"Menu reMono"` / `"reMono Menu"` directly inside the game's Pause Menu (`LARP_REMONO_PAUSE_MENU=0` opt-out) using safe `ReadProcessMemory` probing.
+  - Switches `F10` footer prompts dynamically between Keyboard/Mouse, PlayStation (`△`/`×`/`○`), and Xbox (`Y`/`A`/`B`) icons based on the latest input device, and maps gamepad `Y`/`△` (`MODE_TOGGLE`) to switch Simple / Advanced mode.
+- **Standardized `LARP_REMONO_*` Env Naming (`crates/larp-gpu/src/lib.rs` & call sites):**
+  - Introduces `remono_env` / `remono_enabled_by_default` supporting canonical `LARP_REMONO_*` env names with full backward-compatible fallback to the 7 legacy `LARP_*` keys.
+
+### Launcher Features & Hygiene (`reMono-Launcher.exe`)
+- **Generic GitHub / Git URL Mod Importer (`launcher/src-tauri/src/mods.rs`, `main.rs`, `launcher/src/{types,views,main}.ts`):**
+  - Inspects, installs, updates, toggles, and removes custom mods from any GitHub/Git URL into `mods/custom/<slug>/` (`mods-custom.json`) with `SHA256SUMS.txt` verification, layout classification (`DllAsi`, `ViseBundle`, `CompanionFolder`), update checks, and release-note preview — keeping third-party game-branded repos strictly out of the base repository.
+- **Clean-Room Discord Rich Presence (`launcher/src-tauri/src/discord_rpc.rs`, `config.rs`, `main.rs`):**
+  - Optional pure-Rust Windows Named Pipe IPC (`\\.\pipe\discord-ipc-0..9`) toggle (`discord_rpc` + custom App ID) reporting only generic runtime metadata with zero external crates.
+- **BAR1 / Resizable BAR Diagnostics & Density Cleanup (`launcher/src-tauri/src/pcsetup.rs`, `launcher/src/{views,main}.ts`):**
+  - Reports `BAR1 >= 512 MiB` as Partial/Full with a clean-room UEFI BAR1 `Status::Info` note (GTX 1060 unsupported, laptop RTD3/Fast Startup/BitLocker cautions), updates `REMONO_OPT_KEYS` with canonical `LARP_REMONO_*` keys, and fixes the invalid `'35%'` density choice string to `'40%'`.
+
 ## 1.3.4
 
 **4 GB GPU Frametime Surgery, RX 5700 / 8 GB Stability, FasterMP Auto-Support, Mod Safety & Drop-In Profile JSONs** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.0–v1.3.3`). Re-enables the 4 foliage/PBR G-buffer pixel replacements with dynamic `USER_ZERO` row indexing, auto-disables `LARP_HEAP_SCATTER` and `LARP_ANISO_16X` on `< 5 GiB` GPUs, extends foveated VRS Tier 2 to distant building windows, caps `Pool::Copies` on 5–10 GiB GPUs and `PACK_OVERFLOW_MULT` in `mesh_emu`, adds `LARP_TREE_FADE` + `DLSS 5 Force On` + sub-720p resolutions, integrates FasterMP deferred hosting (`F9 → Shift+F9`), adds drop-in `profiles\slot-1..5.json` export/import, 2-step delete confirmation, root-proxy mod alerts, mod release notes preview, and the calm flat Launcher row style.

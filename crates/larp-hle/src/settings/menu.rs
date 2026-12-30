@@ -44,6 +44,8 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Y / Triangle toggles Simple <-> Advanced mode while F10 is open.
+pub const MODE_TOGGLE: u32 = 0x400;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -154,6 +156,7 @@ pub(super) fn page_of_key(key: &str) -> usize {
         | "ray_reconstruction"
         | "neural_rendering"
         | "neural_rendering_scale"
+        | "neural_rendering_color_tone"
         | "frame_generation"
         | "frame_generator"
         | "reflex"
@@ -406,6 +409,8 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
+    /// Last input device rendered into footer hints (triggers instant refresh on switch).
+    last_hint_device: Option<crate::modules::gameinput::LastInput>,
 }
 
 fn active_page_count(s: &State) -> usize {
@@ -534,6 +539,25 @@ fn step_choice(def: &larp_game::settings::Setting, from: usize, step: usize, n: 
         }
     }
     at
+}
+
+/// Opens the F10 overlay directly (e.g. from the native Pause Menu entry).
+pub fn open_from_pause_menu() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if s.menu.open {
+        return;
+    }
+    s.menu.open = true;
+    s.menu.swallow = true;
+    s.menu.dropdown = None;
+    s.menu.hovered_tab = None;
+    s.menu.hovered_row = None;
+    s.menu.hovered_close = false;
+    s.menu.hovered_mode_toggle = None;
+    s.menu.last_hint_device = crate::modules::gameinput::last_input();
+    mnk::clear_menu_mouse();
+    show(s);
 }
 
 /// The menu's share of a poll of the input (without raw keyboard keys).
@@ -706,7 +730,12 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
 
     let mut dirty = false;
-    if m_pressed {
+    let cur_dev = crate::modules::gameinput::last_input();
+    if cur_dev != s.menu.last_hint_device {
+        s.menu.last_hint_device = cur_dev;
+        dirty = true;
+    }
+    if m_pressed || (pressed & MODE_TOGGLE) != 0 {
         set_advanced_mode(s, !s.menu.advanced_mode);
         dirty = true;
     }
@@ -2366,12 +2395,17 @@ fn show_simple_hud(s: &State, lang: Lang) {
             String::new()
         }
     });
+    let hint_dev = match crate::modules::gameinput::last_input() {
+        Some(crate::modules::gameinput::LastInput::PlayStationPad) => i18n::HintDevice::PlayStation,
+        Some(crate::modules::gameinput::LastInput::Pad) => i18n::HintDevice::Xbox,
+        _ => i18n::HintDevice::KeyboardMouse,
+    };
     let hints = if s.menu.dropdown.is_some() {
-        i18n::hints_dropdown(lang)
+        i18n::hints_dropdown(hint_dev, lang)
     } else if s.menu.edit.is_some() {
-        i18n::hints_edit(lang)
+        i18n::hints_edit(hint_dev, lang)
     } else {
-        i18n::hints_simple(lang)
+        i18n::hints_simple(hint_dev, lang)
     };
 
     let cat = cats[SIMPLE_CONTROLS_HUD_PAGE];
@@ -2471,12 +2505,17 @@ fn show_dualsense(s: &State, lang: Lang) {
         }
     });
 
+    let hint_dev = match crate::modules::gameinput::last_input() {
+        Some(crate::modules::gameinput::LastInput::PlayStationPad) => i18n::HintDevice::PlayStation,
+        Some(crate::modules::gameinput::LastInput::Pad) => i18n::HintDevice::Xbox,
+        _ => i18n::HintDevice::KeyboardMouse,
+    };
     let hints = if s.menu.dropdown.is_some() {
-        i18n::hints_dropdown(lang)
+        i18n::hints_dropdown(hint_dev, lang)
     } else if s.menu.edit.is_some() {
-        i18n::hints_edit(lang)
+        i18n::hints_edit(hint_dev, lang)
     } else {
-        i18n::hints_browse(lang)
+        i18n::hints_browse(hint_dev, lang)
     };
 
     let cat = cats[DUALSENSE_PAGE];
@@ -2612,14 +2651,19 @@ fn show_controls(s: &State, lang: Lang) {
         },
     });
 
+    let hint_dev = match crate::modules::gameinput::last_input() {
+        Some(crate::modules::gameinput::LastInput::PlayStationPad) => i18n::HintDevice::PlayStation,
+        Some(crate::modules::gameinput::LastInput::Pad) => i18n::HintDevice::Xbox,
+        _ => i18n::HintDevice::KeyboardMouse,
+    };
     let hints = if s.menu.rebind.is_some() {
         i18n::hints_rebind(lang)
     } else if s.menu.dropdown.is_some() {
-        i18n::hints_dropdown(lang)
+        i18n::hints_dropdown(hint_dev, lang)
     } else if s.menu.edit.is_some() {
-        i18n::hints_edit(lang)
+        i18n::hints_edit(hint_dev, lang)
     } else {
-        i18n::hints_browse(lang)
+        i18n::hints_browse(hint_dev, lang)
     };
 
     let cat = cats[CONTROLS_PAGE];
@@ -2812,18 +2856,23 @@ fn show(s: &mut State) {
         s.menu.note.clone().unwrap_or(state_line)
     };
 
+    let hint_dev = match crate::modules::gameinput::last_input() {
+        Some(crate::modules::gameinput::LastInput::PlayStationPad) => i18n::HintDevice::PlayStation,
+        Some(crate::modules::gameinput::LastInput::Pad) => i18n::HintDevice::Xbox,
+        _ => i18n::HintDevice::KeyboardMouse,
+    };
     let hints = if s.menu.dropdown.is_some() {
-        i18n::hints_dropdown(lang)
+        i18n::hints_dropdown(hint_dev, lang)
     } else if s.menu.edit.is_some()
         && selected_opt.is_some_and(|o| o.def.target == Target::FirstPersonFov)
     {
-        i18n::hints_fov(lang)
+        i18n::hints_fov(hint_dev, lang)
     } else if s.menu.edit.is_some() {
-        i18n::hints_edit(lang)
+        i18n::hints_edit(hint_dev, lang)
     } else if simple {
-        i18n::hints_simple(lang)
+        i18n::hints_simple(hint_dev, lang)
     } else {
-        i18n::hints_browse(lang)
+        i18n::hints_browse(hint_dev, lang)
     };
 
     let (tabs, category_title, category_subtitle) = if simple {

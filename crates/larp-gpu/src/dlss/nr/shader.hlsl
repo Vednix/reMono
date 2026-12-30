@@ -32,7 +32,7 @@ cbuffer Params : register(b0) {
     uint g_work_h;
     float g_white;     // HDR10: the nits that are 1.0 (paper white)
     float g_max_ratio; // HDR10: the most a pixel's light is raised
-    float g_pad0;
+    float g_color_tone;// 0.0 = full NR color, 1.0 = preserve original chrominance (NR detail only)
     float g_pad1;
 };
 
@@ -171,6 +171,14 @@ void resolve_pass(uint2 tid) {
         if (now > most) {
             result *= most / now;
         }
+    }
+    // Optional NR Color Tone blend: keep original chrominance ratio while
+    // retaining the model's lighting & micro-detail (`LARP_REMONO_NR_COLOR_TONE`).
+    if (g_color_tone > 0.0) {
+        float lum_was = max(dot(before, LUMA), 1e-5);
+        float lum_now = max(dot(max(result, 0.0), LUMA), 0.0);
+        float3 orig_chroma = before * (lum_now / lum_was);
+        result = lerp(result, orig_chroma, saturate(g_color_tone));
     }
     // Colour outside BT.709, which the proxy cannot hold, is kept as it was.
     result += min(original, 0.0);

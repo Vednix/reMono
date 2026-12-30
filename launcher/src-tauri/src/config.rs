@@ -72,7 +72,28 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_BURST_TEX_PREMAKE",
     "LARP_REMONO_MIPS_BUDGET",
     "LARP_REMONO_HEAPFEED_FAST",
-    // v1.3.4 GPU, Ambient, Filtering & Compatibility Toggles
+    // v1.3.4/v1.3.5 GPU, Ambient, Filtering & Compatibility Toggles (canonical LARP_REMONO_* names)
+    "LARP_REMONO_FOLIAGE_PBR_REPLACE",
+    "LARP_REMONO_VRS_DISTANT_WINDOWS",
+    "LARP_REMONO_AMBIENT_CANYON_RECOVERY",
+    "LARP_REMONO_TREE_FADE",
+    "LARP_REMONO_ANISO_16X",
+    "LARP_REMONO_MENU_FPS_UNLOCK",
+    "LARP_REMONO_HEAP_SCATTER",
+    "LARP_REMONO_GI_ULTRA_FIX",
+    "LARP_REMONO_RR_SPEC_MV",
+    "LARP_REMONO_NR_COLOR_TONE",
+    "LARP_REMONO_FG_SYNC",
+    "LARP_REMONO_FG_DEFERRED_FREE",
+    "LARP_REMONO_FG_RESET_CUTS",
+    "LARP_REMONO_HAIR_SHADOW",
+    "LARP_REMONO_NAMED_ROOM",
+    "LARP_REMONO_TREE_REFLECTIONS",
+    "LARP_REMONO_NEAR_TEX_DETAIL",
+    "LARP_REMONO_RT_ABSENT_SCENE",
+    "LARP_REMONO_CAR_DETAIL",
+    "LARP_REMONO_PAUSE_MENU",
+    // Legacy v1.3.4 keys kept recognized for existing saved configs
     "LARP_FOLIAGE_PBR_REPLACE",
     "LARP_VRS_DISTANT_WINDOWS",
     "LARP_AMBIENT_CANYON_RECOVERY",
@@ -251,6 +272,10 @@ pub struct LaunchOptions {
     pub auto_save_backup_count: u32,
     /// Opt-in to beta/pre-release GitHub builds in the auto-updater (default: false = stable releases only).
     pub include_prereleases: bool,
+    /// Optional built-in clean-room Discord Rich Presence over Windows Named Pipe (default: false).
+    pub discord_rpc: bool,
+    /// User-supplied Discord Application ID for optional clean-room Rich Presence (default: empty).
+    pub discord_rpc_app_id: String,
 }
 
 impl Default for LaunchOptions {
@@ -320,6 +345,8 @@ impl Default for LaunchOptions {
             ui_mode: "simple".into(),
             auto_save_backup_count: 20,
             include_prereleases: false,
+            discord_rpc: false,
+            discord_rpc_app_id: String::new(),
         }
     }
 }

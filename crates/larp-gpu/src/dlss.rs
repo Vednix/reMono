@@ -1898,10 +1898,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The colour and depth host copies once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
         let depth_res = input_resource(list, title_depth).cloned();
+        let vectors_res = input_resource(list, title_vectors).cloned();
         let found = (
             color_res.as_ref().map(Interface::as_raw),
             depth_res.as_ref().map(Interface::as_raw),
-            input(list, vectors),
+            vectors_res.as_ref().map(Interface::as_raw),
             output(list, out),
         );
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
@@ -1948,7 +1949,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref(), planes, depth_inverted) {
+        if let Some(guides) = crate::rr::gather(
+            list,
+            render,
+            ctx.flags,
+            color_res.as_ref(),
+            depth_res.as_ref(),
+            vectors_res.as_ref(),
+            scale,
+            planes,
+            fov,
+            depth_inverted,
+            reset,
+        ) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {

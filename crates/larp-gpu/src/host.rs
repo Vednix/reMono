@@ -4699,7 +4699,7 @@ fn parse_heap_scatter_policy(raw: Option<&str>, ultra_tight: bool) -> bool {
 fn heap_scatter_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_HEAP_SCATTER").ok();
+        let raw = crate::remono_env("LARP_REMONO_HEAP_SCATTER", Some("LARP_HEAP_SCATTER"));
         let explicit = raw
             .as_deref()
             .map(str::trim)
@@ -4712,7 +4712,7 @@ fn heap_scatter_on() -> bool {
         let ultra = crate::cardmem::ultra_tight_budget();
         let on = parse_heap_scatter_policy(raw.as_deref(), ultra);
         if !on && ultra && raw.is_none() {
-            tracing::info!("perf: heap scatter auto-disabled on <5 GiB GPU to save GPU ms/f (LARP_HEAP_SCATTER=1 overrides)");
+            tracing::info!("perf: heap scatter auto-disabled on <5 GiB GPU to save GPU ms/f (LARP_REMONO_HEAP_SCATTER=1 overrides)");
         }
         on
     })

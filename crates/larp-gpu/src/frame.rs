@@ -183,7 +183,9 @@ static USER_CAP_US: AtomicU64 = AtomicU64::new(0);
 
 fn menu_fps_unlock_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_MENU_FPS_UNLOCK"))
+    *ON.get_or_init(|| {
+        crate::remono_enabled_by_default("LARP_REMONO_MENU_FPS_UNLOCK", Some("LARP_MENU_FPS_UNLOCK"))
+    })
 }
 
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately

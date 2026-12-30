@@ -16,6 +16,7 @@ import type {
   CustomProfileInfo,
   ExportZipReply,
   Hardware,
+  InspectedGitMod,
   ImportZipReply,
   LoadedCustomProfile,
   LogFilter,
@@ -1699,8 +1700,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
           upscaler_mode: upMode,
           texture_detail: isLegacy4Gb ? '2 levels down' : isEntry ? '1 level down' : 'default',
           draw_scale: isLegacy4Gb ? '50%' : is4Gb ? 'default' : isEntry ? '50%' : 'default',
-          traffic_density: isLegacy4Gb ? '35%' : is4Gb ? '25%' : isEntry ? '40%' : 'default',
-          crowd_density: isLegacy4Gb ? '35%' : is4Gb ? '25%' : isEntry ? '40%' : 'default',
+          traffic_density: isLegacy4Gb ? '40%' : is4Gb ? '25%' : isEntry ? '40%' : 'default',
+          crowd_density: isLegacy4Gb ? '40%' : is4Gb ? '25%' : isEntry ? '40%' : 'default',
           motion_blur: 'off',
           ...(isEntry ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
           water_reflection_ssr: 'off',
@@ -2466,6 +2467,103 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast(`Erro ao salvar config do mod: ${err}`, true)
       }
       render()
+      return
+    }
+    case 'toggle-discord-rpc': {
+      state.config.launch.discordRpc = !state.config.launch.discordRpc
+      await persistConfigNow()
+      render()
+      return
+    }
+    case 'inspect-git-mod': {
+      const lang = getLang(state)
+      const url = (state.gitModUrl ?? '').trim()
+      if (!url) {
+        showToast(lang === 'en' ? 'Paste a repository URL first.' : 'Cole a URL do repositório primeiro.', true)
+        return
+      }
+      try {
+        const res = await invoke<InspectedGitMod>('inspect_git_mod', { repoUrl: url })
+        state.inspectedGitMod = res
+        state.gitModAsset = res.assets[0]?.name ?? ''
+        render()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'install-custom-mod': {
+      const info = state.inspectedGitMod
+      if (!info) return
+      try {
+        state.mods = await invoke<ModsPayload>('install_custom_mod', {
+          config: state.config,
+          repoUrl: info.repoUrl,
+          assetName: state.gitModAsset || null,
+          customName: info.suggestedName,
+        })
+        state.inspectedGitMod = null
+        showToast(`${info.suggestedName} ${info.tagName} instalado!`)
+        render()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'update-custom-mod': {
+      const repoUrl = el.dataset.repo ?? ''
+      const assetName = el.dataset.asset || null
+      const customName = el.dataset.name || null
+      try {
+        state.mods = await invoke<ModsPayload>('install_custom_mod', {
+          config: state.config,
+          repoUrl,
+          assetName,
+          customName,
+        })
+        showToast(`${customName ?? 'Mod'} atualizado!`)
+        render()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'toggle-custom-mod': {
+      const id = el.dataset.value ?? el.dataset.id ?? ''
+      const cur = state.mods?.custom?.find((m) => m.id === id)
+      if (!cur) return
+      try {
+        state.mods = await invoke<ModsPayload>('toggle_custom_mod', {
+          config: state.config,
+          id,
+          enable: !cur.enabled,
+        })
+        render()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'uninstall-custom-mod': {
+      const id = el.dataset.id ?? ''
+      try {
+        state.mods = await invoke<ModsPayload>('uninstall_custom_mod', {
+          config: state.config,
+          id,
+        })
+        render()
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'open-custom-mod-dir': {
+      const id = el.dataset.id ?? ''
+      try {
+        await invoke('open_custom_mod_dir', { id })
+      } catch (err) {
+        showToast(String(err), true)
+      }
       return
     }
     case 'disable-root-proxy-mods': {
@@ -3526,6 +3624,15 @@ window.addEventListener(
 
 root.addEventListener('change', (ev) => {
   const target = ev.target as HTMLElement | null
+  if (target instanceof HTMLSelectElement && target.dataset.select === 'git-mod-asset') {
+    state.gitModAsset = target.value
+    return
+  }
+  if (target instanceof HTMLInputElement && target.dataset.input === 'discord-rpc-app-id' && state.config) {
+    state.config.launch.discordRpcAppId = target.value.trim()
+    void persistConfigNow()
+    return
+  }
   if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement) {
     void handleChange(target)
   }
@@ -3537,6 +3644,10 @@ root.addEventListener('input', (ev) => {
   if (target.dataset.action === 'mod-repo-input') {
     const id = target.dataset.id ?? ''
     if (id) state.repoDrafts[id] = target.value
+  } else if (target.dataset.input === 'git-mod-url') {
+    state.gitModUrl = target.value
+  } else if (target.dataset.input === 'discord-rpc-app-id' && state.config) {
+    state.config.launch.discordRpcAppId = target.value.trim()
   } else if (target.dataset.action === 'save-search') {
     state.saveSearch = target.value
     const listEl = document.getElementById('save-cards-list')
