@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{config::Config, process::command};
 
@@ -111,17 +111,101 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
-/// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
+/// Zero-dependency Base64 encoder for PowerShell `-EncodedCommand` (UTF-16LE).
+fn encode_powershell_utf16le_b64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Persisted local verification stamp for elevated PC Setup fixes whose status
+/// Windows hides from un-elevated queries (Windows 11 Defender `ExclusionPath`
+/// redaction) or defers until sign-out/reboot (`SeLockMemoryPrivilege`).
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PcSetupState {
+    #[serde(default)]
+    defender_excluded_paths: Vec<String>,
+    #[serde(default)]
+    large_pages_granted_sid: Option<String>,
+}
+
+fn pcsetup_state_path(root: &Path) -> PathBuf {
+    root.join("remono-pcsetup-state.json")
+}
+
+fn load_pcsetup_state(root: &Path) -> PcSetupState {
+    fs::read_to_string(pcsetup_state_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_pcsetup_state(root: &Path, state: &PcSetupState) {
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = fs::write(pcsetup_state_path(root), json);
+    }
+}
+
+fn normalize_win_path(path: &Path) -> String {
+    path.to_string_lossy().trim().trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn path_covered_by(target: &str, exclusions: &[String]) -> bool {
+    if target.is_empty() {
+        return true;
+    }
+    exclusions
+        .iter()
+        .any(|p| !p.is_empty() && (target == p || target.starts_with(&format!("{p}\\"))))
+}
+
+/// Runs `script` in an elevated PowerShell via UTF-16LE `-EncodedCommand`
+/// (eliminating Windows PowerShell 5.1 nested-quote corruption) and returns
+/// any captured script error verbatim if elevation is canceled or fails.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
+    let err_path = std::env::temp_dir().join(format!(
+        "remono_elev_{}_{}.err",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let err_escaped = err_path.to_string_lossy().replace('\'', "''");
+    let wrapped = format!(
+        "$ErrorActionPreference='Stop'; try {{ {script} }} catch {{ $_ | Out-String | Set-Content -LiteralPath '{err_escaped}' -Encoding UTF8; exit 1 }}"
+    );
+    let encoded = encode_powershell_utf16le_b64(&wrapped);
     let outer = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}'; exit $p.ExitCode"
+        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}'; exit $p.ExitCode"
     );
     let status = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
         .status()
         .context("Starting PowerShell")?;
+    let err_detail = fs::read_to_string(&err_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let _ = fs::remove_file(&err_path);
     if !status.success() {
+        if let Some(detail) = err_detail {
+            bail!("Failed to apply elevated change: {detail}");
+        }
         bail!("The change was not made (administrator approval canceled or failed).");
     }
     Ok(())
@@ -337,11 +421,16 @@ fn check_gpu(facts: &Facts) -> Check {
         0x1002 => Check::new(
             "gpu",
             title,
-            Status::Warn,
-            format!("{vram}. reMono is primarily tuned on NVIDIA DX12; AMD cards may need driver updates or separate shader builds."),
-        )
-        .fix("Open upstream releases", false, false),
-        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. reMono is primarily tuned on NVIDIA DX12.")),
+            Status::Ok,
+            format!("{vram}. Native AMD DX12 support active (FSR 3.1 + RDNA shader & stability fixes)."),
+        ),
+        0x8086 => Check::new(
+            "gpu",
+            title,
+            Status::Ok,
+            format!("{vram}. Native Intel DX12 support active (XeSS SR & Frame Generation ready)."),
+        ),
+        _ => Check::new("gpu", title, Status::Ok, vram),
     }
 }
 
@@ -393,10 +482,39 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     })
 }
 
+fn defender_realtime_disabled() -> bool {
+    const DEFENDER_POL: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender";
+    const DEFENDER_RT: &str = r"HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection";
+    const DEFENDER_RT_POL: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection";
+    if reg_value(DEFENDER_POL, "DisableAntiSpyware").and_then(|d| dword(&d)) == Some(1)
+        || reg_value(DEFENDER_RT, "DisableRealtimeMonitoring").and_then(|d| dword(&d)) == Some(1)
+        || reg_value(DEFENDER_RT_POL, "DisableRealtimeMonitoring").and_then(|d| dword(&d)) == Some(1)
+    {
+        return true;
+    }
+    let out = run(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "try { (Get-MpComputerStatus).RealTimeProtectionEnabled } catch { 'ERR' }",
+        ],
+    )
+    .unwrap_or_default();
+    out.trim().eq_ignore_ascii_case("false")
+}
+
 fn check_defender_exclusion(root: &Path, game_dir: &Path) -> Check {
     let title = "Windows Defender exclusion";
-    let root_str = root.to_string_lossy().to_ascii_lowercase();
-    let game_str = game_dir.to_string_lossy().to_ascii_lowercase();
+    if defender_realtime_disabled() {
+        return Check::new(
+            "defender",
+            title,
+            Status::Ok,
+            "Windows Defender Real-Time Protection is disabled — no antivirus overhead on the shader cache.",
+        );
+    }
     let out = run(
         "powershell.exe",
         &[
@@ -412,26 +530,42 @@ fn check_defender_exclusion(root: &Path, game_dir: &Path) -> Check {
         .map(|l| l.trim().trim_end_matches('\\').to_ascii_lowercase())
         .filter(|l| !l.is_empty())
         .collect();
-    let root_norm = root_str.trim_end_matches('\\');
-    let game_norm = game_str.trim_end_matches('\\');
-    let has_root = !root_norm.is_empty() && paths.iter().any(|p| root_norm == p || root_norm.starts_with(&format!("{p}\\")));
-    let has_game = game_norm.is_empty() || paths.iter().any(|p| game_norm == p || game_norm.starts_with(&format!("{p}\\")));
+    let root_norm = normalize_win_path(root);
+    let game_norm = normalize_win_path(game_dir);
+    let has_root = !root_norm.is_empty() && path_covered_by(&root_norm, &paths);
+    let has_game = path_covered_by(&game_norm, &paths);
     if has_root && has_game {
-        Check::new(
+        return Check::new(
             "defender",
             title,
             Status::Ok,
             "Windows Defender excludes the reMono and game folders (faster shader cache I/O & fewer loading stutters).",
-        )
-    } else {
-        Check::new(
-            "defender",
-            title,
-            Status::Warn,
-            "Real-time antivirus scanning of ~350k shader/pipeline files can slow loading and compilation. Add folder exclusions to Windows Defender (requires Administrator / UAC).",
-        )
-        .fix("Add Defender exclusion", true, false)
+        );
     }
+    // Windows 11 22H2+ redacts `(Get-MpPreference).ExclusionPath` to empty for
+    // un-elevated processes. Trust the local stamp written ONLY after our elevated
+    // apply script verified those exact folders.
+    if paths.is_empty() {
+        let saved = load_pcsetup_state(root);
+        if !root_norm.is_empty()
+            && path_covered_by(&root_norm, &saved.defender_excluded_paths)
+            && path_covered_by(&game_norm, &saved.defender_excluded_paths)
+        {
+            return Check::new(
+                "defender",
+                title,
+                Status::Ok,
+                "Windows Defender folder exclusions verified for reMono, cache, and game folder (faster shader cache I/O).",
+            );
+        }
+    }
+    Check::new(
+        "defender",
+        title,
+        Status::Warn,
+        "Real-time antivirus scanning of shader/pipeline files can slow loading and compilation. Add folder exclusions to Windows Defender (requires Administrator / UAC).",
+    )
+    .fix("Add Defender exclusion", true, false)
 }
 
 fn gpu_pref_value(exe: &Path) -> Option<String> {
@@ -888,22 +1022,46 @@ fn parse_whoami_sid(output: &str) -> Option<String> {
     None
 }
 
-fn check_large_pages() -> Check {
+fn current_user_sid() -> Option<String> {
+    let who = run("whoami.exe", &["/user", "/fo", "csv", "/nh"])?;
+    parse_whoami_sid(&who)
+}
+
+fn check_large_pages(root: &Path) -> Check {
     let title = "Windows Large Pages (2 MiB)";
     match has_lock_memory_privilege() {
-        Some(true) => Check::new(
-            "largepages",
-            title,
-            Status::Ok,
-            "Enabled (SeLockMemoryPrivilege granted). Reduces CPU TLB misses and unlocks 2 MiB page-table backing for reMono's allocator (+FPS and smoother 1% lows).",
-        ),
-        Some(false) => Check::new(
-            "largepages",
-            title,
-            Status::Warn,
-            "Not granted to your Windows account (SeLockMemoryPrivilege). Enabling 2 MiB Large Pages lowers TLB miss overhead in CPU-limited scenes (one UAC prompt + Windows restart/sign-out).",
-        )
-        .fix("Enable Large Pages", true, true),
+        Some(true) => {
+            let mut saved = load_pcsetup_state(root);
+            if saved.large_pages_granted_sid.take().is_some() {
+                save_pcsetup_state(root, &saved);
+            }
+            Check::new(
+                "largepages",
+                title,
+                Status::Ok,
+                "Enabled (SeLockMemoryPrivilege granted). Reduces CPU TLB misses and unlocks 2 MiB page-table backing for reMono's allocator (+FPS and smoother 1% lows).",
+            )
+        }
+        Some(false) => {
+            let saved = load_pcsetup_state(root);
+            if let Some(granted_sid) = saved.large_pages_granted_sid.as_deref()
+                && current_user_sid().as_deref() == Some(granted_sid)
+            {
+                return Check::new(
+                    "largepages",
+                    title,
+                    Status::Info,
+                    "Granted to your Windows account (SeLockMemoryPrivilege) — restart or sign out of Windows for 2 MiB Large Pages to become active.",
+                );
+            }
+            Check::new(
+                "largepages",
+                title,
+                Status::Warn,
+                "Not granted to your Windows account (SeLockMemoryPrivilege). Enabling 2 MiB Large Pages lowers TLB miss overhead in CPU-limited scenes (one UAC prompt + Windows restart/sign-out).",
+            )
+            .fix("Enable Large Pages", true, true)
+        }
         None => Check::new("largepages", title, Status::Info, "Could not query token privileges."),
     }
 }
@@ -1461,7 +1619,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
-    checks.push(check_large_pages());
+    checks.push(check_large_pages(root));
     checks.extend(check_ram_config());
     checks.extend(check_storage(&config.paths.game_dir, &config.paths.cache_dir));
     checks.extend(check_power_plan());
@@ -1505,23 +1663,26 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             }
         }
         "defender" => {
-            let mut cmds = vec![format!(
-                "Add-MpPreference -ExclusionPath '{}'",
-                root.to_string_lossy().replace('\'', "''")
-            )];
+            let mut folders = vec![root.to_path_buf()];
             if !config.paths.game_dir.as_os_str().is_empty() {
-                cmds.push(format!(
-                    "Add-MpPreference -ExclusionPath '{}'",
-                    config.paths.game_dir.to_string_lossy().replace('\'', "''")
-                ));
+                folders.push(config.paths.game_dir.clone());
             }
             if !config.paths.cache_dir.as_os_str().is_empty() {
-                cmds.push(format!(
-                    "Add-MpPreference -ExclusionPath '{}'",
-                    config.paths.cache_dir.to_string_lossy().replace('\'', "''")
-                ));
+                folders.push(config.paths.cache_dir.clone());
             }
+            let cmds: Vec<String> = folders
+                .iter()
+                .map(|p| format!("Add-MpPreference -ExclusionPath '{}'", p.to_string_lossy().replace('\'', "''")))
+                .collect();
             elevated_powershell(&cmds.join("; "))?;
+            let mut saved = load_pcsetup_state(root);
+            for p in &folders {
+                let norm = normalize_win_path(p);
+                if !norm.is_empty() && !saved.defender_excluded_paths.contains(&norm) {
+                    saved.defender_excluded_paths.push(norm);
+                }
+            }
+            save_pcsetup_state(root, &saved);
             Ok("Windows Defender folder exclusions added for reMono, cache, and game folder.".into())
         }
         "gpupref" => {
@@ -1534,17 +1695,16 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("reMono.exe now runs on the High performance GPU.".into())
         }
         "largepages" => {
-            let who = run("whoami.exe", &["/user", "/fo", "csv", "/nh"])
+            let sid = current_user_sid()
                 .context("Could not query current Windows user SID via whoami.exe.")?;
-            let sid = parse_whoami_sid(&who)
-                .context("Could not parse current user SID from whoami.exe output.")?;
             let script = format!(
-                "$ErrorActionPreference='Stop'; \
-                 $inf = Join-Path $env:TEMP ('remono_lp_' + [guid]::NewGuid().ToString('N') + '.inf'); \
+                "$inf = Join-Path $env:TEMP ('remono_lp_' + [guid]::NewGuid().ToString('N') + '.inf'); \
+                 $inf2 = Join-Path $env:TEMP ('remono_lp_chk_' + [guid]::NewGuid().ToString('N') + '.inf'); \
                  $sdb = Join-Path $env:TEMP ('remono_lp_' + [guid]::NewGuid().ToString('N') + '.sdb'); \
                  try {{ \
                    secedit /export /cfg $inf /areas USER_RIGHTS | Out-Null; \
-                   $txt = Get-Content -Raw $inf; \
+                   if ($LASTEXITCODE -ne 0) {{ throw ('secedit /export failed with exit code ' + $LASTEXITCODE) }}; \
+                   $txt = Get-Content -Raw -Path $inf; \
                    $tok = '*{sid}'; \
                    if ($txt -match '(?m)^SeLockMemoryPrivilege\\s*=') {{ \
                      if ($txt -notmatch [regex]::Escape($tok)) {{ \
@@ -1555,12 +1715,21 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                    }}; \
                    Set-Content -Path $inf -Value $txt -Encoding Unicode; \
                    secedit /configure /db $sdb /cfg $inf /areas USER_RIGHTS | Out-Null; \
+                   if ($LASTEXITCODE -ne 0) {{ throw ('secedit /configure failed with exit code ' + $LASTEXITCODE) }}; \
+                   secedit /export /cfg $inf2 /areas USER_RIGHTS | Out-Null; \
+                   $verify = Get-Content -Raw -Path $inf2; \
+                   if ($verify -notmatch ('(?m)^SeLockMemoryPrivilege\\s*=.*' + [regex]::Escape($tok))) {{ \
+                     throw 'SeLockMemoryPrivilege verification failed after secedit /configure'; \
+                   }}; \
                  }} finally {{ \
-                   Remove-Item $inf,$sdb -Force -ErrorAction SilentlyContinue; \
+                   Remove-Item $inf,$inf2,$sdb -Force -ErrorAction SilentlyContinue; \
                  }}"
             );
             elevated_powershell(&script)?;
-            Ok("2 MiB Large Pages (SeLockMemoryPrivilege) granted to your Windows account. Sign out or restart Windows for it to take effect.".into())
+            let mut saved = load_pcsetup_state(root);
+            saved.large_pages_granted_sid = Some(sid);
+            save_pcsetup_state(root, &saved);
+            Ok("2 MiB Large Pages (SeLockMemoryPrivilege) granted and verified. Restart or sign out of Windows for it to take effect.".into())
         }
         "powerplan" => {
             #[cfg(windows)]
@@ -1963,7 +2132,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_host_pc_checks_read_cleanly_without_admin() {
-        let lp = check_large_pages();
+        let lp = check_large_pages(Path::new("."));
         let ram = check_ram_config();
         let storage = check_storage(Path::new("C:\\"), Path::new("D:\\"));
         let pwr = check_power_plan();
@@ -1979,6 +2148,16 @@ mod tests {
         }
         assert!(storage.is_some());
         assert!(pwr.is_some());
+    }
+
+    #[test]
+    fn amd_gpu_reports_ok_without_dead_upstream_link_and_b64_utf16le_matches() {
+        let facts = Facts { gpu: "AMD Radeon RX 5700".into(), vendor: 0x1002, vram_gb: 8.0, ..Facts::default() };
+        let c = check_gpu(&facts);
+        assert_eq!(c.status, Status::Ok);
+        assert!(c.fix.is_none());
+        // "hi" in UTF-16LE = [0x68, 0x00, 0x69, 0x00] -> "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_b64("hi"), "aABpAA==");
     }
 
     #[test]

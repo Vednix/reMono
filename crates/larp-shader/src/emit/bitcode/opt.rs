@@ -1730,9 +1730,12 @@ impl Module {
             let n = self.low_ones_width(bits)?;
             return (self.unsigned_max(n, 32, 6) <= 31).then_some(n);
         }
-        // On AMD pixel shaders (`heap_first_lane_enabled`), preserve `waveReadLaneFirst`
-        // so `amdxc64` keeps descriptor heap indices scalarized in SGPRs.
-        let keep_rlf = self.pixel && crate::emit::lower::heap_first_lane_enabled();
+        // On AMD RDNA 2-4 pixel shaders (`heap_first_lane_enabled`), preserve `waveReadLaneFirst`
+        // so `amdxc64` keeps descriptor heap indices scalarized in SGPRs. On RDNA 1 (`gfx1010`),
+        // keeping it alongside `kills_go_on="all+canon-br"` triggers World-Frame-1 GPU hangs.
+        let keep_rlf = self.pixel
+            && crate::emit::lower::heap_first_lane_enabled()
+            && !crate::emit::lower::host_is_rdna1();
         let x = (!keep_rlf)
             .then(|| self.unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118))
             .flatten()
@@ -2934,7 +2937,7 @@ impl Module {
                     return Some(self.k(ty, 32, u64::from((kx as u32).reverse_bits())));
                 }
                 if name == "dx.op.createHandleFromHeap"
-                    && !crate::emit::lower::host_is_amd()
+                    && (!crate::emit::lower::host_is_amd() || crate::emit::lower::host_is_rdna1())
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
                     && self.int_k(nu) == Some((1, 1))
@@ -6580,15 +6583,19 @@ impl Module {
                     && let Some(&arg) = args.get(1)
                     && is_u(arg)
                 {
-                    // On AMD pixel shaders (`heap_first_lane_enabled`), keep `waveReadLaneFirst`
-                    // intact so `amdxc64` keeps descriptor heap indices in SGPRs.
-                    let keep_rlf = self.pixel && crate::emit::lower::heap_first_lane_enabled();
+                    // On AMD RDNA 2-4 pixel shaders (`heap_first_lane_enabled`), keep `waveReadLaneFirst`
+                    // intact so `amdxc64` keeps descriptor heap indices in SGPRs. On RDNA 1 (`gfx1010`),
+                    // fold uniform reads and clear uniform `nonUniformIndex` as in v1.2.25 to avoid
+                    // divergent waterfall-loop TDRs (`0x887A0006`).
+                    let keep_rlf = self.pixel
+                        && crate::emit::lower::heap_first_lane_enabled()
+                        && !crate::emit::lower::host_is_rdna1();
                     if !keep_rlf {
                         repl[id] = Some(arg);
                         any_repl = true;
                     }
                 } else if name == "dx.op.createHandleFromHeap"
-                    && !crate::emit::lower::host_is_amd()
+                    && (!crate::emit::lower::host_is_amd() || crate::emit::lower::host_is_rdna1())
                     && !keep_nu[id]
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
@@ -13471,13 +13478,23 @@ mod pr3145_tests {
         };
 
         let prev = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_rdna1 = crate::emit::lower::TEST_HOST_RDNA1.replace(Some(false));
         let mut amd_rlf = build(false);
         let mut amd_nu = build(true);
         amd_rlf.optimise(MODULE);
         amd_nu.optimise(MODULE);
-        assert_eq!(count_rlf(&amd_rlf), 1, "AMD pixel shader must preserve waveReadLaneFirst across full opt");
-        assert_eq!(count_nu_true(&amd_nu), 1, "AMD host must preserve nonUniformIndex=true on createHandleFromHeap");
+        assert_eq!(count_rlf(&amd_rlf), 1, "AMD RDNA 2-4 pixel shader must preserve waveReadLaneFirst across full opt");
+        assert_eq!(count_nu_true(&amd_nu), 1, "AMD RDNA 2-4 host must preserve nonUniformIndex=true on createHandleFromHeap");
 
+        crate::emit::lower::TEST_HOST_RDNA1.set(Some(true));
+        let mut rdna1_rlf = build(false);
+        let mut rdna1_nu = build(true);
+        rdna1_rlf.optimise(MODULE);
+        rdna1_nu.optimise(MODULE);
+        assert_eq!(count_rlf(&rdna1_rlf), 0, "AMD RDNA 1 must fold uniform waveReadLaneFirst to avoid gfx1010 TDR");
+        assert_eq!(count_nu_true(&rdna1_nu), 0, "AMD RDNA 1 must clear uniform nonUniformIndex to avoid waterfall-loop TDR");
+
+        crate::emit::lower::TEST_HOST_RDNA1.set(prev_rdna1);
         crate::emit::lower::TEST_HOST_AMD.set(Some(false));
         let mut nv_rlf = build(false);
         let mut nv_nu = build(true);

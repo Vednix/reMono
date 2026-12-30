@@ -71,6 +71,7 @@ export interface AppState {
   shaderTier: ShaderTier
   shaderJobs: number | null
   forceRetranslate: boolean
+  promptShaderTierChoice: boolean
   shaderProgress: ShaderProgressEvent | null
   verifyReport: CacheVerifyReport | null
   /** Cache maintenance running now; its button shows progress and both are locked. */
@@ -109,6 +110,7 @@ export interface AppState {
   repoDrafts: Record<string, string>
   pcChecks: SetupCheck[]
   checkingPc: boolean
+  applyingPcFixId: string | null
   runtimes: RuntimePackage[]
   runtimeProgress: Record<string, RuntimeProgress>
   downloadingRuntime: string | null
@@ -164,6 +166,7 @@ export function createInitialState(): AppState {
     shaderTier: 'essential',
     shaderJobs: null,
     forceRetranslate: false,
+    promptShaderTierChoice: false,
     shaderProgress: null,
     verifyReport: null,
     cacheTask: null,
@@ -200,6 +203,7 @@ export function createInitialState(): AppState {
     repoDrafts: {},
     pcChecks: [],
     checkingPc: false,
+    applyingPcFixId: null,
     runtimes: [],
     runtimeProgress: {},
     downloadingRuntime: null,

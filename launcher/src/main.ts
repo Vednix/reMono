@@ -315,8 +315,11 @@ function triggerFluidUpdateReveal(): void {
   })
 }
 
+let switchingShaderTier = false
+
 async function startShadersCompilation(forceClean = false): Promise<void> {
   if (!state.config || state.shaderProgress?.active) return
+  state.promptShaderTierChoice = false
   state.shaderProgress = {
     active: true,
     tier: state.shaderTier,
@@ -843,13 +846,9 @@ async function checkUpdates(silent = false): Promise<void> {
 }
 
 async function applyPcFix(checkId: string): Promise<void> {
-  if (!state.config) return
+  if (!state.config || state.applyingPcFixId) return
   if (checkId === 'driver') {
     await invoke('open_link', { name: 'nvidia-driver' }).catch(() => {})
-    return
-  }
-  if (checkId === 'gpu') {
-    await invoke('open_link', { name: 'upstream-releases' }).catch(() => {})
     return
   }
   if (checkId === 'preset') {
@@ -864,12 +863,17 @@ async function applyPcFix(checkId: string): Promise<void> {
     await refreshPcChecks()
     return
   }
+  state.applyingPcFixId = checkId
+  render()
   try {
     const msg = await invoke<string>('pc_fix', { config: state.config, id: checkId })
     showToast(msg)
     await refreshPcChecks()
   } catch (err) {
     showToast(String(err), true)
+  } finally {
+    state.applyingPcFixId = null
+    render()
   }
 }
 
@@ -1587,7 +1591,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           : dw < 1920 || dh < 1080
             ? 'default'
             : '1920x1080'
-        state.config.launch.streamBudget = vramGb >= 10 ? 8000 : null
+        state.config.launch.streamBudget = vramGb >= 10 ? 8000 : isEntry && !is4Gb ? 2800 : null
         state.config.launch.cardBudget = null
         state.config.launch.rebarDirectMode = 'auto'
         state.config.launch.preloadNoDepth = tightRamVram ? 'off' : vramGb < 9.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
@@ -1609,9 +1613,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
           upscaler,
           upscaler_mode: upMode,
           texture_detail: isLegacy4Gb ? '2 levels down' : isEntry ? '1 level down' : 'default',
-          draw_scale: isLegacy4Gb ? '70%' : isEntry ? '50%' : 'default',
-          traffic_density: isLegacy4Gb ? '50%' : isEntry ? '40%' : 'default',
-          crowd_density: isLegacy4Gb ? '50%' : isEntry ? '40%' : 'default',
+          draw_scale: isLegacy4Gb ? '50%' : is4Gb ? 'default' : isEntry ? '50%' : 'default',
+          traffic_density: isLegacy4Gb ? '35%' : is4Gb ? '25%' : isEntry ? '40%' : 'default',
+          crowd_density: isLegacy4Gb ? '35%' : is4Gb ? '25%' : isEntry ? '40%' : 'default',
           motion_blur: 'off',
           ...(isEntry ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
           water_reflection_ssr: 'off',
@@ -1873,15 +1877,64 @@ async function handleClick(el: HTMLElement): Promise<void> {
 
     case 'select-tier': {
       const nextTier: ShaderTier =
-        value === 'essential' || value === 'basic' || value === 'recommended' || value === 'complete'
+        value === 'essential' || value === 'recommended' || value === 'complete'
           ? value
           : 'essential'
+      const prevTier = state.shaderTier
+      const wasCompiling = Boolean(state.shaderProgress?.active)
+      if (wasCompiling && nextTier === prevTier) return
+      if (switchingShaderTier) return
       state.shaderTier = nextTier
       if (state.config) {
         state.config.launch.shaderTier = nextTier
-        scheduleSaveConfig()
+        if (!wasCompiling) {
+          scheduleSaveConfig()
+        }
       }
       render()
+      if (wasCompiling) {
+        switchingShaderTier = true
+        const en = getLang(state) === 'en'
+        const tierLbl =
+          nextTier === 'essential'
+            ? en ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)'
+            : nextTier === 'recommended'
+              ? en ? 'Recommended' : 'Recomendado'
+              : en ? 'Complete' : 'Completo'
+        showToast(
+          en
+            ? `Switching shader level to ${tierLbl} (reusing compiled cache)...`
+            : `Trocando nível para ${tierLbl} (reaproveitando cache já pronto)...`,
+        )
+        try {
+          if (state.shaderProgress?.active) {
+            state.shaderProgress = {
+              ...state.shaderProgress,
+              phaseTitle: en
+                ? `Switching compilation level to ${tierLbl}...`
+                : `Trocando compilação para ${tierLbl}...`,
+            }
+            if (!patchShaderProgressDom(state.shaderProgress)) render()
+          }
+          await invoke('stop_shader_compile').catch(() => {})
+          for (let i = 0; i < 60 && state.shaderProgress?.active; i++) {
+            await new Promise((resolve) => window.setTimeout(resolve, 250))
+          }
+          if (!state.shaderProgress?.active) {
+            await persistConfigNow()
+            await startShadersCompilation(false)
+          } else {
+            showToast(
+              en
+                ? 'Previous compilation is still stopping — click Compile once paused.'
+                : 'A compilação anterior ainda está pausando — clique em Compilar assim que parar.',
+              true,
+            )
+          }
+        } finally {
+          switchingShaderTier = false
+        }
+      }
       return
     }
     case 'refresh-shaders':
@@ -2143,11 +2196,14 @@ async function handleClick(el: HTMLElement): Promise<void> {
       void refreshShaderCacheQuick()
       return
     case 'update-shaders-now': {
-      // Preserve the user's selected/persisted shader tier (Quick / Recommended / Complete)
-      // rather than silently overriding it back to Quick.
+      // Navigate to the Shaders tab first and highlight the 3 compilation depth cards
+      // so the user consciously chooses Ultra-Fast / Recommended / Complete before compiling.
       state.tab = 'shaders'
+      state.promptShaderTierChoice = true
       render()
-      await startShadersCompilation()
+      window.requestAnimationFrame(() => {
+        document.getElementById('shader-tier-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      })
       return
     }
     case 'close-modals':
@@ -3357,7 +3413,7 @@ root.addEventListener('keydown', (ev) => {
 })
 
 function normalizeShaderTier(raw?: string | null): ShaderTier {
-  if (raw === 'essential' || raw === 'basic' || raw === 'recommended' || raw === 'complete') return raw
+  if (raw === 'essential' || raw === 'recommended' || raw === 'complete') return raw
   return 'essential'
 }
 

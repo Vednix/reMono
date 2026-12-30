@@ -2,6 +2,31 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.2
+
+**AMD RDNA 1 GPU-Hang Hotfix, FidelityFX Version-Override Fix, 6C/12T & 6 GB Optimization, Splash Window Titles & Launcher UX Polish** (`translator-id: cf1b712316762b685aebef821902d9f7`). Fixes the critical AMD RDNA 1 (RX 5000 / RX 5700) World-Frame-1 `0x887A0006` GPU hang introduced in `v1.3.0`, corrects AMD FidelityFX `OVERRIDE_VERSION`, eliminates 6C/12T background drain contention and 6 GB DXGI VRAM spill, adds Terraria/Minecraft-style launch splash window titles, and resolves every reported Launcher PC Setup and Shaders UX issue.
+
+### Engine & Shader Fixes (`reMono.exe`)
+- **AMD RDNA 1 (RX 5000 / RX 5700) World-Frame-1 `0x887A0006` GPU Hang Fix (`crates/larp-shader/src/emit/bitcode/opt.rs`):**
+  - Excludes RDNA 1 (`host_is_rdna1()`) from preserving uniform `waveReadLaneFirst` (`keep_rlf`) and uniform `nonUniformIndex=true` on `createHandleFromHeap`, restoring proven `v1.2.25` RDNA 1 folding semantics while keeping RDNA 2/3/4 descriptor scalarization 100% intact. Eliminates divergent waterfall-loop TDRs (`0x887A0006` / `LiveKernelEvent 141`) on World Frame 1 on physical RX 5700 (`amdxc64`).
+- **AMD FidelityFX `OVERRIDE_VERSION` Collision Fix (`crates/larp-gpu/src/ffx.rs`):**
+  - Fixes `ffx::OVERRIDE_VERSION` from `2` (which collided with `CREATE_BACKEND_DX12 = 2`) to the official `5` (`FFX_API_DESC_TYPE_OVERRIDE_VERSION`), ensuring non-RDNA4 AMD GPUs reliably lock FSR `3.1.x` without hitting FSR 4 dispatch faults.
+- **Terraria / Minecraft-Style Launch Splash Window Titles (`crates/larp-gpu/src/host.rs`, `crates/larp-gpu/src/pipeline/manifest.rs` · `LARP_WINDOW_SPLASH`):**
+  - Replaces the console executable's internal window caption on Frame 1 with clean, funny localized (`pt-BR` / `en`) random launch splashes (`reMono: <splash>`, without FPS/ms clutter — live metrics stay in the `F9` HUD). Ray-Reconstruction-specific jokes only appear when Ray Reconstruction is active. Set `LARP_WINDOW_SPLASH=0` for a plain `reMono` caption or pass custom text (`LARP_WINDOW_SPLASH=...`).
+
+### Launcher UX, PC Setup & 6C/12T / 6 GB Fixes (`reMono-Launcher.exe`)
+- **6C/12T & 16 GB RAM Background Drain Guard (`launcher/src-tauri/src/process.rs`):**
+  - `should_enable_deferred_drain` now enables Ultra-Fast background catalog draining automatically only on systems with `>= 16` logical CPU threads **and** `>= 20 GiB` RAM, automatically setting `LARP_DEFERRED_DRAIN=0` on 6C/12T and 16 GB PCs to prevent CPU/RAM contention and `thin_wait` spikes.
+- **4 GB & 6 GB Entry Auto-Hardware Overhaul (`launcher/src/views.ts`, `launcher/src/main.ts`):**
+  - Refines **4 GB Native Mesh GPUs** (e.g. Turing GTX 1650) in **Auto-Hardware** and **Higher Smoothness** to keep crisp `Textures -1` (`1 level down`, fitting comfortably inside 4 GB thanks to `LARP_CARD_HEAP_16MB_4GB` `-220 MB` VRAM savings) and full `100%` Draw Distance while trimming `Traffic / Crowd` to `25%`, disabling `Depth of Field` + `Heat Haze` in `ENTRY_GPU_OPT_SETTINGS`, keeping `FSR Quality (848×480)` (or `Upscaler = Off` + `TAA = 0` for raw 720p native), and fixing `is4GbPresetApplied` so the yellow 4 GB banner clears cleanly once applied. **4 GB Legacy Non-Mesh GPUs** (e.g. GTX 1050 Ti) retain `FSR Performance (640×368)` + `Textures -2` + `Draw 50% / Traffic 35% / Crowd 35%`.
+  - Automatically sets `streamBudget = 2800 MiB` in 6 GB Entry **Auto-Hardware** and **Higher Smoothness** presets (alongside `1 level down` textures, `DoF/Heat Haze Off`, and `Reflex Off` / `frameLatency = 2` without FG), preventing DXGI VRAM overflow and PCIe spill on 6 GB cards.
+- **Aligned 3-Tier Shader Grid & Live Tier Switching (`launcher/src/state.ts`, `launcher/src/views.ts`, `launcher/src/main.ts`, `launcher/src-tauri/src/shaders.rs`):**
+  - Removes the redundant fourth card so **Shaders & Updates** aligns cleanly across 3 tiers (**Ultra-Fast (~10k · Default)**, **Recommended**, **Complete**).
+  - Clicking the Home/Dock outdated-shader banner now jumps to the tier selector with a clear choice banner instead of blindly auto-compiling; clicking another tier while compiling automatically stops, switches, and resumes reusing already-compiled cache.
+  - Rewrites the Stage 1 advanced checkbox to an intuitive repair label (`Reconstruir shaders base do zero (reparo da Etapa 1)`) and adds tier-aware orphan-blob floors (`340k` Recommended / `420k` Complete) to eliminate false orphan alerts.
+- **PC Setup Elevation, Persistence & AMD/Intel Status Fixes (`launcher/src-tauri/src/pcsetup.rs`, `launcher/src/main.ts`):**
+  - Uses UTF-16LE `-EncodedCommand` for elevated PowerShell actions, verifies `Enable Large Pages` via `secedit` (reporting `Status::Info` pending Windows restart/sign-in), persists applied Defender/Large Pages state (`remono-pcsetup-state.json`) including disabled/redacted Defender environments, adds live `Aplicando...` disabled button feedback, and reports AMD/Intel DX12 GPUs cleanly as `Status::Ok` (removing the broken `Open upstream releases` button).
+
 ## 1.3.1
 
 **Zero-rebuild CPU, Present-Path & Visual Polish Update** (`translator-id` preserved: `6cadb3d8a3153d27e441bc0eaa9df634` — **0 s shader rebuild** from `v1.3.0`). Delivers **`+2.29%` native FPS** / **`+3.02%` 1% Low** (`-2.90%` P99 frametime, `-2.00%` CPU/frame; all B runs beat all A runs) at 1440p Series X RT and **`+1.51%` native FPS** (`-1.58%` CPU/frame) at 4K PS5 Pro RT+RR in balanced VIrage Downtown A-B-B-A vs `v1.3.0`, alongside a **1-pass combined scene+UI present blit**, **non-blocking Lighting Part C** subrender scheduling, **30 FPS hair palette capture**, and **distant night window barrier** fixes.

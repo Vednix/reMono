@@ -25,7 +25,7 @@ pub const PARAMETER: u32 = 6;
 
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
-pub const OVERRIDE_VERSION: u64 = 2;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
@@ -408,4 +408,17 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_version_desc_type_matches_ffx_api_and_does_not_collide_with_dx12_backend() {
+        assert_eq!(OVERRIDE_VERSION, 5);
+        assert_ne!(OVERRIDE_VERSION, CREATE_BACKEND_DX12);
+        assert_eq!(QUERY_GET_VERSIONS, 4);
+        assert_eq!(QUERY_GET_PROVIDER_VERSION, 6);
+    }
 }

@@ -16575,8 +16575,8 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
-/// The frame rate, shown in the window's caption every second and logged
-/// every few seconds.
+/// The frame rate, logged every few seconds; the window's splash caption
+/// is set once on the first presented frame.
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -16591,8 +16591,8 @@ struct Meter {
     intervals: Vec<u32>,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
+    /// Whether the splash window caption has already been applied.
+    caption_set: bool,
     /// Previous 5-second camera world sample `(when, [x, y, z])` for speed telemetry.
     last_cam: Option<(std::time::Instant, [f32; 3])>,
     plots: Plots,
@@ -16618,7 +16618,7 @@ impl Meter {
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
-            caption: None,
+            caption_set: false,
             last_cam: None,
             plots: Plots::new(),
         }
@@ -16662,6 +16662,12 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        if !self.caption_set {
+            let mut initial: Vec<u16> = build_window_caption_prefix().encode_utf16().collect();
+            initial.push(0);
+            push_window_caption(hwnd, initial);
+            self.caption_set = true;
+        }
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let drawn_now = crate::draw::drawn();
@@ -17100,41 +17106,156 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | reMono {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("larp-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
     }
+}
+
+/// Curated funny Terraria/Minecraft-style launch splashes (English).
+const WINDOW_SPLASHES_EN: &[&str] = &[
+    "Compiled with love, coffee, and AVX2!",
+    "Relax, the shaders are cooling down...",
+    "It's never the compiler's fault (almost never)",
+    "60 FPS or your money back! (it's free)",
+    "Press F9 to become a frametime scientist",
+    "Press F10 before panicking!",
+    "My GPU just asked for a raise",
+    "CPU sweating harder than on launch day",
+    "4 GB of VRAM and a dream!",
+    "Zero stutters... well, almost zero!",
+    "Approved by the 2 MiB Large Pages Guild",
+    "Handcrafted in Rust (zero unsafe... trust me)",
+    "The frametime graph never lies!",
+    "Don't blink, the shaders are shy",
+    "Smoother than buttered silicon",
+    "If it hitches, call it a cinematic pause",
+    "Fresh DXIL shaders straight from the oven",
+    "RDNA, Pascal, Turing & Blackwell making peace",
+    "Your SSD says thanks for the cache cleanup",
+    "Every single draw call counted by hand!",
+    "Tested on GPUs that refused to retire",
+    "Grab a coffee while the silicon warms up",
+    "Direct Slab firing at full voltage",
+    "Not witchcraft, just DirectX 12 stubbornness",
+    "Your 1% Lows are watching you...",
+    "Also try checking PC Setup! (seriously)",
+    "Who needs a console anyway?",
+    "Powered by stubbornness and DXIL",
+    "100% certified space heater",
+    "Zero known bugs (unknown ones are on vacation)",
+    "I swear this build is the final one!",
+    "More frames, way less drama",
+];
+
+/// Bonus splashes shown ONLY when Ray Reconstruction is active (English).
+const WINDOW_SPLASHES_RR_EN: &[&str] = &[
+    "No butterflies on the floor! (Ray Recon active)",
+    "Floor butterflies officially extinct!",
+    "Rays reconstructed with zero butterflies!",
+    "Smooth asphalt: no butterflies were harmed",
+];
+
+/// Curated funny Terraria/Minecraft-style launch splashes (Portuguese).
+const WINDOW_SPLASHES_PT: &[&str] = &[
+    "Compilado com carinho, café e AVX2!",
+    "Calma que o shader já tá esfriando...",
+    "A culpa nunca é do compilador (quase nunca)",
+    "60 FPS ou o dinheiro de volta! (é de graça)",
+    "Aperte F9 para virar engenheiro de frametime",
+    "Aperte F10 antes de chorar no chat!",
+    "Minha GPU pediu aumento de salário",
+    "A CPU tá suando mais que em dia de entrega",
+    "VRAM em promoção: leve 4 GB, sonhe com 24 GB",
+    "Sem engasgos... quer dizer, quase nenhum!",
+    "Aprovado pelo Sindicato das Large Pages de 2 MiB",
+    "Feito à mão em Rust (zero unsafe... confia)",
+    "O gráfico de frametime não mente!",
+    "Não desligue o PC, os shaders são tímidos",
+    "Mais liso que sabonete no banheiro",
+    "Se travar, finge que é efeito cinematográfico",
+    "Shaders assados no forno a lenha DXIL",
+    "RDNA, Pascal, Turing e Blackwell fazendo as pazes",
+    "Seu SSD agradece pela limpeza de cache",
+    "Draw calls contadas nos dedos!",
+    "Testado em placas que já deveriam estar aposentadas",
+    "Pausa pro café enquanto o silício esquenta",
+    "Direct Slab ligado no 220V",
+    "Não é magia, é teimosia em DirectX 12",
+    "O 1% Low tá te observando...",
+    "Experimente checar o PC Setup! (sério)",
+    "Quem precisa de console quando se tem um PC?",
+    "Movido a café, esperança e DXIL",
+    "Aquecedor de ambiente certificado 100%",
+    "Zero bugs conhecidos (os desconhecidos estão de férias)",
+    "Prometo que esse build é o definitivo!",
+    "Mais frames, bem menos drama",
+];
+
+/// Bonus splashes shown ONLY when Ray Reconstruction is active (Portuguese).
+const WINDOW_SPLASHES_RR_PT: &[&str] = &[
+    "Sem borboletas no chão! (Ray Recon ativo)",
+    "Borboletas extintas no asfalto!",
+    "Raios reconstruídos com zero borboletas!",
+    "Asfalto liso: nenhuma borboleta foi ferida",
+];
+
+fn window_caption_prefix_for(pt: bool, rr_active: bool, env_override: Option<&str>, seed: u64) -> String {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "none") {
+            return "reMono".to_owned();
+        }
+        return format!("reMono: {raw}");
+    }
+    let base = if pt { WINDOW_SPLASHES_PT } else { WINDOW_SPLASHES_EN };
+    let rr = if rr_active {
+        if pt { WINDOW_SPLASHES_RR_PT } else { WINDOW_SPLASHES_RR_EN }
+    } else {
+        &[]
+    };
+    let total = base.len() + rr.len();
+    // SplitMix64 finalizer so consecutive launches pick varied splashes cleanly.
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let idx = (z as usize) % total;
+    let pick = if idx < base.len() { base[idx] } else { rr[idx - base.len()] };
+    format!("reMono: {pick}")
+}
+
+fn build_window_caption_prefix() -> String {
+    let pt = std::env::var("LARP_LANGUAGE")
+        .is_ok_and(|s| s.trim().to_ascii_lowercase().starts_with("pt"));
+    let rr_active = crate::dlss::rr_at_start();
+    let override_val = std::env::var("LARP_WINDOW_SPLASH").ok();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let seed = nanos ^ u64::from(std::process::id()).wrapping_mul(0x517C_C1B7_2722_0A95);
+    window_caption_prefix_for(pt, rr_active, override_val.as_deref(), seed)
+}
+
+fn push_window_caption(hwnd: HWND, text: Vec<u16>) {
+    // Setting the text waits for the window's thread (a title thread,
+    // which may not pump for a while), so a thread of ours does it and
+    // presenting never waits; it takes the newest text when free.
+    static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
+    static SETTER: std::sync::Once = std::sync::Once::new();
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
+    SETTER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-caption".into())
+            .spawn(|| {
+                loop {
+                    let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match next {
+                        // SAFETY: a window handle and a NUL-terminated text.
+                        Some((hwnd, text)) => unsafe {
+                            let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                        },
+                        None => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    }
+                }
+            });
+    });
 }
 
 impl Host {
@@ -20307,5 +20428,30 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+
+    #[test]
+    fn window_caption_prefix_supports_splashes_opt_out_and_custom_override() {
+        assert_eq!(window_caption_prefix_for(false, false, Some("0"), 42), "reMono");
+        assert_eq!(window_caption_prefix_for(true, true, Some("off"), 42), "reMono");
+        assert_eq!(window_caption_prefix_for(false, false, Some("Custom Title"), 42), "reMono: Custom Title");
+        // Without Ray Reconstruction, RR-only butterfly splashes must never be selected.
+        for seed in 0..200u64 {
+            let en = window_caption_prefix_for(false, false, None, seed);
+            let pt = window_caption_prefix_for(true, false, None, seed);
+            assert!(en.starts_with("reMono: ") && WINDOW_SPLASHES_EN.iter().any(|s| en.ends_with(s)));
+            assert!(pt.starts_with("reMono: ") && WINDOW_SPLASHES_PT.iter().any(|s| pt.ends_with(s)));
+            assert!(!WINDOW_SPLASHES_RR_EN.iter().any(|s| en.ends_with(s)));
+            assert!(!WINDOW_SPLASHES_RR_PT.iter().any(|s| pt.ends_with(s)));
+        }
+        // With Ray Reconstruction active, RR bonus splashes become eligible.
+        assert!((0..200u64).any(|seed| {
+            let pt = window_caption_prefix_for(true, true, None, seed);
+            WINDOW_SPLASHES_RR_PT.iter().any(|s| pt.ends_with(s))
+        }));
+        assert!((0..200u64).any(|seed| {
+            let en = window_caption_prefix_for(false, true, None, seed);
+            WINDOW_SPLASHES_RR_EN.iter().any(|s| en.ends_with(s))
+        }));
     }
 }

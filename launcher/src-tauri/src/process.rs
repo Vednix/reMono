@@ -308,6 +308,17 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+/// Background deferred shader drain (2 extra low-priority worker threads compiling the remaining
+/// map catalog while playing) is great on 8C/16T+ systems with >= 20 GiB RAM, where those spare
+/// threads sit idle. On 6C/12T CPUs (especially 8 MB L3 parts) or 16 GB RAM PCs, running background
+/// DXIL->PSO compilation alongside gameplay spikes thin-thread waits (+10-25 ms) and triggers RAM
+/// relief trims; disabling deferred drain there keeps gameplay threads and RAM free while on-demand
+/// pipelines still compile smoothly when first seen.
+pub fn should_enable_deferred_drain(logical_cores: usize, total_ram_bytes: Option<u64>) -> bool {
+    const MIN_RAM_BYTES: u64 = 20 * (1u64 << 30);
+    logical_cores >= 16 && total_ram_bytes.is_none_or(|b| b >= MIN_RAM_BYTES)
+}
+
 fn rebar_direct_enabled(mode: &str, rebar_recommended: bool) -> bool {
     match mode {
         "on" => true,
@@ -494,12 +505,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
-    // Always keep boot prewarm fast (~8k-10k essential pipelines) with silent background
-    // deferred drain so even upgraded configs with Recommended/Complete offline caches
-    // never stall boot loading 100k+ pipelines upfront.
+    // Always keep boot prewarm fast (~8k-10k essential pipelines). Enable silent background
+    // deferred drain only on systems with >= 16 logical threads and >= 20 GiB RAM so 6C/12T
+    // or 16 GB RAM PCs never suffer background compiler contention or RAM trims mid-gameplay.
+    let hw = crate::hardware::detect();
+    let deferred_drain = should_enable_deferred_drain(hw.logical_cores, hw.total_ram_bytes);
     child
         .env("LARP_PREWARM_TIER", "essential")
-        .env("LARP_DEFERRED_DRAIN", "1");
+        .env("LARP_DEFERRED_DRAIN", if deferred_drain { "1" } else { "0" });
     if let Some(resolved_res) = resolve_output_resolution(
         &launch.resolution,
         launch.ultrawide,
@@ -2131,6 +2144,21 @@ mod tests {
             resolve_output_resolution("3840x2160", false, "series-x", Some((2560, 1440))).as_deref(),
             Some("3840x2160")
         );
+    }
+
+    #[test]
+    fn deferred_drain_requires_16_threads_and_20gb_ram() {
+        const GIB: u64 = 1 << 30;
+        // 6C/12T + 16 GB RAM (e.g. Ryzen 5 4500/5600 + 16 GB): must be OFF
+        assert!(!should_enable_deferred_drain(12, Some(16 * GIB)));
+        // 6C/12T + 32 GB RAM: still OFF to protect CPU headroom
+        assert!(!should_enable_deferred_drain(12, Some(32 * GIB)));
+        // 8C/16T + 16 GB RAM: OFF to avoid RAM relief pressure
+        assert!(!should_enable_deferred_drain(16, Some(16 * GIB)));
+        // 8C/16T + 32 GB RAM (e.g. Ryzen 7 5700X + 32/64 GB): ON
+        assert!(should_enable_deferred_drain(16, Some(32 * GIB)));
+        // 8C/16T + unknown RAM: defaults ON
+        assert!(should_enable_deferred_drain(16, None));
     }
 
     #[test]

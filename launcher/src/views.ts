@@ -492,7 +492,7 @@ export interface RecommendedPresetPlan {
     preloadNoDepth: string
     rebarDirectMode: 'auto' | 'off'
     rt: 'hardware' | 'off'
-    streamBudget: null
+    streamBudget: number | null
     cardBudget: null
     lazyPipelines: false
     lowVramFg: boolean
@@ -608,6 +608,8 @@ export const ENTRY_GPU_OPT_SETTINGS: Record<string, string> = {
   water_reflection_res_x: '256',
   water_reflection_res_y: '128',
   mirror_quality: 'low',
+  depth_of_field: 'off',
+  heat_haze: 'off',
 }
 
 /** Resets every entry-tier GPU override cleanly back to console defaults. */
@@ -656,12 +658,15 @@ export function computeRecommendedPresetPlan(
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const texVal = isLegacy4Gb ? '2 levels down' : '1 level down'
     const texDisp = isLegacy4Gb
-      ? en ? '2 levels down (-2)' : '2 níveis abaixo (-2)'
-      : en ? '1 level down (-1)' : '1 nível abaixo (-1)'
-    const drawVal = isLegacy4Gb ? '70%' : '50%'
-    const trafficVal = isLegacy4Gb ? '50%' : '40%'
-    const crowdVal = isLegacy4Gb ? '50%' : '40%'
-    const densityDisp = isLegacy4Gb ? '70% / 50% / 50%' : '50% / 40% / 40%'
+      ? en ? '2 levels down (-2) · Fits 4 GB + Mesh Emu' : '2 níveis abaixo (-2) · Cabe em 4 GB + Mesh Emu'
+      : is4Gb
+        ? en ? '1 level down (-1) · Crisp + 16 MiB Heaps' : '1 nível abaixo (-1) · Nítido + Blocos 16 MiB'
+        : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
+    const entryStreamBudget = is4Gb ? null : 2800
+    const drawVal = isLegacy4Gb ? '50%' : is4Gb ? 'default' : '50%'
+    const trafficVal = isLegacy4Gb ? '35%' : is4Gb ? '25%' : '40%'
+    const crowdVal = isLegacy4Gb ? '35%' : is4Gb ? '25%' : '40%'
+    const densityDisp = isLegacy4Gb ? '50% / 35% / 35%' : is4Gb ? '100% / 25% / 25%' : '50% / 40% / 40%'
     const entryLowVramFg = is4Gb && includeFg
     const entryPreload = 'drawn'
     const entryReflex = includeFg ? (isNvidia ? 'on' : 'off') : 'off'
@@ -674,26 +679,26 @@ export function computeRecommendedPresetPlan(
       tierLabel: isLegacy4Gb
         ? en ? 'Entry Legacy GPU (4 GB) · Ultra-Compact 720p Performance' : 'GPU Legada de Entrada (4 GB) · Ultra-Compacto 720p Performance'
         : is4Gb
-          ? en ? 'Entry GPU (4 GB) · Crisp 720p Quality (-1 Textures)' : 'GPU de Entrada (4 GB) · 720p Quality Nítido (Texturas -1)'
+          ? en ? 'Entry GPU (4 GB Native Mesh) · Crisp 720p Quality (-1 Textures)' : 'GPU de Entrada (4 GB Mesh Nativo) · 720p Quality Nítido (Texturas -1)'
           : en ? 'Entry / Legacy GPU · Balanced 720p (-1 Textures)' : 'GPU de Entrada / Legada · 720p Equilibrado (Texturas -1)',
       tierNote: isLegacy4Gb
         ? en
-          ? '720p + Performance upscaling (640×368 internal) cuts GPU pixel load by 42% vs Quality, disables heavy Motion Blur/Water SSR, keeps Reflex Off + Frame Latency 2 for native FPS, and enables Low-VRAM FG headroom automatically if you opt into FG 2×.'
-          : '720p + upscaling Performance (640×368 interno) reduz em 42% a carga de pixels na GPU frente ao Quality, desliga Motion Blur/Water SSR pesados, deixa Reflex Off + Frame Latency 2 em nativo para mais FPS e ativa o Modo Low-VRAM FG caso você ligue o FG 2×.'
+          ? '720p + Performance upscaling (640×368 internal) cuts GPU pixel load by 42% vs Quality, Textures -2 keeps streamed textures + Mesh Emulation inside 4 GB VRAM, Draw 50% / Traffic 35% / Crowd 35% + DoF/Heat Haze/Motion Blur/Water SSR off cuts draw pressure, Reflex Off + Frame Latency 2 maximizes native FPS, and Low-VRAM FG headroom activates automatically if you opt into FG 2×.'
+          : '720p + upscaling Performance (640×368 interno) reduz em 42% a carga de pixels na GPU frente ao Quality, Texturas -2 mantém texturas + Emulação Mesh dentro de 4 GB de VRAM, Distância 50% / Trânsito 35% / Multidão 35% + DoF/Heat Haze/Motion Blur/Water SSR desligados reduz draw calls, Reflex Off + Frame Latency 2 maximiza FPS nativo, e o Modo Low-VRAM FG ativa automaticamente se você ligar o FG 2×.'
         : is4Gb
           ? en
-            ? '720p + Quality upscaling (848×480 internal) with Textures -1 keeps active meshes and textures in fast local VRAM with compact 16 MiB pools, leaves Reflex Off in native mode for higher FPS, and enables Low-VRAM FG headroom if you opt into FG 2×.'
-            : '720p + upscaling Quality (848×480 interno) com Texturas -1 mantém geometria e texturas ativas em VRAM local rápida com blocos compactos de 16 MiB, deixa Reflex Off em nativo para mais FPS e ativa o Modo Low-VRAM FG caso você ligue o FG 2×.'
+            ? '720p + Quality upscaling (848×480 internal) with crisp Textures -1 (fits 4 GB cleanly thanks to 16 MiB compact heaps), full 100% Draw Distance (zero pop-in) with light Traffic/Crowd (25%), DoF/Heat Haze/Motion Blur/Water SSR off, Reflex Off + Frame Latency 2 for max native FPS, and automatic Low-VRAM FG headroom if you enable FG 2×. (Tip: for raw native 720p without FSR, set Upscaler = Off and TAA = 0.)'
+            : '720p + upscaling Quality (848×480 interno) com Texturas -1 nítidas (cabe em 4 GB com folga graças aos blocos compactos de 16 MiB), Distância 100% (sem pop-in) com Trânsito/Multidão leves (25%), DoF/Heat Haze/Motion Blur/Water SSR desligados, Reflex Off + Frame Latency 2 para máximo FPS nativo e Low-VRAM FG automático ao ligar FG 2×. (Dica: para 720p nativo sem FSR, use Upscaler = Desligado e TAA = 0.)'
           : en
-            ? '720p output + Quality upscaling (848×480 internal) with Textures -1, lighter traffic/draw, Reflex Off + Frame Latency 2 (native), and Motion Blur/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs.'
-            : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, densidade reduzida, Reflex Off + Frame Latency 2 (nativo) e Motion Blur/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas.',
+            ? '720p output + Quality upscaling (848×480 internal) with Textures -1, a 2.8 GB streaming pool cap (prevents 6 GB VRAM spill to PCIe RAM), lighter traffic/draw, Reflex Off + Frame Latency 2 (native), and Motion Blur/DoF/Heat Haze/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs.'
+            : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, limite de 2,8 GB no pool de streaming (evita estouro de VRAM de 6 GB para a RAM via PCIe), densidade reduzida, Reflex Off + Frame Latency 2 (nativo) e Motion Blur/DoF/Heat Haze/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas.',
       launch: {
         console: 'series-s',
         resolution: res,
         preloadNoDepth: entryPreload,
         rebarDirectMode: 'auto',
         rt: rtVal,
-        streamBudget: null,
+        streamBudget: entryStreamBudget,
         cardBudget: null,
         lazyPipelines: false,
         lowVramFg: entryLowVramFg,
@@ -2541,7 +2546,8 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
     Boolean(s.config?.launch.lowVramFg) ||
     (s.config?.launch.console === 'series-s' &&
       s.config?.launch.resolution === '1280x720' &&
-      s.settings['texture_detail'] === '2 levels down')
+      (s.settings['texture_detail'] === '2 levels down' ||
+        (s.settings['texture_detail'] === '1 level down' && s.settings['mirror_quality'] === 'low')))
 
   if (vramGb != null && vramGb < 5.5 && !is4GbPresetApplied) {
     const noRtNote = !hw.supportsRt
@@ -2563,8 +2569,8 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
                 ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono uses compact 16 MiB texture blocks and adaptive streaming pressure to stay smooth (and reserves extra headroom automatically if Frame Generation is enabled).${noRtNote} For best playability, use <strong>Series S · 720p · FSR Performance (640×368) · Textures -2 · 30 FPS</strong>.`
                 : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono usa blocos compactos de 16 MiB e controle adaptativo de streaming para manter fluidez (reservando folga extra automaticamente se o Frame Generation for ligado).${noRtNote} Recomendamos <strong>Series S · 720p · FSR Performance (640×368) · Texturas -2 · 30 FPS</strong>.`
               : lang === 'en'
-                ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono keeps active geometry and textures in fast local VRAM with compact 16 MiB blocks (and reserves extra headroom automatically if Frame Generation is enabled).${noRtNote} For best balance of sharpness and FPS, use <strong>Series S · 720p · FSR Quality (848×480) · Textures -1 · 30 FPS</strong>.`
-                : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono mantém geometria e texturas ativas em VRAM local rápida com blocos compactos de 16 MiB (e reserva folga extra automaticamente se o Frame Generation for ligado).${noRtNote} Para melhor equilíbrio entre nitidez e FPS, recomendamos <strong>Series S · 720p · FSR Quality (848×480) · Texturas -1 · 30 FPS</strong>.`
+                ? `GPUs with 4 GB VRAM have ~3.1 GB usable in Windows. reMono keeps active geometry and crisp Textures -1 in fast local VRAM with compact 16 MiB blocks (and reserves extra headroom automatically if Frame Generation is enabled).${noRtNote} Recommended: <strong>Series S · 720p · FSR Quality (848×480) · Textures -1 · Draw 100% / Traffic 25% · DoF/Heat Haze Off</strong>.`
+                : `Placas de 4 GB têm ~3,1 GB úteis no Windows. O reMono mantém geometria e Texturas -1 nítidas na VRAM local rápida com blocos compactos de 16 MiB (reservando folga extra automaticamente se o Frame Generation for ligado).${noRtNote} Recomendamos <strong>Series S · 720p · FSR Quality (848×480) · Texturas -1 · Distância 100% / Trânsito 25% · DoF/Heat Haze Off</strong>.`
           }</p>
         </div>
         <button type="button" class="btn sm primary" data-action="open-preset-preview">${
@@ -2864,11 +2870,10 @@ function renderHome(s: AppState): string {
           <p>${esc(outdatedReasonText(s.shaderCache.outdatedReason, lang) ?? (lang === 'en' ? 'The GPU driver or reMono was updated. Update the shader cache to avoid stutter.' : 'O driver de vídeo ou o reMono foi atualizado. Recomendamos atualizar o cache de shaders para evitar travamentos.'))}</p>
         </div>
         <div class="banner-actions">
-          <button type="button" class="btn sm" data-action="tab" data-value="shaders">${lang === 'en' ? 'Details' : 'Detalhes'}</button>
           <button type="button" class="btn primary" data-action="update-shaders-now">${
             lang === 'en'
-              ? `Update & Clean Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
-              : `Atualizar e Limpar Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
+              ? 'Choose Level & Update Shaders'
+              : 'Escolher Nível e Atualizar Shaders'
           }</button>
         </div>
       </div>
@@ -3332,8 +3337,8 @@ function renderHome(s: AppState): string {
           </div>
           <div class="setting-desc">${
             lang === 'en'
-              ? 'Use only to skip initial loading. After pre-compiling <strong>Basic</strong> or <strong>Recommended</strong> shaders, keep <strong>Off</strong> to prevent driving stutters and unloaded areas.'
-              : 'Use apenas se quiser pular o carregamento inicial. Depois de compilar <strong>Básico</strong> ou <strong>Recomendado</strong>, deixe <strong>Desligado</strong> para evitar travamentos e áreas sem carregar ao dirigir rápido.'
+              ? 'Use only to skip initial loading. After pre-compiling <strong>Ultra-Fast</strong> or <strong>Recommended</strong> shaders, keep <strong>Off</strong> to prevent driving stutters and unloaded areas.'
+              : 'Use apenas se quiser pular o carregamento inicial. Depois de compilar <strong>Ultra-Rápido</strong> ou <strong>Recomendado</strong>, deixe <strong>Desligado</strong> para evitar travamentos e áreas sem carregar ao dirigir rápido.'
           }</div>
         </div>
         <div class="setting-ctrl">
@@ -3416,32 +3421,18 @@ function renderShadersTab(s: AppState): string {
     {
       id: 'essential',
       shortName: lang === 'en' ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)',
-      title: lang === 'en' ? 'Ultra-Fast (~10k · New Default)' : 'Ultra-Rápido (~10k · Novo Padrão)',
+      title: lang === 'en' ? 'Ultra-Fast (~10k · Default)' : 'Ultra-Rápido (~10k · Padrão)',
       count: adv
         ? lang === 'en'
-          ? 'Essential ~10k + Silent Background Drain'
-          : 'Essenciais ~10k + Compilação Silenciosa em Jogo'
+          ? 'Essential ~10k · 1st time ~2–6 min'
+          : 'Essenciais ~10k · 1ª vez ~2–6 min'
         : lang === 'en'
           ? 'First time: ~2–6 min · Instant Boot'
           : '1ª vez: ~2 a 6 min · Início Rápido',
       desc:
         lang === 'en'
-          ? 'Compiles only compute, prologue, and core open-world pipelines (~10k) upfront — 8× faster first boot! Remaining map pipelines build quietly in the background without hurting FPS.'
-          : 'Compila antes de jogar apenas compute, prólogo e cidade principal (~10k) — até 8× mais rápido na 1ª vez! O restante compila silenciosamente em segundo plano sem cair FPS.',
-    },
-    {
-      id: 'basic',
-      shortName: lang === 'en' ? 'Basic' : 'Rápido',
-      title: lang === 'en' ? 'Basic (Full Observed Catalog)' : 'Rápido (Catálogo Observado)',
-      count: adv
-        ? lang === 'en' ? 'Phases 1-2' : 'Fases 1-2'
-        : lang === 'en' ? 'First time: ~20-60 min' : '1ª vez: ~20 a 60 min',
-      desc:
-        lang === 'en'
-          ? 'Warms the full ~95k observed pipeline catalog upfront. Good if you want zero background compiling during long sessions.'
-          : adv
-            ? 'Traduz os shaders base e aquece todos os ~95k pipelines observados e variantes de quad antes de abrir.'
-            : 'Prepara todo o catálogo observado (~95k) antes de jogar para evitar compilação em segundo plano.',
+          ? 'Compiles compute, prologue, and core open-world pipelines (~10k) upfront — 8× faster first boot! Remaining map pipelines build silently as needed without hurting FPS.'
+          : 'Compila antes de jogar compute, prólogo e cidade principal (~10k) — até 8× mais rápido na 1ª vez! O restante compila silenciosamente sob demanda sem travar o jogo.',
     },
     {
       id: 'recommended',
@@ -3468,10 +3459,10 @@ function renderShadersTab(s: AppState): string {
           : 'Mapa Inteiro · Leva várias horas',
       desc:
         lang === 'en'
-          ? 'Optional deep pass (~6.8M predicted combos — takes several hours). Only needed if you want to pre-build every rare shader overnight; Quick or Recommended is enough to play.'
+          ? 'Optional deep pass (~6.8M predicted combos — takes several hours). Only needed if you want to pre-build every rare shader overnight; Ultra-Fast or Recommended is enough to play.'
           : adv
-            ? 'Opcional (~6,8 milhões de combinações previstas — pode levar várias horas). Use apenas se quiser deixar rodando de madrugada; Rápido ou Recomendado já bastam para jogar.'
-            : 'Opcional e demorado (pode levar várias horas). Só use se quiser deixar compilando de madrugada; o nível Rápido ou Recomendado já deixa o jogo pronto.',
+            ? 'Opcional (~6,8 milhões de combinações previstas — pode levar várias horas). Use apenas se quiser deixar rodando de madrugada; Ultra-Rápido ou Recomendado já bastam para jogar.'
+            : 'Opcional e demorado (pode levar várias horas). Só use se quiser deixar compilando de madrugada; o nível Ultra-Rápido ou Recomendado já deixa o jogo pronto.',
     },
   ]
 
@@ -3523,8 +3514,8 @@ function renderShadersTab(s: AppState): string {
 
   const compileBtnLabel = sc?.cacheOutdated
     ? lang === 'en'
-      ? 'Update & Clean Shaders'
-      : 'Atualizar e Limpar Shaders'
+      ? `Update & Clean · ${selectedTierObj.shortName}`
+      : `Atualizar e Limpar · ${selectedTierObj.shortName}`
     : lang === 'en'
       ? `Compile · ${selectedTierObj.shortName}`
       : `Compilar · ${selectedTierObj.shortName}`
@@ -3816,7 +3807,9 @@ function renderShadersTab(s: AppState): string {
         }</p>
       </div>
       <button type="button" class="btn sm primary" data-action="clean-orphan-blobs">${
-        lang === 'en' ? 'Clean & Rebuild Cache' : 'Limpar e Recompilar Cache'
+        lang === 'en'
+          ? `Clean & Rebuild (${formatShaderTierLabel(s.shaderTier, lang)})`
+          : `Limpar e Recompilar (${formatShaderTierLabel(s.shaderTier, lang)})`
       }</button>
     </div>
     `
@@ -3909,17 +3902,13 @@ function renderShadersTab(s: AppState): string {
         : ''
     }
 
-    <div class="card">
+    <div class="card" id="shader-tier-card" ${s.promptShaderTierChoice && !compiling ? 'style="border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)"' : ''}>
       <div class="card-title">
         <span>${lang === 'en' ? 'Compilation Depth' : 'Nível de Preparação'}</span>
         ${
           adv
             ? `
         <div style="display:flex;align-items:center;gap:10px;text-transform:none;font-weight:600;flex-wrap:wrap">
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--fg-muted)" title="Por padrão o launcher pula a Etapa 1 automaticamente quando os shaders base já estão prontos.">
-            <input type="checkbox" data-action="toggle-force-retranslate" ${s.forceRetranslate ? 'checked' : ''}>
-            ${lang === 'en' ? 'Force Stage 1 retranslation' : 'Forçar retradução base (Etapa 1)'}
-          </label>
           <span>Threads (CPU: ${s.hardware?.logicalCores ?? 8}):</span>
           <select data-action="shader-jobs">
             <option value="" ${s.shaderJobs == null ? 'selected' : ''}>Auto (${s.hardware?.logicalCores ?? 8})</option>
@@ -3930,6 +3919,33 @@ function renderShadersTab(s: AppState): string {
             : ''
         }
       </div>
+
+      ${
+        s.promptShaderTierChoice && !compiling
+          ? `
+      <div class="banner info" style="margin-bottom:12px">
+        <div>
+          <h3>${lang === 'en' ? 'Choose your shader compilation level first' : 'Escolha o nível de preparação dos shaders antes de iniciar'}</h3>
+          <p>${
+            lang === 'en'
+              ? `Select one of the 3 options below (currently <strong>${esc(selectedTierObj.shortName)}</strong>) and then click <strong>${esc(compileBtnLabel)}</strong> at the top to clean obsolete files and compile.`
+              : `Selecione uma das 3 opções abaixo (selecionado: <strong>${esc(selectedTierObj.shortName)}</strong>) e depois clique em <strong>${esc(compileBtnLabel)}</strong> acima para limpar arquivos antigos e compilar.`
+          }</p>
+        </div>
+      </div>
+      `
+          : compiling
+            ? `
+      <div style="font-size:12px;color:var(--fg-muted);margin-bottom:10px">
+        ${
+          lang === 'en'
+            ? 'Tip: clicking another level while compiling automatically switches and resumes using already-compiled shaders.'
+            : 'Dica: clicar em outro nível durante a compilação reinicia automaticamente no nível escolhido reaproveitando os shaders já prontos.'
+        }
+      </div>
+      `
+            : ''
+      }
 
       <div class="tier-grid">
         ${tiers
@@ -3944,6 +3960,28 @@ function renderShadersTab(s: AppState): string {
           )
           .join('')}
       </div>
+
+      ${
+        adv
+          ? `
+      <div class="setting-row" style="margin-top:4px;padding-top:10px;border-top:1px solid var(--border)">
+        <div class="setting-info">
+          <div class="setting-label">
+            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+              <input type="checkbox" data-action="toggle-force-retranslate" ${s.forceRetranslate ? 'checked' : ''}>
+              <span>${lang === 'en' ? 'Rebuild base shaders from scratch (Stage 1 repair)' : 'Reconstruir shaders base do zero (reparo da Etapa 1)'}</span>
+            </label>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'Ignores the existing DXIL base cache and retranslates all ~40k shaders from the game archive (even in Ultra-Fast mode). Only enable if you notice shader corruption — reMono automatically re-runs Stage 1 after shader engine updates.'
+              : 'Ignora o cache base DXIL já pronto e retraduz todos os ~40 mil shaders do arquivo do jogo (mesmo no modo Ultra-Rápido). Só marque se suspeitar de corrupção — o reMono já refaz a Etapa 1 automaticamente após atualizações do compilador.'
+          }</div>
+        </div>
+      </div>
+      `
+          : ''
+      }
 
       <div class="setting-row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
         <div class="setting-info">
@@ -4341,9 +4379,10 @@ function renderModsTab(s: AppState): string {
   `
 }
 
-function renderCheckRow(c: SetupCheck, lang: 'pt-BR' | 'en'): string {
+function renderCheckRow(c: SetupCheck, lang: 'pt-BR' | 'en', applyingId: string | null): string {
   const pillCls = c.status === 'ok' ? 'ok' : c.status === 'bad' ? 'bad' : c.status === 'warn' ? 'warn' : 'info'
   const pillLbl = c.status === 'ok' ? 'OK' : c.status === 'bad' ? 'Crítico' : c.status === 'warn' ? 'Atenção' : 'Info'
+  const isApplying = applyingId === c.id
   return `
     <div class="setting-row">
       <div class="setting-info">
@@ -4358,7 +4397,9 @@ function renderCheckRow(c: SetupCheck, lang: 'pt-BR' | 'en'): string {
       <div class="setting-ctrl">
         ${
           c.fix
-            ? `<button type="button" class="btn sm ${c.admin ? 'warn' : 'primary'}" data-action="pc-fix" data-id="${esc(c.id)}">${esc(c.fix)}</button>`
+            ? `<button type="button" class="btn sm ${c.admin ? 'warn' : 'primary'}" data-action="pc-fix" data-id="${esc(c.id)}" ${isApplying ? 'disabled' : ''}>${
+                isApplying ? (lang === 'en' ? 'Applying...' : 'Aplicando...') : esc(c.fix)
+              }</button>`
             : ''
         }
       </div>
@@ -4424,7 +4465,7 @@ function renderSetupTab(s: AppState): string {
         </div>
       </div>
       <div class="card">
-        ${s.pcChecks.length > 0 ? s.pcChecks.map((c) => renderCheckRow(c, lang)).join('') : '<div style="color:var(--fg-muted)">Executando diagnóstico do sistema...</div>'}
+        ${s.pcChecks.length > 0 ? s.pcChecks.map((c) => renderCheckRow(c, lang, s.applyingPcFixId)).join('') : '<div style="color:var(--fg-muted)">Executando diagnóstico do sistema...</div>'}
       </div>
     `
         : `
@@ -6618,7 +6659,7 @@ function renderDock(s: AppState): string {
     statusText = lang === 'en' ? 'Checking shader cache...' : 'Verificando cache de shaders...'
   } else if (needInitialShaders) {
     dotCls = 'warn'
-    statusText = lang === 'en' ? 'Compile at least Basic shaders before first launch' : 'Compile pelo menos os shaders Básicos antes de jogar'
+    statusText = lang === 'en' ? 'Compile at least Ultra-Fast shaders before first launch' : 'Compile pelo menos os shaders Ultra-Rápidos antes de jogar'
   } else if (needOutdatedShaders) {
     dotCls = 'warn'
     statusText = lang === 'en' ? 'Shader update ready — 1 click to clean and recompile' : 'Atualização de shaders pronta — 1 clique para limpar e recompilar'
@@ -6652,8 +6693,8 @@ function renderDock(s: AppState): string {
                 : needOutdatedShaders
                   ? `<button type="button" class="btn warn play-cta" data-action="update-shaders-now">${
                       lang === 'en'
-                        ? `Update & Clean Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
-                        : `Atualizar e Limpar Shaders (${formatShaderTierLabel(s.shaderTier, lang)})`
+                        ? 'Choose Level & Update Shaders'
+                        : 'Escolher Nível e Atualizar Shaders'
                     }</button>`
                   : `<button type="button" class="btn sunset play-cta" data-action="play-game" ${checkingCache ? 'disabled' : ''}>${ICONS.play} ${checkingCache ? (lang === 'en' ? 'Checking...' : 'Verificando...') : esc(t(lang, 'dock.play'))}</button>`
         }

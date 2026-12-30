@@ -76,8 +76,16 @@ pub struct ShaderCacheStatus {
     pub stats_exact: bool,
 }
 
-fn detect_orphan_blobs(blob_count: u64, listed_pipelines: u64) -> bool {
-    blob_count > 120_000 && blob_count > listed_pipelines.max(15_000).saturating_mul(2)
+fn detect_orphan_blobs(blob_count: u64, listed_pipelines: u64, checkpoint_tier: Option<ShaderTier>) -> bool {
+    // Legitimate Recommended (~284k) and Complete (~350k) offline caches intentionally
+    // store more GPU blobs than `created-pipelines.bin` (~109k); never flag them as orphans.
+    let tier_floor = match checkpoint_tier {
+        Some(ShaderTier::Complete) => 420_000,
+        Some(ShaderTier::Recommended) => 340_000,
+        _ => 120_000,
+    };
+    let expected_cap = listed_pipelines.max(15_000).saturating_mul(2).max(tier_floor);
+    blob_count > expected_cap
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -737,7 +745,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         return cache_status(base, cache_dir);
     }
     let pipes_dir = cache_dir.join("pipelines");
-    let checkpoint = fs::read_to_string(checkpoint_path(cache_dir))
+    let checkpoint: Option<CompilerCheckpoint> = fs::read_to_string(checkpoint_path(cache_dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
     let (cache_outdated, outdated_reason, cache_needs_retranslate) = check_cache_outdated(
@@ -764,7 +772,11 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
             cache_outdated,
             outdated_reason,
             cache_needs_retranslate,
-            orphan_blobs_detected: detect_orphan_blobs(saved.blob_count, saved.listed_pipelines),
+            orphan_blobs_detected: detect_orphan_blobs(
+                saved.blob_count,
+                saved.listed_pipelines,
+                checkpoint.as_ref().map(|c| c.tier),
+            ),
             checkpoint,
             stats_exact: true,
         };
@@ -810,7 +822,7 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     let drawn_pipelines = fs::read_to_string(pipes_dir.join("drawn-pipelines.txt"))
         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64)
         .unwrap_or(0);
-    let checkpoint = fs::read_to_string(checkpoint_path(cache_dir))
+    let checkpoint: Option<CompilerCheckpoint> = fs::read_to_string(checkpoint_path(cache_dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
     // Mandatory first-launch gate: require at least translated shaders (~500+) or existing blobs (~1000+)
@@ -836,7 +848,11 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         cache_outdated,
         outdated_reason,
         cache_needs_retranslate,
-        orphan_blobs_detected: detect_orphan_blobs(blob_count, listed_pipelines),
+        orphan_blobs_detected: detect_orphan_blobs(
+            blob_count,
+            listed_pipelines,
+            checkpoint.as_ref().map(|c| c.tier),
+        ),
         checkpoint,
         stats_exact: true,
     };
@@ -1886,10 +1902,12 @@ mod tests {
 
     #[test]
     fn orphan_blob_detector_flags_bloated_cache_only() {
-        assert!(!detect_orphan_blobs(90_000, 85_000));
-        assert!(!detect_orphan_blobs(100_000, 10_000));
-        assert!(detect_orphan_blobs(900_000, 300_000));
-        assert!(detect_orphan_blobs(250_000, 85_000));
+        assert!(!detect_orphan_blobs(90_000, 85_000, None));
+        assert!(!detect_orphan_blobs(100_000, 10_000, Some(ShaderTier::Essential)));
+        assert!(!detect_orphan_blobs(344_663, 108_934, Some(ShaderTier::Complete)));
+        assert!(!detect_orphan_blobs(285_000, 108_934, Some(ShaderTier::Recommended)));
+        assert!(detect_orphan_blobs(900_000, 300_000, Some(ShaderTier::Complete)));
+        assert!(detect_orphan_blobs(250_000, 85_000, Some(ShaderTier::Essential)));
     }
 
     #[test]
