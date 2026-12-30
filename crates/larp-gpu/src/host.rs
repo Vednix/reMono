@@ -2139,14 +2139,32 @@ fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
 
 type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 
-/// Use the launcher's high-performance ordering. Older DXGI and some
-/// Wine versions only provide EnumAdapters1, in display order. Prefer
-/// dedicated memory there, and keep a usable UMA device as a fallback.
+/// Matches a `LARP_ADAPTER` selector (`#1`/`1` 1-based index or case-insensitive
+/// adapter-name substring; empty/`auto` returns `None`) against `names`.
+fn match_adapter_selector(raw: &str, names: &[String]) -> Option<usize> {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if let Ok(one_based) = t.trim_start_matches('#').parse::<usize>()
+        && one_based >= 1
+        && one_based <= names.len()
+    {
+        return Some(one_based - 1);
+    }
+    let needle = t.to_ascii_lowercase();
+    names.iter().position(|n| n.to_ascii_lowercase().contains(&needle))
+}
+
+/// Use the launcher's high-performance ordering (or honor `LARP_ADAPTER=#N|name`).
+/// Older DXGI and some Wine versions only provide EnumAdapters1, in display order.
+/// Prefer dedicated memory there, and keep a usable UMA device as a fallback.
 fn select_device(usage: HostUse) -> windows::core::Result<SelectedDevice> {
     // SAFETY: each interface and descriptor is returned by this factory.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))? };
     let preferred = factory.cast::<IDXGIFactory6>().ok();
     let enumerate = |high: bool| {
+        let mut seen_luids = std::collections::HashSet::new();
         (0..)
             .map_while(|index| unsafe {
                 if let Some(f) = preferred.as_ref().filter(|_| high) {
@@ -2158,7 +2176,8 @@ fn select_device(usage: HostUse) -> windows::core::Result<SelectedDevice> {
             .filter_map(|adapter| {
                 // SAFETY: a live adapter from the enumeration above.
                 let desc = unsafe { adapter.GetDesc1() }.ok()?;
-                hardware_adapter(&desc).then_some((adapter, desc))
+                let luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+                (hardware_adapter(&desc) && seen_luids.insert(luid)).then_some((adapter, desc))
             })
             .collect::<Vec<_>>()
     };
@@ -2168,8 +2187,29 @@ fn select_device(usage: HostUse) -> windows::core::Result<SelectedDevice> {
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
+    let names: Vec<String> = adapters
+        .iter()
+        .map(|(_, d)| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            String::from_utf16_lossy(&d.Description[..end])
+        })
+        .collect();
+    let explicit = std::env::var("LARP_ADAPTER")
+        .ok()
+        .and_then(|raw| {
+            let pos = match_adapter_selector(&raw, &names);
+            if pos.is_none() && !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("auto") {
+                tracing::warn!(selector = %raw, count = names.len(), "host device: LARP_ADAPTER did not match any hardware adapter; using auto");
+            }
+            pos
+        });
+    if let Some(pos) = explicit {
+        tracing::info!(index = pos + 1, adapter = %names[pos], "host device: selected adapter via LARP_ADAPTER");
+        adapters[..=pos].rotate_right(1);
+    }
+
     let mut last_error = None;
-    let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
+    let mut usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
             Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
             Err(error) => {
@@ -2179,7 +2219,12 @@ fn select_device(usage: HostUse) -> windows::core::Result<SelectedDevice> {
             }
         }
     });
-    prefer_discrete(usable).ok_or_else(|| {
+    let chosen = if explicit.is_some() {
+        usable.next().map(|(dev, _)| dev)
+    } else {
+        prefer_discrete(usable)
+    };
+    chosen.ok_or_else(|| {
         last_error.unwrap_or_else(|| windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "no D3D12 hardware adapter"))
     })
 }
@@ -9598,6 +9643,9 @@ impl Host {
         // The kept textures' look at the card's memory, once a submission.
         let profile = crate::overlay::perf::thread_profile() || crate::mips::trace_stream();
         let began = profile.then(std::time::Instant::now);
+        let seal_drain = crate::mips::seal_drain_budget();
+        let drain_limit_us = crate::mips::drain_budget_ms().saturating_mul(1000);
+        let drain_clock = (seal_drain && drain_limit_us > 0).then(std::time::Instant::now);
         crate::mips::submission();
         let mut ops = crate::mips::take();
         let drained_at = (!ops.is_empty() && crate::mips::trace_stream()).then(std::time::Instant::now);
@@ -9659,25 +9707,28 @@ impl Host {
         }
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
         let setup = mark();
-        let drain_limit_us = crate::mips::drain_budget_ms().saturating_mul(1000);
-        let drain_clock = (drain_limit_us > 0).then(std::time::Instant::now);
+        let drain_clock = drain_clock.or_else(|| (drain_limit_us > 0).then(std::time::Instant::now));
         let mut cut = ops.len();
         for (op_idx, op) in ops.iter().enumerate() {
-            // Hard safety ceiling before creating a brand-new D3D12 texture if
-            // WDDM heap creation has already blown past 2x the soft drain budget.
+            // Hard wall-clock safety ceiling: once at least one op is resolved
+            // (preserving strict forward progress), stop before creating any
+            // brand-new unmade D3D12 texture past 1x budget (when sealed) or 2x
+            // budget (legacy), and stop before any op past 2x budget when sealed.
             if let Some(clock) = drain_clock
                 && (!resolved.is_empty() || !shows.is_empty())
-                && clock.elapsed().as_micros() as u64 >= drain_limit_us.saturating_mul(2)
             {
-                let needs_create = match op {
-                    Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } => {
-                        into.made().is_none()
+                let elapsed_us = clock.elapsed().as_micros() as u64;
+                let unmade_cap = if seal_drain { drain_limit_us } else { drain_limit_us.saturating_mul(2) };
+                if elapsed_us >= unmade_cap {
+                    let needs_create = match op {
+                        Op::Upload { into, .. } | Op::GpuUpload { into, .. } => into.made().is_none(),
+                        Op::Copy { from, into, .. } => from.made().is_none() || into.made().is_none(),
+                        Op::Shows { hosted, .. } => seal_drain && hosted.made().is_none(),
+                    };
+                    if needs_create || (seal_drain && elapsed_us >= drain_limit_us.saturating_mul(2)) {
+                        cut = op_idx;
+                        break;
                     }
-                    Op::Shows { .. } => false,
-                };
-                if needs_create {
-                    cut = op_idx;
-                    break;
                 }
             }
             match op {
@@ -20566,5 +20617,22 @@ mod removal_report_tests {
         assert!(parse_heap_scatter_policy(Some("auto"), false));
         assert!(parse_heap_scatter_policy(Some("1"), true));
         assert!(!parse_heap_scatter_policy(Some("0"), false));
+    }
+
+    #[test]
+    fn larp_adapter_selector_parses_one_based_index_and_name_substring() {
+        let gpus = vec![
+            "NVIDIA GeForce RTX 5070 Ti".to_owned(),
+            "AMD Radeon Graphics".to_owned(),
+        ];
+        assert_eq!(match_adapter_selector("", &gpus), None);
+        assert_eq!(match_adapter_selector("auto", &gpus), None);
+        assert_eq!(match_adapter_selector("#1", &gpus), Some(0));
+        assert_eq!(match_adapter_selector("2", &gpus), Some(1));
+        assert_eq!(match_adapter_selector("#0", &gpus), None);
+        assert_eq!(match_adapter_selector("#3", &gpus), None);
+        assert_eq!(match_adapter_selector("radeon", &gpus), Some(1));
+        assert_eq!(match_adapter_selector("5070", &gpus), Some(0));
+        assert_eq!(match_adapter_selector("intel", &gpus), None);
     }
 }

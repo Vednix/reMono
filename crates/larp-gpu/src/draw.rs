@@ -6983,7 +6983,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(list, p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         if crate::resource::shadow_probe_enabled() {
@@ -9166,20 +9166,77 @@ impl State {
         }
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+    fn resolve_table_buffer(
+        &self,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+    ) -> Option<(u64, u64)> {
+        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(slot))? else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        match view {
+            View::Constant(addr, size) => Some((addr, u64::from(size))),
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                (resource[0] == BUFFER).then_some((u64::from(desc[10]) | (u64::from(desc[11]) << 32), size))
+            }
+            _ => crate::descriptor::host::buffer_range(&view),
+        }
+    }
+
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
-            let words = self.probe_view_words(true, 1, 152, 0, 120);
-            if !words.is_empty() {
-                crate::rr::note_view(&words);
+        for stage in &p.stages {
+            match stage.shader.hash.as_str() {
+                // `CS_TemporalResolve2_Opaque_FrameStatistics` (GI <= High)
+                "71883e40620a567a" => {
+                    let words = self.probe_view_words(true, 1, 152, 0, 120);
+                    if !words.is_empty() {
+                        crate::rr::note_view(&words);
+                    }
+                    if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
+                        let dims = self.resolve_table_buffer(true, 0, 1032);
+                        crate::rr::hit::keep(list, crate::rr::hit::Kind::Scene, resource, dims);
+                    }
+                }
+                // `CS_TemporalResolveOpaque_FrameStatistics` (GI = Ultra, full-res reflections)
+                "4031c6c05fa7ec48" => {
+                    let words = self.probe_view_words(true, 1, 144, 0, 120);
+                    if !words.is_empty() {
+                        crate::rr::note_view(&words);
+                    }
+                    if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
+                        let dims = self.resolve_table_buffer(true, 0, 1032);
+                        crate::rr::hit::keep(list, crate::rr::hit::Kind::Ultra, resource, dims);
+                    }
+                }
+                // `CS_TemporalResolve2_Water`
+                "9a33a94e28209a2f" => {
+                    if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
+                        let dims = self.resolve_table_buffer(true, 0, 1032);
+                        crate::rr::hit::keep(list, crate::rr::hit::Kind::Water, resource, dims);
+                    }
+                }
+                // `CS_TemporalResolveWater`
+                "441c0b3940ddfa2d" => {
+                    if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
+                        let dims = self.resolve_table_buffer(true, 0, 1032);
+                        crate::rr::hit::keep(list, crate::rr::hit::Kind::WaterFallback, resource, dims);
+                    }
+                }
+                // Legacy fallback pass when `LARP_REMONO_RR_HIT_COPY=0`
+                "63381c3250b287fa" => {
+                    if let Some(resource) = self.resolve_table_resource(true, 1, 56) {
+                        crate::rr::note_hit_distance(resource);
+                    }
+                }
+                _ => {}
             }
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
-        {
-            crate::rr::note_hit_distance(resource);
         }
     }
 
@@ -11979,7 +12036,7 @@ impl State {
             if p.hair_resolve {
                 self.note_hair_tables();
             }
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(list, p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stores {

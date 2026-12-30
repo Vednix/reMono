@@ -33,7 +33,10 @@ impl Fields {
 
     fn host_with_aniso(&self, force_aniso_16x: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let orig_aniso = self.mag >= 2 || self.min >= 2;
+        // A 1-tap anisotropic point sampler (`mag == 2 && min == 2 && anisotropy <= 1`)
+        // must stay point-sampled rather than being promoted to 16x anisotropic.
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let orig_aniso = (self.mag >= 2 || self.min >= 2) && !one_tap;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -47,6 +50,7 @@ impl Fields {
             _ => u32::from(compares),
         };
         let promote_aniso = force_aniso_16x
+            && !one_tap
             && !compares
             && self.mode == 0
             && self.mip != 0
@@ -125,7 +129,7 @@ fn aniso_16x_env_override() -> Option<bool> {
     })
 }
 
-fn aniso_16x_enabled() -> bool {
+pub(crate) fn aniso_16x_enabled() -> bool {
     if let Some(v) = aniso_16x_env_override() {
         return v;
     }
@@ -260,6 +264,10 @@ mod tests {
         assert_eq!(single_mip.MaxAnisotropy, 1);
         let flat_lod = Fields { min_lod: 3.0, max_lod: 3.0, ..base }.host_with_aniso(true);
         assert_eq!(flat_lod.MaxAnisotropy, 1);
+        // 1-tap anisotropic point sampler must remain point-sampled, not 16x.
+        let one_tap = Fields { mag: 2, min: 2, anisotropy: 1, ..base }.host_with_aniso(true);
+        assert_eq!(one_tap.MaxAnisotropy, 1);
+        assert_ne!(one_tap.Filter.0, 0x55);
 
         // Auto policy: off on 4 GB-class GPUs, on for >= 5 GiB, explicit overrides win.
         assert!(!parse_aniso_16x_policy(None, true));

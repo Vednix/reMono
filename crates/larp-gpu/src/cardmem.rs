@@ -623,6 +623,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
+    let shared_mb = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or(0, |v| mb(v[3]));
     tracing::info!(
         pools = %pools,
         ram_mb,
@@ -631,6 +634,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
         card_mb = mb(f.used),
+        shared_mb,
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
         budget_samples = interval.samples,

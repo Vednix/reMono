@@ -8,6 +8,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
 mod motion;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -38,6 +39,8 @@ fn fresh_frames() -> u64 {
 
 /// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// Override from `settings.rs` for RR Ultra (`rr_raw`): 0 = unset (use env), 1 = off, 2 = on.
+static ULTRA_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
@@ -71,15 +74,67 @@ pub fn ask(on: Option<bool>) {
     }
 }
 
+/// Sets whether RR Ultra (raw unblurred full-res reflections fed directly into
+/// DLSS Ray Reconstruction) is requested via `settings.ini` (`ray_reconstruction = ultra`).
+/// Env `LARP_REMONO_RR_ULTRA=0` always opts out; `LARP_REMONO_RR_ULTRA=1` enables it.
+pub fn ask_ultra(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ULTRA_OVERRIDE.store(code, Relaxed);
+}
+
+fn ultra_env() -> Option<bool> {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV.get_or_init(|| env_flag("LARP_REMONO_RR_ULTRA").or_else(|| env_flag("LARP_RR_RAW")))
+}
+
 pub fn asked() -> bool {
     match ASKED_OVERRIDE.load(Relaxed) {
         1 => false,
         2 => true,
         _ => {
             static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| env_flag("LARP_RR").unwrap_or(false))
+            *ENV.get_or_init(|| {
+                let raw = std::env::var("LARP_RR").ok().unwrap_or_default();
+                let t = raw.trim();
+                env_flag("LARP_RR").unwrap_or_else(|| {
+                    t.eq_ignore_ascii_case("ultra")
+                        || t.eq_ignore_ascii_case("raw")
+                        || t == "2"
+                        || ultra_env() == Some(true)
+                })
+            })
         }
     }
+}
+
+pub fn ultra_asked() -> bool {
+    if let Some(v) = ultra_env() {
+        return v && asked();
+    }
+    match ULTRA_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => asked(),
+        _ => {
+            static LARP_RR_IS_ULTRA: OnceLock<bool> = OnceLock::new();
+            let from_rr = *LARP_RR_IS_ULTRA.get_or_init(|| {
+                std::env::var("LARP_RR").ok().is_some_and(|s| {
+                    let t = s.trim();
+                    t.eq_ignore_ascii_case("ultra") || t.eq_ignore_ascii_case("raw") || t == "2"
+                })
+            });
+            from_rr && asked()
+        }
+    }
+}
+
+/// True only when DLSS Ray Reconstruction is genuinely ready (NVIDIA + `nvngx_dlssd.dll`,
+/// not fallen back) AND Ultra/Raw reflection mode is requested.
+pub fn ultra_active() -> bool {
+    ready() && ultra_asked()
 }
 
 pub(crate) fn ready() -> bool {
@@ -98,8 +153,11 @@ pub fn status() -> String {
     }
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
+    let mode = if ultra_asked() { "Ultra/Raw, " } else { "" };
     if used > 0 {
-        format!("Active ({used} upscalings, {fell} SR fallbacks).")
+        format!("Active ({mode}{used} upscalings, {fell} SR fallbacks).")
+    } else if ultra_asked() {
+        "On (Ultra/Raw, waiting for G-buffer pass).".to_owned()
     } else {
         "On (waiting for G-buffer pass).".to_owned()
     }
@@ -426,6 +484,7 @@ pub(crate) fn creation_failed() {
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
+    hit::reset(keep_frame);
     motion::reset_history();
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
@@ -433,6 +492,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
 
 pub(crate) fn release_guides() {
     reset_guides(None);
+    hit::release();
     convert::release_targets();
     motion::release();
 }
@@ -599,15 +659,21 @@ pub(crate) fn gather(
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
+    let mut scene_hit: Option<hit::Capture> = None;
+    let mut water_hit: Option<hit::Capture> = None;
     if !hit_off() {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && fresh.contains(&frame)
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
-        {
-            hit_tex = Some(tex);
+        let captured = hit::latest(list, &fresh);
+        scene_hit = captured.scene;
+        water_hit = captured.water;
+        if scene_hit.is_none() {
+            let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((res, frame)) = noted
+                && fresh.contains(&frame)
+                && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
+                && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
+            {
+                scene_hit = Some(hit::Capture { texture: tex, filled: [0, 0], signed_scene: false });
+            }
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -654,12 +720,23 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        let hit_in = scene_hit.as_ref().map(|h| convert::HitInput {
+            texture: &h.texture,
+            filled: h.filled,
+            signed_scene: h.signed_scene,
+        });
+        let water_hit_in = water_hit.as_ref().map(|h| convert::HitInput {
+            texture: &h.texture,
+            filled: h.filled,
+            signed_scene: false,
+        });
         let made = match convert::record(
             list,
             render,
             convert::Kinds::of(map),
             &inputs,
-            hit_tex.as_ref(),
+            hit_in,
+            water_hit_in,
             color,
             depth,
             planes,
@@ -726,7 +803,7 @@ pub(crate) fn gather(
         },
     };
     let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
-    let hit = hit_tex.filter(|t| {
+    let hit = scene_hit.map(|h| h.texture).filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]

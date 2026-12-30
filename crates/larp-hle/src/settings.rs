@@ -167,6 +167,13 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
+    if s.target == Target::RayReconstruction && value.eq_ignore_ascii_case("raw") {
+        return s
+            .choices
+            .iter()
+            .position(|c| c.text.eq_ignore_ascii_case("ultra"))
+            .map(Some);
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices
         .iter()
@@ -184,6 +191,27 @@ fn parse_panel_scale_env(text: &str) -> Option<f64> {
         return Some(percent / 100.0);
     }
     parse_scale_env(text, 0.75, 2.0)
+}
+
+/// Accepts either a unit factor (`0.0..=1.0`), a `%` percentage (`0%..=100%`),
+/// or a bare percentage (`> 1.0..=100.0`), matching `dlss::nr::color_tone_env`.
+fn parse_unit_or_percent_env(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        let v = pct.trim().parse::<f64>().ok()? / 100.0;
+        return (v.is_finite() && (0.0..=1.0).contains(&v)).then_some(v);
+    }
+    let v = t.parse::<f64>().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    if v <= 1.0 {
+        Some(v)
+    } else if v <= 100.0 {
+        Some(v / 100.0)
+    } else {
+        None
+    }
 }
 
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
@@ -261,7 +289,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::NightWindows => {
+        Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            "2" | "ultra" | "raw" => Some(2.0),
+            _ => None,
+        },
+        Target::ScreenEffect(_) | Target::Hdr | Target::NightWindows => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -275,7 +309,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingColorTone => None,
+        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        Target::NeuralRenderingColorTone => parse_unit_or_percent_env(&text),
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -309,7 +344,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
-        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        Target::RayReconstruction => {
+            larp_gpu::rr::ask_ultra(value.map(|v| v >= 1.5));
+            larp_gpu::rr::ask(value.map(|v| v != 0.0));
+        }
         Target::NeuralRendering => {
             let on = value.map(|v| v != 0.0);
             larp_gpu::dlss::nr::ask_force(value.is_some_and(|v| v >= 1.5));
@@ -499,7 +537,10 @@ fn build_overlay_summary(opts: &[Opt]) -> larp_gpu::overlay::perf::OverlayConfig
         _ => "",
     }
     .to_owned();
-    let rr_on = eff("ray_reconstruction").eq_ignore_ascii_case("on");
+    let rr_on = matches!(
+        eff("ray_reconstruction").trim().to_ascii_lowercase().as_str(),
+        "on" | "ultra" | "raw"
+    );
     let nr_on = matches!(eff("neural_rendering").trim().to_ascii_lowercase().as_str(), "on" | "force");
     let nr_scale = {
         let s = eff("neural_rendering_scale");
@@ -1640,8 +1681,37 @@ mod tests {
 
         press(TOGGLE);
         *state() = None;
+        larp_gpu::rr::ask_ultra(None);
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ray_reconstruction_ultra_and_nr_color_tone_parse_cleanly() {
+        let rr = SETTINGS.iter().find(|s| s.target == Target::RayReconstruction).unwrap();
+        assert_eq!(parse(rr, "ultra"), Some(Some(2)));
+        assert_eq!(parse(rr, "raw"), Some(Some(2)));
+        assert_eq!(parse(rr, "2"), Some(Some(2)));
+        ours(rr.target, Some(2.0));
+        assert!(larp_gpu::rr::asked());
+        assert!(larp_gpu::rr::ultra_asked());
+        ours(rr.target, Some(1.0));
+        assert!(larp_gpu::rr::asked());
+        assert!(!larp_gpu::rr::ultra_asked());
+        ours(rr.target, Some(0.0));
+        assert!(!larp_gpu::rr::asked());
+        assert!(!larp_gpu::rr::ultra_asked());
+        larp_gpu::rr::ask_ultra(None);
+        larp_gpu::rr::ask(None);
+
+        assert_eq!(parse_unit_or_percent_env("0.0"), Some(0.0));
+        assert_eq!(parse_unit_or_percent_env("0.5"), Some(0.5));
+        assert_eq!(parse_unit_or_percent_env("1.0"), Some(1.0));
+        assert_eq!(parse_unit_or_percent_env("50%"), Some(0.5));
+        assert_eq!(parse_unit_or_percent_env("75"), Some(0.75));
+        assert_eq!(parse_unit_or_percent_env("-1"), None);
+        assert_eq!(parse_unit_or_percent_env("150"), None);
+        assert_eq!(parse_unit_or_percent_env("bad"), None);
     }
 
     #[test]

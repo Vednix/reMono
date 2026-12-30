@@ -1086,7 +1086,7 @@ function collectMissingConfigDeps(s: AppState, lang: 'pt-BR' | 'en'): MissingCon
         : 'Intel XeSS selecionado (ou padrão para Intel Arc), mas o runtime XeSS não está instalado.',
     })
   }
-  if (rr === 'on' && !hasRt('dlss-rr')) {
+  if ((rr === 'on' || rr === 'ultra') && !hasRt('dlss-rr')) {
     deps.push({
       runtimeId: 'dlss-rr',
       area: 'rt',
@@ -1445,8 +1445,9 @@ function detectRtPresetState(s: AppState): RtPresetState {
   const rtm = s.settings['rt_dynamic_shadows'] ?? 'default'
   const rtf = s.settings['rt_lod_light_shadows'] ?? 'default'
   const gi = s.settings['global_illumination_quality'] ?? 'default'
-  const rr = s.settings['ray_reconstruction'] ?? 'default'
-  if (bvh === 'low' && rtd === 'low' && rtl === 'low' && gi === 'low' && rr !== 'on') {
+  const rr = (s.settings['ray_reconstruction'] ?? 'default').toLowerCase()
+  const rrActive = rr === 'on' || rr === 'ultra'
+  if (bvh === 'low' && rtd === 'low' && rtl === 'low' && gi === 'low' && !rrActive) {
     return { activeBtn: 'light', preset: 'light', customized: false }
   }
   const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
@@ -1458,7 +1459,7 @@ function detectRtPresetState(s: AppState): RtPresetState {
       rtf === PS5_PRO_SETTINGS['rt_lod_light_shadows'] &&
       gi === PS5_PRO_SETTINGS['global_illumination_quality']
     : [bvh, rtd, rtl, rtm, rtf, gi].every((v) => v === 'default')
-  if (rr === 'on') {
+  if (rrActive) {
     return { activeBtn: 'rr', preset: matchesConsole ? 'rr' : 'custom', customized: !matchesConsole }
   }
   return { activeBtn: 'console', preset: matchesConsole ? 'console' : 'custom', customized: !matchesConsole }
@@ -1706,7 +1707,8 @@ function estimateVramUsage(s: AppState): VramEstimate {
   const rtOn = cfg.launch.rt !== 'off' && (hw ? hw.supportsRt : true)
   const rtGb = !rtOn || rtPreset === 'off' ? 0 : rtPreset === 'light' ? 0.45 : seriesS ? 0.58 : 0.85
   const upGb = upscaler === 'off' || upscaler === 'default' ? 0.08 : 0.22
-  const rrOn = (s.settings['ray_reconstruction'] ?? 'default').toLowerCase() === 'on' && upscaler === 'dlss' && rtOn
+  const rrVal = (s.settings['ray_reconstruction'] ?? 'default').toLowerCase()
+  const rrOn = (rrVal === 'on' || rrVal === 'ultra') && upscaler === 'dlss' && rtOn
   const rrGb = rrOn ? 0.35 + outPixelsM * 0.025 : 0
   const nrOn = (s.settings['neural_rendering'] ?? 'off').toLowerCase() === 'on'
   const nrScaleNum = parseFloat(s.settings['neural_rendering_scale'] ?? '100') / 100 || 1

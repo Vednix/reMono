@@ -2,6 +2,42 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.6
+
+**Ray Reconstruction Ultra (`rr_raw` + Real `hit_distance` + `rr/motion` Specular MVs), Sealed Scene-Cut Drain, 16× Water Anisotropy, Multi-GPU `LARP_ADAPTER`, VRAM Shared Telemetry & Offline ChatGPT Manual Bundle** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.5`, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs). Delivers clean, shimmer-free 4K Ray Reconstruction Ultra with real hit-distance snapshots and specular reflection motion vectors, seals scene-cut `mips_us`/`prep_ms` drain peaks without sacrificing streaming, enables `16×` static sampler anisotropy on ocean foam and ripples while skipping cracked glass, adds explicit `LARP_ADAPTER` multi-GPU selection and `shared_mb` VRAM audit telemetry, verifies AMD FSR `3.1.6` FG `2×` (`~60.5 FPS` displayed) vs Intel XeSS `3.0.2` FG `2×` (`52.5 FPS` displayed) on physical AMD RDNA 1 (RX 5700), and upgrades the Launcher's diagnostic `.zip` and AI prompt with an embedded offline `LAUNCHER-GUIDE.md`.
+
+### Engine GPU, Ray Reconstruction & Anti-Hitch Improvements (`reMono.exe`)
+- **Ray Reconstruction Ultra (`rr_raw`) + Real Hit-Distance Guide + Specular Reflection MVs (`crates/larp-gpu/src/rr/{hit,motion,convert}.rs`, `rr.rs`, `draw.rs`, `indirect.rs`, `apps/larp/src/gi_ultra.rs`, `crates/larp-game/src/settings.rs`, `crates/larp-hle/src/settings.rs`, `overlay/perf.rs`):**
+  - Adds `ray_reconstruction = ultra` (`raw` alias; `LARP_REMONO_RR_ULTRA=0` opt-out) patching the verified reflection-denoiser globals cleanly at runtime (`BLUR_COUNT=0`, `SCREEN_TRUST=1.0`, `HISTORY_CUT=0`, preserving and restoring retail initial values) and displaying **`RT + RR Ultra`** in the F9 HUD.
+  - Adds `crates/larp-gpu/src/rr/hit.rs` (`LARP_REMONO_RR_HIT_COPY=0` opt-out): snapshots real hit-distance targets (`R16G16B16A16`/`R16G16`/`R32`/`R16` float and typeless variants) into a 4-slot bounded `Pool::RayReconstruction` pool with async non-blocking dimension readback, feeding both `rr/convert` (8-SRV/5-UAV/24-constant shader with 3×3 sparse hole repair) and `rr/motion` (`LARP_REMONO_RR_SPEC_MV`, now supporting `D32_FLOAT_S8X24_UINT` / typeless depth formats).
+  - Adds spatial-contrast `spark` reactive masking (`LARP_REMONO_RR_SPARK_REACTIVE=0` opt-out) and wet-asphalt Toksvig roughness softening (`LARP_REMONO_RR_TOKSVIG_WET=0` opt-out) to eliminate specular salt-and-pepper noise on wet roads during camera motion.
+  - Extends 1D indirect dispatch splitting (`crates/larp-gpu/src/indirect.rs`) to `"1069ceb574bc92ca"`, `"4031c6c05fa7ec48"`, and `"441c0b3940ddfa2d"` so 4K full-resolution RR Ultra dispatches exceeding 65,535 thread groups execute cleanly with **zero shader recompilation**.
+  - Fixes cosmetic startup `WARN` on `LARP_REMONO_NR_COLOR_TONE=<N>%` env parsing (`crates/larp-hle/src/settings.rs`) and adds PT-BR `F10` labeling (`neural_rendering_color_tone`).
+- **Sealed Scene-Cut Texture Drain Budget (`crates/larp-gpu/src/mips.rs`, `host.rs` · `LARP_REMONO_SEAL_DRAIN_BUDGET=0` opt-out):**
+  - Starts the drain deadline timer before `mips::submission()`, skips blocking compaction while `pending_ops() > 32`, caps burst escalation at `2×` (`128`), bounds `prepare_burst` to the front `48` ops / `24` textures, and defers remaining unmade textures cleanly via `requeue_front` once `1×` budget expires — cutting scene-cut `mips_us` from `~99 ms` down to `0.57–18.7 ms` and `worst_prep_ms` from `~153 ms` down to `5.8–8.0 ms` across all 5 benchmark tiers.
+- **16× Static Sampler Anisotropy on Water Foam & Ripples (`crates/larp-gpu/src/sampler.rs`, `pipeline/{samplers,host}.rs` · `LARP_REMONO_STATIC_ANISO_16X=0` opt-out):**
+  - Promotes world and water static anisotropic samplers to `16×` (auto-disabled on `< 5 GiB` GPUs), explicitly skipping 1-tap point samplers, compute stages, and the cracked-glass shader sampler (`TITLE[18]`), and folds `:aniso16`/`:aniso0` cleanly into pipeline sampler markers.
+- **VRAM Audit Telemetry & Multi-GPU Adapter Selector (`crates/larp-gpu/src/{cardmem,host}.rs`):**
+  - Adds `shared_mb` to `card memory summary` for dedicated vs shared VRAM diagnostics across every tier.
+  - Adds explicit `LARP_ADAPTER=#N|name` DXGI adapter selection in `select_device()` for full multi-GPU parity with the Launcher.
+
+### Launcher Upgrades & Offline ChatGPT Guide (`reMono-Launcher.exe`)
+- **RR Ultra & Canonical Flag Sync (`launcher/src-tauri/src/{config,settings}.rs`, `launcher/src/views.ts`):**
+  - Exposes `ray_reconstruction = ultra` (`raw` alias) and registers all 6 new `LARP_REMONO_*` flags (`RR_ULTRA`, `RR_HIT_COPY`, `RR_SPARK_REACTIVE`, `RR_TOKSVIG_WET`, `SEAL_DRAIN_BUDGET`, `STATIC_ANISO_16X`) in `REMONO_OPT_KEYS`.
+- **Upgraded AI Diagnostic Prompt & Embedded Offline Manual (`launcher/src-tauri/src/{benchmark,process}.rs`, `docs/LAUNCHER-GUIDE.md`):**
+  - Updates `"Copy Prompt for ChatGPT"` (PT-BR & EN) to report active engine/adapter (`LARP_ADAPTER`), `PS5 Pro`, `FPS Cap (20–120)`, `Ray Reconstruction (Off/On/Ultra)`, `Toksvig`, `VRS Foveated`, `DLSS 5 + Color Tone`, `Frame Gen`, `Custom Slots 1–5`, `Ultra-Fast (~10k)` 3-card shaders, `FasterMP Shift+F9`, and `Pause → reMono Menu`.
+  - Embeds `docs/LAUNCHER-GUIDE.md` directly inside every exported `reMono-logs-*.zip` bundle so AI assistants can read the exact version-matched manual even offline.
+
+### Verified Benchmark & Multi-Tier Summary (`0` Errors, `0` Evictions, `0` Shader Rebuild)
+- **RTX 5070 Ti + Ryzen 7 5700X (60 s Deterministic Downtown Route, FG OFF, `frame_rate=120`, `reflex=off`, `made=0`, `CPU idle 1.0–3.1%`):**
+  - **1440p Series X RT (DLSS Quality K, RR Off):** **`39.06 FPS`** (`1% Low = 24.44`, `fps_p99 = 30.23`, `P50 25.47 ms`, `P99 33.08 ms`, `VRAM 7,936 / 15,227 MB`, `Shared 1,070 MB`, `worst_prep 7.7 ms`).
+  - **1080p Series S Max Fluency (DLSS Perf K, RT Off):** **`44.81 FPS`** (`1% Low = 30.81`, `fps_p99 = 33.96`, `P50 22.24 ms`, `P99 29.45 ms`, `max 53.79 ms`, `VRAM 5,760 / 15,227 MB`, `Shared 867 MB`, `worst_prep 5.9 ms`).
+  - **1440p Series X Max Fluency (DLSS Perf K, RT Off):** **`41.54 FPS`** (`1% Low = 26.47`, `fps_p99 = 28.81`, `P50 24.00 ms`, `P99 34.71 ms`, `max 58.95 ms`, `VRAM 6,935 / 15,227 MB`, `Shared 903 MB`).
+  - **4K Series X RT (DLSS Quality K, RR Off):** **`37.25 FPS`** (`1% Low = 24.48`, `fps_p99 = 27.29`, `P50 26.80 ms`, `P99 36.64 ms`, `max 51.81 ms`, `GPU 87.7% / 174.4 W`, `VRAM 9,581 / 15,227 MB`, `Shared 1,018 MB`).
+  - **4K PS5 Pro Max Fidelity (DLSS Quality K, RT + RR Ultra `rr_raw` + GI Ultra):** **`26.99 FPS`** (`1% Low = 20.22`, `fps_p99 = 21.83`, `P50 36.93 ms`, `P99 45.81 ms`, `GPU 98.4% / 218.9 W`, `VRAM 10,861 / 15,227 MB`, `RayReconstruction 145 MB`, `Shared 974 MB`, 3 consecutive 4K PNGs verified 0% shimmer).
+- **4 GB Entry Budget Validation (`--card-budget 3250`, 720p Series S `tex=-1`, RT Off, VRS Auto):** **`45.30 FPS`** (`P50 21.77 ms`, `VRAM peak 3,024 / 3,250 MB`, `+224 MB` headroom, `0` evictions, `worst_mips 15.7 ms`, `worst_prep 8.2 ms`).
+- **Physical AMD RX 5700 (RDNA 1, 8 GB · `1280×800` Series S · FSR Quality `3.1.6`, `0` TDRs, `0` evictions):** Native **`31.81 FPS`** (`6,494 / 7,383 MB`) · **AMD FSR `3.1.6` FG `2×`** **`30.23` native → `~60.5 FPS` displayed** (`-5.0%` native cost, `6,560 / 7,383 MB`, `+641 MB` headroom) · **Intel XeSS `3.0.2` FG `2×` + XeLL** **`26.63` native → `52.3–52.6 FPS` displayed** (`P50 38.3 → P99 40.7 ms`, `0` > 50 ms steady, `6,463 / 7,338 MB`, `-97 MB` VRAM vs FSR).
+
 ## 1.3.5
 
 **`GI = Ultra` Water Fix, Native Pause Menu, Dynamic F10 Hints, `LARP_REMONO_*` Naming, Quick Wins, GitHub Mod Importer & Clean-Room Discord RPC** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.0–v1.3.4`). Fixes all 5 `GI = Ultra` ocean/water specular & reflection defects, adds a native Pause Menu entry (`"Menu reMono"` / `"reMono Menu"`), dynamic Keyboard/PlayStation/Xbox `F10` footer prompts + `Y`/`△` mode toggle, standardized `LARP_REMONO_*` env-flag naming (keeping legacy `LARP_*` fallbacks), `rr/motion` specular reflection MV shader infrastructure, `NR Color Tone` blending, `volumetrics_raymarch_quality`, `quick_wins` byte-verified runtime patches (`rt_absent_scene` `+3.86%` on 4 GB 720p), a generic GitHub/Git URL Mod Importer, and an opt-in clean-room Discord Rich Presence Windows Named Pipe client.

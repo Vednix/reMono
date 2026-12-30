@@ -93,6 +93,13 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_RT_ABSENT_SCENE",
     "LARP_REMONO_CAR_DETAIL",
     "LARP_REMONO_PAUSE_MENU",
+    // v1.3.6 RR Ultra, Hit-Distance, Water 16x Aniso & Drain Hitch Ceiling
+    "LARP_REMONO_RR_ULTRA",
+    "LARP_REMONO_RR_HIT_COPY",
+    "LARP_REMONO_RR_SPARK_REACTIVE",
+    "LARP_REMONO_RR_TOKSVIG_WET",
+    "LARP_REMONO_SEAL_DRAIN_BUDGET",
+    "LARP_REMONO_STATIC_ANISO_16X",
     // Legacy v1.3.4 keys kept recognized for existing saved configs
     "LARP_FOLIAGE_PBR_REPLACE",
     "LARP_VRS_DISTANT_WINDOWS",
@@ -1310,7 +1317,7 @@ impl CustomProfile {
         let rr_on = self
             .settings
             .get("ray_reconstruction")
-            .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+            .is_some_and(|v| v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("ultra"));
         let rt = if self.launch.rt == "off" {
             "RT Off".to_owned()
         } else if rr_on {

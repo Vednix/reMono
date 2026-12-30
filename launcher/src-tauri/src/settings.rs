@@ -55,6 +55,13 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
     }
+    if def.key == "ray_reconstruction" && value.eq_ignore_ascii_case("raw") {
+        return def
+            .choices
+            .iter()
+            .find(|choice| choice.text.eq_ignore_ascii_case("ultra"))
+            .map(|choice| choice.text);
+    }
     def.choices
         .iter()
         .find(|choice| choice.text.eq_ignore_ascii_case(value))

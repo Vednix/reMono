@@ -1485,6 +1485,13 @@ pub fn zip_logs(base: &Path, config: &Config) -> Result<PathBuf> {
         let _ = zip.write_all(&bytes);
     }
 
+    // Embed the exact version-matched Launcher & AI Tuning manual directly inside
+    // the diagnostic bundle so assistants can read it even without web access.
+    const EMBEDDED_LAUNCHER_GUIDE: &str = include_str!("../../../docs/LAUNCHER-GUIDE.md");
+    if zip.start_file("LAUNCHER-GUIDE.md", opts).is_ok() {
+        let _ = zip.write_all(EMBEDDED_LAUNCHER_GUIDE.as_bytes());
+    }
+
     zip.finish()?;
     Ok(out_path)
 }

@@ -1305,7 +1305,11 @@ mod sampler {
             };
         }
         if cfg.rr_on || crate::rr::asked() {
-            format!("RT + RR (Toksvig {})", toksvig_overlay_label())
+            if crate::rr::ultra_asked() {
+                format!("RT + RR Ultra (Toksvig {})", toksvig_overlay_label())
+            } else {
+                format!("RT + RR (Toksvig {})", toksvig_overlay_label())
+            }
         } else if cfg.rt_light {
             if pt { "RT Leve".into() } else { "RT Light".into() }
         } else {
