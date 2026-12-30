@@ -18,9 +18,21 @@
 //! second a worker makes and draws the panel from the recorded times, the
 //! frame line's figures ([`second`]), and the system's memory queries.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static BUILD_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Set when FasterMP (`sixm_host.dll` / `sixm.dll`) is loaded so `F9` stays free
+/// for FasterMP's console and reMono's HUD automatically moves to `Shift+F9`.
+static FASTERMP_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fastermp_loaded(on: bool) {
+    FASTERMP_LOADED.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn fastermp_loaded() -> bool {
+    FASTERMP_LOADED.load(Ordering::Relaxed)
+}
 
 /// Live snapshot of active graphics & engine settings published by `larp-hle::settings`
 /// (at boot, after the title's first settings apply, and on every F10 change) so the

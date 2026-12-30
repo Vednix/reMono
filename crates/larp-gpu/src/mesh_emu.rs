@@ -62,9 +62,17 @@ const MAX_RING_MB: u64 = 512;
 /// ever reports a larger indirect group count or an overflow.
 static ADAPTIVE_MIN_GROUPS: AtomicU32 = AtomicU32::new(1_023);
 static LAST_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
+/// Caps the global GPU-pack overflow multiplier at `2x` while per-program EWMA
+/// sizing is active (`4x` only in non-EWMA fallback) to prevent one spiky shader
+/// from quadrupling estimates across every wave in the frame.
+#[inline]
+pub(crate) fn pack_overflow_mult_cap(ewma_on: bool) -> u32 {
+    if ewma_on { 2 } else { 4 }
+}
+
 /// Adaptive backoff multiplier for `est_packed_indirect_bytes` (starts at 1;
-/// raises up to 2 on genuine multi-draw wave packing overflows and decays back
-/// to 1 after 10 s of zero overflows so a transient spike never permanently
+/// raises up to 2 on genuine multi-draw wave packing overflows with EWMA active,
+/// and decays back to 1 after 10 s of zero overflows so a transient spike never
 /// collapses batch sizes).
 static PACK_OVERFLOW_MULT: AtomicU32 = AtomicU32::new(1);
 static LAST_OVERFLOW_MS: AtomicU64 = AtomicU64::new(0);
@@ -1286,7 +1294,7 @@ fn maybe_adapt_indirect_splits() {
         let cur_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
         if cur_m > 1 {
             let last_ms = LAST_OVERFLOW_MS.load(Ordering::Relaxed);
-            if now_ms >= last_ms.saturating_add(30_000) {
+            if now_ms >= last_ms.saturating_add(10_000) {
                 let next_m = (cur_m / 2).max(1);
                 if PACK_OVERFLOW_MULT
                     .compare_exchange(cur_m, next_m, Ordering::Relaxed, Ordering::Relaxed)
@@ -1296,7 +1304,7 @@ fn maybe_adapt_indirect_splits() {
                     tracing::info!(
                         prev_mult = cur_m,
                         new_mult = next_m,
-                        "mesh emulation: stepped down GPU-pack safety multiplier after 30s without overflows"
+                        "mesh emulation: stepped down GPU-pack safety multiplier after 10s without overflows"
                     );
                 }
             }
@@ -1307,16 +1315,18 @@ fn maybe_adapt_indirect_splits() {
         return;
     }
     let next = if gpu_overflows > prev_ovf {
-        let delta_ovf = gpu_overflows.saturating_sub(prev_ovf);
         let prev_bump_ms = LAST_OVERFLOW_MS.load(Ordering::Relaxed);
         LAST_OVERFLOWS.store(gpu_overflows, Ordering::Relaxed);
-        // Debounce rapid double-escalation (1 -> 2 -> 4 in <300ms from the same in-flight wave burst).
-        if gpu_pack_enabled() && (now_ms >= prev_bump_ms.saturating_add(300) || delta_ovf >= 64) {
+        // Debounce rapid double-escalation (1 -> 2 -> 4) from the same in-flight wave burst,
+        // and cap the global multiplier at 2x when per-program EWMA is active so one spiky
+        // shader never forces a ring-flush storm across the entire frame.
+        let max_mult = pack_overflow_mult_cap(ewma_enabled());
+        if gpu_pack_enabled() && now_ms >= prev_bump_ms.saturating_add(1_000) {
             LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
             let prev_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
-            let next_m = (prev_m * 2).min(4);
+            let next_m = (prev_m * 2).min(max_mult);
             if next_m > prev_m && PACK_OVERFLOW_MULT.compare_exchange(prev_m, next_m, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                tracing::info!(prev_mult = prev_m, new_mult = next_m, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
+                tracing::info!(prev_mult = prev_m, new_mult = next_m, max_mult, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
             }
         } else {
             LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
@@ -2312,6 +2322,8 @@ mod tests {
 
         // Opt-out (`use_ewma = false`) ignores `avg_enc` and falls back to historical peak bounds.
         assert_eq!(est_packed_indirect_bytes_inner(2521, 1 + 80, gb, cap64, 1, false), peak_only);
+        assert_eq!(pack_overflow_mult_cap(true), 2);
+        assert_eq!(pack_overflow_mult_cap(false), 4);
     }
 
     #[test]

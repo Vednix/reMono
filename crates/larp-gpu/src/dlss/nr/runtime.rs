@@ -470,12 +470,18 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     let desc = host
         .nr_adapter()
         .ok_or("Cannot identify the selected GPU")?;
-    let card = card(
+    let card = match card(
         desc.VendorId,
         crate::host::on_wine(),
         &String::from_utf16_lossy(&desc.Description),
-    )
-    .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
+    ) {
+        Some(c) => c,
+        None if super::forced() && desc.VendorId == 0x10de && !crate::host::on_wine() => {
+            tracing::warn!("DLSS neural rendering: Force On active — bypassing GPU model allowlist on NVIDIA adapter");
+            Card::Legacy
+        }
+        None => return Err("Requires an eligible NVIDIA RTX GPU on native Windows"),
+    };
     let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
     let exe = std::env::current_exe().map_err(|_| "Cannot locate the program folder")?;
     let program = exe.parent().ok_or("Cannot locate the program folder")?;
@@ -488,7 +494,7 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
         verify_copy,
     )?;
     let driver = driver_version();
-    if driver.is_some_and(|v| v < MIN_DRIVER) {
+    if driver.is_some_and(|v| v < MIN_DRIVER) && !super::forced() {
         return Err(UPDATE);
     }
     let caps = Parameters::new(ngx)?.probe();

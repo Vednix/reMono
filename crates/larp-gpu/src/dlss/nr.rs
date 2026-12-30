@@ -92,6 +92,7 @@ const GIVE_UP_AFTER: u32 = 8;
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static FORCE_ON: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -113,7 +114,21 @@ pub fn ask(on: Option<bool>) {
     } else {
         EPOCH.store(0, Relaxed);
         ACTIVE_SCALE.store(0, Relaxed);
+        FORCE_ON.store(false, Relaxed);
     }
+}
+
+/// Enables or disables `Force On` mode (`neural_rendering = force`), bypassing
+/// soft VRAM pressure pauses while keeping runtime DLL validation intact.
+pub fn ask_force(force: bool) {
+    FORCE_ON.store(force, Relaxed);
+    if force {
+        let _ = EPOCH.compare_exchange(0, PENDING, Relaxed, Relaxed);
+    }
+}
+
+pub fn forced() -> bool {
+    FORCE_ON.load(Relaxed)
 }
 
 pub fn asked() -> bool {

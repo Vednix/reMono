@@ -547,9 +547,30 @@ fn folder() -> Result<PathBuf, String> {
 
 include!("retired_shaders.rs");
 
+/// Hand-written foliage & PBR G-buffer pixel replacements are re-enabled by
+/// default in v1.3.4 with dynamic `USER_ZERO` row indexing at `ud[4].x`; set
+/// `LARP_FOLIAGE_PBR_REPLACE=0` to fall back to translated shaders for A/B testing.
+fn foliage_pbr_replace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_FOLIAGE_PBR_REPLACE"))
+}
+
+fn is_foliage_pbr_pixel(hash: &str, stage: &str) -> bool {
+    if stage != "pixel" {
+        return false;
+    }
+    FOLIAGE_PBR_PIXELS
+        .iter()
+        .any(|r| r.strip_suffix(".pixel").is_some_and(|h| h == hash))
+}
+
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+        || (!foliage_pbr_replace_enabled()
+            && FOLIAGE_PBR_PIXELS
+                .iter()
+                .any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.'))))
 }
 
 /// Non-binary source, header, documentation, or editor companion files that may
@@ -980,6 +1001,31 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    if is_foliage_pbr_pixel(hash, stage) {
+        // #2811 dynamic USER_ZERO row guard at dword 16 (`ud[4].x`): keeps constant
+        // user-data rows opaque to NVIDIA drivers while preserving cross-vendor parity.
+        let zero_root = RootType::Other(larp_shader::emit::USER_ZERO);
+        const ZERO_DWORD: u32 = 16;
+        if let Some(existing) = with.user_data.iter().find(|u| u.index == ZERO_DWORD) {
+            if existing.root != zero_root {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    existing = ?existing.root,
+                    "shader replacement refused: translation already uses user-data dword 16; keeping translation"
+                );
+                return None;
+            }
+        } else {
+            with.user_data.push(UserData {
+                index: ZERO_DWORD,
+                slot: 0,
+                root: zero_root,
+                dword: 0,
+            });
+        }
+    }
     if crate::host::rt_absent() && file.views.is_empty() {
         // Non-RT miss-stub replacement: strip leftover RTAS / positions / RT-counter
         // slots inherited from the translated console shader so `draw.rs` never drops
@@ -1381,12 +1427,19 @@ mod tests {
     #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(retired("89a622617919c92a.mesh.dxil"));
+        assert!(retired("a6a6702e5c2a8ba9.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
+        // v1.3.4: 4 foliage/PBR pixel replacements are active by default with dynamic USER_ZERO.
+        assert!(!retired("6539386abadf88c7.pixel.dxil"));
+        assert!(!retired("64ea0f3428db6a24.pixel.dxil"));
+        assert!(!retired("43fc2af1f70920f1.pixel.dxil"));
+        assert!(!retired("43e24028d4a1faef.pixel.dxil"));
     }
 
     #[test]

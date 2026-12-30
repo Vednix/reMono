@@ -328,6 +328,7 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::hooks::tree_fade(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -342,6 +343,7 @@ pub fn run(
     crate::water_glass::install(&hash, image.base());
     crate::occlusion_recomp::install(&hash, image.base());
     crate::title_opt::install(&hash, image.base(), image.info());
+    crate::mods::load_sixm_host_after_map(image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

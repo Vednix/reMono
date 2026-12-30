@@ -396,6 +396,7 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as upstream's do.
             if execute {
+                mods::set_game_exe_env(&exe);
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

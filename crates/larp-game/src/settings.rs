@@ -423,6 +423,9 @@ pub const SETTINGS: &[Setting] = &[
             c("1664x936", size(1664, 936)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
+            c("1152x648", size(1152, 648)),
+            c("1024x576", size(1024, 576)),
+            c("960x540", size(960, 540)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
@@ -540,9 +543,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
-        about: "Off by default. Native Windows + upscaler. Install runtime in Launcher PC Setup. RTX 50 uses NVIDIA-signed NGX; RTX 20/30/40 uses hash-pinned openNR.",
+        about: "Off by default. Native Windows + upscaler. Install runtime in Launcher PC Setup. Force On ignores soft VRAM pressure pauses.",
         target: Target::NeuralRendering,
-        choices: &[c("off", 0.0), c("on", 1.0)],
+        choices: &[c("off", 0.0), c("on", 1.0), c("force", 2.0)],
         when: When::Now,
         env: None,
     },
@@ -956,9 +959,12 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Only offer unlisted sizes covered by the hosted patches.
+            // Only offer unlisted sizes covered by the hosted patches (16:10, 3440x1440, or sub-720p 16:9).
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(
+                    w * 10 == h * 16 || (w, h) == (3440, 1440) || (w * 9 == h * 16 && w < 1280),
+                    "{w}x{h}"
+                );
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }

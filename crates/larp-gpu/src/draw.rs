@@ -613,6 +613,9 @@ pub(crate) struct State {
     /// Packed `(width << 32) | height` of the bound color+depth target when
     /// eligible for foveated VRS (`0` = ineligible / depthless / UI / shadow).
     vrs_target: u64,
+    /// Packed `(width << 32) | height` of the bound color target even when
+    /// depthless, used solely for eligible distant-window pixel passes.
+    vrs_color_target: u64,
     /// Packed `(width << 32) | height` currently bound via `RSSetShadingRateImage`
     /// on the active host command list (`0` = `1×1` default).
     vrs_bound: u64,
@@ -3862,9 +3865,11 @@ impl State {
             pending_dispatched,
             place_slab,
             vrs_target,
+            vrs_color_target,
             vrs_bound,
         } = self;
         *vrs_target = 0;
+        *vrs_color_target = 0;
         *vrs_bound = 0;
         *place_slab = PlaceSlab::default();
         if *pending_drawn != 0 {
@@ -4689,8 +4694,9 @@ impl State {
         });
         let scale_changed = self.depth_scale_shift != next_scale_shift;
         self.depth_scale_shift = next_scale_shift;
+        self.vrs_color_target = if vrs_on { first_rt_vrs } else { 0 };
         self.vrs_target = if vrs_on && self.depth != 0 { first_rt_vrs } else { 0 };
-        if self.vrs_target == 0 && self.vrs_bound != 0 {
+        if self.vrs_target == 0 && self.vrs_color_target == 0 && self.vrs_bound != 0 {
             crate::vrs::clear(list);
             self.vrs_bound = 0;
         }
@@ -5156,13 +5162,20 @@ impl State {
 
     #[inline]
     fn sync_vrs(&mut self, list: &HostList, p: &HostPipeline) {
-        let want = if self.vrs_target != 0
-            && p.has_pixel
-            && p.samples == 1
-            && p.rects == crate::pipeline::host::RectMode::None
-            && (p.mesh || crate::vrs::vertex_enabled())
-        {
-            self.vrs_target
+        let want = if p.has_pixel && p.samples == 1 {
+            if (p.distant_windows || p.window_draw)
+                && self.vrs_color_target != 0
+                && crate::vrs::distant_windows_enabled()
+            {
+                self.vrs_color_target
+            } else if self.vrs_target != 0
+                && p.rects == crate::pipeline::host::RectMode::None
+                && (p.mesh || crate::vrs::vertex_enabled())
+            {
+                self.vrs_target
+            } else {
+                0
+            }
         } else {
             0
         };

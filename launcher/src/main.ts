@@ -22,6 +22,7 @@ import type {
   LogLine,
   ModConfigPayload,
   ModProgress,
+  ModReleaseNotes,
   ModsPayload,
   PhaseInfo,
   ProcessStatus,
@@ -1388,17 +1389,96 @@ async function handleClick(el: HTMLElement): Promise<void> {
       render()
       return
     }
-    case 'delete-custom-profile': {
+    case 'open-profiles-dir': {
+      await invoke('open_profiles_dir').catch((e) => showToast(String(e), true))
+      return
+    }
+    case 'import-profile-json': {
+      const lang = getLang(state)
+      const picked = await openDialog({
+        filters: [{ name: 'reMono Profile JSON', extensions: ['json'] }],
+      })
+      if (typeof picked !== 'string') return
+      try {
+        const [slot, list] = await invoke<[number, (CustomProfileInfo | null)[]]>('import_custom_profile_json', {
+          srcPath: picked,
+          targetSlot: null,
+        })
+        state.customProfiles = list
+        showToast(lang === 'en' ? `Profile imported into Slot ${slot}.` : `Perfil importado no Slot ${slot}.`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'export-profile-json': {
       const slot = Number(value)
       if (!Number.isInteger(slot) || slot < 1 || slot > 5) return
       const lang = getLang(state)
+      const dst = await saveDialog({
+        defaultPath: `slot-${slot}.json`,
+        filters: [{ name: 'reMono Profile JSON', extensions: ['json'] }],
+      })
+      if (!dst) return
       try {
-        state.customProfiles = await invoke<(CustomProfileInfo | null)[]>('delete_custom_profile', {
-          slot,
-        })
-        if (state.activeCustomProfileSlot === slot) state.activeCustomProfileSlot = null
-        if (state.savingProfileSlot === slot) state.savingProfileSlot = null
-        showToast(lang === 'en' ? `Slot ${slot} cleared.` : `Slot ${slot} limpo.`)
+        await invoke('export_custom_profile_json', { slot, dstPath: dst })
+        showToast(lang === 'en' ? `Slot ${slot} exported to JSON.` : `Slot ${slot} exportado para JSON.`)
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'delete-custom-profile': {
+      const slot = Number(value)
+      if (!Number.isInteger(slot) || slot < 1 || slot > 5) return
+      const info = state.customProfiles[slot - 1]
+      const lang = getLang(state)
+      state.pendingDeleteConfirm = {
+        kind: 'custom-profile',
+        id: String(slot),
+        slot,
+        title: info ? `Slot ${slot}: ${info.name}` : `Slot ${slot}`,
+        detail: info
+          ? `${info.ps5Pro ? 'PS5 Pro' : info.console} · ${info.resolution} · ${info.rt} · ${info.fg}`
+          : lang === 'en'
+            ? 'Custom profile slot'
+            : 'Slot de perfil personalizado',
+        step: 1,
+      }
+      render()
+      return
+    }
+    case 'cancel-delete-confirm': {
+      state.pendingDeleteConfirm = null
+      render()
+      return
+    }
+    case 'advance-delete-confirm': {
+      const pending = state.pendingDeleteConfirm
+      if (!pending) return
+      if (pending.step === 1) {
+        state.pendingDeleteConfirm = { ...pending, step: 2 }
+        render()
+        return
+      }
+      state.pendingDeleteConfirm = null
+      const lang = getLang(state)
+      try {
+        if (pending.kind === 'custom-profile' && pending.slot != null) {
+          state.customProfiles = await invoke<(CustomProfileInfo | null)[]>('delete_custom_profile', {
+            slot: pending.slot,
+          })
+          if (state.activeCustomProfileSlot === pending.slot) state.activeCustomProfileSlot = null
+          if (state.savingProfileSlot === pending.slot) state.savingProfileSlot = null
+          showToast(lang === 'en' ? `Slot ${pending.slot} cleared.` : `Slot ${pending.slot} limpo.`)
+        } else if (pending.kind === 'save-slot') {
+          state.saveSlots = await invoke<SaveSlotsPayload>('delete_save_slot', {
+            dataDir: state.config.paths.dataDir,
+            name: pending.id,
+          })
+          showToast(lang === 'en' ? `Save slot "${pending.id}" deleted.` : `Slot de save "${pending.id}" excluído.`)
+        }
       } catch (err) {
         showToast(String(err), true)
       }
@@ -2388,7 +2468,88 @@ async function handleClick(el: HTMLElement): Promise<void> {
       render()
       return
     }
-    case 'install-mod':
+    case 'disable-root-proxy-mods': {
+      const lang = getLang(state)
+      try {
+        state.mods = await invoke<ModsPayload>('disable_root_proxy_mods', { config: state.config })
+        showToast(
+          lang === 'en'
+            ? 'Root-proxy mod files moved to mods-disabled/root-proxy/.'
+            : 'Arquivos proxy da raiz movidos para mods-disabled/root-proxy/.',
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'cancel-mod-update': {
+      state.pendingModUpdate = null
+      render()
+      return
+    }
+    case 'confirm-mod-update': {
+      const pending = state.pendingModUpdate
+      state.pendingModUpdate = null
+      if (!pending) {
+        render()
+        return
+      }
+      try {
+        state.modProgress[pending.id] = {
+          id: pending.id,
+          stage: 'fetch',
+          message: getLang(state) === 'en' ? 'Checking repository...' : 'Consultando repositório...',
+        }
+        render()
+        state.mods = await invoke<ModsPayload>('install_mod', { config: state.config, id: pending.id })
+        delete state.modProgress[pending.id]
+        delete state.modConfigs[pending.id]
+        showToast(getLang(state) === 'en' ? 'Mod updated!' : 'Mod atualizado com sucesso!')
+      } catch (err) {
+        delete state.modProgress[pending.id]
+        showToast(`Erro ao atualizar mod: ${err}`, true)
+      }
+      render()
+      return
+    }
+    case 'install-mod': {
+      const existingMod = state.mods?.curated.find((m) => m.id === id)
+      if (existingMod?.installed && existingMod.updateAvailable && existingMod.latestVersion) {
+        state.pendingModUpdate = {
+          id,
+          name: existingMod.name,
+          currentVersion: existingMod.installedVersion ?? '',
+          latestVersion: existingMod.latestVersion,
+          loading: true,
+          notes: '',
+          htmlUrl: null,
+          error: null,
+        }
+        render()
+        try {
+          const notes = await invoke<ModReleaseNotes>('fetch_mod_release_notes', { config: state.config, id })
+          if (state.pendingModUpdate?.id === id) {
+            state.pendingModUpdate = {
+              ...state.pendingModUpdate,
+              loading: false,
+              notes: notes.body,
+              htmlUrl: notes.htmlUrl,
+            }
+            render()
+          }
+        } catch (err) {
+          if (state.pendingModUpdate?.id === id) {
+            state.pendingModUpdate = {
+              ...state.pendingModUpdate,
+              loading: false,
+              error: String(err),
+            }
+            render()
+          }
+        }
+        return
+      }
       try {
         state.modProgress[id] = { id, stage: 'fetch', message: getLang(state) === 'en' ? 'Checking repository...' : 'Consultando repositório...' }
         render()
@@ -2408,6 +2569,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       render()
       return
+    }
     case 'toggle-curated-mod': {
       const mod = state.mods?.curated.find((m) => m.id === key)
       if (!mod) return
@@ -2988,18 +3150,23 @@ async function handleClick(el: HTMLElement): Promise<void> {
       render()
       return
     }
-    case 'delete-slot':
-      try {
-        state.saveSlots = await invoke<SaveSlotsPayload>('delete_save_slot', {
-          dataDir: state.config.paths.dataDir,
-          name: id,
-        })
-        showToast(`Slot "${id}" excluído.`)
-      } catch (err) {
-        showToast(String(err), true)
+    case 'delete-slot': {
+      const slot = state.saveSlots?.slots.find((sl) => sl.name === id)
+      const lang = getLang(state)
+      state.pendingDeleteConfirm = {
+        kind: 'save-slot',
+        id,
+        title: `Save: ${id}`,
+        detail: slot
+          ? `${slot.kind} · ${fmtNum(slot.files)} arquivo(s) · ${fmtBytes(slot.sizeBytes)}`
+          : lang === 'en'
+            ? 'Save backup slot'
+            : 'Slot de backup de save',
+        step: 1,
       }
       render()
       return
+    }
     case 'open-saves-folder':
       if (state.saveSlots) {
         await invoke('open_folder', { path: state.saveSlots.activeSavesDir }).catch((e) =>

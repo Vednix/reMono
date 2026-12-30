@@ -28,8 +28,12 @@ struct Fields {
 
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        self.host_with_aniso(aniso_16x_enabled())
+    }
+
+    fn host_with_aniso(&self, force_aniso_16x: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        let orig_aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -42,6 +46,13 @@ impl Fields {
             2 => 3,
             _ => u32::from(compares),
         };
+        let promote_aniso = force_aniso_16x
+            && !compares
+            && self.mode == 0
+            && self.mip != 0
+            && self.max_lod > self.min_lod
+            && (orig_aniso || (self.mag == 1 && self.min == 1 && self.mip == 2));
+        let aniso = orig_aniso || promote_aniso;
         let filter = if aniso {
             0x55
         } else {
@@ -54,7 +65,9 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             // community branch 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
-            MaxAnisotropy: if aniso {
+            MaxAnisotropy: if promote_aniso {
+                16
+            } else if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
                 1
@@ -70,6 +83,58 @@ impl Fields {
             },
         }
     }
+}
+
+static VRAM_KNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VRAM_ULTRA_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records the selected adapter's effective VRAM budget before static samplers
+/// are primed, avoiding any `cardmem::look()` <-> `host::host()` lock cycle.
+pub(crate) fn init_vram_budget(vram_bytes: u64) {
+    let ultra = vram_bytes > 0 && vram_bytes < (5 << 30);
+    VRAM_ULTRA_TIGHT.store(ultra, std::sync::atomic::Ordering::Relaxed);
+    VRAM_KNOWN.store(true, std::sync::atomic::Ordering::Release);
+    let on = aniso_16x_enabled();
+    tracing::info!(on, ultra_tight = ultra, "samplers: 16x anisotropic world filtering floor (LARP_ANISO_16X)");
+}
+
+/// Resolves `LARP_ANISO_16X` policy (`auto`: enabled on GPUs `>= 5 GiB`, off on
+/// 4 GB-class GPUs to preserve sampling headroom unless explicitly enabled).
+#[cfg(test)]
+fn parse_aniso_16x_policy(raw: Option<&str>, ultra_tight: bool) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !ultra_tight,
+    }
+}
+
+fn aniso_16x_env_override() -> Option<bool> {
+    static ENV_OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ENV_OVERRIDE.get_or_init(|| {
+        match std::env::var("LARP_ANISO_16X")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "no") => Some(false),
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            _ => None,
+        }
+    })
+}
+
+fn aniso_16x_enabled() -> bool {
+    if let Some(v) = aniso_16x_env_override() {
+        return v;
+    }
+    if VRAM_KNOWN.load(std::sync::atomic::Ordering::Acquire) {
+        return !VRAM_ULTRA_TIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    let asked = crate::cardmem::asked_budget();
+    !(asked > 0 && asked < (5 << 30))
 }
 
 /// `LARP_SECONDARY_MIP_BIAS`: include the console's secondary sampler LOD bias
@@ -161,5 +226,46 @@ mod tests {
                 assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
             }
         }
+    }
+
+    #[test]
+    fn aniso_16x_promotes_trilinear_world_samplers_and_skips_point_compare_and_single_mip() {
+        let base = Fields {
+            mag: 1,
+            min: 1,
+            mip: 2,
+            mode: 0,
+            address: [1, 1, 1],
+            anisotropy: 1,
+            compare: 1,
+            min_lod: 0.0,
+            max_lod: 16.0,
+            bias: 0.0,
+            border: [0.0; 4],
+        };
+        let promoted = base.host_with_aniso(true);
+        assert_eq!(promoted.Filter.0, 0x55);
+        assert_eq!(promoted.MaxAnisotropy, 16);
+        assert_eq!(base.host_with_aniso(false).MaxAnisotropy, 1);
+
+        // Comparison sampler must never be promoted.
+        let cmp = Fields { compare: 4, ..base }.host_with_aniso(true);
+        assert_eq!(cmp.MaxAnisotropy, 1);
+        // Min/Max reduction sampler must never be promoted.
+        let red = Fields { mode: 1, ..base }.host_with_aniso(true);
+        assert_eq!(red.MaxAnisotropy, 1);
+        // Point sampler and single-mip sampler must stay untouched.
+        let pt = Fields { mag: 0, min: 0, ..base }.host_with_aniso(true);
+        assert_eq!(pt.MaxAnisotropy, 1);
+        let single_mip = Fields { mip: 0, ..base }.host_with_aniso(true);
+        assert_eq!(single_mip.MaxAnisotropy, 1);
+        let flat_lod = Fields { min_lod: 3.0, max_lod: 3.0, ..base }.host_with_aniso(true);
+        assert_eq!(flat_lod.MaxAnisotropy, 1);
+
+        // Auto policy: off on 4 GB-class GPUs, on for >= 5 GiB, explicit overrides win.
+        assert!(!parse_aniso_16x_policy(None, true));
+        assert!(parse_aniso_16x_policy(None, false));
+        assert!(parse_aniso_16x_policy(Some("1"), true));
+        assert!(!parse_aniso_16x_policy(Some("0"), false));
     }
 }

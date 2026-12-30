@@ -74,10 +74,29 @@ pub struct LocalModFile {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RootProxyMod {
+    pub name: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModReleaseNotes {
+    pub id: String,
+    pub tag_name: String,
+    pub body: String,
+    pub html_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModsPayload {
     pub mods_dir: PathBuf,
     pub curated: Vec<ModEntry>,
     pub local_files: Vec<LocalModFile>,
+    pub root_proxy_files: Vec<RootProxyMod>,
+    pub fastermp_detected: bool,
     pub registry_synced: bool,
 }
 
@@ -107,6 +126,10 @@ struct RemoteRegistry {
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -374,12 +397,132 @@ pub fn list(base: &Path, config: &Config) -> ModsPayload {
     }
     local_files.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
 
+    let fastermp_detected = local_files.iter().any(|f| {
+        f.enabled && {
+            let low = f.name.to_ascii_lowercase();
+            low == "sixm_host.dll" || low == "sixm.dll"
+        }
+    });
+    let root_proxy_files = scan_root_proxy_files(base);
+
     ModsPayload {
         mods_dir: mdir,
         curated,
         local_files,
+        root_proxy_files,
+        fastermp_detected,
         registry_synced: !remote.mods.is_empty(),
     }
+}
+
+const ROOT_PROXY_NAMES: &[&str] = &[
+    "vise-bundle.json",
+    "xinput1_4.dll",
+    "vise_core.dll",
+    "vicehook.dll",
+];
+
+fn scan_root_proxy_files(base: &Path) -> Vec<RootProxyMod> {
+    let mut found = Vec::new();
+    for &name in ROOT_PROXY_NAMES {
+        if let Ok(entries) = fs::read_dir(base) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file()
+                    && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                    && fname.eq_ignore_ascii_case(name)
+                {
+                    found.push(RootProxyMod {
+                        name: fname.to_owned(),
+                        rel_path: fname.to_owned(),
+                        size_bytes: e.metadata().map(|m| m.len()).unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+    let plugins = base.join("plugins");
+    if let Ok(entries) = fs::read_dir(&plugins) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|ex| ex.to_str())
+                    .is_some_and(|ex| ex.eq_ignore_ascii_case("asi"))
+                && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+            {
+                found.push(RootProxyMod {
+                    name: fname.to_owned(),
+                    rel_path: format!("plugins/{fname}"),
+                    size_bytes: e.metadata().map(|m| m.len()).unwrap_or(0),
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.rel_path.to_ascii_lowercase().cmp(&b.rel_path.to_ascii_lowercase()));
+    found
+}
+
+/// Reversibly moves root-proxy mod loaders (e.g. `xinput1_4.dll`, `vise_core.dll`,
+/// `plugins/*.asi`) into `mods-disabled/root-proxy/` so they stop bypassing `mods/`.
+pub fn disable_root_proxy_mods(base: &Path, config: &Config) -> Result<ModsPayload> {
+    let found = scan_root_proxy_files(base);
+    let dst_root = mods_disabled_root(base).join("root-proxy");
+    for item in found {
+        let Some(rel) = safe_rel(&item.rel_path) else {
+            continue;
+        };
+        let src = base.join(&rel);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = dst_root.join(&rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&src, &dst)
+            .with_context(|| format!("Movendo {} para {}", src.display(), dst.display()))?;
+    }
+    Ok(list(base, config))
+}
+
+/// Fetches the latest release notes for a curated mod before the user confirms updating.
+pub fn fetch_mod_release_notes(base: &Path, config: &Config, id: &str) -> Result<ModReleaseNotes> {
+    let spec = CURATED
+        .iter()
+        .find(|s| s.id == id)
+        .context("Mod desconhecido")?;
+    let remote = load_remote_registry(base);
+    let repo_url = config
+        .mod_repo_overrides
+        .get(id)
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| remote.mods.get(id).cloned().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| spec.default_repo.to_owned());
+    let api_url = release_api_from_url(&repo_url)?;
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
+        .user_agent(format!("reMono-Launcher/{}", updater::CURRENT_VERSION))
+        .build()?;
+    let resp = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .context("Buscando notas da release do mod")?;
+    ensure!(resp.status().is_success(), "API retornou HTTP {}", resp.status());
+    let raw = resp.text().context("Lendo resposta das notas do mod")?;
+    let rel: GhRelease = serde_json::from_str(&raw).context("Parseando notas da release")?;
+    Ok(ModReleaseNotes {
+        id: id.to_owned(),
+        tag_name: rel.tag_name,
+        body: rel.body.unwrap_or_default(),
+        html_url: rel.html_url,
+    })
 }
 
 fn emit_mod(app: &AppHandle, id: &str, stage: &str, message: impl Into<String>) {

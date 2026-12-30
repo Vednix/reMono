@@ -301,7 +301,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
-        Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRendering => {
+            let on = value.map(|v| v != 0.0);
+            larp_gpu::dlss::nr::ask_force(value.is_some_and(|v| v >= 1.5));
+            larp_gpu::dlss::nr::ask(on);
+        }
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.map(|v| v as u32)),
@@ -486,7 +490,7 @@ fn build_overlay_summary(opts: &[Opt]) -> larp_gpu::overlay::perf::OverlayConfig
     }
     .to_owned();
     let rr_on = eff("ray_reconstruction").eq_ignore_ascii_case("on");
-    let nr_on = eff("neural_rendering").eq_ignore_ascii_case("on");
+    let nr_on = matches!(eff("neural_rendering").trim().to_ascii_lowercase().as_str(), "on" | "force");
     let nr_scale = {
         let s = eff("neural_rendering_scale");
         if s.is_empty() { "100%".to_owned() } else { s }

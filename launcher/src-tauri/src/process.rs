@@ -273,6 +273,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MESH_EMU",
     "LARP_MESH_EMU_MB",
     "LARP_NO_MODS",
+    "LARP_MODS",
+    "LARP_CARD_TIMES",
     "LARP_ULTRAWIDE",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
@@ -568,12 +570,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_PERF_MEM_UNIT", &launch.perf_mem_unit)
         .env("LARP_PERF_GRAPH_STYLE", &launch.perf_graph_style)
         .env("LARP_ONE_QUEUE", if launch.one_queue { "1" } else { "0" })
-        .env("LARP_HEAP_SCATTER", if launch.heap_scatter { "1" } else { "0" })
         .env(
             "LARP_SEND_AS_PREPARED",
             if launch.send_as_prepared { "1" } else { "0" },
         )
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    if !launch.heap_scatter {
+        child.env("LARP_HEAP_SCATTER", "0");
+    }
     if launch.subrender_workers > 0 {
         child.env(
             "LARP_SUBRENDER_WORKERS",
@@ -596,6 +600,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.no_mods {
         child.env("LARP_NO_MODS", "1");
+    } else if let Some(exe_dir) = paths.larp_exe.parent() {
+        let mods_dir = exe_dir.join("mods");
+        if mods_dir.is_dir() {
+            child.env("LARP_MODS", &mods_dir);
+        }
+    }
+    if launch.card_times {
+        child.env("LARP_CARD_TIMES", "1");
     }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");
@@ -697,9 +709,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     for (key, &enabled) in &launch.remono_opt_overrides {
         if config::REMONO_OPT_KEYS.contains(&key.as_str()) {
-            // Numeric budget flags use their engine-tuned default (256) when enabled;
+            // Numeric budget flags use their engine-tuned default (256 / 10m) when enabled;
             // only emit "0" to disable them so we never accidentally throttle them to 1 op.
-            if enabled && key == "LARP_REMONO_MIPS_BUDGET" {
+            if enabled && matches!(key.as_str(), "LARP_REMONO_MIPS_BUDGET" | "LARP_TREE_FADE") {
                 continue;
             }
             child.env(key, if enabled { "1" } else { "0" });

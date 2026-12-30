@@ -72,6 +72,14 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_BURST_TEX_PREMAKE",
     "LARP_REMONO_MIPS_BUDGET",
     "LARP_REMONO_HEAPFEED_FAST",
+    // v1.3.4 GPU, Ambient, Filtering & Compatibility Toggles
+    "LARP_FOLIAGE_PBR_REPLACE",
+    "LARP_VRS_DISTANT_WINDOWS",
+    "LARP_AMBIENT_CANYON_RECOVERY",
+    "LARP_TREE_FADE",
+    "LARP_ANISO_16X",
+    "LARP_MENU_FPS_UNLOCK",
+    "LARP_HEAP_SCATTER",
 ];
 
 pub const THEME_TOKENS: &[&str] = &[
@@ -229,6 +237,9 @@ pub struct LaunchOptions {
     /// Advanced per-session diagnostics (LARP_STREAM_TIMING=1 + profile.json + metrics.csv RAM/CPU 1 Hz).
     /// Zero Admin/UAC required; ~0.5–1.5% CPU overhead.
     pub diagnostic_capture: bool,
+    /// Per-pass GPU frametime profiler (`LARP_CARD_TIMES=1`) for diagnosing `ms/f` bottlenecks.
+    /// Off by default (~1–2 ms overhead while active).
+    pub card_times: bool,
     /// Optional PresentMon ETW per-frame CSV capture beside diagnostic_capture.
     /// Requires Windows Administrator (UAC) and PresentMon.exe; ~1–2% CPU overhead.
     pub diagnostic_presentmon: bool,
@@ -302,6 +313,7 @@ impl Default for LaunchOptions {
             mfg_unlocker: PathBuf::new(),
             keep_gameplay_logs: true,
             diagnostic_capture: false,
+            card_times: false,
             diagnostic_presentmon: false,
             first_boot_done: false,
             language: detect_system_language().into(),
@@ -420,14 +432,28 @@ impl Config {
 
     pub fn load(base: &Path) -> Result<Self> {
         let path = base.join("launcher-config.json");
+        let bak_path = base.join("launcher-config.json.bak");
         match fs::read(&path) {
             Ok(bytes) => {
-                let mut config: Self = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("Reading {}", path.display()))?;
+                let mut recovered_from_bak = false;
+                let mut config: Self = match serde_json::from_slice(&bytes) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        if let Ok(bak_bytes) = fs::read(&bak_path)
+                            && let Ok(cfg) = serde_json::from_slice::<Self>(&bak_bytes)
+                        {
+                            recovered_from_bak = true;
+                            cfg
+                        } else {
+                            return Err(err).with_context(|| format!("Reading {}", path.display()));
+                        }
+                    }
+                };
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
-                let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                let mut dirty = recovered_from_bak || migrate_core_exe(&mut config.paths, beside.as_deref());
+                dirty |= normalize_perf_overlay_mode(&mut config.launch.perf_overlay_mode);
                 dirty |= config.community.fix_links();
                 if config.paths.game_dir.as_os_str().is_empty()
                     && let Some(found) = read_game_dir_txt(base).or_else(|| beside.as_deref().and_then(read_game_dir_txt))
@@ -492,7 +518,14 @@ impl Config {
         remember_title_id_from_game_dir(&self.paths.game_dir);
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
-        settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+        let target = base.join("launcher-config.json");
+        if target.is_file()
+            && let Ok(existing) = fs::read(&target)
+            && serde_json::from_slice::<Self>(&existing).is_ok()
+        {
+            let _ = settings::atomic_write(&base.join("launcher-config.json.bak"), &existing);
+        }
+        settings::atomic_write(&target, &bytes)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -587,7 +620,7 @@ impl Config {
         ensure!(
             matches!(
                 options.perf_overlay_mode.as_str(),
-                "off" | "mini" | "mini-larp" | "mini-remono" | "mini-reMono" | "summary" | "full" | "advanced"
+                "off" | "mini" | "mini-larp" | "mini-remono" | "mini-reMono" | "summary" | "full" | "detailed" | "advanced"
             ),
             "Choose a valid F9 HUD mode"
         );
@@ -1295,12 +1328,57 @@ pub fn custom_profiles_path(base: &Path) -> PathBuf {
     base.join("custom-profiles.json")
 }
 
+/// Easy-access folder containing standalone `slot-1.json` .. `slot-5.json` files
+/// so users can share/drop profile JSON files directly without ZIP scripts.
+pub fn custom_profiles_dir(base: &Path) -> PathBuf {
+    base.join("profiles")
+}
+
+fn custom_profile_slot_path(base: &Path, slot: u8) -> PathBuf {
+    custom_profiles_dir(base).join(format!("slot-{slot}.json"))
+}
+
+/// Maps `"detailed"` alias -> canonical `"full"` so imported/shared profiles
+/// never trip F9 HUD validation.
+pub fn normalize_perf_overlay_mode(mode: &mut String) -> bool {
+    if mode.trim().eq_ignore_ascii_case("detailed") {
+        *mode = "full".to_owned();
+        true
+    } else {
+        false
+    }
+}
+
+fn write_slot_file(base: &Path, profile: &CustomProfile) -> Result<()> {
+    let dir = custom_profiles_dir(base);
+    fs::create_dir_all(&dir)?;
+    let mut bytes = serde_json::to_vec_pretty(profile)?;
+    bytes.push(b'\n');
+    settings::atomic_write(&custom_profile_slot_path(base, profile.slot), &bytes)
+}
+
 fn load_custom_profiles_store(base: &Path) -> CustomProfilesStore {
     let path = custom_profiles_path(base);
-    fs::read_to_string(&path)
+    let mut store: CustomProfilesStore = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<CustomProfilesStore>(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let dir = custom_profiles_dir(base);
+    let _ = fs::create_dir_all(&dir);
+    for slot in 1..=CUSTOM_PROFILE_SLOTS {
+        let slot_path = custom_profile_slot_path(base, slot);
+        if let Ok(raw) = fs::read_to_string(&slot_path)
+            && let Ok(mut profile) = serde_json::from_str::<CustomProfile>(&raw)
+        {
+            profile.slot = slot;
+            normalize_perf_overlay_mode(&mut profile.launch.perf_overlay_mode);
+            store.profiles.insert(slot, profile);
+        } else if let Some(existing) = store.profiles.get_mut(&slot) {
+            normalize_perf_overlay_mode(&mut existing.launch.perf_overlay_mode);
+            let _ = write_slot_file(base, existing);
+        }
+    }
+    store
 }
 
 fn save_custom_profiles_store(base: &Path, store: &CustomProfilesStore) -> Result<()> {
@@ -1337,17 +1415,18 @@ pub fn save_custom_profile(
     let saved_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mut store = load_custom_profiles_store(base);
-    store.profiles.insert(
+    let mut clean_launch = launch.clone();
+    normalize_perf_overlay_mode(&mut clean_launch.perf_overlay_mode);
+    let profile = CustomProfile {
         slot,
-        CustomProfile {
-            slot,
-            name: final_name,
-            saved_at,
-            launch: launch.clone(),
-            settings: settings_map.clone(),
-        },
-    );
+        name: final_name,
+        saved_at,
+        launch: clean_launch,
+        settings: settings_map.clone(),
+    };
+    let mut store = load_custom_profiles_store(base);
+    write_slot_file(base, &profile)?;
+    store.profiles.insert(slot, profile);
     save_custom_profiles_store(base, &store)?;
     Ok((1..=CUSTOM_PROFILE_SLOTS)
         .map(|s| store.profiles.get(&s).map(CustomProfile::info))
@@ -1374,10 +1453,59 @@ pub fn delete_custom_profile(base: &Path, slot: u8) -> Result<Vec<Option<CustomP
     );
     let mut store = load_custom_profiles_store(base);
     store.profiles.remove(&slot);
+    let _ = fs::remove_file(custom_profile_slot_path(base, slot));
     save_custom_profiles_store(base, &store)?;
     Ok((1..=CUSTOM_PROFILE_SLOTS)
         .map(|s| store.profiles.get(&s).map(CustomProfile::info))
         .collect())
+}
+
+pub fn export_custom_profile_json(base: &Path, slot: u8, dst_path: &Path) -> Result<PathBuf> {
+    let profile = load_custom_profile(base, slot)?;
+    let mut bytes = serde_json::to_vec_pretty(&profile)?;
+    bytes.push(b'\n');
+    settings::atomic_write(dst_path, &bytes)?;
+    Ok(dst_path.to_owned())
+}
+
+pub fn import_custom_profile_json(
+    base: &Path,
+    src_path: &Path,
+    target_slot: Option<u8>,
+) -> Result<(u8, Vec<Option<CustomProfileInfo>>)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FlexibleProfile {
+        #[serde(default)]
+        slot: Option<u8>,
+        #[serde(default)]
+        name: Option<String>,
+        launch: LaunchOptions,
+        #[serde(default)]
+        settings: BTreeMap<String, String>,
+    }
+    let raw = fs::read_to_string(src_path)
+        .with_context(|| format!("Reading profile JSON {}", src_path.display()))?;
+    let mut parsed: FlexibleProfile =
+        serde_json::from_str(&raw).context("Parsing profile JSON")?;
+    let slot = target_slot
+        .or(parsed.slot)
+        .unwrap_or(1)
+        .clamp(1, CUSTOM_PROFILE_SLOTS);
+    normalize_perf_overlay_mode(&mut parsed.launch.perf_overlay_mode);
+    let mut probe = Config::initial(base);
+    probe.launch = parsed.launch.clone();
+    probe.validate()?;
+    let fallback_name = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported Profile");
+    let name = parsed
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| fallback_name.to_owned());
+    let list = save_custom_profile(base, slot, &name, &parsed.launch, &parsed.settings)?;
+    Ok((slot, list))
 }
 
 /// Builds clean factory-default `LaunchOptions` tailored to detected hardware,

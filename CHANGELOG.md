@@ -2,6 +2,38 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.4
+
+**4 GB GPU Frametime Surgery, RX 5700 / 8 GB Stability, FasterMP Auto-Support, Mod Safety & Drop-In Profile JSONs** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.0–v1.3.3`). Re-enables the 4 foliage/PBR G-buffer pixel replacements with dynamic `USER_ZERO` row indexing, auto-disables `LARP_HEAP_SCATTER` and `LARP_ANISO_16X` on `< 5 GiB` GPUs, extends foveated VRS Tier 2 to distant building windows, caps `Pool::Copies` on 5–10 GiB GPUs and `PACK_OVERFLOW_MULT` in `mesh_emu`, adds `LARP_TREE_FADE` + `DLSS 5 Force On` + sub-720p resolutions, integrates FasterMP deferred hosting (`F9 → Shift+F9`), adds drop-in `profiles\slot-1..5.json` export/import, 2-step delete confirmation, root-proxy mod alerts, mod release notes preview, and the calm flat Launcher row style.
+
+### Engine GPU, VRAM & Stability (`reMono.exe`)
+- **4 Foliage & PBR G-Buffer Pixel Replacements Re-Enabled (`crates/larp-gpu/src/{retired_shaders,shader_replace}.rs`, `shaders/replace/{prop_foliage_gbuffer.hlsli,43fc2af1f70920f1.pixel.hlsl,43e24028d4a1faef.pixel.hlsl}` · `LARP_FOLIAGE_PBR_REPLACE`):**
+  - Widens user-data cbuffer reads to `uint4 ud[5]` and indexes rows dynamically via `ud[4].x` (`USER_ZERO` injected at dword `16`), restoring the 4 hand-written pixel shaders safely across NVIDIA/AMD/Intel (`LARP_FOLIAGE_PBR_REPLACE=0` opts out). All 4 `.mesh` replacements remain retired.
+- **4 GB GPU Auto-Tuning & Sub-720p Resolutions (`crates/larp-gpu/src/{host,vrs,sampler}.rs`, `crates/larp-game/src/settings.rs`):**
+  - Auto-disables `LARP_HEAP_SCATTER` and `LARP_ANISO_16X` on `< 5 GiB` GPUs (`=1`/`=0` override; lock-free VRAM budget propagation eliminates `cardmem::LOOK` ↔ `host::HOST` startup/test lock cycles and skips flat `min_lod == max_lod` samplers).
+  - Extends foveated VRS Tier 2 to distant building windows (`LARP_VRS_DISTANT_WINDOWS`).
+  - Adds `1152×648`, `1024×576`, and `960×540` output resolutions, and scales the `hitch:` log threshold to `2× avg_ms` when average FPS `< 22`.
+- **8 GB / RDNA 1 Fixes (`crates/larp-gpu/src/{ambient,mesh_emu,cardmem}.rs`):**
+  - Adds `CANYON_RECOVERY` (`LARP_AMBIENT_CANYON_RECOVERY`) in `ambient.rs` `compact_cells` for sunlit urban canyons exiting tunnels.
+  - Caps `mesh_emu` `PACK_OVERFLOW_MULT` at `2×` when EWMA sizing is active (10 s decay, 1000 ms debounce) to prevent ring-flush storms.
+  - Caps `Pool::Copies` L1 VRAM on 5–10 GiB GPUs at `512 MiB` (FG off) / `448 MiB` (FG on; `LARP_COPIES_CAP_MB=0` disables).
+- **Cross-GPU, XeSS FG, FasterMP & Hygiene (`crates/larp-gpu/src/{host,frame,xefg,overlay/perf}.rs`, `dlss/nr*.rs`, `apps/larp/src/{hooks,run,mods,main,translate}.rs`, `crates/larp-hle/src/modules/{gameinput,mnk,settings}.rs`):**
+  - Replaces `CreateToolhelp32Snapshot` in `larp-d3d-bg-pin` with process-local `ntdll!NtGetNextThread` (`LARP_BG_PIN_TOOLHELP=1` fallback).
+  - Adds byte-verified `LARP_TREE_FADE` (default `10 m`) and `LARP_MENU_FPS_UNLOCK` (`USER_CAP_US`).
+  - Adds `DLSS 5 Force On` (`neural_rendering = force`) bypassing the NVIDIA model allowlist / minimum-driver check while preserving DLL signature validation.
+  - Hardens `xefg.rs` status/dimension checks, `frame_render_time`, and `> 150 ms` hitch history reset.
+  - Supports deferred `sixm_host.dll` multiplayer loading with automatic `F9 → Shift+F9` HUD remap and localized passthrough toast, and skips irrelevant directories in `prepare-shaders` `WalkDir` scans.
+
+### Launcher UX, Profiles & Mod Safety (`reMono-Launcher.exe`)
+- **Flat Calm Row Design & Single Shaders CTA (`launcher/src/style.css`, `launcher/src/views.ts`):**
+  - Applies flat dividers (`border-radius: 0`) with a subtle left accent bar on hover, and consolidates duplicate Shaders action buttons into a single bottom-right dock CTA.
+- **Drop-In Profile JSONs & Safety Confirmations (`launcher/src-tauri/src/{config,process,main}.rs`, `launcher/src/{types,state,views,main}.ts`):**
+  - Stores standalone `profiles\slot-1..5.json` files with **Export / Import `.json`** and **Open `profiles\` Folder** buttons, plus automatic `launcher-config.json.bak` recovery and `"detailed"` → `"full"` HUD normalization.
+  - Adds 2-step double confirmation before deleting Save Slots or Custom Profile Slots.
+  - Adds **Benchmarks → `LARP_CARD_TIMES`** toggle and quick **Zip Logs** button, sub-720p resolutions, `DLSS 5 Force On`, and fixes `LARP_HEAP_SCATTER` default emission so the engine's `< 5 GiB` auto-off works out of the box (plus marks `LARP_MODS` / `LARP_CARD_TIMES` as managed env keys).
+- **Mod Manager Hardening (`launcher/src-tauri/src/mods.rs`, `launcher/src/views.ts`):**
+  - Detects legacy root-proxy mod files with a 1-click disable banner, shows a FasterMP auto-detected badge, and adds a Mod Release Notes preview modal before updating.
+
 ## 1.3.3
 
 **Zero-Rebuild GPU Boost: Host-Side D3D12 Foveated VRS Tier 2, 4 GB `Copies` VRAM Cap & Shaders Action Bar Fix** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2`). Brings native hardware Variable Rate Shading Tier 2 Foveated (`1×1` center / `1×2` mid / `2×2` edges, zero `4×4`) across 3D mesh+pixel and vertex+pixel depth passes (keeping HUD, menus, text, and 2D post-processing 100% `1×1`), caps 4 GB `Pool::Copies` L1 VRAM at `448 MiB` to keep active `-1` textures in fast local VRAM, exposes the VRS control in Launcher Settings, and keeps the **Clean & Rebuild** button immediately accessible beside the 3 shader tier cards and bottom dock.

@@ -355,6 +355,9 @@ struct Running {
     /// `RV_UNTIL_NEXT_PRESENT` depth/MV inputs are never reused before Intel
     /// finishes reading them (zero per-frame copy overhead).
     kept_inputs: VecDeque<KeptCopy>,
+    /// Timestamp of the previous tagged frame to feed `frame_render_time` and
+    /// trigger history reset after hitches (`> 150 ms`).
+    last_tag_at: Option<std::time::Instant>,
     meter: Meter,
 }
 
@@ -572,6 +575,7 @@ pub(crate) fn swap_chain(
         tagged: false,
         slept: None,
         kept_inputs: VecDeque::with_capacity(3),
+        last_tag_at: None,
         meter: Meter::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
@@ -653,13 +657,23 @@ pub(crate) fn tag(
     };
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
+    let now = std::time::Instant::now();
+    let last_frame_ms = r.last_tag_at.map(|t| now.duration_since(t).as_secs_f32() * 1000.0);
+    r.last_tag_at = Some(now);
+    let hitch_reset = last_frame_ms.is_some_and(|ms| ms > 150.0);
+    let frame_render_time = last_frame_ms.filter(|ms| ms.is_finite() && *ms > 0.0).map_or(0.0, |ms| ms.clamp(1.0, 250.0));
+    if input.render[0] == 0 || input.render[1] == 0 || input.vectors_size[0] == 0 || input.vectors_size[1] == 0 {
+        set_enabled(api, r, false);
+        crate::host::retire(input.keep);
+        return None;
+    }
     let constants = FrameConstants {
         view,
         projection,
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        reset_history: u32::from(input.reset || !r.enabled || hitch_reset),
+        frame_render_time,
     };
     let raw = list.as_raw();
     let depth_area = ([0, 0], input.render);
@@ -758,20 +772,20 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let status_rc = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
-    if r.enabled && status.frame_gen_result < 0 {
+    if r.enabled && (status_rc != SUCCESS || status.frame_gen_result < 0) {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Relaxed) < 20 {
-            tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
+            tracing::warn!(status_rc, result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         }
         set_enabled(api, r, false);
         return;

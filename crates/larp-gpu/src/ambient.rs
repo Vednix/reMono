@@ -1137,6 +1137,9 @@ groupshared uint offsets[64];
 groupshared uint sky_cnt[64];
 groupshared uint far_cnt[64];
 groupshared uint top_open_cnt[64];
+#ifdef CANYON_RECOVERY
+groupshared uint sun_cnt[64];
+#endif
 [RootSignature(RS)]
 [numthreads(64,1,1)]
 void compact_cells(uint tid:SV_GroupIndex) {
@@ -1147,6 +1150,9 @@ void compact_cells(uint tid:SV_GroupIndex) {
     uint local_sky = 0u;
     uint local_far = 0u;
     uint local_top_open = 0u;
+#ifdef CANYON_RECOVERY
+    uint local_sun = 0u;
+#endif
     for (uint c = tid; c < CELLS; c += 64u) {
         uint cx = c % CX;
         uint cy = c / CX;
@@ -1162,11 +1168,20 @@ void compact_cells(uint tid:SV_GroupIndex) {
             float z_m = camera_z(d, camera_near, camera_far);
             if (z_m >= 16.0) local_far++;
             if (cy < 12u && z_m >= 9.0) local_top_open++;
+#ifdef CANYON_RECOVERY
+            if (z_m >= 3.0) {
+                float3 cl = cells[c].rgb;
+                if (finite3(cl) && dot(cl, LUMA) >= 0.45) local_sun++;
+            }
+#endif
         }
     }
     sky_cnt[tid] = local_sky;
     far_cnt[tid] = local_far;
     top_open_cnt[tid] = local_top_open;
+#ifdef CANYON_RECOVERY
+    sun_cnt[tid] = local_sun;
+#endif
     GroupMemoryBarrierWithGroupSync();
     [unroll]
     for(uint stride=1;stride<64;stride*=2) {
@@ -1182,6 +1197,9 @@ void compact_cells(uint tid:SV_GroupIndex) {
             sky_cnt[tid] += sky_cnt[tid + s];
             far_cnt[tid] += far_cnt[tid + s];
             top_open_cnt[tid] += top_open_cnt[tid + s];
+#ifdef CANYON_RECOVERY
+            sun_cnt[tid] += sun_cnt[tid + s];
+#endif
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -1194,6 +1212,18 @@ void compact_cells(uint tid:SV_GroupIndex) {
             smoothstep(0.05, 0.15, sky_frac),
             smoothstep(0.20, 0.40, far_frac)
         );
+#ifdef CANYON_RECOVERY
+        // Sunlit urban canyons exiting tunnels: tall buildings and tree canopies
+        // can occlude the upper third (top_open ~ 0) even while direct sunlight
+        // hits mid-frame street geometry; recover outdoor_factor cleanly without
+        // lifting enclosed dark interiors.
+        float sun_frac = float(sun_cnt[0]) / float(CELLS);
+        float canyon_out = smoothstep(0.06, 0.18, sun_frac) * max(
+            smoothstep(0.015, 0.06, sky_frac),
+            smoothstep(0.08, 0.22, far_frac)
+        );
+        raw_out = max(raw_out, canyon_out);
+#endif
         float4 prev_pc = cells[PACKED_COUNT];
         float prev_out = (prev_pc.w > 0.5 && finite1(prev_pc.z)) ? saturate(prev_pc.z) : raw_out;
         float rate = raw_out > prev_out ? 0.20 : 0.03;
@@ -1897,13 +1927,19 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         std::env::var("LARP_AMBIENT_PITCH_HOLD").ok().as_deref().map(str::trim),
         Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
     );
-    let compact_def = if pitch_hold {
-        "COMPACT_CELLS\n#define PITCH_HOLD"
-    } else {
-        "COMPACT_CELLS"
-    };
+    let canyon_recovery = !matches!(
+        std::env::var("LARP_AMBIENT_CANYON_RECOVERY").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+    );
+    let mut compact_def = String::from("COMPACT_CELLS");
+    if pitch_hold {
+        compact_def.push_str("\n#define PITCH_HOLD");
+    }
+    if canyon_recovery {
+        compact_def.push_str("\n#define CANYON_RECOVERY");
+    }
     let (place, gather, compact) = if coherent_on {
-        match (pipeline("PLACE\n#define COHERENT_GATHER", s!("place")), pipeline("GATHER\n#define COHERENT_GATHER", s!("gather")), pipeline(compact_def, s!("compact_cells"))) {
+        match (pipeline("PLACE\n#define COHERENT_GATHER", s!("place")), pipeline("GATHER\n#define COHERENT_GATHER", s!("gather")), pipeline(&compact_def, s!("compact_cells"))) {
             (Ok(place), Ok(gather), Ok(compact)) => (place, gather, Some(compact)),
             _ => (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None),
         }
@@ -2761,6 +2797,7 @@ mod tests {
             ("PLACE\n#define COHERENT_GATHER", s!("place")),
             ("GATHER\n#define COHERENT_GATHER", s!("gather")),
             ("COMPACT_CELLS", s!("compact_cells")),
+            ("COMPACT_CELLS\n#define PITCH_HOLD\n#define CANYON_RECOVERY", s!("compact_cells")),
             ("GATHER\n#define COHERENT_GATHER\n#define PROBE_Z_CACHE\n#define PERF_PROBES 48", s!("gather")),
             ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE", s!("raise")),
             ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE\n#define AO_TAPS 6", s!("raise")),

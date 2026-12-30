@@ -2542,6 +2542,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             if asked > 0 && phys > 0 { phys.min(asked) } else { phys }
         };
         crate::vrs::init(&device, vrs_vram);
+        crate::sampler::init_vram_budget(vrs_vram);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -3053,8 +3054,63 @@ fn start_d3d_bg_pin() {
                     OpenThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_IDLE,
                     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
                 };
-                let pid = unsafe { GetCurrentProcessId() };
                 let mut pinned = std::collections::HashSet::<u32>::new();
+                let use_toolhelp = std::env::var("LARP_BG_PIN_TOOLHELP")
+                    .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+                type NtGetNextThreadFn = unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    *mut std::ffi::c_void,
+                    u32,
+                    u32,
+                    u32,
+                    *mut *mut std::ffi::c_void,
+                ) -> i32;
+                let nt_next_thread: Option<NtGetNextThreadFn> = if use_toolhelp {
+                    None
+                } else {
+                    unsafe {
+                        let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                        if !ntdll.is_null() {
+                            windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                                ntdll,
+                                c"NtGetNextThread".as_ptr().cast(),
+                            )
+                            .map(|f| std::mem::transmute(f))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let pin_handle = |h: *mut std::ffi::c_void,
+                                  tid: u32,
+                                  pin_mask: usize,
+                                  pinned: &mut std::collections::HashSet<u32>|
+                 -> u32 {
+                    if tid == 0 || pinned.contains(&tid) || h.is_null() {
+                        return 0;
+                    }
+                    unsafe {
+                        let mut text = std::ptr::null_mut::<u16>();
+                        let is_bg = if GetThreadDescription(h, &mut text) >= 0 && !text.is_null() {
+                            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                            LocalFree(text.cast());
+                            name.starts_with("D3D Background Thread")
+                        } else {
+                            false
+                        };
+                        if is_bg {
+                            let _ = SetThreadPriority(h, THREAD_PRIORITY_IDLE);
+                            if pin_mask != 0 {
+                                let _ = SetThreadAffinityMask(h, pin_mask);
+                            }
+                            pinned.insert(tid);
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                };
                 // Poll intermittently during startup and early world entry when
                 // the D3D12 runtime spawns its background compiler pool, then
                 // keep scanning calmly every 30 s so late-spawned compiler
@@ -3098,49 +3154,55 @@ fn start_d3d_bg_pin() {
                     } else {
                         0
                     };
-                    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-                    if snap == INVALID_HANDLE_VALUE {
-                        continue;
-                    }
-                    let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
-                    te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
                     let mut newly_pinned = 0u32;
-                    unsafe {
-                        if Thread32First(snap, &mut te) != 0 {
-                            loop {
-                                if te.th32OwnerProcessID == pid && !pinned.contains(&te.th32ThreadID) {
-                                    let h = OpenThread(
-                                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION,
-                                        0,
-                                        te.th32ThreadID,
-                                    );
-                                    if !h.is_null() {
-                                        let mut text = std::ptr::null_mut::<u16>();
-                                        let is_bg = if GetThreadDescription(h, &mut text) >= 0 && !text.is_null() {
-                                            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-                                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-                                            LocalFree(text.cast());
-                                            name.starts_with("D3D Background Thread")
-                                        } else {
-                                            false
-                                        };
-                                        if is_bg {
-                                            let _ = SetThreadPriority(h, THREAD_PRIORITY_IDLE);
-                                            if pin_mask != 0 {
-                                                let _ = SetThreadAffinityMask(h, pin_mask);
-                                            }
-                                            pinned.insert(te.th32ThreadID);
-                                            newly_pinned += 1;
+                    if let Some(next_thread) = nt_next_thread {
+                        // Process-local thread enumeration via ntdll!NtGetNextThread: avoids
+                        // system-wide CreateToolhelp32Snapshot stalls (140–340 ms) on Windows.
+                        let proc_h = unsafe { GetCurrentProcess() };
+                        let access = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION;
+                        let mut prev: *mut std::ffi::c_void = std::ptr::null_mut();
+                        loop {
+                            let mut cur: *mut std::ffi::c_void = std::ptr::null_mut();
+                            let status = unsafe { next_thread(proc_h, prev, access, 0, 0, &mut cur) };
+                            if !prev.is_null() {
+                                unsafe { CloseHandle(prev) };
+                            }
+                            if status < 0 || cur.is_null() {
+                                break;
+                            }
+                            let tid = unsafe { windows_sys::Win32::System::Threading::GetThreadId(cur) };
+                            newly_pinned += pin_handle(cur, tid, pin_mask, &mut pinned);
+                            prev = cur;
+                        }
+                    } else {
+                        let pid = unsafe { GetCurrentProcessId() };
+                        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+                        if snap == INVALID_HANDLE_VALUE {
+                            continue;
+                        }
+                        let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
+                        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                        unsafe {
+                            if Thread32First(snap, &mut te) != 0 {
+                                loop {
+                                    if te.th32OwnerProcessID == pid && !pinned.contains(&te.th32ThreadID) {
+                                        let h = OpenThread(
+                                            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION,
+                                            0,
+                                            te.th32ThreadID,
+                                        );
+                                        if !h.is_null() {
+                                            newly_pinned += pin_handle(h, te.th32ThreadID, pin_mask, &mut pinned);
+                                            CloseHandle(h);
                                         }
-                                        CloseHandle(h);
+                                    }
+                                    if Thread32Next(snap, &mut te) == 0 {
+                                        break;
                                     }
                                 }
-                                if Thread32Next(snap, &mut te) == 0 {
-                                    break;
-                                }
                             }
+                            CloseHandle(snap);
                         }
-                        CloseHandle(snap);
                     }
                     if newly_pinned > 0 {
                         tracing::info!(
@@ -4618,13 +4680,41 @@ struct HeapScatter {
 
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 
-/// Default ON in reMono (replaces thousands of CPU `CopyBufferRegion` calls/frame
-/// with a single GPU compute scatter dispatch; opt out via `LARP_HEAP_SCATTER=0`/`off`).
+/// Resolves `LARP_HEAP_SCATTER` policy:
+/// - explicit `1|on|true|yes` -> `true`
+/// - explicit `0|off|false|no` -> `false`
+/// - default / `auto` -> `true` on `>= 5 GiB` GPUs, `false` on `< 5 GiB` GPUs
+///   (keeps ~1.16 ms/frame off saturated 4 GB GPUs when CPU has spare headroom).
+fn parse_heap_scatter_policy(raw: Option<&str>, ultra_tight: bool) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !ultra_tight,
+    }
+}
+
+/// Default ON in reMono on `>= 5 GiB` GPUs (replaces thousands of CPU `CopyBufferRegion`
+/// calls/frame with a single GPU compute scatter dispatch); auto-off on `< 5 GiB` GPUs
+/// (`LARP_HEAP_SCATTER=1` overrides, `=0` disables everywhere).
 fn heap_scatter_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        let raw = std::env::var("LARP_HEAP_SCATTER").ok();
+        let explicit = raw
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        match explicit.as_deref() {
+            Some("1" | "on" | "true" | "yes") => return true,
+            Some("0" | "off" | "false" | "no") => return false,
+            _ => {}
+        }
+        let ultra = crate::cardmem::ultra_tight_budget();
+        let on = parse_heap_scatter_policy(raw.as_deref(), ultra);
+        if !on && ultra && raw.is_none() {
+            tracing::info!("perf: heap scatter auto-disabled on <5 GiB GPU to save GPU ms/f (LARP_HEAP_SCATTER=1 overrides)");
+        }
+        on
     })
 }
 
@@ -16696,8 +16786,15 @@ impl Meter {
             if crate::overlay::perf::job_profile() {
                 upload_times::frame(dt_us, frame_draws, &h_us);
             }
+            let effective_thresh = if let Some((avg_fps, avg_ms)) = crate::overlay::perf::live_fps_ms()
+                && avg_fps < 22.0
+            {
+                thresh.max(((avg_ms as f64) * 2_000.0) as u64)
+            } else {
+                thresh
+            };
             if thresh > 0
-                && u64::from(dt_us) >= thresh
+                && u64::from(dt_us) >= effective_thresh
                 && !crate::pipeline::startup_active()
                 && let Some(suppressed) = should_log_hitch(dt_us)
             {
@@ -20459,5 +20556,15 @@ mod removal_report_tests {
             let en = window_caption_prefix_for(false, true, None, seed);
             WINDOW_SPLASHES_RR_EN.iter().any(|s| en.ends_with(s))
         }));
+    }
+
+    #[test]
+    fn heap_scatter_policy_auto_disables_on_4gb_gpus_and_respects_overrides() {
+        assert!(!parse_heap_scatter_policy(None, true));
+        assert!(parse_heap_scatter_policy(None, false));
+        assert!(!parse_heap_scatter_policy(Some("auto"), true));
+        assert!(parse_heap_scatter_policy(Some("auto"), false));
+        assert!(parse_heap_scatter_policy(Some("1"), true));
+        assert!(!parse_heap_scatter_policy(Some("0"), false));
     }
 }

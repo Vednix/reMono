@@ -51,6 +51,26 @@ export interface PendingSaveAction {
   includeConfig: boolean
 }
 
+export interface PendingDeleteConfirm {
+  kind: 'save-slot' | 'custom-profile'
+  id: string
+  slot?: number
+  title: string
+  detail: string
+  step: 1 | 2
+}
+
+export interface PendingModUpdate {
+  id: string
+  name: string
+  currentVersion: string
+  latestVersion: string
+  loading: boolean
+  notes: string
+  htmlUrl: string | null
+  error: string | null
+}
+
 export interface AppState {
   boot: Bootstrap | null
   config: Config | null
@@ -127,6 +147,8 @@ export interface AppState {
   renamingSlot: string | null
   renameDraft: string
   pendingSaveAction: PendingSaveAction | null
+  pendingDeleteConfirm: PendingDeleteConfirm | null
+  pendingModUpdate: PendingModUpdate | null
   pendingUac: PendingUac | null
   toast: { text: string; error: boolean } | null
   busyAction: string | null
@@ -220,6 +242,8 @@ export function createInitialState(): AppState {
     renamingSlot: null,
     renameDraft: '',
     pendingSaveAction: null,
+    pendingDeleteConfirm: null,
+    pendingModUpdate: null,
     pendingUac: null,
     toast: null,
     busyAction: null,

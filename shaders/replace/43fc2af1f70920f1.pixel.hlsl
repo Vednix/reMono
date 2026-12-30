@@ -21,7 +21,7 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -87,10 +87,11 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint z      = ud[4].x; // Host USER_ZERO (0): prevents stale NVIDIA root-constant folding (#2811).
+    const uint tabA   = ud[z + 2u].x;
+    const uint tabB   = ud[z + 2u].y;
+    const uint tabC   = ud[z + 2u].z;
+    const uint matOff = ud[z + 3u].z;
 
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;

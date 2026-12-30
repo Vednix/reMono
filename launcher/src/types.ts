@@ -81,6 +81,7 @@ export interface LaunchOptions {
   mfgUnlocker: string
   keepGameplayLogs: boolean
   diagnosticCapture: boolean
+  cardTimes?: boolean
   diagnosticPresentmon: boolean
   firstBootDone: boolean
   language: string
@@ -433,10 +434,25 @@ export interface LocalModFile {
   sizeBytes: number
 }
 
+export interface RootProxyMod {
+  name: string
+  relPath: string
+  sizeBytes: number
+}
+
+export interface ModReleaseNotes {
+  id: string
+  tagName: string
+  body: string
+  htmlUrl: string | null
+}
+
 export interface ModsPayload {
   modsDir: string
   curated: ModEntry[]
   localFiles: LocalModFile[]
+  rootProxyFiles?: RootProxyMod[]
+  fastermpDetected?: boolean
   registrySynced: boolean
 }
 

@@ -176,6 +176,15 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Player's configured frame cap above 30 FPS (`< 33_333 us`), used by
+/// `LARP_MENU_FPS_UNLOCK` (default on) so opening the map/pause menu keeps
+/// the player's target rate instead of dropping back to 30 FPS.
+static USER_CAP_US: AtomicU64 = AtomicU64::new(0);
+
+fn menu_fps_unlock_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_MENU_FPS_UNLOCK"))
+}
 
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
@@ -184,12 +193,18 @@ pub fn apply_live_fps(fps: Option<u32>) {
     let Some(fps) = fps.filter(|&f| f > 0) else {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
         LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        USER_CAP_US.store(0, Ordering::Relaxed);
         return;
     };
     let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
     let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
     LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
     LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
+    if us < 33_333 {
+        USER_CAP_US.store(us, Ordering::Relaxed);
+    } else {
+        USER_CAP_US.store(0, Ordering::Relaxed);
+    }
     let interval = Duration::from_micros(us);
     tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
     set_clock_interval(interval);
@@ -221,18 +236,43 @@ fn set_clock_interval(interval: Duration) {
     });
 }
 
-fn effective_interval_us(asked_us: u32) -> Duration {
-    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
-    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
-        return Duration::from_micros(override_us);
+fn effective_interval_us_for(
+    asked_us: u32,
+    override_us: u64,
+    override_active: bool,
+    user_cap_us: u64,
+    in_gameplay: bool,
+    menu_unlock: bool,
+) -> (Duration, bool) {
+    if override_us != 0 && override_active {
+        return (Duration::from_micros(override_us), false);
     }
-    if override_us != 0 {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+    let clear_override = override_us != 0;
+    if menu_unlock && in_gameplay && asked_us == 33_333 && (1..33_333).contains(&user_cap_us) {
+        return (Duration::from_micros(user_cap_us), clear_override);
     }
-    match asked_us {
+    let dur = match asked_us {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
+    };
+    (dur, clear_override)
+}
+
+fn effective_interval_us(asked_us: u32) -> Duration {
+    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
+    let override_active = override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire);
+    let (dur, clear_override) = effective_interval_us_for(
+        asked_us,
+        override_us,
+        override_active,
+        USER_CAP_US.load(Ordering::Relaxed),
+        crate::overlay::perf::in_gameplay(),
+        menu_fps_unlock_enabled(),
+    );
+    if clear_override {
+        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
     }
+    dur
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -250,6 +290,9 @@ pub(crate) extern "system" fn set_interval(
     _flags: u32,
 ) -> HRESULT {
     let interval = effective_interval_us(length);
+    if interval.as_micros() < 33_333 && length != 33_333 && length != 0 {
+        USER_CAP_US.store(interval.as_micros() as u64, Ordering::Relaxed);
+    }
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     set_clock_interval(interval);
     S_OK
@@ -469,5 +512,25 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn menu_fps_unlock_preserves_player_cap_above_30_fps_only_in_gameplay() {
+        // When in gameplay with a 60 FPS cap and menu unlock on, 30 FPS map/pause asks keep 60 FPS.
+        let (dur, clear) = effective_interval_us_for(33_333, 0, false, 16_667, true, true);
+        assert_eq!(dur, Duration::from_micros(16_667));
+        assert!(!clear);
+
+        // Opt-out disables unlocking.
+        let (dur, _) = effective_interval_us_for(33_333, 0, false, 16_667, true, false);
+        assert_eq!(dur, Duration::from_micros(33_333));
+
+        // Outside gameplay (boot / cutscenes), title's 33_333 interval stays respected.
+        let (dur, _) = effective_interval_us_for(33_333, 0, false, 16_667, false, true);
+        assert_eq!(dur, Duration::from_micros(33_333));
+
+        // Explicit 30 FPS user cap (user_cap_us == 0) keeps 30 FPS.
+        let (dur, _) = effective_interval_us_for(33_333, 0, false, 0, true, true);
+        assert_eq!(dur, Duration::from_micros(33_333));
     }
 }

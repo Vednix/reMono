@@ -2902,7 +2902,7 @@ fn debug_hotkeys_enabled() -> bool {
     *ON.get_or_init(|| parse_debug_hotkeys(std::env::var("LARP_DEBUG_HOTKEYS").ok().as_deref()))
 }
 
-fn toast_portuguese() -> bool {
+pub(crate) fn toast_portuguese() -> bool {
     std::env::var("LARP_LANGUAGE")
         .ok()
         .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("pt"))

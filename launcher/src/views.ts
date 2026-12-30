@@ -154,6 +154,9 @@ const SUPPORTED_RESOLUTIONS: [string, number, number][] = [
   ['1664x936', 1664, 936],
   ['1280x800', 1280, 800],
   ['1280x720', 1280, 720],
+  ['1152x648', 1152, 648],
+  ['1024x576', 1024, 576],
+  ['960x540', 960, 540],
 ]
 
 function resolveAutoResolution(
@@ -197,6 +200,9 @@ function formatResolutionOption(r: string, lang: 'pt-BR' | 'en', resolvedAuto?: 
   }
   if (r === '1920x1080') return '1920×1080 · 1080p Full HD'
   if (r === '1280x720') return '1280×720 · 720p HD'
+  if (r === '1152x648') return lang === 'en' ? '1152×648 · 648p (4 GB VRAM)' : '1152×648 · 648p (GPU 4 GB)'
+  if (r === '1024x576') return lang === 'en' ? '1024×576 · 576p (4 GB VRAM)' : '1024×576 · 576p (GPU 4 GB)'
+  if (r === '960x540') return lang === 'en' ? '960×540 · 540p qHD (4 GB VRAM)' : '960×540 · 540p qHD (GPU 4 GB)'
   return r.replace('x', '×')
 }
 
@@ -2640,6 +2646,10 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
               : 'Salve e carregue suas próprias combinações gráficas em 1 clique'
           }</span>
         </div>
+        <div class="inline-actions-row">
+          <button type="button" class="btn sm" data-action="import-profile-json">${en ? 'Import .json' : 'Importar .json'}</button>
+          <button type="button" class="btn sm" data-action="open-profiles-dir">${en ? 'profiles\\ Folder' : 'Pasta profiles\\'}</button>
+        </div>
       </div>
       ${
         saving != null
@@ -2691,6 +2701,9 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
                   <span class="profile-slot-spec">${esc(spec)}</span>
                 </button>
                 <div class="profile-slot-actions">
+                  <button type="button" class="profile-mini-btn" data-action="export-profile-json" data-value="${slot}" title="${
+                    en ? 'Export profile as .json' : 'Exportar perfil como .json'
+                  }">&#8681;</button>
                   <button type="button" class="profile-mini-btn" data-action="open-save-profile" data-value="${slot}" title="${
                     en ? 'Overwrite / rename with current config' : 'Sobrescrever / renomear com a config atual'
                   }">&#9998;</button>
@@ -3132,9 +3145,10 @@ function renderHome(s: AppState): string {
           ${renderInlineDepAlerts(s, missingDeps, 'dlss5', lang)}
         </div>
         <div class="setting-ctrl">
-          ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
+          ${segButtons('setting-neural_rendering', nrMode === 'force' ? 'force' : nrMode === 'on' ? 'on' : 'off', [
             { value: 'off', label: 'Off' },
             { value: 'on', label: 'On' },
+            { value: 'force', label: 'Force On' },
           ])}
           ${segButtons(
             'setting-neural_rendering_scale',
@@ -3764,7 +3778,7 @@ function renderShadersTab(s: AppState): string {
               ? `<button type="button" class="btn primary play-cta" data-action="browse-path" data-key="gameDir" data-dir="1">${lang === 'en' ? 'Select Game Folder' : 'Selecionar Pasta do Jogo'}</button>`
               : compiling
                 ? `<button type="button" class="btn danger play-cta" data-action="stop-shaders">${esc(t(lang, 'shaders.pauseCompile'))}</button>`
-                : `<button type="button" class="btn primary play-cta" data-action="start-shaders">${esc(compileBtnLabel)}</button>`
+                : ''
           }
         </div>
       </div>
@@ -3934,11 +3948,10 @@ function renderShadersTab(s: AppState): string {
           <h3>${lang === 'en' ? 'Choose your shader compilation level and start' : 'Escolha o nível de preparação dos shaders e inicie'}</h3>
           <p>${
             lang === 'en'
-              ? `Select one of the 3 options below (currently <strong>${esc(selectedTierObj.shortName)}</strong>) and click the button on the right to clean obsolete files and compile.`
-              : `Selecione uma das 3 opções abaixo (selecionado: <strong>${esc(selectedTierObj.shortName)}</strong>) e clique no botão ao lado para limpar arquivos antigos e compilar.`
+              ? `Select one of the 3 options below (currently <strong>${esc(selectedTierObj.shortName)}</strong>) and click the blue button in the bottom-right corner to clean obsolete files and compile.`
+              : `Selecione uma das 3 opções abaixo (selecionado: <strong>${esc(selectedTierObj.shortName)}</strong>) e clique no botão azul no canto inferior direito para limpar arquivos antigos e compilar.`
           }</p>
         </div>
-        <button type="button" class="btn primary" data-action="start-shaders">${esc(compileBtnLabel)}</button>
       </div>
       `
           : compiling
@@ -4352,6 +4365,34 @@ function renderModsTab(s: AppState): string {
         </div>
       </div>
     </div>
+
+    ${
+      payload?.fastermpDetected
+        ? `<div class="banner info">
+            <div>
+              <h3>${lang === 'en' ? 'FasterMP detected — HUD remapped automatically' : 'FasterMP detectado — HUD remapeado automaticamente'}</h3>
+              <p>${lang === 'en' ? '<code>F9</code> stays free for FasterMP console. Press <strong>Shift+F9</strong> to cycle reMono performance HUD.' : 'O <code>F9</code> fica livre para o console do FasterMP. Use <strong>Shift+F9</strong> para alternar o HUD de desempenho do reMono.'}</p>
+            </div>
+            <span class="pill info">F9 → Shift+F9</span>
+          </div>`
+        : ''
+    }
+
+    ${
+      payload?.rootProxyFiles && payload.rootProxyFiles.length > 0
+        ? `<div class="banner warn">
+            <div>
+              <h3>${lang === 'en' ? 'Root-proxy mod files detected outside mods/' : 'Arquivos proxy de mod detectados na raiz (fora de mods/)'}</h3>
+              <p>${
+                lang === 'en'
+                  ? `Found <code>${payload.rootProxyFiles.map((f) => esc(f.relPath)).join(', ')}</code>. Proxy DLLs in the root (like <code>xinput1_4.dll</code> / <code>vise_core.dll</code>) load on <code>F4</code> even when <code>mods/</code> is empty.`
+                  : `Encontrados: <code>${payload.rootProxyFiles.map((f) => esc(f.relPath)).join(', ')}</code>. DLLs proxy na raiz (ex.: <code>xinput1_4.dll</code> / <code>vise_core.dll</code>) carregam o menu no <code>F4</code> mesmo com a pasta <code>mods/</code> vazia.`
+              }</p>
+            </div>
+            <button type="button" class="btn sm warn" data-action="disable-root-proxy-mods">${lang === 'en' ? 'Move Proxy to Disabled' : 'Mover Proxy para Desativados'}</button>
+          </div>`
+        : ''
+    }
 
     ${payload ? payload.curated.map((m) => renderModCard(s, m)).join('') : '<div class="card">Carregando catálogo de mods...</div>'}
 
@@ -5197,9 +5238,10 @@ function renderSettingsTab(s: AppState): string {
         <div class="setting-row${hitCls('neural_rendering')}" data-setting-key="neural_rendering">
           <div class="setting-info"><div class="setting-label">Neural Rendering (DLSS 5) ${renderImpactBadges('neural_rendering', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Experimental. RTX 50 uses signed NGX (<code>dlss-nr</code>); RTX 20/30/40 uses openNR (<code>dlss-nr-compat</code>).' : 'Experimental. RTX 50 usa NGX assinado (<code>dlss-nr</code>); RTX 20/30/40 usa openNR (<code>dlss-nr-compat</code>).'}</div>${renderInlineDepAlerts(s, upDeps, 'dlss5', lang)}</div>
           <div class="setting-ctrl">
-            ${segButtons('setting-neural_rendering', nrMode === 'on' ? 'on' : 'off', [
+            ${segButtons('setting-neural_rendering', nrMode === 'force' ? 'force' : nrMode === 'on' ? 'on' : 'off', [
               { value: 'off', label: 'Off' },
               { value: 'on', label: 'On' },
+              { value: 'force', label: 'Force On' },
             ])}
             ${segButtons(
               'setting-neural_rendering_scale',
@@ -6586,6 +6628,27 @@ function renderBenchmarksTab(s: AppState): string {
           </div>
           <div class="setting-ctrl">${toggleBtn('toggle-diag-presentmon', s.diagIncludePresentmon, 'diagIncludePresentmon')}</div>
         </div>
+        ${
+          cfg.launch.uiMode === 'advanced'
+            ? `<div class="setting-row setting-row-noborder">
+                <div class="setting-info">
+                  <div class="setting-label">
+                    ${lang === 'en' ? 'Capture per-pass GPU frametimes (LARP_CARD_TIMES)' : 'Capturar Frametimes GPU por Pass (LARP_CARD_TIMES)'}
+                    <span class="pill warn">${lang === 'en' ? '~1–2 ms overhead' : '~1–2 ms impacto'}</span>
+                  </div>
+                  <div class="setting-desc">${
+                    lang === 'en'
+                      ? 'Logs exact <code>ms/f</code> for every shader and render pass during gameplay for diagnostics/sharing. Keep OFF for normal play.'
+                      : 'Grava o <code>ms/f</code> exato de cada shader e pass no log durante a gameplay para diagnóstico e análise. Deixe DESLIGADO no uso normal.'
+                  }</div>
+                </div>
+                <div class="setting-ctrl">
+                  ${toggleBtn('launch-toggle', Boolean(cfg.launch.cardTimes), 'cardTimes')}
+                  <button type="button" class="btn sm" data-action="zip-logs">${lang === 'en' ? 'Zip Logs (.zip)' : 'Compactar Logs (.zip)'}</button>
+                </div>
+              </div>`
+            : ''
+        }
       </div>
     </div>
   `
@@ -7355,6 +7418,97 @@ function renderModals(s: AppState): string {
                         : esc(t(lang, 'welcome.save'))
                     }</button>`
               }
+            </div>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.pendingDeleteConfirm) {
+    const d = s.pendingDeleteConfirm
+    const isStep2 = d.step === 2
+    return `
+      <div class="modal-backdrop" data-action="cancel-delete-confirm">
+        <div class="modal" style="max-width:480px" onclick="event.stopPropagation()">
+          <div class="modal-head-text">
+            <h2 style="color:var(--danger)">${
+              isStep2
+                ? lang === 'en'
+                  ? 'Final Confirmation — Permanent Deletion'
+                  : 'Confirmação Final — Exclusão Definitiva'
+                : lang === 'en'
+                  ? 'Delete Slot?'
+                  : 'Apagar Slot?'
+            }</h2>
+            <p style="margin-top:6px"><strong>${esc(d.title)}</strong></p>
+            <p style="font-size:12.5px;color:var(--fg-muted);margin-top:4px">${esc(d.detail)}</p>
+          </div>
+          <div class="banner danger" style="margin:14px 0">
+            <div>
+              <p>${
+                isStep2
+                  ? lang === 'en'
+                    ? 'Second check: this action cannot be undone. Click below only if you are sure you want to permanently remove this slot.'
+                    : 'Segunda verificação: esta ação não pode ser desfeita. Clique abaixo apenas se tiver certeza de que deseja apagar definitivamente.'
+                  : lang === 'en'
+                    ? 'This will permanently delete the selected slot. You will be asked to confirm one more time.'
+                    : 'Isto irá remover permanentemente o slot selecionado. Será pedida uma segunda confirmação.'
+              }</p>
+            </div>
+          </div>
+          <div class="modal-footer" style="justify-content:flex-end;gap:8px">
+            <button type="button" class="btn primary" data-action="cancel-delete-confirm">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>
+            <button type="button" class="btn danger" data-action="advance-delete-confirm">${
+              isStep2
+                ? lang === 'en'
+                  ? 'Confirm Permanent Delete'
+                  : 'Confirmar exclusão definitiva'
+                : lang === 'en'
+                  ? 'Continue to delete'
+                  : 'Continuar para apagar'
+            }</button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.pendingModUpdate) {
+    const mu = s.pendingModUpdate
+    return `
+      <div class="modal-backdrop" data-action="cancel-mod-update">
+        <div class="modal" style="max-width:580px" onclick="event.stopPropagation()">
+          <div class="modal-head-text">
+            <h2>${lang === 'en' ? `Update ${mu.name}` : `Atualizar ${mu.name}`}</h2>
+            <p style="margin-top:4px">${esc(mu.currentVersion || '—')} → <strong style="color:var(--accent)">${esc(mu.latestVersion)}</strong></p>
+          </div>
+          <div style="margin:12px 0;max-height:260px;overflow:auto;padding:12px;border-radius:10px;background:rgba(8,12,20,0.72);border:1px solid var(--border);font-size:12.5px;white-space:pre-wrap">
+            ${
+              mu.loading
+                ? lang === 'en'
+                  ? 'Fetching release notes...'
+                  : 'Buscando notas da atualização...'
+                : mu.error
+                  ? `<span style="color:var(--warn)">${esc(mu.error)}</span>`
+                  : mu.notes.trim()
+                    ? esc(mu.notes)
+                    : lang === 'en'
+                      ? 'No release notes provided for this version.'
+                      : 'Nenhuma nota de atualização publicada para esta versão.'
+            }
+          </div>
+          <div class="modal-footer" style="justify-content:space-between;align-items:center">
+            <div>
+              ${
+                mu.htmlUrl
+                  ? `<button type="button" class="btn sm" data-action="open-custom-url" data-value="${esc(mu.htmlUrl)}">${lang === 'en' ? 'Open Release Page' : 'Ver Release no GitHub'}</button>`
+                  : ''
+              }
+            </div>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn" data-action="cancel-mod-update">${lang === 'en' ? 'Cancel' : 'Cancelar'}</button>
+              <button type="button" class="btn primary" data-action="confirm-mod-update">${lang === 'en' ? 'Confirm Update' : 'Confirmar Atualização'}</button>
             </div>
           </div>
         </div>

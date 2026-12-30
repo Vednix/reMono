@@ -250,6 +250,7 @@ pub fn run(
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
+            .filter_entry(|e| !is_skipped_scan_dir(e))
             .filter_map(Result::ok)
         {
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
@@ -924,10 +925,44 @@ mod discovery;
 mod prepare;
 pub use prepare::{PrepareMode, prepare_shaders};
 
+/// Skips runtime, cache, log, and mod subdirectories when scanning a title
+/// folder for shader archives so `prepare-shaders` never walks 1M+ cached blobs.
+fn is_skipped_scan_dir(entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "larp-enhanced"
+            | "remono"
+            | "cache"
+            | "logs"
+            | "data"
+            | "mods"
+            | "mods-disabled"
+            | "plugins"
+            | "shader-replace"
+            | "save-slots"
+            | "profiles"
+            | ".git"
+    )
+}
+
 fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
-    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
-        entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
-    })
+    paths
+        .iter()
+        .flat_map(|root| {
+            walkdir::WalkDir::new(root)
+                .into_iter()
+                .filter_entry(|e| !is_skipped_scan_dir(e))
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
+        })
 }
 
 #[cfg(test)]
@@ -936,6 +971,23 @@ mod tests {
 
     /// Stands in for the host device: counts how many are made.
     struct Device(u32);
+
+    #[test]
+    fn input_files_skips_runtime_cache_and_mod_directories() {
+        let tmp = std::env::temp_dir().join(format!("remono_scan_skip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("update")).unwrap();
+        std::fs::create_dir_all(tmp.join("larp-enhanced").join("reMono").join("cache").join("shaders")).unwrap();
+        std::fs::create_dir_all(tmp.join("mods")).unwrap();
+        std::fs::write(tmp.join("update").join("shaders.rpf"), b"ok").unwrap();
+        std::fs::write(tmp.join("larp-enhanced").join("reMono").join("cache").join("shaders").join("skip.dxil"), b"no").unwrap();
+        std::fs::write(tmp.join("mods").join("skip.dll"), b"no").unwrap();
+        let found: Vec<String> = input_files(&[tmp.clone()])
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(found, vec!["shaders.rpf"]);
+    }
 
     #[test]
     fn one_host_is_made_and_every_worker_shares_it() {

@@ -1125,6 +1125,50 @@ fn open_benchmarks_folder(state: State<'_, Launcher>, config: Config) -> Reply<(
 }
 
 #[tauri::command]
+fn open_profiles_dir(state: State<'_, Launcher>) -> Reply<()> {
+    let dir = config::custom_profiles_dir(&state.base);
+    reply((|| {
+        fs::create_dir_all(&dir)?;
+        spawn_explorer(dir.as_os_str())
+    })())
+}
+
+#[tauri::command]
+fn export_custom_profile_json(
+    state: State<'_, Launcher>,
+    slot: u8,
+    dst_path: PathBuf,
+) -> Reply<PathBuf> {
+    reply(config::export_custom_profile_json(&state.base, slot, &dst_path))
+}
+
+#[tauri::command]
+fn import_custom_profile_json(
+    state: State<'_, Launcher>,
+    src_path: PathBuf,
+    target_slot: Option<u8>,
+) -> Reply<(u8, Vec<Option<config::CustomProfileInfo>>)> {
+    reply(config::import_custom_profile_json(&state.base, &src_path, target_slot))
+}
+
+#[tauri::command]
+fn disable_root_proxy_mods(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<mods::ModsPayload> {
+    reply(mods::disable_root_proxy_mods(&state.base, &config))
+}
+
+#[tauri::command]
+fn fetch_mod_release_notes(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+) -> Reply<mods::ModReleaseNotes> {
+    reply(mods::fetch_mod_release_notes(&state.base, &config, &id))
+}
+
+#[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
         let url = FIXED_LINKS
@@ -1258,6 +1302,8 @@ fn main() {
             toggle_curated_mod,
             toggle_local_mod,
             uninstall_mod,
+            disable_root_proxy_mods,
+            fetch_mod_release_notes,
             launch_coop,
             load_mod_config,
             save_mod_config,
@@ -1291,6 +1337,9 @@ fn main() {
             save_custom_profile,
             load_custom_profile,
             delete_custom_profile,
+            open_profiles_dir,
+            export_custom_profile_json,
+            import_custom_profile_json,
             pc_checks,
             pc_fix,
             find_saves,

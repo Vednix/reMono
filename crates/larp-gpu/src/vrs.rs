@@ -62,6 +62,7 @@ const MIN_TARGET_H: u32 = 270;
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static TILE_SIZE: AtomicU32 = AtomicU32::new(16);
 static VERTEX_ON: AtomicBool = AtomicBool::new(true);
+static DISTANT_WINDOWS_ON: AtomicBool = AtomicBool::new(true);
 static DRAWS_APPLIED: AtomicU64 = AtomicU64::new(0);
 
 /// Private upload infrastructure used only if a brand-new `(tw, th)` tile size
@@ -161,9 +162,11 @@ pub(crate) fn init(device: &ID3D12Device, vram_bytes: u64) {
     let req = parse_requested(std::env::var("LARP_VRS").ok().as_deref());
     let mode = resolve_mode(req, tier, tile_size, vram_bytes);
     let vertex = crate::enabled_by_default("LARP_VRS_VERTEX");
+    let distant_windows = crate::enabled_by_default("LARP_VRS_DISTANT_WINDOWS");
 
     TILE_SIZE.store(tile_size, Relaxed);
     VERTEX_ON.store(vertex, Relaxed);
+    DISTANT_WINDOWS_ON.store(distant_windows, Relaxed);
     ACTIVE_MODE.store(mode as u8, Relaxed);
 
     tracing::info!(
@@ -173,6 +176,7 @@ pub(crate) fn init(device: &ID3D12Device, vram_bytes: u64) {
         tile_size,
         additional_rates = ok && o6.AdditionalShadingRatesSupported.as_bool(),
         vertex,
+        distant_windows,
         vram_mib = vram_bytes >> 20,
         "VRS: variable rate shading (LARP_VRS)"
     );
@@ -249,6 +253,11 @@ pub(crate) fn mode() -> Mode {
 #[inline(always)]
 pub(crate) fn vertex_enabled() -> bool {
     VERTEX_ON.load(Relaxed)
+}
+
+#[inline(always)]
+pub(crate) fn distant_windows_enabled() -> bool {
+    DISTANT_WINDOWS_ON.load(Relaxed)
 }
 
 /// Whether a color render target's dimensions are eligible for foveated VRS.

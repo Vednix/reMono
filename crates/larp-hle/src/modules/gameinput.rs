@@ -378,15 +378,37 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// press cycles the panel and the title is not given the key. When FasterMP
+/// is loaded (`fastermp_loaded()`), `F9` passes through to FasterMP's console
+/// with a top toast reminder, and reMono's HUD moves automatically to `Shift+F9`.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
+    const SHIFT: [u8; 3] = [0x10, 0xA0, 0xA1];
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::overlay::perf::toggle();
+    let pressed_edge = HELD.swap(held, Ordering::Relaxed) != held && held;
+    let fastermp = larp_gpu::overlay::perf::fastermp_loaded();
+    if !fastermp {
+        if pressed_edge {
+            larp_gpu::overlay::perf::toggle();
+        }
+        keys.retain(|k| k.virtual_key != F9);
+        return keys;
     }
-    keys.retain(|k| k.virtual_key != F9);
+    let shift_held = keys.iter().any(|k| SHIFT.contains(&k.virtual_key));
+    if shift_held {
+        if pressed_edge {
+            larp_gpu::overlay::perf::toggle();
+        }
+        keys.retain(|k| k.virtual_key != F9);
+    } else if pressed_edge {
+        let (label, status) = if mnk::toast_portuguese() {
+            ("FasterMP ativo · HUD do reMono", "REMAPEADO")
+        } else {
+            ("FasterMP active · reMono HUD", "REMAPPED")
+        };
+        larp_gpu::overlay::show_hotkey_toast("SHIFT+F9", label, status, true);
+    }
     keys
 }
 
@@ -2745,5 +2767,29 @@ mod extended_scan_tests {
         ] {
             assert_eq!(extended_scan_code(vk, raw), raw, "vk {vk:#x}");
         }
+    }
+
+    #[test]
+    fn perf_key_passes_bare_f9_through_and_consumes_shift_f9_when_fastermp_active() {
+        let mk = |vk: u8| super::KeyState {
+            scan_code: 0,
+            code_point: 0,
+            virtual_key: vk,
+            dead_key: false,
+        };
+        larp_gpu::overlay::perf::set_fastermp_loaded(false);
+        let out_normal = super::perf_key(vec![mk(0x78)]);
+        assert!(out_normal.is_empty(), "normal F9 should be consumed by reMono HUD");
+        let _ = super::perf_key(vec![]); // release edge
+
+        larp_gpu::overlay::perf::set_fastermp_loaded(true);
+        let out_bare = super::perf_key(vec![mk(0x78)]);
+        assert_eq!(out_bare.len(), 1, "FasterMP bare F9 must pass through");
+        let _ = super::perf_key(vec![]); // release edge
+
+        let out_shift = super::perf_key(vec![mk(0xA0), mk(0x78)]);
+        assert!(out_shift.iter().all(|k| k.virtual_key != 0x78), "Shift+F9 must be consumed by reMono HUD");
+        let _ = super::perf_key(vec![]); // release edge
+        larp_gpu::overlay::perf::set_fastermp_loaded(false);
     }
 }

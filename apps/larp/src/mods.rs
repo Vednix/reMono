@@ -20,6 +20,11 @@ use std::path::{Path, PathBuf};
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// Companion multiplayer host DLL (`sixm_host.dll`) that loads `sixm.dll`
+/// after the title image is mapped (with `SIXM_TITLE_BASE` set).
+const SIXM_HOST: &str = "sixm_host.dll";
+const SIXM_CLIENT: &str = "sixm.dll";
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {
@@ -92,19 +97,42 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
             .iter()
             .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
             .cloned();
+        let sixm_host = files
+            .iter()
+            .find(|p| lower(p).is_some_and(|n| n == SIXM_HOST && !seen.contains(&n)))
+            .cloned();
         let mut waiting: Vec<PathBuf> = Vec::new();
+        let mut waiting_sixm: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
+        let mut sixm_host_loaded = false;
+        // Load `sixm_host.dll` strictly before `sixm.dll` or any other alphabetical sibling.
+        if let Some(sh) = sixm_host.clone()
+            && let Some(name) = lower(&sh)
+            && seen.insert(name)
+        {
+            sixm_host_loaded = load_one(sh, &mut event);
+        }
         for path in files {
             let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
+            if !seen.insert(name.clone()) {
                 continue;
             }
-            if host.is_some() && has_ext(&path, "asi") {
+            if sixm_host.is_some() && name == SIXM_CLIENT {
+                waiting_sixm.push(path);
+            } else if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {
                 host_loaded = load_one(path, &mut event);
             } else {
                 load_one(path, &mut event);
+            }
+        }
+        for client in waiting_sixm {
+            match &sixm_host {
+                Some(sh) if sixm_host_loaded => event(ModEvent::LeftToHost { asi: client, host: sh.clone() }),
+                _ => {
+                    load_one(client, &mut event);
+                }
             }
         }
         for asi in waiting {
@@ -118,12 +146,17 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
     }
 }
 
-/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
-/// `mods` beside the executable.
+/// The folders mods are read from, in order: `LARP_MODS_DIR`, `LARP_MODS`
+/// when set, then `mods` beside the executable.
 fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(dir));
+    for var in ["LARP_MODS_DIR", "LARP_MODS"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(dir);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
         if !dirs.contains(&dir) {
@@ -199,13 +232,58 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
+/// Whether any configured mod directory contains `sixm_host.dll` (FasterMP),
+/// so `run.rs` can defer loading until after the title image is mapped and
+/// `SIXM_TITLE_BASE` is exported.
+pub fn has_sixm_host() -> bool {
+    mod_dirs().into_iter().any(|dir| dir.join(SIXM_HOST).is_file())
+}
+
+/// Sets `LARP_GAME_EXE` for mod hosts before loading mods.
+pub fn set_game_exe_env(exe: &Path) {
+    // SAFETY: called single-threaded before title threads or mods start.
+    unsafe {
+        std::env::set_var("LARP_GAME_EXE", exe);
+    }
+}
+
+/// Loads deferred `sixm_host.dll` (FasterMP) after the title image is mapped,
+/// exporting `SIXM_TITLE_BASE` first and automatically remapping reMono's HUD
+/// from `F9` to `Shift+F9`.
+pub fn load_sixm_host_after_map(title_base: usize) {
+    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let Some(host_path) = mod_dirs().into_iter().map(|d| d.join(SIXM_HOST)).find(|p| p.is_file()) else {
+        return;
+    };
+    // SAFETY: called before title main thread starts.
+    unsafe {
+        std::env::set_var("SIXM_TITLE_BASE", format!("{title_base:#x}"));
+    }
+    match load_library(&host_path) {
+        Ok(()) => {
+            larp_loader::set_external_mods_loaded(true);
+            larp_gpu::overlay::perf::set_fastermp_loaded(true);
+            tracing::info!(path = %host_path.display(), title_base = format_args!("{title_base:#x}"), "FasterMP host loaded; HUD remapped F9 -> Shift+F9");
+            eprintln!("Mod sixm_host loaded ({}); reMono HUD remapped to Shift+F9.", host_path.display());
+        }
+        Err(code) => {
+            tracing::warn!(path = %host_path.display(), error = code, "FasterMP host failed to load");
+            eprintln!("Mod sixm_host did not load (Windows error {code}): running without it.");
+        }
+    }
+}
+
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
-/// `LARP_NO_MODS=1`.
+/// `LARP_NO_MODS=1`. When `defer_sixm_host` is true, `sixm_host.dll` and
+/// `sixm.dll` wait for [`load_sixm_host_after_map`] so `SIXM_TITLE_BASE` is ready.
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    let defer_sixm = has_sixm_host();
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -213,7 +291,20 @@ pub fn load_mods() {
             entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| {
+                    if !p.is_file() || (!has_ext(p, "dll") && !has_ext(p, "asi")) {
+                        return false;
+                    }
+                    if defer_sixm
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    {
+                        let low = name.to_ascii_lowercase();
+                        if low == SIXM_HOST || low == SIXM_CLIENT {
+                            return false;
+                        }
+                    }
+                    true
+                })
                 .collect()
         })
         .collect();
@@ -221,6 +312,10 @@ pub fn load_mods() {
         ModEvent::Loaded(dll) => {
             larp_loader::set_external_mods_loaded(true);
             let name = file_stem(&dll);
+            if name.eq_ignore_ascii_case("sixm_host") || name.eq_ignore_ascii_case("sixm") {
+                larp_gpu::overlay::perf::set_fastermp_loaded(true);
+                tracing::info!(mod_name = %name, "FasterMP detected; HUD remapped F9 -> Shift+F9");
+            }
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
         }
@@ -281,6 +376,24 @@ mod tests {
         assert_eq!(
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
+        );
+    }
+
+    #[test]
+    fn sixm_host_loads_before_sixm_and_leaves_sixm_to_host() {
+        let events = run(vec![vec!["m/sixm.dll", "m/alpha.dll", "m/sixm_host.dll"]], &[]);
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Loaded("m/sixm_host.dll".into()),
+                ModEvent::Loaded("m/alpha.dll".into()),
+                ModEvent::LeftToHost { asi: "m/sixm.dll".into(), host: "m/sixm_host.dll".into() },
+            ]
+        );
+        let events = run(vec![vec!["m/sixm.dll", "m/sixm_host.dll"]], &["sixm_host.dll"]);
+        assert_eq!(
+            events,
+            vec![ModEvent::Failed("m/sixm_host.dll".into(), 126), ModEvent::Loaded("m/sixm.dll".into())]
         );
     }
 }

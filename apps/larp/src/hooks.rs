@@ -2485,6 +2485,97 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Retail 1.0.2.1 `vmovss xmm0, [r15 + 0x334]` (9 bytes) loading the 5 m tree
+/// LOD crossfade distance, and `.rdata` constants `10.0f` / `15.0f`.
+const TREE_FADE_LOAD_RVA: usize = 0x035a_40d8;
+const TREE_FADE_STOCK: [u8; 9] = [0xc4, 0xc1, 0x7a, 0x10, 0x87, 0x34, 0x03, 0x00, 0x00];
+const TREE_FADE_10M_RVA: usize = 0x0615_9bd0;
+const TREE_FADE_15M_RVA: usize = 0x0615_b980;
+
+/// Encodes `vmovss xmm0, [rip + disp32]; nop` (9 bytes) pointing from
+/// `TREE_FADE_LOAD_RVA` to `target_rva`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn encode_tree_fade_patch(target_rva: usize) -> Option<[u8; 9]> {
+    let disp = i64::try_from(target_rva).ok()? - i64::try_from(TREE_FADE_LOAD_RVA + 8).ok()?;
+    let disp32 = i32::try_from(disp).ok()?;
+    let [d0, d1, d2, d3] = disp32.to_le_bytes();
+    Some([0xc5, 0xfa, 0x10, 0x05, d0, d1, d2, d3, 0x90])
+}
+
+fn parse_tree_fade_choice(raw: Option<&str>) -> Option<(usize, f32)> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no" | "5" | "5m") => None,
+        Some("15" | "15m") => Some((TREE_FADE_15M_RVA, 15.0)),
+        None | Some("") | Some("1" | "on" | "true" | "auto" | "10" | "10m") => {
+            Some((TREE_FADE_10M_RVA, 10.0))
+        }
+        Some(_) => Some((TREE_FADE_10M_RVA, 10.0)),
+    }
+}
+
+/// Extends tree LOD crossfade distance from 5 m to 10 m (default) or 15 m on
+/// retail build 1.0.2.1 (`LARP_TREE_FADE=0|5` keeps stock 5 m; `=15` uses 15 m).
+pub fn tree_fade(blake3_hex: &str, base: usize) {
+    let Some((target_rva, meters)) =
+        parse_tree_fade_choice(std::env::var("LARP_TREE_FADE").ok().as_deref())
+    else {
+        tracing::info!("hook: tree LOD crossfade kept at stock 5 m (LARP_TREE_FADE)");
+        return;
+    };
+    if larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()).is_none() {
+        return;
+    }
+    let Some(patched) = encode_tree_fade_patch(target_rva) else {
+        tracing::warn!("hook: tree LOD crossfade displacement out of i32 range");
+        return;
+    };
+    // SAFETY: `blake3_hex` matched retail 1.0.2.1 and no title code runs yet.
+    let found = unsafe { std::slice::from_raw_parts((base + TREE_FADE_LOAD_RVA) as *const u8, TREE_FADE_STOCK.len()) };
+    if found != TREE_FADE_STOCK {
+        tracing::warn!(
+            "hook: tree LOD crossfade not patched: title+{TREE_FADE_LOAD_RVA:#x} is {found:02x?}, expected {TREE_FADE_STOCK:02x?}"
+        );
+        return;
+    }
+    let const_bits = unsafe { std::ptr::read_unaligned((base + target_rva) as *const u32) };
+    if const_bits != meters.to_bits() {
+        tracing::warn!(
+            "hook: tree LOD crossfade not patched: .rdata+{target_rva:#x} is {} ({const_bits:#x}), expected {meters}",
+            f32::from_bits(const_bits)
+        );
+        return;
+    }
+    // SAFETY: both instruction bytes and target `.rdata` float matched verbatim above.
+    match unsafe { larp_loader::patch(base + TREE_FADE_LOAD_RVA, &TREE_FADE_STOCK, &patched) } {
+        Ok(()) => tracing::info!(
+            meters,
+            rva = format_args!("{TREE_FADE_LOAD_RVA:#x}"),
+            target = format_args!("{target_rva:#x}"),
+            "hook: tree LOD crossfade widened 5 m -> {meters} m (LARP_TREE_FADE)"
+        ),
+        Err(e) => tracing::warn!("hook: tree LOD crossfade not patched: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tree_fade_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_rip_relative_tree_fade_patch_and_parses_env() {
+        let p10 = encode_tree_fade_patch(TREE_FADE_10M_RVA).expect("10m");
+        assert_eq!(&p10[..4], &[0xc5, 0xfa, 0x10, 0x05]);
+        assert_eq!(p10[8], 0x90);
+        let disp = i32::from_le_bytes([p10[4], p10[5], p10[6], p10[7]]) as i64;
+        assert_eq!((TREE_FADE_LOAD_RVA + 8) as i64 + disp, TREE_FADE_10M_RVA as i64);
+
+        assert_eq!(parse_tree_fade_choice(None), Some((TREE_FADE_10M_RVA, 10.0)));
+        assert_eq!(parse_tree_fade_choice(Some("15")), Some((TREE_FADE_15M_RVA, 15.0)));
+        assert_eq!(parse_tree_fade_choice(Some("0")), None);
+        assert_eq!(parse_tree_fade_choice(Some("5m")), None);
+    }
+}
+
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`larp_game::hooks::FirstPerson`).

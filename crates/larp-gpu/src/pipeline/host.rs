@@ -869,6 +869,9 @@ pub(crate) struct HostPipeline {
     /// Precomputed check for distant lit-windows pixel shader (`a09dcf112c9345a7`)
     /// so `execute_indirect` avoids per-draw hash scans.
     pub(crate) distant_windows: bool,
+    /// Precomputed check for distant/window pixel passes eligible for foveated VRS
+    /// even when depthless or rectangle-expanded (`a09dcf112c9345a7`, `b611cae927f41d36`).
+    pub(crate) window_draw: bool,
     /// Precomputed check for the 8 hair-resolve compute shaders so `dispatch` /
     /// `execute_indirect` capture hair-palette textures with zero string compare.
     pub(crate) hair_resolve: bool,
@@ -1430,6 +1433,7 @@ impl HostPipeline {
                 stores,
                 window_cull,
                 distant_windows: false,
+                window_draw: false,
                 hair_resolve,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1510,6 +1514,7 @@ impl HostPipeline {
             let has_lists = bound.iter().any(|s| s.plan.lists);
             let stores = bound.iter().any(|s| s.translated().stores);
             let distant_windows = bound.iter().any(|s| s.shader.stage == "pixel" && crate::barriers::is_distant_windows_pixel(&s.shader.hash));
+            let window_draw = distant_windows || bound.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "b611cae927f41d36");
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -1525,6 +1530,7 @@ impl HostPipeline {
                 stores,
                 window_cull: false,
                 distant_windows,
+                window_draw,
                 hair_resolve: false,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1687,6 +1693,7 @@ impl HostPipeline {
         let has_lists = bound.iter().any(|s| s.plan.lists);
         let stores = bound.iter().any(|s| s.translated().stores);
         let distant_windows = bound.iter().any(|s| s.shader.stage == "pixel" && crate::barriers::is_distant_windows_pixel(&s.shader.hash));
+        let window_draw = distant_windows || bound.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "b611cae927f41d36");
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -1702,6 +1709,7 @@ impl HostPipeline {
             stores,
             window_cull: false,
             distant_windows,
+            window_draw,
             hair_resolve: false,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
@@ -2296,6 +2304,7 @@ impl HostPipeline {
         let stores = gfx_stages.iter().any(|s| s.translated().stores)
             || compute.cs_stage.translated().stores;
         let distant_windows = gfx_stages.iter().any(|s| s.shader.stage == "pixel" && crate::barriers::is_distant_windows_pixel(&s.shader.hash));
+        let window_draw = distant_windows || gfx_stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "b611cae927f41d36");
         Some(HostPipeline {
             bind_trace: BindTrace::new(gfx_name),
             compute: false,
@@ -2314,6 +2323,7 @@ impl HostPipeline {
             stores,
             window_cull: false,
             distant_windows,
+            window_draw,
             hair_resolve: false,
             name: format!("{shaders:?}").into(),
             slots: 0,

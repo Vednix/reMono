@@ -8,14 +8,10 @@ const RETIRED: &[&str] = &[
     "89a622617919c92a.mesh",
     "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
-    // Issue #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
-    // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
-    // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
-    // flicker, and tree model swapping on NVIDIA).
-    "64ea0f3428db6a24.pixel",
-    "6539386abadf88c7.pixel",
-    "43e24028d4a1faef.pixel",
-    "43fc2af1f70920f1.pixel",
+    // Issue #109 / #123 / #31 / #63 / #80: hand-written graphics-stage replacements whose
+    // constant-row user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects,
+    // red foliage flicker, and tree model swapping on NVIDIA). The 4 foliage/PBR pixel shaders
+    // below are moved to `FOLIAGE_PBR_PIXELS` with the dynamic `ud[4].x` row-index fix.
     "456f02b52910aabc.pixel",
     "2d0cace65bc05bb2.pixel",
     "e732a8b4bea4c0dd.vertex",
@@ -27,4 +23,15 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
+];
+
+/// Hand-written foliage & PBR G-buffer pixel replacements whose `USER_ZERO`
+/// dynamic row-index fix (`ud[4].x` added to constant `ud[2]`/`ud[3]` reads)
+/// restores safe execution on NVIDIA/AMD/Intel (`LARP_FOLIAGE_PBR_REPLACE=0`
+/// falls back to the translated pixel shaders for A/B comparison).
+const FOLIAGE_PBR_PIXELS: &[&str] = &[
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "43e24028d4a1faef.pixel",
+    "43fc2af1f70920f1.pixel",
 ];
