@@ -610,6 +610,12 @@ pub(crate) struct State {
     /// (`LARP_FAST_PLACE_SLAB`), bypassing `HostList::scratch` mutex and
     /// `list_views` lookups for consecutive descriptor-table list placements.
     place_slab: PlaceSlab,
+    /// Packed `(width << 32) | height` of the bound color+depth target when
+    /// eligible for foveated VRS (`0` = ineligible / depthless / UI / shadow).
+    vrs_target: u64,
+    /// Packed `(width << 32) | height` currently bound via `RSSetShadingRateImage`
+    /// on the active host command list (`0` = `1×1` default).
+    vrs_bound: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3855,7 +3861,11 @@ impl State {
             pending_drawn,
             pending_dispatched,
             place_slab,
+            vrs_target,
+            vrs_bound,
         } = self;
+        *vrs_target = 0;
+        *vrs_bound = 0;
         *place_slab = PlaceSlab::default();
         if *pending_drawn != 0 {
             inc_drawn_by(u64::from(std::mem::replace(pending_drawn, 0)));
@@ -4624,6 +4634,8 @@ impl State {
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
         let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
+        let vrs_on = crate::vrs::is_enabled();
+        let mut first_rt_vrs = 0u64;
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 if collect_rr {
@@ -4643,6 +4655,11 @@ impl State {
                 }
                 continue;
             };
+            if vrs_on && first_rt_vrs == 0 && self.targets.is_empty() {
+                // SAFETY: live D3D12 texture resource.
+                let td = unsafe { texture.GetDesc() };
+                first_rt_vrs = crate::vrs::pack_target(td.Width as u32, td.Height, td.SampleDesc.Count);
+            }
             let desc = record.desc();
             if collect_rr {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
@@ -4672,6 +4689,11 @@ impl State {
         });
         let scale_changed = self.depth_scale_shift != next_scale_shift;
         self.depth_scale_shift = next_scale_shift;
+        self.vrs_target = if vrs_on && self.depth != 0 { first_rt_vrs } else { 0 };
+        if self.vrs_target == 0 && self.vrs_bound != 0 {
+            crate::vrs::clear(list);
+            self.vrs_bound = 0;
+        }
         if collect_rr {
             // Missing records and unrepresentable null views shift the host slots.
             // Still show the binding to a probe, but never use it as a mapped pass.
@@ -4870,6 +4892,10 @@ impl State {
         if !self.pending_mesh.is_empty() {
             self.flush_mesh_wave(list);
         }
+        if self.vrs_bound != 0 {
+            crate::vrs::clear(list);
+            self.vrs_bound = 0;
+        }
         self.mark_replay_needed(true);
     }
 
@@ -4883,6 +4909,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_topology = None;
+        self.vrs_bound = 0;
         self.pending_replay = true;
         self.dirty_targets |= dirty_targets;
     }
@@ -5114,6 +5141,9 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        if crate::vrs::is_enabled() {
+            self.sync_vrs(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -5122,6 +5152,23 @@ impl State {
             crate::barriers::drawn(list, key.finish());
         }
         true
+    }
+
+    #[inline]
+    fn sync_vrs(&mut self, list: &HostList, p: &HostPipeline) {
+        let want = if self.vrs_target != 0
+            && p.has_pixel
+            && p.samples == 1
+            && p.rects == crate::pipeline::host::RectMode::None
+            && (p.mesh || crate::vrs::vertex_enabled())
+        {
+            self.vrs_target
+        } else {
+            0
+        };
+        if want != self.vrs_bound {
+            self.vrs_bound = crate::vrs::apply(list, want);
+        }
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -8804,6 +8851,9 @@ impl State {
                 }
                 self.keep_unk(list, gfx_pso, p.pso_unk.as_ref());
             }
+            if crate::vrs::is_enabled() {
+                self.sync_vrs(list, p);
+            }
             let (op0, opn) = d.gfx_ops;
             for op in &rec_ops[op0 as usize..(op0 + opn) as usize] {
                 // SAFETY: open list; GFX root signature bound.
@@ -8955,6 +9005,9 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        if crate::vrs::is_enabled() {
+            self.sync_vrs(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};

@@ -496,11 +496,21 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 11px 0;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+  padding: 12px 14px;
+  margin: 0 -10px;
+  border-radius: 9px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(255, 255, 255, 0.028);
+  transition: background-color 0.14s ease, border-color 0.14s ease;
 }
-.setting-row:last-child { border-bottom: none; padding-bottom: 2px; }
-.setting-row:first-child { padding-top: 2px; }
+.setting-row:nth-of-type(even) {
+  background: rgba(4, 8, 16, 0.42);
+}
+.setting-row:hover {
+  background: rgba(56, 189, 248, 0.085);
+}
+.setting-row:last-child { border-bottom: none; }
+.setting-row:first-child { margin-top: -2px; }
 .setting-info { min-width: min(260px, 100%); flex: 1 1 260px; }
 .setting-label { font-weight: 700; font-size: 13.5px; color: var(--fg); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .setting-desc { font-size: 12px; color: var(--fg-muted); margin-top: 2px; }

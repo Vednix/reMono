@@ -2536,6 +2536,12 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
                 "host device: SV_Barycentrics unsupported (D3D12_OPTIONS3); omitting dead barycentric signatures"
             );
         }
+        let vrs_vram = {
+            let phys = desc.DedicatedVideoMemory as u64;
+            let asked = crate::cardmem::asked_budget();
+            if asked > 0 && phys > 0 { phys.min(asked) } else { phys }
+        };
+        crate::vrs::init(&device, vrs_vram);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

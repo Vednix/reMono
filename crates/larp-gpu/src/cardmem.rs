@@ -876,11 +876,57 @@ pub(crate) fn note_l0_placed(bytes: u64) {
 }
 
 /// Maximum local VRAM (`L1`) allocated to `Pool::Copies` (Title Memory Copies)
-/// on 4 GB-class discrete GPUs when Frame Generation (`fg_active`) reserves
-/// extra swapchain/optical-flow VRAM headroom (`384 MiB` reclaims +128 MiB of
-/// hot skinning/instance buffers in fast L1 while keeping +300+ MiB free VRAM
-/// on real 4 GB cards).
+/// on 4 GB-class discrete GPUs:
+/// - `448 MiB` with FG off (`LARP_COPIES_CAP_MB` overrides; `0` disables cap),
+///   preventing `Copies` from growing to 500–638 MiB and displacing hot active
+///   streamed textures (`-1`) out of fast local VRAM.
+/// - `384 MiB` when Frame Generation (`fg_active`) reserves extra swapchain and
+///   optical-flow VRAM headroom.
+const ULTRA_TIGHT_COPIES_CARD_CAP_NO_FG: u64 = 448 << 20;
 const ULTRA_TIGHT_COPIES_CARD_CAP_FG: u64 = 384 << 20;
+
+/// Explicit `LARP_COPIES_CAP_MB` override in bytes:
+/// - `None` (default / `auto`): `448 MiB` on 4 GB FG-off, `384 MiB` on 4 GB FG-on, uncapped on `>= 6 GB`.
+/// - `Some(0)` (`0` / `off`): disables the per-pool `Copies` cap (spills only at `target()`).
+/// - `Some(bytes)`: caps `Pool::Copies` L1 VRAM at `bytes` on any discrete GPU.
+fn copies_cap_override_bytes() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("LARP_COPIES_CAP_MB").ok()?;
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() || s == "auto" {
+            return None;
+        }
+        if matches!(s.as_str(), "0" | "off" | "false" | "no" | "none") {
+            tracing::info!("card memory: Pool::Copies L1 cap disabled (LARP_COPIES_CAP_MB=0)");
+            return Some(0);
+        }
+        let mb = s.parse::<u64>().ok()?;
+        tracing::info!(cap_mb = mb, "card memory: explicit Pool::Copies L1 cap (LARP_COPIES_CAP_MB)");
+        Some(mb.saturating_mul(1 << 20))
+    })
+}
+
+/// True when the user explicitly set a non-zero `LARP_COPIES_CAP_MB`.
+#[inline]
+pub(crate) fn copies_cap_explicit() -> bool {
+    copies_cap_override_bytes().is_some_and(|b| b > 0)
+}
+
+/// Effective `Pool::Copies` local VRAM cap in bytes (`0` = uncapped).
+pub(crate) fn effective_copies_cap_for(ultra_tight: bool, fg_active: bool, override_bytes: Option<u64>) -> u64 {
+    if let Some(cap) = override_bytes {
+        return cap;
+    }
+    if !ultra_tight {
+        return 0;
+    }
+    if fg_active {
+        ULTRA_TIGHT_COPIES_CARD_CAP_FG
+    } else {
+        ULTRA_TIGHT_COPIES_CARD_CAP_NO_FG
+    }
+}
 
 /// Maximum local VRAM (`L1`) held by D3D12MA streamed-texture heaps (`Pool::Streamed`)
 /// on 4 GB-class discrete GPUs: `416 MiB` with FG off (leaves ~200 MiB breathing room
@@ -975,15 +1021,23 @@ pub(crate) fn texture_object_l0_spill_needed(f: Figures, ultra_tight: bool, fg_a
 }
 
 /// Pure threshold check for spilling hot Title Memory Copies into PC RAM (`L0`).
-/// On 4 GB-class GPUs with FG off, keeps hot skinning/instance buffers in fast local
-/// VRAM until live usage reaches `target()`, spilling only over-target overflow copies
-/// to `L0`. With FG on (`fg_active`), caps L1 copies at `256 MiB` / `82%` to protect
-/// FG swapchain/optical-flow headroom.
+/// On 4 GB-class GPUs with FG off, caps L1 `Copies` at `448 MiB` (configurable
+/// via `LARP_COPIES_CAP_MB`; `0` disables) so `Copies` never crowds out active
+/// streamed textures (`-1`) in local VRAM. With FG on (`fg_active`), caps L1
+/// `Copies` at `384 MiB` / `82%` to protect FG swapchain/optical-flow headroom.
 #[cfg(test)]
 pub(crate) fn copies_l0_spill_needed(f: Figures, size: u64, ultra_tight: bool, fg_active: bool) -> bool {
-    copies_l0_spill_needed_with_pool(f, size, 0, ultra_tight, fg_active)
+    copies_l0_spill_needed_with_cap(
+        f,
+        size,
+        0,
+        ultra_tight,
+        fg_active,
+        effective_copies_cap_for(ultra_tight, fg_active, None),
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn copies_l0_spill_needed_with_pool(
     f: Figures,
     size: u64,
@@ -991,12 +1045,32 @@ pub(crate) fn copies_l0_spill_needed_with_pool(
     ultra_tight: bool,
     fg_active: bool,
 ) -> bool {
+    copies_l0_spill_needed_with_cap(
+        f,
+        size,
+        copies_card_bytes,
+        ultra_tight,
+        fg_active,
+        effective_copies_cap_for(ultra_tight, fg_active, None),
+    )
+}
+
+pub(crate) fn copies_l0_spill_needed_with_cap(
+    f: Figures,
+    size: u64,
+    copies_card_bytes: u64,
+    ultra_tight: bool,
+    fg_active: bool,
+    cap_bytes: u64,
+) -> bool {
     if f.budget == 0 {
         return false;
     }
+    if cap_bytes > 0 && copies_card_bytes.saturating_add(size) > cap_bytes {
+        return true;
+    }
     if ultra_tight && fg_active {
         return f.used.saturating_add(size) >= f.target()
-            || copies_card_bytes.saturating_add(size) > ULTRA_TIGHT_COPIES_CARD_CAP_FG
             || u128::from(f.used.saturating_add(size)) * 100 >= u128::from(f.budget) * 82;
     }
     f.used.saturating_add(size) >= f.target()
@@ -1061,8 +1135,20 @@ pub(crate) fn should_spill_copies_l0(size: u64) -> bool {
     }
     let Some(f) = live_figures() else { return false };
     let ultra = f.budget > 0 && f.budget < (5 << 30);
+    let fg = fg_pressure_for(f.budget);
+    let cap = effective_copies_cap_for(ultra, fg, copies_cap_override_bytes());
+    if cap > 0 && ultra {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                fg,
+                "card memory: Pool::Copies L1 VRAM cap active on 4 GB GPU (LARP_COPIES_CAP_MB=0 disables)"
+            );
+        });
+    }
     let copies_card = crate::hostmem::card_pool_bytes(crate::hostmem::Pool::Copies);
-    copies_l0_spill_needed_with_pool(f, size, copies_card, ultra, fg_pressure_for(f.budget))
+    copies_l0_spill_needed_with_cap(f, size, copies_card, ultra, fg, cap)
 }
 
 /// Percentage of DXGI card budget above which `LARP_OBJECT_DIRECT` backs off
@@ -1569,16 +1655,21 @@ mod tests {
         assert!(texture_object_l0_spill_needed(at_target, true, false));
         assert!(texture_object_l0_spill_needed(at89, true, true));
         assert!(!copies_l0_spill_needed(at50, 16 << 20, true, false));
-        assert!(!copies_l0_spill_needed_with_pool(at50, 16 << 20, 512 << 20, true, false));
+        // 4 GB FG-off now caps Pool::Copies L1 VRAM at 448 MiB (prevents 500–638 MiB bloat).
+        assert!(!copies_l0_spill_needed_with_pool(at50, 16 << 20, 400 << 20, true, false));
+        assert!(copies_l0_spill_needed_with_pool(at50, 16 << 20, 448 << 20, true, false));
+        // Opt-out cap (LARP_COPIES_CAP_MB=0) disables the 448 MiB ceiling.
+        assert!(!copies_l0_spill_needed_with_cap(at50, 16 << 20, 512 << 20, true, false, 0));
         assert!(copies_l0_spill_needed(at_target, 16 << 20, true, false));
         assert!(copies_l0_spill_needed(at89, 16 << 20, true, true));
         assert!(!copies_l0_spill_needed_with_pool(at50, 16 << 20, 256 << 20, true, true));
         assert!(copies_l0_spill_needed_with_pool(at50, 16 << 20, 384 << 20, true, true));
-        // 8 GB cards still spill at `target()` and are unaffected by 4 GB caps.
+        // 8 GB cards still spill at `target()` and are unaffected by 4 GB caps unless explicit.
         assert!(!streamed_l0_spill_needed_with_pool(low, 600 << 20, false, false));
         assert!(streamed_l0_spill_needed(Figures { used: low.target(), ..low }, false, false));
         assert!(!geometry_l0_spill_needed_with_pool(low, 600 << 20, false, false));
         assert!(!copies_l0_spill_needed_with_pool(low, 16 << 20, 600 << 20, false, false));
+        assert!(copies_l0_spill_needed_with_cap(low, 16 << 20, 448 << 20, false, false, 448 << 20));
         assert!(copies_l0_spill_needed(Figures { used: low.target(), ..low }, 16 << 20, false, false));
     }
 

@@ -605,7 +605,7 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
     let tight = crate::cardmem::tight_budget();
-    let spill_l0 = crate::cardmem::ultra_tight_budget()
+    let spill_l0 = (crate::cardmem::ultra_tight_budget() || crate::cardmem::copies_cap_explicit())
         && !crate::host::is_uma()
         && crate::cardmem::should_spill_copies_l0(size);
     // Keep local VRAM and PC RAM (L0) reuse pools strictly segregated so an

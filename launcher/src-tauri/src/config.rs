@@ -155,6 +155,9 @@ pub struct LaunchOptions {
     /// Plane-aware Toksvig normal-variance roughness filter for DLSS Ray Reconstruction (`LARP_RR_TOKSVIG`):
     /// `"1.0"` (default ON, eliminates glossy floor/road/paint specular shimmer at 0 FPS cost), `"0.5"` (soft), `"off"` (`0`).
     pub rr_toksvig: String,
+    /// Host-side D3D12 Variable Rate Shading Tier 2 Foveated (`LARP_VRS`):
+    /// `"auto"` (default: auto-foveated on 4 GB Tier 2 GPUs, off on >= 6 GB), `"foveated"`, `"off"`.
+    pub vrs_mode: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
@@ -253,6 +256,7 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             rr_toksvig: "1.0".into(),
+            vrs_mode: "auto".into(),
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,

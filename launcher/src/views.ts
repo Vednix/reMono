@@ -3321,6 +3321,9 @@ function renderHome(s: AppState): string {
         </div>
       </div>
 
+      ${
+        isAdvanced(s) || cfg.launch.lazyPipelines
+          ? `
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-label">
@@ -3337,14 +3340,17 @@ function renderHome(s: AppState): string {
           </div>
           <div class="setting-desc">${
             lang === 'en'
-              ? 'Use only to skip initial loading. After pre-compiling <strong>Ultra-Fast</strong> or <strong>Recommended</strong> shaders, keep <strong>Off</strong> to prevent driving stutters and unloaded areas.'
-              : 'Use apenas se quiser pular o carregamento inicial. Depois de compilar <strong>Ultra-Rápido</strong> ou <strong>Recomendado</strong>, deixe <strong>Desligado</strong> para evitar travamentos e áreas sem carregar ao dirigir rápido.'
+              ? 'Legacy fallback to skip initial loading. With <strong>Ultra-Fast (~10k)</strong> or <strong>Recommended</strong> shaders compiled, keep <strong>Off</strong> to avoid driving stutters and unloaded areas.'
+              : 'Fallback legado para pular o carregamento inicial. Com os shaders <strong>Ultra-Rápido (~10k)</strong> ou <strong>Recomendado</strong> compilados, deixe <strong>Desligado</strong> para evitar travamentos e áreas sem carregar ao dirigir rápido.'
           }</div>
         </div>
         <div class="setting-ctrl">
           ${toggleBtn('launch-toggle', cfg.launch.lazyPipelines, 'lazyPipelines')}
         </div>
       </div>
+      `
+          : ''
+      }
 
       <div class="setting-row">
         <div class="setting-info">
@@ -3921,17 +3927,18 @@ function renderShadersTab(s: AppState): string {
       </div>
 
       ${
-        s.promptShaderTierChoice && !compiling
+        (s.promptShaderTierChoice || Boolean(sc?.cacheOutdated)) && !compiling
           ? `
       <div class="banner info" style="margin-bottom:12px">
         <div>
-          <h3>${lang === 'en' ? 'Choose your shader compilation level first' : 'Escolha o nível de preparação dos shaders antes de iniciar'}</h3>
+          <h3>${lang === 'en' ? 'Choose your shader compilation level and start' : 'Escolha o nível de preparação dos shaders e inicie'}</h3>
           <p>${
             lang === 'en'
-              ? `Select one of the 3 options below (currently <strong>${esc(selectedTierObj.shortName)}</strong>) and then click <strong>${esc(compileBtnLabel)}</strong> at the top to clean obsolete files and compile.`
-              : `Selecione uma das 3 opções abaixo (selecionado: <strong>${esc(selectedTierObj.shortName)}</strong>) e depois clique em <strong>${esc(compileBtnLabel)}</strong> acima para limpar arquivos antigos e compilar.`
+              ? `Select one of the 3 options below (currently <strong>${esc(selectedTierObj.shortName)}</strong>) and click the button on the right to clean obsolete files and compile.`
+              : `Selecione uma das 3 opções abaixo (selecionado: <strong>${esc(selectedTierObj.shortName)}</strong>) e clique no botão ao lado para limpar arquivos antigos e compilar.`
           }</p>
         </div>
+        <button type="button" class="btn primary" data-action="start-shaders">${esc(compileBtnLabel)}</button>
       </div>
       `
           : compiling
@@ -5267,6 +5274,31 @@ function renderSettingsTab(s: AppState): string {
             }</div>
           </div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.lowVramFg, 'lowVramFg')}</div>
+        </div>
+        <div class="setting-row${hitCls('vrsMode')}" data-setting-key="vrsMode">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Variable Rate Shading — Foveated (DX12 Tier 2)' : 'VRS Foveado — Sombreamento Variável (DX12 Tier 2)'}
+              ${(() => {
+                const vm = (cfg.launch.vrsMode ?? 'auto').toLowerCase()
+                const is4Gb = Boolean(hw?.vramBytes && hw.vramBytes / 1073741824 < 5.5)
+                const active = vm === 'foveated' || (vm === 'auto' && is4Gb)
+                return `<span class="pill ${active ? 'ok' : 'info'}">LARP_VRS</span>`
+              })()}
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Keeps the screen center razor-sharp (1×1), softens mid-ring (1×2) and outer edges (2×2, zero 4×4) on 3D depth passes only (HUD/menus/text stay 100% 1×1). Auto enables automatically on 4 GB Tier 2 GPUs (GTX 1650/RTX 3050 4 GB/RX 6500 XT); enable Foveated on RTX 20/30/40/50 or RDNA 2/3/4 for extra 4K GPU headroom.'
+                : 'Mantém o centro da tela 100% nítido (1×1), suaviza o anel intermediário (1×2) e as bordas (2×2, zero 4×4) apenas nos passes 3D com profundidade (HUD/menus/textos ficam 100% em 1×1). Auto ativa automaticamente em GPUs de 4 GB com Tier 2 (GTX 1650/RTX 3050 4 GB/RX 6500 XT); ligue Foveado em RTX 20/30/40/50 ou RDNA 2/3/4 para folga extra de GPU em 4K.'
+            }</div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-vrs-mode', (cfg.launch.vrsMode ?? 'auto').toLowerCase(), [
+              { value: 'auto', label: lang === 'en' ? 'Auto (4 GB)' : 'Auto (4 GB)' },
+              { value: 'foveated', label: lang === 'en' ? 'Foveated' : 'Foveado' },
+              { value: 'off', label: 'Off' },
+            ])}
+          </div>
         </div>
         ${
           !hw || hw.supportsDlss || isAdvanced(s)
@@ -6691,11 +6723,23 @@ function renderDock(s: AppState): string {
               : needInitialShaders
                 ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${esc(t(lang, 'dock.needShaders'))}</button>`
                 : needOutdatedShaders
-                  ? `<button type="button" class="btn warn play-cta" data-action="update-shaders-now">${
-                      lang === 'en'
-                        ? 'Choose Level & Update Shaders'
-                        : 'Escolher Nível e Atualizar Shaders'
-                    }</button>`
+                  ? s.tab === 'shaders'
+                    ? `<button type="button" class="btn primary play-cta" data-action="start-shaders">${
+                        (() => {
+                          const tn =
+                            s.shaderTier === 'complete'
+                              ? lang === 'en' ? 'Complete' : 'Completo'
+                              : s.shaderTier === 'recommended'
+                                ? lang === 'en' ? 'Recommended' : 'Recomendado'
+                                : lang === 'en' ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)'
+                          return lang === 'en' ? `Clean & Rebuild · ${tn}` : `Atualizar e Limpar · ${tn}`
+                        })()
+                      }</button>`
+                    : `<button type="button" class="btn warn play-cta" data-action="update-shaders-now">${
+                        lang === 'en'
+                          ? 'Choose Level & Update Shaders'
+                          : 'Escolher Nível e Atualizar Shaders'
+                      }</button>`
                   : `<button type="button" class="btn sunset play-cta" data-action="play-game" ${checkingCache ? 'disabled' : ''}>${ICONS.play} ${checkingCache ? (lang === 'en' ? 'Checking...' : 'Verificando...') : esc(t(lang, 'dock.play'))}</button>`
         }
       </div>

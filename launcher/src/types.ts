@@ -35,6 +35,7 @@ export interface LaunchOptions {
   dlssInt8: string
   rt: string
   rrToksvig: string
+  vrsMode?: string
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean

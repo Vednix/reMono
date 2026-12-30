@@ -2,6 +2,27 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.3
+
+**Zero-Rebuild GPU Boost: Host-Side D3D12 Foveated VRS Tier 2, 4 GB `Copies` VRAM Cap & Shaders Action Bar Fix** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2`). Brings native hardware Variable Rate Shading Tier 2 Foveated (`1×1` center / `1×2` mid / `2×2` edges, zero `4×4`) across 3D mesh+pixel and vertex+pixel depth passes (keeping HUD, menus, text, and 2D post-processing 100% `1×1`), caps 4 GB `Pool::Copies` L1 VRAM at `448 MiB` to keep active `-1` textures in fast local VRAM, exposes the VRS control in Launcher Settings, and keeps the **Clean & Rebuild** button immediately accessible beside the 3 shader tier cards and bottom dock.
+
+### Engine GPU & VRAM Optimizations (`reMono.exe`)
+- **Host-Side D3D12 Variable Rate Shading — Tier 1 & Tier 2 Foveated (`crates/larp-gpu/src/vrs.rs`, `draw.rs`, `host.rs`, `pipeline/host.rs` · `LARP_VRS`, `LARP_VRS_VERTEX`):**
+  - Queries `D3D12_FEATURE_D3D12_OPTIONS6` at startup and caches tiny static `R8_UINT` radial foveated shading-rate images (`1×1` sharp inner ellipse `r <= 0.48`, `1×2` mid ring `r <= 0.80`, `2×2` outer periphery, zero `4×4`) via an isolated lock-free uploader (`< 64 KiB` VRAM total).
+  - Applies strictly to eligible single-sample 3D color+depth passes (`rt_w >= 480`, `rt_h >= 270`, `rt_w != rt_h`, `depth != 0`, `has_pixel`, `rects == None`) covering both `mesh + pixel` and `vertex + pixel` draws (`LARP_VRS_VERTEX=0` restricts to mesh+pixel only), while keeping 2D UI, HUD, menus, text, shadow maps, cubemaps, MSAA, and post-processing 100% at `1×1`.
+  - Default `LARP_VRS=auto` enables `foveated` automatically on 4 GB Tier 2 GPUs (`< 5 GiB`, e.g. Turing GTX 1650 / RTX 3050 4 GB / RX 6500 XT) and stays `off` (zero overhead) on `>= 6 GB` GPUs unless the user opts into `Foveated` for extra 4K GPU headroom.
+- **4 GB `Pool::Copies` L1 VRAM Cap (`crates/larp-gpu/src/cardmem.rs`, `ownedslab.rs` · `LARP_COPIES_CAP_MB`):**
+  - Caps local VRAM `Pool::Copies` at **`448 MiB`** on 4 GB cards with FG off (`384 MiB` with FG on; `LARP_COPIES_CAP_MB=0` disables or `<MB>` overrides), preventing `Copies` from growing to 500–638 MiB and displacing active `-1` textures out of local VRAM.
+
+### Launcher Controls & Shaders UX (`reMono-Launcher.exe`)
+- **VRS Foveated Control (`launcher/src-tauri/src/{config,process}.rs`, `launcher/src/{types,views,main}.ts`):**
+  - Adds **VRS Foveado (DX12 Tier 2)** (`Auto (4 GB)` / `Foveado` / `Off`) in **Settings → Upscaling & Frame Generation** forwarding `LARP_VRS`.
+- **No-Scroll Shader Update CTA (`launcher/src/views.ts`):**
+  - Places the **Clean & Rebuild · `<tier>`** button directly inside the tier-selection banner inside **Preparation Level** (eliminating having to scroll back up after picking a tier), and switches the bottom-right dock CTA to start **Clean & Rebuild · `<tier>`** directly whenever you are already on the **Shaders & Updates** tab.
+- **Alternating Row Contrast (Zebra Striping) & Simpler Home Layout (`launcher/src/style.css`, `launcher/src/views.ts`):**
+  - Adds subtle alternating row shading (`light / dark / light / dark`), clearer row separators, and a soft blue full-row hover highlight across all `.setting-row` cards so tracking options from label to controls is effortless.
+  - Moves the legacy **Quick Start Mode (Lazy Pipelines)** toggle out of Simple Home mode into **Advanced** mode (still shown automatically if currently enabled so users can easily turn it off) now that **Ultra-Fast (~10k)** is the default prewarm tier.
+
 ## 1.3.2
 
 **AMD RDNA 1 GPU-Hang Hotfix, FidelityFX Version-Override Fix, 6C/12T & 6 GB Optimization, Splash Window Titles & Launcher UX Polish** (`translator-id: cf1b712316762b685aebef821902d9f7`). Fixes the critical AMD RDNA 1 (RX 5000 / RX 5700) World-Frame-1 `0x887A0006` GPU hang introduced in `v1.3.0`, corrects AMD FidelityFX `OVERRIDE_VERSION`, eliminates 6C/12T background drain contention and 6 GB DXGI VRAM spill, adds Terraria/Minecraft-style launch splash window titles, and resolves every reported Launcher PC Setup and Shaders UX issue.

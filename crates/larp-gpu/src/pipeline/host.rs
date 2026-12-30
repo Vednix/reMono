@@ -847,6 +847,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Whether this graphics pipeline has a pixel shader stage (excludes depth-only / shadow passes).
+    pub(crate) has_pixel: bool,
     /// Emulated mesh pipeline state (Compute + Passthrough Vertex), `None` on
     /// native hardware mesh pipelines and all non-mesh pipelines.
     pub(crate) mesh_emu: Option<Box<MeshEmuPipeline>>,
@@ -1417,6 +1419,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
+                has_pixel: false,
                 mesh_emu: None,
                 pso,
                 root,
@@ -1511,6 +1514,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
+                has_pixel,
                 mesh_emu: None,
                 pso,
                 root,
@@ -1687,6 +1691,7 @@ impl HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
+            has_pixel,
             mesh_emu: None,
             pso,
             root,
@@ -2295,6 +2300,7 @@ impl HostPipeline {
             bind_trace: BindTrace::new(gfx_name),
             compute: false,
             mesh: true,
+            has_pixel,
             mesh_emu: Some(Box::new(MeshEmuPipeline {
                 compute,
                 vs_srv_param,

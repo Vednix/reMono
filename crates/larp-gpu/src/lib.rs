@@ -148,6 +148,7 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+pub(crate) mod vrs;
 mod residency;
 pub mod resource;
 pub mod root;

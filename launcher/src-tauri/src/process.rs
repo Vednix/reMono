@@ -254,6 +254,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OWNED",
     "LARP_RT",
     "LARP_RR_TOKSVIG",
+    "LARP_VRS",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PRELOAD_NO_DEPTH",
@@ -547,10 +548,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         "0.5" | "soft" | "suave" => "0.5",
         _ => "1.0",
     };
+    let vrs_val = match launch.vrs_mode.trim().to_ascii_lowercase().as_str() {
+        "foveated" | "on" | "1" | "true" | "tier2" => "foveated",
+        "off" | "0" | "false" | "no" => "off",
+        _ => "auto",
+    };
 
     child
         .env("LARP_RT", &launch.rt)
         .env("LARP_RR_TOKSVIG", rr_toksvig_val)
+        .env("LARP_VRS", vrs_val)
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
@@ -2182,6 +2189,15 @@ mod tests {
                 cmd.get_envs()
                     .any(|(k, v)| k == "LARP_RR_TOKSVIG" && v == Some(std::ffi::OsStr::new(expected))),
                 "expected LARP_RR_TOKSVIG={expected} for mode={mode}"
+            );
+        }
+        for (mode, expected) in [("auto", "auto"), ("foveated", "foveated"), ("off", "off"), ("bogus", "auto")] {
+            config.launch.vrs_mode = mode.into();
+            let cmd = prepare_command(&config, &root, Kind::Play).unwrap();
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == "LARP_VRS" && v == Some(std::ffi::OsStr::new(expected))),
+                "expected LARP_VRS={expected} for mode={mode}"
             );
         }
     }

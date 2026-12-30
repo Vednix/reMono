@@ -1212,6 +1212,11 @@ async function handleClick(el: HTMLElement): Promise<void> {
       scheduleSaveConfig()
       render()
       return
+    case 'launch-vrs-mode':
+      state.config.launch.vrsMode = value === 'foveated' || value === 'off' ? value : 'auto'
+      scheduleSaveConfig()
+      render()
+      return
     case 'reset-fidelity-quick': {
       await saveSettingsBatch({
         reflection_quality: 'default',
