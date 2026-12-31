@@ -402,7 +402,7 @@ fn build_pack(
     let work = PathBuf::from(format!("{}.work", out.display()));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
 
-    let last_pct = std::cell::Cell::new(0u64);
+    let last_emit = std::cell::Cell::new(Instant::now() - std::time::Duration::from_secs(1));
     let looked_at = |m: &Made| {
         if check {
             let v = &validators[turn.fetch_add(1, Relaxed) % validators.len()];
@@ -413,9 +413,10 @@ fn build_pack(
         Ok(())
     };
     let tell = |done: u64, all: u64| {
-        let pct = (done.saturating_mul(100)) / all.max(1);
-        if pct >= last_pct.get() + 5 || done == all {
-            last_pct.set(pct);
+        let now = Instant::now();
+        if done == all || now.duration_since(last_emit.get()) >= std::time::Duration::from_millis(200) {
+            last_emit.set(now);
+            let pct = (done.saturating_mul(100)) / all.max(1);
             println!("PACK_PROGRESS kind={kind} done={done} total={all} pct={pct} elapsed_s={:.1}", began.elapsed().as_secs_f64());
         }
     };
