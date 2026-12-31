@@ -235,7 +235,13 @@ const ANR_MARKER: &str = ".remono-anr-active.txt";
 /// Safely injects (when `enable` is true) or cleanly removes (when `enable` is false)
 /// the isolated `anr-optiscaler` proxy files (`dxgi.dll`, `OptiScaler.ini`, `OptiScaler` junction)
 /// inside `target_dir`. Never touches native files when disabled or switching GPUs.
-fn sync_anr_dir(anr_source: &Path, target_dir: &Path, enable: bool) -> Result<()> {
+fn sync_anr_dir(
+    base: &Path,
+    anr_source: &Path,
+    target_dir: &Path,
+    enable: bool,
+    is_rtx: bool,
+) -> Result<()> {
     let marker = target_dir.join(ANR_MARKER);
     let dst_dxgi = target_dir.join("dxgi.dll");
     let dst_ini = target_dir.join("OptiScaler.ini");
@@ -267,8 +273,40 @@ fn sync_anr_dir(anr_source: &Path, target_dir: &Path, enable: bool) -> Result<()
     if fs::hard_link(&src_dxgi, &dst_dxgi).is_err() {
         fs::copy(&src_dxgi, &dst_dxgi)?;
     }
-    if src_ini.is_file() && !dst_ini.is_file() {
-        let _ = fs::copy(&src_ini, &dst_ini);
+    if src_ini.is_file() {
+        // Keep `Dxgi=false` + `StreamlineSpoofing=true` so reMono always sees the real
+        // AMD/Intel GPU (preserving 100% shader cache & AMD workarounds) while Streamline
+        // still receives the spoofed adapter for ANR `FGInput=nvngxfg`.
+        // On non-RTX GPUs, switch `Dx12Upscaler=fsr31` + explicit `FfxDx12Path` to avoid
+        // the `hkvkCreateInstance` Vulkan interop crash (`0xC0000005`) while keeping ANR FG 2x-6x.
+        if let Ok(raw) = fs::read_to_string(&src_ini) {
+            let mut patched = raw
+                .replace("\nDxgi=auto", "\nDxgi=false")
+                .replace("\r\nDxgi=auto", "\r\nDxgi=false")
+                .replace("\nStreamlineSpoofing=auto", "\nStreamlineSpoofing=true")
+                .replace("\r\nStreamlineSpoofing=auto", "\r\nStreamlineSpoofing=true");
+            if !is_rtx {
+                patched = patched
+                    .replace(
+                        "\nDx12Upscaler=Apex Neural Rendering",
+                        "\nDx12Upscaler=fsr31",
+                    )
+                    .replace(
+                        "\r\nDx12Upscaler=Apex Neural Rendering",
+                        "\r\nDx12Upscaler=fsr31",
+                    );
+                let ffx_loader = base.join("fsr").join("amd_fidelityfx_loader_dx12.dll");
+                if ffx_loader.is_file() {
+                    let p = ffx_loader.to_string_lossy();
+                    patched = patched
+                        .replace("\nFfxDx12Path=auto", &format!("\nFfxDx12Path={p}"))
+                        .replace("\r\nFfxDx12Path=auto", &format!("\r\nFfxDx12Path={p}"));
+                }
+            }
+            let _ = fs::write(&dst_ini, patched);
+        } else if !dst_ini.is_file() {
+            let _ = fs::copy(&src_ini, &dst_ini);
+        }
     }
     if src_opti.is_dir() && !dst_opti.exists() {
         #[cfg(windows)]
@@ -1232,9 +1270,9 @@ impl Runner {
         if kind == Kind::Play {
             // Always clean stale ANR injection on the inactive engine (and on both when ANR is off)
             // so switching back to DLSS/FSR/XeSS or upgrading to an RTX GPU leaves zero proxy DLLs.
-            let _ = sync_anr_dir(&anr_source_dir, &modern_anr_dir, anr_enabled && use_modern);
+            let _ = sync_anr_dir(base, &anr_source_dir, &modern_anr_dir, anr_enabled && use_modern, hw.supports_dlss);
             if let Some(ref leg_dir) = legacy_anr_dir {
-                let _ = sync_anr_dir(&anr_source_dir, leg_dir, anr_enabled && !use_modern);
+                let _ = sync_anr_dir(base, &anr_source_dir, leg_dir, anr_enabled && !use_modern, hw.supports_dlss);
             }
         }
         let (root, mut first, launch_exe_label) = if use_modern {
@@ -1282,6 +1320,10 @@ impl Runner {
                 effective_changes.insert("frame_generator".into(), "dlss".into());
                 first.env("LARP_UPSCALER", "dlss");
                 first.env("LARP_FRAME_GENERATOR", "dlss");
+                first.env("LARP_STREAMLINE_ANY_VENDOR", "1");
+                if use_modern {
+                    first.env("LARP_FG_BACKEND", "streamline");
+                }
             }
             settings::save(&config.paths.data_dir, &effective_changes)?;
         }

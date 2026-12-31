@@ -3229,10 +3229,17 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'install-runtime':
       if (state.downloadingRuntime) return
+      if (state.tab !== 'setup' || state.setupSub !== 'runtimes') {
+        state.tab = 'setup'
+        state.setupSub = 'runtimes'
+      }
       state.downloadingRuntime = id
       state.cancellingRuntime = false
       state.runtimeProgress[id] = { id, message: getLang(state) === 'en' ? 'Connecting...' : 'Conectando...', bytes: 0, total: null }
       render()
+      requestAnimationFrame(() => {
+        document.querySelector(`[data-rt-card="${CSS.escape(id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      })
       try {
         if (id === 'anr-optiscaler') {
           const needed = ['anr-optiscaler', 'dlss', 'streamline'].filter(

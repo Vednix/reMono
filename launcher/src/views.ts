@@ -700,7 +700,9 @@ export const ENTRY_GPU_OPT_SETTINGS: Record<string, string> = {
   tree_tessellation_enabled: 'off',
   tree_quality: 'low',
   subsurface_scatter_quality: 'low',
-  alpha_transmission: 'low',
+  // Keep alpha_transmission at console default (`high`): `low` causes bright silver-white
+  // ghosting/haloing around glass doors & windows when viewing them up close (GTX 1650 report).
+  alpha_transmission: 'default',
   deepsurface_quality: 'low',
   decal_quality: 'low',
   particle_quality: 'low',
@@ -870,11 +872,11 @@ export function computeRecommendedPresetPlan(
     const texDisp = isLegacy4Gb
       ? en ? '2 levels down (-2) · Fits 4 GB + Mesh Emu' : '2 níveis abaixo (-2) · Cabe em 4 GB + Mesh Emu'
       : is4Gb
-        ? en ? '1 level down (-1) · Crisp + 16 MiB Heaps' : '1 nível abaixo (-1) · Nítido + Blocos 16 MiB'
+        ? en ? '1 level down (-1) · 2.2 GB Pool (Crisp + Low Spill)' : '1 nível abaixo (-1) · Pool 2,2 GB (Nítido + Baixo Spill)'
         : isLegacyEntry && lowRam16
           ? en ? '1 level down (-1) · 2.4 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,4 GB (0 Spill)'
           : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
-    const entryStreamBudget = is4Gb ? null : isLegacyEntry && lowRam16 ? 2400 : 2800
+    const entryStreamBudget = is4Gb ? 2200 : isLegacyEntry && lowRam16 ? 2400 : 2800
     const drawVal = isLegacy4Gb || isLegacyEntry ? '60%' : is4Gb ? (isModern ? '70%' : '60%') : (isModern ? '80%' : '70%')
     const trafficVal = isLegacy4Gb ? '40%' : isLegacyEntry ? '50%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
     const crowdVal = isLegacy4Gb ? '40%' : isLegacyEntry ? '50%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')

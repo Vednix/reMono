@@ -543,10 +543,11 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         return;
     }
     let kind = if card.VendorId == NVIDIA { mfg::classify_adapter_description(name) } else { Arch::Other };
+    let any_vendor = std::env::var("LARP_STREAMLINE_ANY_VENDOR").ok().as_deref() == Some("1");
     let others = crate::mods::unlocker();
     let start = Start {
         wish: wish(std::env::var("LARP_FG_BACKEND").ok().as_deref()),
-        nvidia: card.VendorId == NVIDIA,
+        nvidia: card.VendorId == NVIDIA || any_vendor,
         card: kind,
         unlocker: mfg::others_asked(),
         others: others.is_some(),
