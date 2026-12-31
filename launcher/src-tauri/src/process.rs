@@ -480,8 +480,10 @@ fn prepare_modern_command(
         .env("LARP_FPS_LINE", "0")
         .env("LARP_REMONO_HOME", root)
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" })
-        // Shader & pipeline preparation always happens inside reMono Launcher's Shaders tab.
-        .env("LARP_REMONO_RENDER_PREPARE", "0");
+        // Shader & pipeline preparation always happens inside reMono Launcher's Shaders tab,
+        // and NVIDIA shader heap elevation is managed cleanly via PC Setup (no surprise UAC mid-boot).
+        .env("LARP_REMONO_RENDER_PREPARE", "0")
+        .env("LARP_NV_HEAP_OFFER", "0");
     if let Some(mb) = launch.stream_budget {
         child.env("LARP_STREAM_BUDGET_MB", mb.to_string());
     }

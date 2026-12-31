@@ -295,6 +295,12 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F10: usize = 0x79;
     const STILL_DOWN: isize = 1 << 30;
     const IN_THE_MAKING: usize = 0xE5;
+    let again = lparam & STILL_DOWN != 0;
+    // Confirm Start on the `sunset.rgb` boot curtain BEFORE `left_alone` short-circuits
+    // normal game keys (Enter / Space / Escape) while the F10 menu is closed.
+    if message == WM_KEYDOWN && !again && matches!(wparam, 0x0D | 0x20 | 0x1B) && boot::active() {
+        boot::confirm_key();
+    }
     if THREAD.get().is_none() {
         return false;
     }
@@ -302,7 +308,6 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_KEYDOWN && wparam == IN_THE_MAKING {
         return open();
     }
-    let again = lparam & STILL_DOWN != 0;
     let ctrl = || unsafe { GetKeyState(VK_CONTROL.into()) } < 0;
     let shift = || unsafe { GetKeyState(VK_SHIFT.into()) } < 0;
     let bundle = bundle_chord(wparam, ctrl, again);
@@ -315,10 +320,6 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     // (Windows is not to have it either: F10 opens a window's own menu there, and the game would stand still.)
     if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && f10_rests(wparam, open(), PANEL_KEYS.load(Relaxed), F10_OPENS.load(Relaxed)) {
         return true;
-    }
-    // Confirm Start on the `sunset.rgb` boot curtain when the player presses Enter or Space.
-    if message == WM_KEYDOWN && !again && matches!(wparam, 0x0D | 0x20) && boot::active() {
-        boot::confirm_key();
     }
     match message {
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F2 => {
@@ -438,6 +439,9 @@ pub(crate) fn typed(text: String) {
 
 /// The mouse over the game's window: its clicks and its wheel are the menu's while that is open.
 pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) {
+    if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && boot::active() {
+        boot::confirm_key();
+    }
     if !open() {
         return;
     }

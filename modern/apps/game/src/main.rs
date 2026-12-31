@@ -461,6 +461,34 @@ fn build_pack(
     Ok(())
 }
 
+/// Mirrors `remono_modern.dll` from `engines/modern/` into `cache-modern/` via NTFS hardlink
+/// (falling back to copy-if-changed) so `remono-game.exe` always resolves its static import
+/// from its own directory even when elevated via UAC (`runas`) or launched directly.
+fn sync_engine_dll(engine_dir: &Path, cache_dir: &Path) -> Result<(), String> {
+    let sp = engine_dir.join(program::LIBRARY);
+    if !sp.is_file() {
+        return Err(format!("missing {} in {}", program::LIBRARY, engine_dir.display()));
+    }
+    let dp = cache_dir.join(program::LIBRARY);
+    if sp == dp {
+        return Ok(());
+    }
+    let same = std::fs::metadata(&sp)
+        .ok()
+        .zip(std::fs::metadata(&dp).ok())
+        .is_some_and(|(a, b)| a.len() == b.len() && a.modified().ok() == b.modified().ok());
+    if same {
+        return Ok(());
+    }
+    if dp.exists() {
+        let _ = std::fs::remove_file(&dp);
+    }
+    if std::fs::hard_link(&sp, &dp).is_err() {
+        std::fs::copy(&sp, &dp).map_err(|e| format!("copy {} -> {}: {e}", sp.display(), dp.display()))?;
+    }
+    Ok(())
+}
+
 /// Mirrors Agility SDK DLLs (`D3D12/`) into `<cache_dir>/D3D12/` using hardlinks (falling back to copy-if-changed)
 /// so the converted PC `.exe` satisfies D3D12's strict relative `.\D3D12\` path rule without parent traversal.
 fn sync_d3d12_dir(runtime_root: &Path, cache_dir: &Path) -> Result<(), String> {
@@ -570,6 +598,7 @@ fn cmd_prepare_pipelines(args: &[OsString]) -> Result<i32, String> {
     }
     let converted_exe = cache_dir.join("remono-game.exe");
     make_pc_program(&game_exe, &converted_exe, build_id())?;
+    sync_engine_dll(&engine_dir, &cache_dir)?;
     sync_d3d12_dir(&runtime_root, &cache_dir)?;
 
     let mut path_parts: Vec<PathBuf> = vec![engine_dir, runtime_root];
@@ -692,6 +721,7 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
 
     let converted_exe = cache_dir.join("remono-game.exe");
     make_pc_program(&game_exe, &converted_exe, &version_name)?;
+    sync_engine_dll(&engine_dir, &cache_dir)?;
     sync_d3d12_dir(&runtime_root, &cache_dir)?;
 
     // Build child PATH with `engines/modern/` and `runtime_root` first so Windows loads `remono_modern.dll`

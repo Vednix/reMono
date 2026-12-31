@@ -101,7 +101,24 @@ pub(super) fn asked_for(memory: u64, there: impl FnOnce() -> bool) -> bool {
 fn as_administrator(mib: u32) -> Result<(), Nothing> {
     let wide = |text: &std::ffi::OsStr| std::os::windows::ffi::OsStrExt::encode_wide(text).chain([0]).collect::<Vec<u16>>();
     let exe = std::env::current_exe().map_err(|e| Nothing::Because(e.to_string()))?;
-    let (verb, file, arguments) = (wide("runas".as_ref()), wide(exe.as_os_str()), wide(format!("nv-profile --mb {mib}").as_ref()));
+    // Prefer elevating `engines/modern/reMono-modern.exe` (zero external DLL dependencies) when available
+    // because Windows UAC (`runas`) does not inherit non-elevated `PATH` additions.
+    let helper = std::env::var_os("LARP_REMONO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join("engines").join("modern").join("reMono-modern.exe"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            exe.parent()
+                .and_then(|d| d.parent())
+                .map(|r| r.join("engines").join("modern").join("reMono-modern.exe"))
+                .filter(|p| p.is_file())
+        });
+    let (target, params) = if let Some(h) = helper {
+        (h, format!("nv-profile --exe \"{}\" --mb {mib}", exe.display()))
+    } else {
+        (exe, format!("nv-profile --mb {mib}"))
+    };
+    let (verb, file, arguments) = (wide("runas".as_ref()), wide(target.as_os_str()), wide(params.as_ref()));
     let mut asked = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,

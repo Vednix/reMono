@@ -349,6 +349,15 @@ pub fn ensure_engine_runtime_links(base: &Path, exe_or_dir: &Path) {
         }
     }
     sync_file(&base.join("SDL3.dll"), &target_dir.join("SDL3.dll"));
+    let modern_dll = engine_dir(base, EngineKind::Modern).join("remono_modern.dll");
+    if modern_dll.is_file()
+        && target_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("cache-modern"))
+    {
+        sync_file(&modern_dll, &target_dir.join("remono_modern.dll"));
+    }
 }
 
 /// Maps the detected GPU to `reMono-modern.exe prepare-pack` / `run --card` specification.
