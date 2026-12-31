@@ -14,15 +14,89 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::{
+    config::Config,
+    engines::{self, EngineKind, EngineVersionFile},
+    process,
+};
 
 pub const DEFAULT_REPO: &str = "Vednix/reMono";
 pub const ASSET_NAME: &str = "reMono-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
+pub const MANIFEST_NAME: &str = "manifest.json";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_RELEASE_ZIP: u64 = 512 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct ManifestComponent {
+    pub version: String,
+    pub asset: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub requires_restart: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translator_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_abi: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct ManifestComponents {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<ManifestComponent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<ManifestComponent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modern: Option<ManifestComponent>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct LegacyFallbackAssets {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full: Option<String>,
+}
+
+/// Shared modular release manifest (`Vednix/reMono`, schema v1).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct ReleaseManifest {
+    pub schema: u32,
+    pub tag: String,
+    /// `"full"` | `"launcher-only"` | `"legacy-only"` | `"modern-only"` | `"engines-only"`
+    pub scope: String,
+    pub published_at: String,
+    pub checksums_asset: String,
+    pub components: ManifestComponents,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_fallback_assets: Option<LegacyFallbackAssets>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentUpdateStatus {
+    pub id: String,
+    pub installed_version: Option<String>,
+    pub latest_version: String,
+    pub installed: bool,
+    pub update_available: bool,
+    pub requires_restart: bool,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size: u64,
+    pub sha256: String,
+    pub translator_id: Option<String>,
+    pub pack_abi: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +115,9 @@ pub struct UpdateInfo {
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
     pub source: String,
+    pub scope: Option<String>,
+    pub manifest: Option<ReleaseManifest>,
+    pub component_updates: Vec<ComponentUpdateStatus>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -332,6 +409,9 @@ fn build_release_info(repo: &str, release: GitHubRelease) -> UpdateInfo {
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
         source: format!("GitHub ({repo})"),
+        scope: None,
+        manifest: None,
+        component_updates: Vec::new(),
     }
 }
 
@@ -353,7 +433,156 @@ fn no_release_info(repo: &str) -> UpdateInfo {
         asset_size: None,
         checksums_url: None,
         source: format!("GitHub ({repo})"),
+        scope: None,
+        manifest: None,
+        component_updates: Vec::new(),
     }
+}
+
+pub fn parse_manifest(raw: &str) -> Result<ReleaseManifest> {
+    let manifest: ReleaseManifest =
+        serde_json::from_str(raw).context("Parsing modular release manifest.json")?;
+    ensure!(
+        manifest.schema == 1,
+        "Unsupported manifest.json schema version {}",
+        manifest.schema
+    );
+    ensure!(
+        matches!(
+            manifest.scope.as_str(),
+            "full" | "launcher-only" | "legacy-only" | "modern-only" | "engines-only"
+        ),
+        "Unknown manifest.json scope: {}",
+        manifest.scope
+    );
+    Ok(manifest)
+}
+
+/// Extracts the semantic version from an embedded `REMONO-BUILD-ID:reMono-X.Y.Z...;` marker
+/// inside an installed engine binary when `engines/<engine>/version.json` is missing.
+fn detect_binary_semver(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let needle = b"REMONO-BUILD-ID:";
+    let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+    let tail = &bytes[pos + needle.len()..];
+    let end = tail.iter().position(|&b| b == b';' || b == 0).unwrap_or(tail.len().min(64));
+    let raw = std::str::from_utf8(&tail[..end]).ok()?.trim();
+    let ver = raw.strip_prefix("reMono-").unwrap_or(raw).trim_start_matches('v');
+    let core = ver.split('-').next().unwrap_or(ver);
+    parse_semver(core)?;
+    Some(core.to_owned())
+}
+
+pub fn compute_component_updates(
+    repo: &str,
+    tag: &str,
+    manifest: &ReleaseManifest,
+    base: Option<&Path>,
+) -> Vec<ComponentUpdateStatus> {
+    let dl_base = format!("https://github.com/{repo}/releases/download/{tag}");
+    let mut out = Vec::new();
+    let push_comp = |out: &mut Vec<ComponentUpdateStatus>,
+                     id: &str,
+                     comp: &ManifestComponent,
+                     installed: bool,
+                     installed_ver: Option<String>,
+                     requires_restart: bool| {
+        if comp.asset.trim().is_empty() || comp.version.trim().is_empty() {
+            return;
+        }
+        let update_available = match installed_ver.as_deref() {
+            Some(cur) if installed => is_newer(cur, &comp.version),
+            _ => false,
+        };
+        out.push(ComponentUpdateStatus {
+            id: id.to_owned(),
+            installed_version: installed_ver,
+            latest_version: comp.version.clone(),
+            installed,
+            update_available,
+            requires_restart,
+            asset_name: comp.asset.clone(),
+            asset_url: format!("{dl_base}/{}", comp.asset),
+            asset_size: comp.size,
+            sha256: comp.sha256.to_ascii_lowercase(),
+            translator_id: comp.translator_id.clone(),
+            pack_abi: comp.pack_abi.clone(),
+        });
+    };
+
+    if let Some(ref c) = manifest.components.launcher {
+        push_comp(
+            &mut out,
+            "launcher",
+            c,
+            true,
+            Some(CURRENT_VERSION.to_owned()),
+            true,
+        );
+    }
+    if let Some(ref c) = manifest.components.modern {
+        let local = base.and_then(|b| engines::read_version_file(b, EngineKind::Modern));
+        let installed = base.is_some_and(|b| {
+            engines::engine_dir(b, EngineKind::Modern)
+                .join("reMono-modern.exe")
+                .is_file()
+        });
+        push_comp(
+            &mut out,
+            "modern",
+            c,
+            installed,
+            local.map(|v| v.version),
+            c.requires_restart,
+        );
+    }
+    if let Some(ref c) = manifest.components.legacy {
+        let local = base.and_then(|b| engines::read_version_file(b, EngineKind::Legacy));
+        let engine_exe = base.map(|b| engines::engine_dir(b, EngineKind::Legacy).join("reMono.exe"));
+        let root_exe = base.map(|b| b.join("reMono.exe"));
+        let found_exe = engine_exe
+            .filter(|p| p.is_file())
+            .or_else(|| root_exe.filter(|p| p.is_file()));
+        let installed = found_exe.is_some();
+        // Never fall back to the Launcher's CURRENT_VERSION (e.g. 2.0.0) for the Legacy engine,
+        // whose independent SemVer track is 1.3.x — read the embedded REMONO-BUILD-ID or fall back
+        // to "0.0.0" so post-v2.0.0 Legacy updates (e.g. 1.3.7 in v2.0.1) are always detected.
+        let ver = local
+            .map(|v| v.version)
+            .or_else(|| found_exe.as_deref().and_then(detect_binary_semver))
+            .or_else(|| installed.then(|| "0.0.0".to_owned()));
+        push_comp(&mut out, "legacy", c, installed, ver, c.requires_restart);
+    }
+    out
+}
+
+fn fetch_manifest_for_tag(client: &Client, repo: &str, tag: &str) -> Option<ReleaseManifest> {
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/{MANIFEST_NAME}");
+    let resp = client.get(&url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().ok()?;
+    parse_manifest(&body).ok()
+}
+
+fn enrich_with_manifest(
+    info: &mut UpdateInfo,
+    client: &Client,
+    repo: &str,
+    tag: &str,
+    base: Option<&Path>,
+) {
+    let Some(manifest) = fetch_manifest_for_tag(client, repo, tag) else {
+        return;
+    };
+    let updates = compute_component_updates(repo, tag, &manifest, base);
+    if updates.iter().any(|c| c.update_available) {
+        info.update_available = true;
+    }
+    info.scope = Some(manifest.scope.clone());
+    info.component_updates = updates;
+    info.manifest = Some(manifest);
 }
 
 fn pick_best_release(releases: Vec<GitHubRelease>, include_prereleases: bool) -> Option<GitHubRelease> {
@@ -475,6 +704,9 @@ fn build_web_release_info(client: &Client, repo: &str, tag: &str) -> UpdateInfo 
         asset_size: picked.and_then(|(_, _, _, s)| s),
         checksums_url,
         source: format!("GitHub Web ({repo})"),
+        scope: None,
+        manifest: None,
+        component_updates: Vec::new(),
     }
 }
 
@@ -530,6 +762,14 @@ fn check_via_web_fallback(client: &Client, repo: &str, include_prereleases: bool
 }
 
 pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateInfo> {
+    check_for_base(None, git_url, include_prereleases)
+}
+
+pub fn check_for_base(
+    base: Option<&Path>,
+    git_url: Option<&str>,
+    include_prereleases: bool,
+) -> Result<UpdateInfo> {
     let repo = git_url
         .and_then(parse_github_repo)
         .unwrap_or_else(|| DEFAULT_REPO.to_owned());
@@ -547,7 +787,12 @@ pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateI
             return Ok(no_release_info(&repo));
         }
         if is_rate_limited(list_resp.status()) {
-            return check_via_web_fallback(&client, &repo, true);
+            let mut info = check_via_web_fallback(&client, &repo, true)?;
+            if info.has_published_release {
+                let tag = format!("v{}", info.latest_version);
+                enrich_with_manifest(&mut info, &client, &repo, &tag, base);
+            }
+            return Ok(info);
         }
         ensure!(
             list_resp.status().is_success(),
@@ -558,7 +803,12 @@ pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateI
         let releases: Vec<GitHubRelease> =
             serde_json::from_str(&list_body).context("Parsing releases list JSON")?;
         return Ok(match pick_best_release(releases, true) {
-            Some(rel) => build_release_info(&repo, rel),
+            Some(rel) => {
+                let tag = rel.tag_name.clone();
+                let mut info = build_release_info(&repo, rel);
+                enrich_with_manifest(&mut info, &client, &repo, &tag, base);
+                info
+            }
             None => no_release_info(&repo),
         });
     }
@@ -576,7 +826,12 @@ pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateI
         return Ok(no_release_info(&repo));
     }
     if is_rate_limited(response.status()) {
-        return check_via_web_fallback(&client, &repo, false);
+        let mut info = check_via_web_fallback(&client, &repo, false)?;
+        if info.has_published_release {
+            let tag = format!("v{}", info.latest_version);
+            enrich_with_manifest(&mut info, &client, &repo, &tag, base);
+        }
+        return Ok(info);
     }
     ensure!(
         response.status().is_success(),
@@ -588,7 +843,10 @@ pub fn check(git_url: Option<&str>, include_prereleases: bool) -> Result<UpdateI
     if release.draft || release.prerelease {
         return Ok(no_release_info(&repo));
     }
-    Ok(build_release_info(&repo, release))
+    let tag = release.tag_name.clone();
+    let mut info = build_release_info(&repo, release);
+    enrich_with_manifest(&mut info, &client, &repo, &tag, base);
+    Ok(info)
 }
 
 /// Lists recent published releases on GitHub so users can switch or roll back to
@@ -864,6 +1122,209 @@ fn write_member_safe(target: &Path, reader: &mut impl Read, expected_size: u64) 
     Ok(())
 }
 
+fn download_verified_asset(
+    app: &AppHandle,
+    client: &Client,
+    label: &str,
+    asset_url: &str,
+    asset_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    checksums_url: Option<&str>,
+    dir: &Path,
+) -> Result<NamedTempFile> {
+    ensure!(asset_url.starts_with("https://"), "Only HTTPS update URLs are allowed");
+    let expected = if let Some(hash) = expected_sha256
+        .map(str::trim)
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        hash.to_ascii_lowercase()
+    } else {
+        let cs_url = checksums_url.context("Release is missing SHA256SUMS.txt and manifest sha256")?;
+        ensure!(cs_url.starts_with("https://"), "Only HTTPS checksum URLs are allowed");
+        emit_progress(app, "checksum", "Verificando SHA256SUMS.txt...", 0, None);
+        let checksums = client.get(cs_url).send()?.error_for_status()?.text()?;
+        let expected_name = asset_url.rsplit('/').next().unwrap_or(ASSET_NAME);
+        parse_checksum(&checksums, expected_name)
+            .or_else(|| parse_checksum(&checksums, ASSET_NAME))
+            .context("Could not find release ZIP hash in SHA256SUMS.txt")?
+    };
+
+    emit_progress(app, "download", format!("Baixando {label}..."), 0, asset_size);
+    let mut resp = client.get(asset_url).send()?.error_for_status()?;
+    let total = resp.content_length().or(asset_size);
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    let mut last = Instant::now();
+    loop {
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        ensure!(written <= MAX_RELEASE_ZIP, "Release ZIP exceeded safety limit");
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])?;
+        if last.elapsed() >= Duration::from_millis(120) {
+            emit_progress(app, "download", format!("Baixando {label}..."), written, total);
+            last = Instant::now();
+        }
+    }
+    tmp.as_file().sync_all()?;
+    let got = format!("{:x}", hasher.finalize());
+    ensure!(got == expected, "SHA-256 mismatch: expected {expected}, got {got}");
+    tmp.as_file_mut().seek(SeekFrom::Start(0))?;
+    Ok(tmp)
+}
+
+/// Installs or updates a single modular component (`"modern"`, `"legacy"`, or `"launcher"`) from
+/// a release's `manifest.json`. Engine updates (`modern`/`legacy`) extract directly into
+/// `engines/{modern,legacy}/`, write `version.json`, and complete WITHOUT restarting the launcher.
+pub fn install_component(
+    app: &AppHandle,
+    base: &Path,
+    larp_exe: &Path,
+    git_url: Option<&str>,
+    include_prereleases: bool,
+    tag_override: Option<&str>,
+    component_id: &str,
+) -> Result<UpdateInfo> {
+    let mut info = match tag_override.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tag) => {
+            let repo = git_url
+                .and_then(parse_github_repo)
+                .unwrap_or_else(|| DEFAULT_REPO.to_owned());
+            let client = http_client(Duration::from_secs(20))?;
+            let mut rel = fetch_release_by_tag(git_url, tag)?;
+            enrich_with_manifest(&mut rel, &client, &repo, tag, Some(base));
+            rel
+        }
+        None => check_for_base(Some(base), git_url, include_prereleases)?,
+    };
+
+    let target = info
+        .component_updates
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(component_id))
+        .cloned()
+        .with_context(|| format!("Release does not provide modular component `{component_id}`"))?;
+
+    let install_dir = process::runtime_dir(larp_exe).unwrap_or_else(|_| base.to_owned());
+    fs::create_dir_all(&install_dir)?;
+    let client = http_client(Duration::from_secs(300))?;
+    let label = format!("reMono {} v{}", target.id, target.latest_version);
+    let mut zip_file = download_verified_asset(
+        app,
+        &client,
+        &label,
+        &target.asset_url,
+        (target.asset_size > 0).then_some(target.asset_size),
+        (!target.sha256.is_empty()).then_some(target.sha256.as_str()),
+        info.checksums_url.as_deref(),
+        &install_dir,
+    )?;
+
+    emit_progress(app, "extract", format!("Instalando {label}..."), 0, None);
+    let mut archive = ZipArchive::new(zip_file.as_file_mut())?;
+    let engine_kind = EngineKind::parse(&target.id);
+    let dest_root = match engine_kind {
+        Some(kind) => engines::engine_dir(base, kind),
+        None => install_dir.clone(),
+    };
+    fs::create_dir_all(&dest_root)?;
+
+    let current_exe = std::env::current_exe().ok();
+    let current_name = current_exe
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase);
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        ensure!(entry.size() <= MAX_RELEASE_MEMBER, "Archive member too large");
+        let Some(rel) = safe_member_path(entry.name()) else {
+            bail!("Unsafe path in archive: {}", entry.name());
+        };
+        let member_size = entry.size();
+        if engine_kind.is_none()
+            && current_name.as_deref().is_some_and(|me| {
+                rel.components().count() == 1
+                    && rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(me))
+            })
+        {
+            let exe = current_exe.as_ref().unwrap();
+            let staged = append_suffix(exe, ".new");
+            let mut out = File::create(&staged)?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.sync_all()?;
+            continue;
+        }
+        // If a modular engine ZIP already prefixes `engines/{modern,legacy}/` or `shader-replace/`,
+        // extract relative to `base`; otherwise place directly under `engines/{modern,legacy}/`.
+        let out_path = if let Some(kind) = engine_kind {
+            let first = rel.components().next().and_then(|c| c.as_os_str().to_str()).unwrap_or("");
+            if first.eq_ignore_ascii_case("engines") || first.eq_ignore_ascii_case("shader-replace") {
+                base.join(&rel)
+            } else {
+                engines::engine_dir(base, kind).join(&rel)
+            }
+        } else {
+            dest_root.join(&rel)
+        };
+        write_member_safe(&out_path, &mut entry, member_size)?;
+    }
+
+    if let Some(kind) = engine_kind {
+        let comp_meta = info.manifest.as_ref().and_then(|m| match kind {
+            EngineKind::Modern => m.components.modern.as_ref(),
+            EngineKind::Legacy => m.components.legacy.as_ref(),
+        });
+        engines::write_version_file(
+            base,
+            kind,
+            &EngineVersionFile {
+                engine: kind.as_str().to_owned(),
+                version: target.latest_version.clone(),
+                build_id: comp_meta.and_then(|c| c.build_id.clone()),
+                translator_id: target.translator_id.clone(),
+                pack_abi: target.pack_abi.clone(),
+            },
+        )?;
+        if kind == EngineKind::Legacy {
+            let _ = crate::pcsetup::clean_stray_shader_sources(&base.join("shader-replace"));
+        }
+        emit_progress(app, "done", format!("{label} instalado sem reiniciar o Launcher!"), 0, None);
+        if let Some(ref manifest) = info.manifest {
+            let repo = git_url
+                .and_then(parse_github_repo)
+                .unwrap_or_else(|| DEFAULT_REPO.to_owned());
+            info.component_updates = compute_component_updates(&repo, &manifest.tag, manifest, Some(base));
+            info.update_available = info.component_updates.iter().any(|c| c.update_available);
+        }
+        return Ok(info);
+    }
+
+    if let Some(exe) = current_exe.as_deref() {
+        let staged = append_suffix(exe, ".new");
+        if staged.is_file() {
+            let old = append_suffix(exe, ".old");
+            let _ = fs::remove_file(&old);
+            fs::rename(exe, &old)?;
+            fs::rename(&staged, exe)?;
+            let _ = std::process::Command::new(exe).spawn();
+            let _ = Config::load(base);
+            app.exit(0);
+        }
+    }
+    emit_progress(app, "done", "Atualização concluída!", 0, None);
+    Ok(info)
+}
+
 pub fn install_and_restart(
     app: &AppHandle,
     base: &Path,
@@ -1128,6 +1589,119 @@ mod tests {
         write_member_safe(&target, &mut new_reader, 20).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"updated-content-5678");
         assert!(!append_suffix(&target, ".new").exists());
+    }
+
+    #[test]
+    fn manifest_v1_parses_scopes_and_diffs_components_per_engine() {
+        let raw = r#"{
+            "schema": 1,
+            "tag": "v2.0.1",
+            "scope": "modern-only",
+            "published_at": "2026-12-31T00:00:00Z",
+            "checksums_asset": "SHA256SUMS.txt",
+            "components": {
+                "launcher": {
+                    "version": "2.0.0",
+                    "asset": "reMono-launcher-v2.0.0-win64.zip",
+                    "size": 12000000,
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "requires_restart": true
+                },
+                "legacy": {
+                    "version": "1.3.6",
+                    "asset": "reMono-legacy-v1.3.6-win64.zip",
+                    "size": 28000000,
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "translator_id": "cf1b712316762b685aebef821902d9f7"
+                },
+                "modern": {
+                    "version": "2.0.1",
+                    "asset": "reMono-modern-v2.0.1-win64.zip",
+                    "size": 18000000,
+                    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "pack_abi": "0123456789abcdef0123456789abcdef"
+                }
+            },
+            "legacy_fallback_assets": {
+                "update": "reMono-v2.0.1-win64-update.zip",
+                "full": "reMono-v2.0.1-win64-full.zip"
+            }
+        }"#;
+        let m = parse_manifest(raw).unwrap();
+        assert_eq!(m.scope, "modern-only");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mod_dir = engines::engine_dir(tmp.path(), EngineKind::Modern);
+        let leg_dir = engines::engine_dir(tmp.path(), EngineKind::Legacy);
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&leg_dir).unwrap();
+        fs::write(mod_dir.join("reMono-modern.exe"), b"MZ").unwrap();
+        fs::write(leg_dir.join("reMono.exe"), b"MZ").unwrap();
+        engines::write_version_file(
+            tmp.path(),
+            EngineKind::Modern,
+            &EngineVersionFile {
+                engine: "modern".into(),
+                version: "2.0.0".into(),
+                build_id: None,
+                translator_id: None,
+                pack_abi: Some("0123456789abcdef0123456789abcdef".into()),
+            },
+        )
+        .unwrap();
+        engines::write_version_file(
+            tmp.path(),
+            EngineKind::Legacy,
+            &EngineVersionFile {
+                engine: "legacy".into(),
+                version: "1.3.6".into(),
+                build_id: None,
+                translator_id: Some("cf1b712316762b685aebef821902d9f7".into()),
+                pack_abi: None,
+            },
+        )
+        .unwrap();
+
+        let comps = compute_component_updates("Vednix/reMono", "v2.0.1", &m, Some(tmp.path()));
+        let modern = comps.iter().find(|c| c.id == "modern").unwrap();
+        let legacy = comps.iter().find(|c| c.id == "legacy").unwrap();
+        assert!(modern.installed && modern.update_available && !modern.requires_restart);
+        assert!(legacy.installed && !legacy.update_available);
+        assert_eq!(legacy.translator_id.as_deref(), Some("cf1b712316762b685aebef821902d9f7"));
+    }
+
+    #[test]
+    fn legacy_without_version_json_still_receives_13x_updates_on_v200_launcher() {
+        let raw = r#"{
+            "schema": 1,
+            "tag": "v2.0.1",
+            "scope": "legacy-only",
+            "components": {
+                "legacy": {
+                    "version": "1.3.7",
+                    "asset": "reMono-engine-legacy-1.3.7-win64.zip",
+                    "size": 21000000,
+                    "sha256": "deadbeef",
+                    "translator_id": "cf1b712316762b685aebef821902d9f7"
+                }
+            }
+        }"#;
+        let m = parse_manifest(raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        // Migrated v1.3.6 root reMono.exe without engines/legacy/version.json.
+        fs::write(tmp.path().join("reMono.exe"), b"MZ...REMONO-BUILD-ID:reMono-1.3.6;...").unwrap();
+        let comps = compute_component_updates("Vednix/reMono", "v2.0.1", &m, Some(tmp.path()));
+        let legacy = comps.iter().find(|c| c.id == "legacy").unwrap();
+        assert!(legacy.installed);
+        assert_eq!(legacy.installed_version.as_deref(), Some("1.3.6"));
+        assert!(legacy.update_available, "1.3.7 must trigger update over 1.3.6 even on v2.0.0 Launcher");
+
+        // Also test missing build-id marker (falls back to 0.0.0, NOT Launcher CURRENT_VERSION).
+        fs::write(tmp.path().join("reMono.exe"), b"MZ...no-marker").unwrap();
+        let comps2 = compute_component_updates("Vednix/reMono", "v2.0.1", &m, Some(tmp.path()));
+        let legacy2 = comps2.iter().find(|c| c.id == "legacy").unwrap();
+        assert_eq!(legacy2.installed_version.as_deref(), Some("0.0.0"));
+        assert!(legacy2.update_available);
     }
 
     #[test]

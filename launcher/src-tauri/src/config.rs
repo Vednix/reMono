@@ -93,6 +93,16 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_RT_ABSENT_SCENE",
     "LARP_REMONO_CAR_DETAIL",
     "LARP_REMONO_PAUSE_MENU",
+    // v1.3.6+ / v2.0 Modern & Legado shared flags
+    "LARP_REMONO_CPU_OPTS",
+    "LARP_REMONO_JOB_LOOK",
+    "LARP_REMONO_VEHICLE_AUTO_CENTER",
+    "LARP_REMONO_RR_ULTRA",
+    "LARP_REMONO_RR_HIT_COPY",
+    "LARP_REMONO_RR_SPARK_REACTIVE",
+    "LARP_REMONO_RR_TOKSVIG_WET",
+    "LARP_REMONO_SEAL_DRAIN_BUDGET",
+    "LARP_REMONO_STATIC_ANISO_16X",
     // Legacy v1.3.4 keys kept recognized for existing saved configs
     "LARP_FOLIAGE_PBR_REPLACE",
     "LARP_VRS_DISTANT_WINDOWS",
@@ -170,6 +180,10 @@ impl CommunityConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
+    /// Active engine selection: `"auto"` (Modern on hardware Mesh Shaders, Legado on GTX 10 / RX 5000) | `"modern"` | `"legacy"`.
+    pub engine_mode: String,
+    /// Active GPU adapter for multi-GPU PCs/laptops: `"auto"` (best discrete GPU) or `"#1"`, `"#2"`, ... (`LARP_ADAPTER`).
+    pub gpu_adapter: String,
     pub console: String,
     pub resolution: String,
     pub skip_intro: bool,
@@ -281,6 +295,8 @@ pub struct LaunchOptions {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
+            engine_mode: "auto".into(),
+            gpu_adapter: "auto".into(),
             console: "series-x".into(),
             resolution: "2560x1440".into(),
             skip_intro: true,
@@ -557,6 +573,10 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
+        ensure!(
+            matches!(options.engine_mode.as_str(), "auto" | "modern" | "legacy"),
+            "Choose a valid engine mode (auto, modern, or legacy)"
+        );
         ensure!(
             matches!(options.console.as_str(), "series-x" | "series-s"),
             "Choose a console profile (series-x or series-s)"
@@ -1670,6 +1690,10 @@ mod tests {
         let hw_50 = crate::hardware::Hardware {
             gpu: Some("NVIDIA GeForce RTX 5070 Ti".into()),
             vram_bytes: Some(16 * (1 << 30)),
+            gpus: Vec::new(),
+            selected_gpu_token: "auto".into(),
+            active_gpu_index: Some(1),
+            multi_gpu: false,
             cpu_name: None,
             logical_cores: 16,
             total_ram_bytes: Some(64 * (1 << 30)),

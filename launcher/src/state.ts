@@ -7,6 +7,7 @@ import type {
   ConfigSnapshotInfo,
   CustomProfileInfo,
   Definition,
+  EngineInventory,
   Hardware,
   InspectedGitMod,
   Lang,
@@ -78,6 +79,8 @@ export interface AppState {
   settings: Values
   definitions: Definition[]
   hardware: Hardware | null
+  engines: EngineInventory | null
+  installingComponent: string | null
   tab: Tab
   setupSub: SetupSubTab
   settingsSub: SettingsSubTab
@@ -178,6 +181,8 @@ export function createInitialState(): AppState {
     settings: {},
     definitions: [],
     hardware: null,
+    engines: null,
+    installingComponent: null,
     tab: 'home',
     setupSub: 'pc',
     settingsSub: 'principais',

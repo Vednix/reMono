@@ -417,6 +417,7 @@ pub const SETTINGS: &[Setting] = &[
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2880", size(5120, 2880)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
@@ -975,10 +976,10 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Only offer unlisted sizes covered by the hosted patches (16:10, 3440x1440, or sub-720p 16:9).
+            // Only offer unlisted sizes covered by the hosted patches (16:10, 3440x1440, sub-720p 16:9, or 5K 16:9).
             if !title_lists(w, h) {
                 assert!(
-                    w * 10 == h * 16 || (w, h) == (3440, 1440) || (w * 9 == h * 16 && w < 1280),
+                    w * 10 == h * 16 || (w, h) == (3440, 1440) || w * 9 == h * 16,
                     "{w}x{h}"
                 );
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));

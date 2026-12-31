@@ -794,7 +794,8 @@ pub fn build_ai_diagnostic_prompt(
     settings: &Values,
     lang: &str,
 ) -> String {
-    let hw = hardware::detect();
+    let hw = hardware::detect_for_adapter(&config.launch.gpu_adapter);
+    let inv = crate::engines::detect_inventory(root, config, &hw);
     let st = status(root, config, settings);
     let session = st.last_session.as_ref().or(st.latest.as_ref());
     let gpu = hw.gpu.as_deref().unwrap_or("Unknown GPU");
@@ -814,6 +815,129 @@ pub fn build_ai_diagnostic_prompt(
             None => "Unknown",
         }
     };
+    let engine_name = match inv.effective {
+        crate::engines::EngineKind::Modern => "Modern (Native D3D12)",
+        crate::engines::EngineKind::Legacy => "Legacy (D3D12.X)",
+    };
+    let engine_mode = if config.launch.engine_mode.trim().is_empty() {
+        "auto"
+    } else {
+        config.launch.engine_mode.as_str()
+    };
+    let engine_ver = match inv.effective {
+        crate::engines::EngineKind::Modern => inv
+            .modern
+            .version
+            .as_deref()
+            .unwrap_or(updater::CURRENT_VERSION),
+        crate::engines::EngineKind::Legacy => inv
+            .legacy
+            .version
+            .as_deref()
+            .unwrap_or(updater::CURRENT_VERSION),
+    };
+    let engine_abi = match inv.effective {
+        crate::engines::EngineKind::Modern => inv
+            .modern
+            .pack_abi
+            .as_deref()
+            .map(|a| format!("pack_abi={a}"))
+            .unwrap_or_else(|| "pack_abi=?".into()),
+        crate::engines::EngineKind::Legacy => inv
+            .legacy
+            .translator_id
+            .as_deref()
+            .map(|t| format!("translator-id={t}"))
+            .unwrap_or_else(|| "translator-id=default".into()),
+    };
+    let adapter_str = if config.launch.gpu_adapter.trim().is_empty()
+        || config.launch.gpu_adapter.eq_ignore_ascii_case("auto")
+    {
+        if hw.multi_gpu {
+            format!("Auto (#{} of {} GPUs)", hw.active_gpu_index.unwrap_or(1), hw.gpus.len())
+        } else {
+            "Auto (single GPU)".into()
+        }
+    } else {
+        format!("LARP_ADAPTER={}", config.launch.gpu_adapter)
+    };
+    let is_ps5_pro = config.launch.console == "series-x"
+        && settings
+            .get("bvh_quality")
+            .is_some_and(|v| v.eq_ignore_ascii_case("ultra"))
+        && settings
+            .get("global_illumination_quality")
+            .is_some_and(|v| v.eq_ignore_ascii_case("high") || v.eq_ignore_ascii_case("ultra"));
+    let profile_label = if is_ps5_pro {
+        "PS5 Pro (Series X+)"
+    } else if config.launch.console == "series-s" {
+        "Xbox Series S"
+    } else {
+        "Xbox Series X"
+    };
+    let rr_label = {
+        let rr_on = settings
+            .get("ray_reconstruction")
+            .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+        let rr_raw = settings
+            .get("rr_raw")
+            .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+        if rr_on && rr_raw {
+            "Ultra (rr_raw=on)"
+        } else if rr_on {
+            "On"
+        } else {
+            "Off"
+        }
+    };
+    let toksvig = if config.launch.rr_toksvig.trim().is_empty() {
+        "1.0"
+    } else {
+        config.launch.rr_toksvig.as_str()
+    };
+    let vrs = if config.launch.vrs_mode.trim().is_empty() {
+        "auto"
+    } else {
+        config.launch.vrs_mode.as_str()
+    };
+    let nr_label = {
+        let nr = settings
+            .get("neural_rendering")
+            .map(String::as_str)
+            .unwrap_or("off");
+        if nr.eq_ignore_ascii_case("on") {
+            let sc = settings
+                .get("neural_rendering_scale")
+                .map(String::as_str)
+                .unwrap_or("100%");
+            let ct = settings
+                .get("neural_color_tone")
+                .map(String::as_str)
+                .unwrap_or("100%");
+            format!("On ({sc}, ColorTone={ct})")
+        } else {
+            "Off".into()
+        }
+    };
+    let fg_label = {
+        let fg = settings
+            .get("frame_generation")
+            .map(String::as_str)
+            .unwrap_or("off");
+        let fg_gen = settings
+            .get("frame_generator")
+            .map(String::as_str)
+            .unwrap_or("auto");
+        if fg.eq_ignore_ascii_case("off") || fg.eq_ignore_ascii_case("default") {
+            "Off".into()
+        } else {
+            format!("{fg} ({fg_gen})")
+        }
+    };
+    let fps_cap = settings
+        .get("frame_rate")
+        .map(String::as_str)
+        .unwrap_or("default");
     let perf_block = match session {
         Some(s) => format!(
             "- Source: {} ({})\n- Frames: {} ({:.1}s)\n- AVG FPS: {:.1} | 1% Low: {:.1} | 0.1% Low: {:.1}\n- Frametime: P5 {:.1} ms | Median {:.1} ms | P95 {:.1} ms | Max {:.1} ms\n- Hitches >=50ms: {} | >=100ms: {}",
@@ -852,34 +976,37 @@ pub fn build_ai_diagnostic_prompt(
     );
     if lang == "en" {
         format!(
-            "Analyze my reMono v{} session (attached diagnostic .zip) and recommend exact step-by-step settings for smooth FPS and 1% Low stability on my hardware.\n\
+            "Analyze my reMono v{} session (attached diagnostic .zip — includes LAUNCHER-GUIDE.md) and recommend exact step-by-step settings for smooth FPS and 1% Low stability on my hardware.\n\
              Official reMono Launcher Manual & AI Tuning Guide: {guide_url}\n\n\
              ## Hardware\n\
              - CPU: {cpu} ({} threads)\n\
-             - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · MeshShaders={} · ReBAR={rebar})\n\
+             - GPU: {gpu} ({vram_gb} VRAM · Adapter={adapter_str} · RT={} · DLSS={} · MeshShaders={} · ReBAR={rebar})\n\
              - RAM: {ram_gb} | OS: {}\n\n\
              ## Active Configuration\n\
-             - Profile: {} | Resolution: {} | Upscaler: {}\n\
-             - RT: {} | Preload: {} | ReBAR Direct: {} | Workers: {} | Stream Budget: {:?}\n\n\
+             - Engine: {engine_name} v{engine_ver} (mode={engine_mode}, {engine_abi})\n\
+             - Profile: {profile_label} | Resolution: {} | FPS Cap: {fps_cap} | Upscaler: {}\n\
+             - RT: {} | Ray Recon: {rr_label} (Toksvig {toksvig}) | VRS Foveated: {vrs} | DLSS 5 Neural: {nr_label} | Frame Gen: {fg_label}\n\
+             - Preload: {} | ReBAR Direct: {} | Workers: {} | Stream Budget: {:?}\n\n\
              ## Last Session Frametimes\n\
              {perf_block}\n\n\
              ## VRAM / Engine Telemetry\n\
              {tel_block}\n\n\
              ## reMono Launcher Map (give me exact menu paths!)\n\
-             - Settings -> Main: Console Profile (Series X/S), Output Resolution, FPS Cap (20/30/40/60), Ray Tracing, Draw Distance (20-125%), Traffic/Crowd Density (0-125%, mission-safe), Texture Detail (Full / 1 level down / 2 levels down)\n\
-             - Settings -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=RTX only, FSR=any GPU, XeSS=Intel/any), Upscaler Mode (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (RTX), Reflex (Off when FG Off + VRAM-limited; On with DLSS FG), Frame Gen (Off/2x/3x/4x) & Generator (DLSS/FSR/XeSS)\n\
-             - Settings -> reMono Optimizations: ReBAR Direct Slab (Auto/Off on <12 GB GPUs; Auto/On on >=12 GB GPUs)\n\
-             - Settings -> Performance, HUD & Logs: Shader Preload (Essential/drawn for <=8 GB VRAM or <=16 GB RAM; Auto for 24-32 GB), Lazy Pipelines (keep Off after compiling shaders), Process Priority (keep Normal when Frame Gen is active)\n\
-             - Shaders & Updates: compile Quick/Recommended/Complete tiers; F9 toggles live HUD, F10 opens in-game menu\n\
-             - Important engine notes: On 4 GB GPUs, ~2 GB Shared VRAM (L0 RAM spill) is normal when Local VRAM stays <=3.0 GB; 8 GB system RAM is below the 16 GB Windows minimum; GPUs without native DX12 Mesh Shaders use compute emulation.\n\n\
-             Please identify the primary bottleneck (CPU, GPU, VRAM paging, RAM, or shaders) and give me a beginner-friendly, click-by-click list of what to change in reMono Launcher.",
+             - Home: 1-Click Presets (Recommended for Your PC / Auto Hardware, Series X, PS5 Pro, Series S), Custom Quick-Save Slots 1-5 (profiles/slot-1..5.json), Multi-GPU selector banner (LARP_ADAPTER), and Modern unsupported GPU alert\n\
+             - Settings -> Main: Console Profile (Series X / PS5 Pro / Series S), Output Resolution, FPS Cap (20/30/40/60/90/120), Ray Tracing, Draw Distance (20-125%), Traffic/Crowd Density (0-125%, mission-safe), Texture Detail (Full / -1 / -2 levels), Discord Rich Presence\n\
+             - Settings -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=RTX only, FSR=any GPU, XeSS=Intel/any), Mode (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (Off/On/Ultra + Toksvig Anti-Shimmer), VRS Foveated (DX12 Tier 2), Reflex (Off when FG Off; On with FG), DLSS 5 Neural + Color Tone, Frame Gen (Off/2x/3x/4x) & Generator (DLSS/FSR/XeSS), Low-VRAM FG Mode (4 GB)\n\
+             - Settings -> reMono Optimizations: Engine Selector (Auto / Modern Native D3D12 / Legacy D3D12.X), Multi-GPU Adapter (LARP_ADAPTER), ReBAR Direct Slab (Auto/Off on <12 GB; Auto/On on >=12 GB), per-flag LARP_REMONO_* toggles\n\
+             - Settings -> Performance, HUD & Logs: Shader Preload (Essential/drawn for <=8 GB VRAM or <=16 GB RAM; Auto for 24-32 GB), Lazy Pipelines (keep Off), Process Priority (Normal when FG active)\n\
+             - Shaders & Updates: Unified Legacy/Modern prep — Legacy uses Ultra-Fast (~10k) / Recommended / Complete tiers; Modern builds local cache-modern/render.pack + render.pipelines inside the Launcher; modular manifest.json updates\n\
+             - In-Game: F9 cycles Neon Sunset HUD (Shift+F9 automatically if FasterMP is detected); F10 (or Pause -> reMono Menu) opens the unified menu with 1-click presets and batched 'Apply changes (N)'\n\
+             - Engine notes: Modern requires hardware DX12 Mesh Shaders (GTX 16 / RTX 20-50 / RX 6000+ / Arc); GTX 10 / RX 5000 must use Legacy (compute mesh_emu). On 4 GB GPUs, ~2 GB Shared VRAM is normal when Local VRAM <=3.0 GB; 16 GB RAM is minimum.\n\n\
+             Please identify the primary bottleneck (CPU, GPU, VRAM paging, RAM, engine choice, or shaders) and give me a beginner-friendly, click-by-click list of what to change in reMono Launcher.",
             updater::CURRENT_VERSION,
             hw.logical_cores,
             hw.supports_rt,
             hw.supports_dlss,
             hw.supports_mesh_shaders,
             hw.os,
-            config.launch.console,
             config.launch.resolution,
             format_upscaler_label(settings),
             config.launch.rt,
@@ -890,34 +1017,37 @@ pub fn build_ai_diagnostic_prompt(
         )
     } else {
         format!(
-            "Analise minha sessão do reMono v{} (estou anexando o arquivo .zip de diagnóstico) e me dê um passo-a-passo simples e direto de quais opções mudar no reMono Launcher para ter mais FPS estável e 1% Low no meu PC.\n\
+            "Analise minha sessão do reMono v{} (estou anexando o arquivo .zip de diagnóstico — já contém o LAUNCHER-GUIDE.md completo) e me dê um passo-a-passo simples e direto de quais opções mudar no reMono Launcher para ter mais FPS estável e 1% Low no meu PC.\n\
              Manual Oficial do reMono Launcher & Guia para IA: {guide_url}\n\n\
              ## Hardware\n\
              - CPU: {cpu} ({} threads)\n\
-             - GPU: {gpu} ({vram_gb} VRAM · RT={} · DLSS={} · MeshShaders={} · ReBAR={rebar})\n\
+             - GPU: {gpu} ({vram_gb} VRAM · Adaptador={adapter_str} · RT={} · DLSS={} · MeshShaders={} · ReBAR={rebar})\n\
              - RAM: {ram_gb} | SO: {}\n\n\
              ## Configuração Ativa\n\
-             - Perfil: {} | Resolução: {} | Upscaler: {}\n\
-             - RT: {} | Pré-carga Shaders: {} | ReBAR Direct: {} | Workers: {} | Stream Budget: {:?}\n\n\
+             - Motor: {engine_name} v{engine_ver} (modo={engine_mode}, {engine_abi})\n\
+             - Perfil: {profile_label} | Resolução: {} | Limite FPS: {fps_cap} | Upscaler: {}\n\
+             - RT: {} | Ray Recon: {rr_label} (Toksvig {toksvig}) | VRS Foveado: {vrs} | DLSS 5 Neural: {nr_label} | Frame Gen: {fg_label}\n\
+             - Pré-carga Shaders: {} | ReBAR Direct: {} | Workers: {} | Stream Budget: {:?}\n\n\
              ## Frametimes da Última Sessão\n\
              {perf_block}\n\n\
              ## Telemetria de VRAM / Motor\n\
              {tel_block}\n\n\
              ## Mapa do reMono Launcher (me diga exatamente onde clicar!)\n\
-             - Configurações -> Principais: Perfil de Console (Series X/S), Resolução de Saída, Limite de FPS (20/30/40/60), Ray Tracing, Distância de Renderização (20-125%), Trânsito/Multidão (0-125%, não atrapalha missões), Detalhe das Texturas (Full / 1 nível abaixo / 2 níveis abaixo)\n\
-             - Configurações -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=só RTX, FSR=qualquer GPU, XeSS=Intel/qualquer), Modo (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (só RTX), Reflex (Off quando FG Off + pouca VRAM; On com DLSS FG), Frame Gen (Off/2x/3x/4x) e Gerador (DLSS/FSR/XeSS)\n\
-             - Configurações -> reMono Otimizações: ReBAR Direct Slab (Auto/Off em GPUs <12 GB; Auto/On em GPUs >=12 GB)\n\
-             - Configurações -> Desempenho, HUD & Logs: Pré-carga de Shaders (Essencial/drawn p/ <=8 GB VRAM ou <=16 GB RAM; Auto p/ 24-32 GB), Lazy Pipelines (deixar Off após compilar shaders), Prioridade do Processo (manter Normal com Frame Gen ativo)\n\
-             - Shaders & Updates: compilar níveis Rápido/Recomendado/Completo; F9 alterna HUD no jogo, F10 abre menu gráfico ao vivo\n\
-             - Notas técnicas do motor: em GPUs de 4 GB, ~2 GB de Shared VRAM (spillover L0 na RAM) é normal se a VRAM local ficar <=3,0 GB; 8 GB de RAM total está abaixo do mínimo de 16 GB no Windows; GPUs sem Mesh Shaders DX12 nativos usam emulação por shaders de computação.\n\n\
-             Por favor explique em linguagem simples para usuário leigo qual é o gargalo principal (CPU, GPU, VRAM, RAM ou shaders) e liste exatamente onde clicar no reMono Launcher para melhorar o desempenho.",
+             - Início: Presets 1-Clique (Recomendado p/ seu PC / Auto Hardware, Series X, PS5 Pro, Series S), Slots 1–5 (profiles/slot-1..5.json), seletor Multi-GPU (LARP_ADAPTER) e alerta de GPU não suportada no Modern\n\
+             - Configurações -> Principais: Perfil de Console (Series X / PS5 Pro / Series S), Resolução de Saída, Limite de FPS (20/30/40/60/90/120), Ray Tracing, Distância (20-125%), Trânsito/Multidão (0-125%, seguro p/ missões), Detalhe das Texturas (Full / -1 / -2 níveis), Discord Rich Presence\n\
+             - Configurações -> Upscaling, DLSS 5 & FG: Upscaler (DLSS=só RTX, FSR=qualquer GPU, XeSS=Intel/qualquer), Modo (Native/Ultra Quality/Quality/Balanced/Performance/Ultra Performance), Ray Reconstruction (Off/On/Ultra + Toksvig Anti-Shimmer), VRS Foveado (DX12 Tier 2), Reflex (Off sem FG; On com FG), DLSS 5 + Tom de Cor, Frame Gen (Off/2x/3x/4x) e Gerador (DLSS/FSR/XeSS), Modo Low-VRAM FG (4 GB)\n\
+             - Configurações -> reMono Otimizações: Seletor de Motor (Automático / Modern D3D12 Nativo / Legado D3D12.X), Seletor Multi-GPU (LARP_ADAPTER), ReBAR Direct Slab (Auto/Off em <12 GB; Auto/On em >=12 GB), flags LARP_REMONO_*\n\
+             - Configurações -> Desempenho, HUD & Logs: Pré-carga de Shaders (Essencial/drawn p/ <=8 GB VRAM ou <=16 GB RAM; Auto p/ 24-32 GB), Lazy Pipelines (deixar Off), Prioridade do Processo (Normal com FG ativo)\n\
+             - Shaders & Updates: Preparo unificado Legado/Modern — Legado usa Ultra-Rápido (~10k) / Recomendado / Completo; Modern gera cache-modern/render.pack + render.pipelines dentro do Launcher; updates modulares via manifest.json\n\
+             - In-Game: F9 alterna HUD Neon Sunset (Shift+F9 automaticamente com FasterMP); F10 (ou Menu reMono no Pause) abre o menu unificado com predefinições 1-clique e edição em lote 'Aplicar alterações (N)'\n\
+             - Notas técnicas: o Motor Modern exige Mesh Shaders DX12 em hardware (GTX 16 / RTX 20-50 / RX 6000+ / Arc); GTX 10 / RX 5000 devem usar o Motor Legado (mesh_emu). Em GPUs de 4 GB, ~2 GB de Shared VRAM é normal com VRAM local <=3,0 GB; mínimo de 16 GB RAM.\n\n\
+             Por favor explique em linguagem simples para usuário leigo qual é o gargalo principal (CPU, GPU, VRAM, RAM, escolha de motor ou shaders) e liste exatamente onde clicar no reMono Launcher para melhorar o desempenho.",
             updater::CURRENT_VERSION,
             hw.logical_cores,
             hw.supports_rt,
             hw.supports_dlss,
             hw.supports_mesh_shaders,
             hw.os,
-            config.launch.console,
             config.launch.resolution,
             format_upscaler_label(settings),
             config.launch.rt,
@@ -1068,6 +1198,10 @@ mod tests {
         let gtx = hardware::Hardware {
             gpu: Some("NVIDIA GeForce GTX 1650".into()),
             vram_bytes: Some(4usize << 30),
+            gpus: Vec::new(),
+            selected_gpu_token: "auto".into(),
+            active_gpu_index: Some(1),
+            multi_gpu: false,
             cpu_name: Some("AMD Ryzen 5 5600GT".into()),
             logical_cores: 12,
             total_ram_bytes: Some(32u64 << 30),

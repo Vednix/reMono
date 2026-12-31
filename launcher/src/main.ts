@@ -14,6 +14,7 @@ import type {
   Config,
   ConfigSnapshotInfo,
   CustomProfileInfo,
+  EngineInventory,
   ExportZipReply,
   Hardware,
   InspectedGitMod,
@@ -74,6 +75,16 @@ let toastTimer: number | null = null
 let saveConfigTimer: number | null = null
 let highlightTimer: number | null = null
 let modsUpdatesAutoChecked = false
+let lastRenderedViewKey = ''
+let pendingRenderFrame: number | null = null
+
+function scheduleRender(): void {
+  if (pendingRenderFrame != null) return
+  pendingRenderFrame = requestAnimationFrame(() => {
+    pendingRenderFrame = null
+    render()
+  })
+}
 
 function openSpotlight(): void {
   if (!state.config || !state.config.launch.firstBootDone) return
@@ -383,12 +394,23 @@ function patchConsoleLogsDom(added: { source: string; text: string; category: 'g
 }
 
 function render(): void {
+  if (pendingRenderFrame != null) {
+    cancelAnimationFrame(pendingRenderFrame)
+    pendingRenderFrame = null
+  }
+  const viewKey = `${state.config?.launch.firstBootDone ? 'main' : 'welcome'}:${state.tab}:${state.settingsSub}:${state.setupSub}`
+  const sameView = lastRenderedViewKey !== '' && viewKey === lastRenderedViewKey
+  lastRenderedViewKey = viewKey
   const main = root.querySelector('.main-scroll')
   const prevScroll = main ? main.scrollTop : 0
   const hadModal = Boolean(root.querySelector('.modal-backdrop'))
   const prevModalBody = root.querySelector('.bench-modal-body')
   const prevModalScroll = prevModalBody ? prevModalBody.scrollTop : 0
   root.innerHTML = renderApp(state)
+  if (sameView) {
+    const pw = root.querySelector('.page-wrap')
+    if (pw) pw.classList.add('no-anim')
+  }
   root.querySelectorAll<HTMLElement>('[data-pct-width]').forEach((el) => {
     if (el.dataset.pctWidth) el.style.width = el.dataset.pctWidth
   })
@@ -573,16 +595,29 @@ async function commitCapturedToken(token: string): Promise<void> {
   render()
 }
 
+async function refreshEngineInventory(): Promise<void> {
+  if (!state.config) return
+  try {
+    state.engines = await invoke<EngineInventory>('engine_inventory', {
+      config: state.config,
+    })
+  } catch {
+    // Keep existing inventory on transient error
+  }
+}
+
 async function refreshShaderCache(silent = false): Promise<void> {
   if (!state.config) return
   try {
     state.shaderCache = await invoke<ShaderCacheStatus>('shader_cache_status', {
       cacheDir: state.config.paths.cacheDir,
+      config: state.config,
     })
   } catch (err) {
     if (!silent) showToast(`Erro ao ler cache de shaders: ${err}`, true)
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
 async function refreshShaderCacheQuick(): Promise<void> {
@@ -590,29 +625,31 @@ async function refreshShaderCacheQuick(): Promise<void> {
   try {
     state.shaderCache = await invoke<ShaderCacheStatus>('shader_cache_quick', {
       cacheDir: state.config.paths.cacheDir,
+      config: state.config,
     })
   } catch {
     // Keep existing snapshot on transient error
   }
-  render()
+  scheduleRender()
 }
 
-async function refreshRuntimes(): Promise<void> {
+async function refreshRuntimes(silent = false): Promise<void> {
   if (!state.config) return
   try {
     state.runtimes = await invoke<RuntimePackage[]>('runtime_status', {
       larpExe: state.config.paths.larpExe,
     })
   } catch (err) {
-    showToast(`Erro ao verificar runtimes: ${err}`, true)
+    if (!silent) showToast(`Erro ao verificar runtimes: ${err}`, true)
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
-async function refreshPcChecks(): Promise<void> {
+async function refreshPcChecks(silent = false): Promise<void> {
   if (!state.config) return
   state.checkingPc = true
-  render()
+  if (!silent) render()
   try {
     state.pcChecks = await invoke<SetupCheck[]>('pc_checks', {
       config: state.config,
@@ -620,18 +657,21 @@ async function refreshPcChecks(): Promise<void> {
       texture: state.settings['texture_detail'] ?? 'default',
     })
   } catch (err) {
-    showToast(`Erro ao verificar PC Setup: ${err}`, true)
+    if (!silent) showToast(`Erro ao verificar PC Setup: ${err}`, true)
   } finally {
     state.checkingPc = false
-    render()
+    if (silent) scheduleRender()
+    else render()
   }
 }
 
-async function refreshBenchmarkStatus(refreshHw = false): Promise<void> {
+async function refreshBenchmarkStatus(refreshHw = false, silent = false): Promise<void> {
   if (!state.config) return
   try {
     if (refreshHw) {
-      state.hardware = await invoke<Hardware>('hardware_info')
+      state.hardware = await invoke<Hardware>('hardware_info', {
+        gpuAdapter: state.config.launch.gpuAdapter ?? 'auto',
+      })
     }
     state.benchmarkStatus = await invoke<BenchmarkStatus>('benchmark_status', {
       config: state.config,
@@ -640,16 +680,18 @@ async function refreshBenchmarkStatus(refreshHw = false): Promise<void> {
   } catch {
     // non-fatal
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
-async function refreshConfigSnapshot(): Promise<void> {
+async function refreshConfigSnapshot(silent = false): Promise<void> {
   try {
     state.configSnapshot = await invoke<ConfigSnapshotInfo | null>('config_snapshot_info')
   } catch {
     // non-fatal
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
 function isReference4kActive(): boolean {
@@ -671,14 +713,27 @@ function isReference4kActive(): boolean {
 
 function ensureShadersReadyForPlay(): boolean {
   if (!state.shaderCache) return true
+  const en = getLang(state) === 'en'
+  if (state.shaderCache.engine === 'modern' && state.shaderCache.cacheNeedsRetranslate && !state.allowBypassShaderGate) {
+    state.showBenchmarkModal = false
+    state.tab = 'shaders'
+    render()
+    showToast(
+      en
+        ? 'The Modern engine or selected GPU changed — update shaders in Shaders & Updates before launching.'
+        : 'O motor Modern ou a GPU selecionada mudou — atualize os shaders em Shaders & Updates antes de iniciar.',
+      true,
+    )
+    return false
+  }
   if (!state.shaderCache.hasMinimumShaders && !state.allowBypassShaderGate) {
     state.showBenchmarkModal = false
     state.tab = 'shaders'
     render()
     showToast(
-      getLang(state) === 'en'
-        ? 'Compile at least the Quick tier in Shaders & Updates before launching the game.'
-        : 'Compile pelo menos o nível Rápido em Shaders & Updates antes de iniciar o jogo.',
+      en
+        ? 'Compile at least the Ultra-Fast tier in Shaders & Updates before launching the game.'
+        : 'Compile pelo menos o nível Ultra-Rápido em Shaders & Updates antes de iniciar o jogo.',
       true,
     )
     return false
@@ -701,7 +756,9 @@ async function applyReference4kProfile(): Promise<{ backedUp: boolean }> {
       // non-fatal
     }
   }
-  const hw = await invoke<Hardware>('hardware_info').catch(() => state.hardware)
+  const hw = await invoke<Hardware>('hardware_info', {
+    gpuAdapter: state.config.launch.gpuAdapter ?? 'auto',
+  }).catch(() => state.hardware)
   if (hw) state.hardware = hw
   const gpuLower = (hw?.gpu ?? '').toLowerCase()
   const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx')
@@ -776,14 +833,15 @@ async function ensurePresentmonInstalled(): Promise<boolean> {
   }
 }
 
-async function refreshMods(): Promise<void> {
+async function refreshMods(silent = false): Promise<void> {
   if (!state.config) return
   try {
     state.mods = await invoke<ModsPayload>('list_mods', { config: state.config })
   } catch (err) {
-    showToast(`Erro ao listar mods: ${err}`, true)
+    if (!silent) showToast(`Erro ao listar mods: ${err}`, true)
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
 async function refreshBindings(): Promise<void> {
@@ -820,7 +878,7 @@ async function checkUpdates(silent = false): Promise<void> {
   const hadUpdate = Boolean(state.updateInfo?.updateAvailable)
   state.checkingUpdate = true
   state.updateCheckError = null
-  render()
+  if (!silent) render()
   try {
     state.updateInfo = await invoke<UpdateInfo>('check_update', {
       gitUrl: state.config.community.gitUrl,
@@ -842,7 +900,8 @@ async function checkUpdates(silent = false): Promise<void> {
       } else if (!state.updateInfo?.updateAvailable) {
         state.updateBannerRevealed = false
       }
-      render()
+      if (silent) scheduleRender()
+      else render()
     }
   }
 }
@@ -2027,11 +2086,16 @@ async function handleClick(el: HTMLElement): Promise<void> {
       await refreshShaderCache()
       showToast('Status do cache atualizado.')
       return
-    case 'open-cache':
-      await invoke('open_folder', { path: state.config.paths.cacheDir }).catch((e) =>
+    case 'open-cache': {
+      const effectiveDir =
+        state.engines?.effective === 'modern'
+          ? state.engines.modern.cacheDir
+          : state.engines?.legacy.cacheDir || state.config.paths.cacheDir
+      await invoke('open_folder', { path: effectiveDir }).catch((e) =>
         showToast(String(e), true),
       )
       return
+    }
     case 'verify-cache': {
       if (state.cacheTask) return
       const en = getLang(state) === 'en'
@@ -2041,6 +2105,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       try {
         const rep = await invoke<CacheVerifyReport>('verify_shader_cache', {
           cacheDir: state.config.paths.cacheDir,
+          config: state.config,
         })
         state.verifyReport = rep
         const bad = rep.corruptShaders + rep.corruptBlobs + rep.tempLeftovers
@@ -2065,6 +2130,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       try {
         const rep = await invoke<CacheRepairReport>('repair_shader_cache', {
           cacheDir: state.config.paths.cacheDir,
+          config: state.config,
         })
         const removed = rep.removedCorruptDxils + rep.removedCorruptBlobs
         state.verifyReport = null
@@ -2352,6 +2418,64 @@ async function handleClick(el: HTMLElement): Promise<void> {
       showToast('Repositório restaurado para o padrão — consultando releases...')
       void checkUpdates(false)
       return
+    case 'set-engine-mode': {
+      const mode = value === 'modern' || value === 'legacy' ? value : 'auto'
+      state.config.launch.engineMode = mode
+      await persistConfigNow()
+      await refreshEngineInventory()
+      await refreshShaderCacheQuick()
+      const eff = state.engines?.effective === 'modern' ? 'Modern' : 'Legado'
+      const lang = getLang(state)
+      if (state.engines?.modernUnsupported) {
+        showToast(
+          lang === 'en'
+            ? 'Warning: Modern Engine forced on a GPU without hardware Mesh Shaders! Legacy Engine is strongly recommended.'
+            : 'Aviso: Motor Modern forçado em uma GPU sem Mesh Shaders em hardware! Recomendamos o Motor Legado.',
+          true,
+        )
+      } else {
+        showToast(
+          lang === 'en'
+            ? `Active engine: ${eff} (${mode === 'auto' ? 'Auto' : 'Manual'})`
+            : `Motor ativo: ${eff} (${mode === 'auto' ? 'Automático' : 'Manual'})`,
+        )
+      }
+      render()
+      return
+    }
+    case 'install-update-component': {
+      const compId = el.dataset.component || value
+      if (!compId || state.installingComponent) return
+      const lang = getLang(state)
+      state.installingComponent = compId
+      render()
+      try {
+        const updated = await invoke<UpdateInfo>('install_update_component', {
+          larpExe: state.config.paths.larpExe,
+          gitUrl: state.config.community.gitUrl,
+          includePrereleases: Boolean(state.config.launch.includePrereleases),
+          tag: null,
+          component: compId,
+        })
+        state.updateInfo = updated
+        await refreshEngineInventory()
+        await refreshShaderCacheQuick()
+        showToast(
+          lang === 'en'
+            ? `Component "${compId}" updated without restarting the Launcher!`
+            : `Componente "${compId}" atualizado sem reiniciar o Launcher!`,
+        )
+      } catch (err) {
+        showToast(
+          lang === 'en' ? `Component update failed: ${err}` : `Erro ao atualizar componente: ${err}`,
+          true,
+        )
+      } finally {
+        state.installingComponent = null
+        render()
+      }
+      return
+    }
     case 'install-update':
       try {
         await invoke('install_update', {
@@ -3348,6 +3472,36 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
       scheduleSaveConfig()
       render()
       return
+    case 'set-gpu-adapter': {
+      const token = el.value || 'auto'
+      state.config.launch.gpuAdapter = token
+      await persistConfigNow()
+      try {
+        state.hardware = await invoke<Hardware>('hardware_info', { gpuAdapter: token })
+      } catch {
+        // non-fatal
+      }
+      await refreshEngineInventory()
+      await refreshShaderCacheQuick()
+      const lang = getLang(state)
+      const gpuName = state.hardware?.gpu ?? token
+      if (state.engines?.modernUnsupported) {
+        showToast(
+          lang === 'en'
+            ? `GPU set to ${gpuName} — Warning: Modern Engine is unsupported on this GPU (no hardware Mesh Shaders).`
+            : `GPU definida para ${gpuName} — Aviso: Motor Modern não é suportado nesta GPU (sem Mesh Shaders em hardware).`,
+          true,
+        )
+      } else {
+        showToast(
+          lang === 'en'
+            ? `Active GPU: ${gpuName}${token === 'auto' ? ' (Auto)' : ''}`
+            : `GPU ativa: ${gpuName}${token === 'auto' ? ' (Automático)' : ''}`,
+        )
+      }
+      render()
+      return
+    }
     case 'launch-select': {
       const launch = state.config.launch as unknown as Record<string, unknown>
       launch[key] = el.value
@@ -3707,6 +3861,7 @@ async function init(): Promise<void> {
   state.shaderTier = normalizeShaderTier(boot.config?.launch?.shaderTier)
   state.definitions = boot.definitions
   state.hardware = boot.hardware
+  state.engines = boot.engines ?? null
   state.settings = boot.settings
   state.lastSettingsMtime = boot.settingsMtime
   state.shaderCache = boot.shaderCache
@@ -3717,7 +3872,7 @@ async function init(): Promise<void> {
 
   // First paint immediately shows hardware, settings, and live shader gate (< 50 ms).
   render()
-  void refreshConfigSnapshot()
+  void refreshConfigSnapshot(true)
 
   await listen<ProcessStatus>('process-status', (ev) => {
     const wasActive = Boolean(state.processStatus?.active)
@@ -3833,10 +3988,10 @@ async function init(): Promise<void> {
       })
   }
   void refreshShaderCache(true)
-  void refreshRuntimes()
-  void refreshBenchmarkStatus()
-  void refreshMods()
-  void refreshPcChecks()
+  void refreshRuntimes(true)
+  void refreshBenchmarkStatus(false, true)
+  void refreshMods(true)
+  void refreshPcChecks(true)
   void checkUpdates(true)
 }
 

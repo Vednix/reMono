@@ -79,10 +79,34 @@ pub(crate) fn ps_single_quote(text: &str) -> String {
 }
 
 #[cfg(windows)]
-pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(
+    exe: &Path,
+    root: &Path,
+    modern: Option<(&Path, &Path)>,
+) -> bool {
+    let mut inner = Vec::new();
+    if exe.is_file() {
+        inner.push(format!(
+            "& {} nvprofile",
+            ps_single_quote(&exe.to_string_lossy()),
+        ));
+    }
+    if let Some((modern_exe, converted_exe)) = modern
+        && modern_exe.is_file()
+    {
+        inner.push(format!(
+            "& {} nv-profile --exe {} --mb 2048",
+            ps_single_quote(&modern_exe.to_string_lossy()),
+            ps_single_quote(&converted_exe.to_string_lossy()),
+        ));
+    }
+    if inner.is_empty() {
+        return false;
+    }
+    let body = inner.join("; ");
     let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        ps_single_quote(&exe.to_string_lossy()),
+        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command',{}) -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        ps_single_quote(&body),
         ps_single_quote(&root.to_string_lossy()),
     );
     command("powershell.exe")
@@ -92,7 +116,7 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path, _modern: Option<(&Path, &Path)>) -> bool {
     false
 }
 
@@ -239,6 +263,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
+    "LARP_ADAPTER",
     "LARP_SDL_PATH",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
@@ -297,6 +322,14 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
     "LARP_LOW_VRAM_FG",
+    "LARP_MODS_DIR",
+    "LARP_MFG_UNLOCKER_DLL",
+    "LARP_CONSOLE",
+    "LARP_STREAM_BUDGET_MB",
+    "LARP_CARD_BUDGET_MB",
+    "LARP_FPS_LINE",
+    "LARP_REMONO_HOME",
+    "LARP_REMONO_RENDER_PREPARE",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -337,6 +370,215 @@ pub(crate) fn apply_mesh_options(child: &mut Command, launch: &config::LaunchOpt
     if let Some(size) = launch.mesh_ring_mb.filter(|size| (8..=512).contains(size)) {
         child.env("LARP_MESH_EMU_MB", size.to_string());
     }
+}
+
+fn prepare_modern_command(
+    base: &Path,
+    config: &Config,
+    root: &Path,
+    modern_exe: &Path,
+    cache_dir: &Path,
+    hw: &crate::hardware::Hardware,
+) -> Result<Command> {
+    let paths = &config.paths;
+    config::validate_path("gameDir", &paths.game_dir)?;
+    fs::create_dir_all(cache_dir).context("Creating the Modern cache directory")?;
+    let data = config::data_dir(&paths.data_dir)?;
+    fs::create_dir_all(&data).context("Creating the shared data directory")?;
+
+    let mut child = command(modern_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        match config.launch.process_priority.as_str() {
+            "high" => {
+                child.creation_flags(0x0800_0000 | 0x0000_0080);
+            }
+            "above-normal" => {
+                child.creation_flags(0x0800_0000 | 0x0000_8000);
+            }
+            _ => {}
+        }
+    }
+    child.current_dir(root);
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if is_managed_larp_env(&name) {
+            child.env_remove(key);
+        }
+    }
+
+    let launch = &config.launch;
+    child
+        .env("LARP_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env("LARP_GAME_DIR", &paths.game_dir)
+        .env("LARP_CACHE_DIR", cache_dir)
+        .env("LARP_DATA_DIR", &data)
+        .env("LARP_CONSOLE", &launch.console)
+        .env("LARP_RT", &launch.rt);
+
+    if !launch.gpu_adapter.trim().is_empty() && !launch.gpu_adapter.eq_ignore_ascii_case("auto") {
+        let token = hw
+            .active_gpu_index
+            .map(|i| format!("#{i}"))
+            .unwrap_or_else(|| launch.gpu_adapter.trim().to_owned());
+        child.env("LARP_ADAPTER", token);
+    }
+
+    if let Some(resolved_res) = resolve_output_resolution(
+        &launch.resolution,
+        launch.ultrawide,
+        &launch.console,
+        crate::hardware::desktop_resolution(),
+    ) {
+        child.env("LARP_RESOLUTION", resolved_res);
+    }
+    if launch.dlss_preset != DEFAULT {
+        child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
+    }
+    let perf_val = match launch.perf_overlay_mode.as_str() {
+        "mini" | "mini-larp" => "mini-larp",
+        "mini-remono" | "mini-reMono" => "mini-remono",
+        "summary" => "summary",
+        "full" | "detailed" => "1",
+        "advanced" => "advanced",
+        "off" if launch.perf_overlay => "1",
+        _ => "0",
+    };
+    let theme_spec = if config.theme.colors.is_empty() {
+        launch.overlay_theme.clone()
+    } else {
+        overlay_theme_env(&config.theme)
+    };
+    let rr_toksvig_val = match launch.rr_toksvig.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => "0",
+        "0.5" | "soft" | "suave" => "0.5",
+        _ => "1.0",
+    };
+    let vrs_val = match launch.vrs_mode.trim().to_ascii_lowercase().as_str() {
+        "foveated" | "on" | "1" | "true" | "tier2" => "foveated",
+        "off" | "0" | "false" | "no" => "off",
+        _ => "auto",
+    };
+    child
+        .env("LARP_PERF_OVERLAY", perf_val)
+        .env("LARP_PERF_CORNER", &launch.perf_overlay_corner)
+        .env("LARP_PERF_MEM_UNIT", &launch.perf_mem_unit)
+        .env("LARP_PERF_GRAPH_STYLE", &launch.perf_graph_style)
+        .env("LARP_OVERLAY_THEME", theme_spec)
+        .env("LARP_LOADING_ART", if launch.loading_art { "1" } else { "0" })
+        .env("LARP_RR_TOKSVIG", rr_toksvig_val)
+        .env("LARP_VRS", vrs_val)
+        .env("LARP_FPS_LINE", "0")
+        .env("LARP_REMONO_HOME", root)
+        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" })
+        // Shader & pipeline preparation always happens inside reMono Launcher's Shaders tab.
+        .env("LARP_REMONO_RENDER_PREPARE", "0");
+    if let Some(mb) = launch.stream_budget {
+        child.env("LARP_STREAM_BUDGET_MB", mb.to_string());
+    }
+    if let Some(mb) = launch.card_budget {
+        child.env("LARP_CARD_BUDGET_MB", mb.to_string());
+    }
+
+    if !launch.language.trim().is_empty() {
+        child.env("LARP_LANGUAGE", launch.language.trim());
+    }
+    if !launch.allow_tearing {
+        child.env("LARP_NO_TEARING", "1");
+    }
+    if launch.vsync {
+        child.env("LARP_VSYNC", "1");
+    }
+    if let Some(cap) = launch.dstorage_cache_gb {
+        child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if launch.no_mods {
+        child.env("LARP_NO_MODS", "1");
+    } else {
+        let mods_dir = base.join("mods");
+        if mods_dir.is_dir() {
+            child.env("LARP_MODS_DIR", &mods_dir);
+        }
+    }
+    let explicit_bindings = (!paths.bindings.as_os_str().is_empty() && paths.bindings.is_file())
+        .then(|| paths.bindings.clone());
+    if let Some(bindings) = explicit_bindings.or_else(|| {
+        [base.join("bindings.ini"), paths.game_dir.join("bindings.ini"), data.join("bindings.ini")]
+            .into_iter()
+            .find(|p| p.is_file())
+    }) {
+        child.env("LARP_MNK_BINDINGS", bindings);
+    }
+
+    match launch.ps_driver_mode.as_str() {
+        "off" => {
+            child.env("LARP_DUALSENSE", "0");
+        }
+        "sdl" => {
+            child.env("LARP_DS_SDL", "1");
+        }
+        _ => {}
+    }
+    match launch.ds_triggers_mode.as_str() {
+        "off" => {
+            child.env("LARP_DS_TRIGGERS", "0");
+        }
+        "on" => {
+            child.env("LARP_DS_TRIGGERS", "1");
+        }
+        _ if !launch.ds_triggers => {
+            child.env("LARP_DS_TRIGGERS", "0");
+        }
+        _ => {}
+    }
+    match launch.ds_haptics_mode.as_str() {
+        "off" => {
+            child.env("LARP_DS_HAPTICS", "0");
+        }
+        "on" => {
+            child.env("LARP_DS_HAPTICS", "1");
+        }
+        _ if !launch.ds_haptics => {
+            child.env("LARP_DS_HAPTICS", "0");
+        }
+        _ => {}
+    }
+    if let Some(db) = launch.haptics_gain_db {
+        child.env("LARP_HAPTICS_GAIN_DB", db.to_string());
+    }
+    if let Some(streamline_dir) = resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll") {
+        child.env("LARP_STREAMLINE_DIR", &streamline_dir);
+        if let Ok(Some(mfg)) = resolve_mfg_unlocker(root, &paths.game_dir, launch, true) {
+            child.env("LARP_MFG_UNLOCKER_DLL", mfg);
+        }
+    }
+    for (key, &enabled) in &launch.remono_opt_overrides {
+        if config::REMONO_OPT_KEYS.contains(&key.as_str()) {
+            if enabled && matches!(key.as_str(), "LARP_REMONO_MIPS_BUDGET" | "LARP_TREE_FADE") {
+                continue;
+            }
+            child.env(key, if enabled { "1" } else { "0" });
+        }
+    }
+
+    let card_spec = crate::engines::modern_card_spec(hw);
+    child
+        .arg("run")
+        .args(["--game-dir", &paths.game_dir.to_string_lossy()])
+        .args(["--cache-dir", &cache_dir.to_string_lossy()])
+        .args(["--data-dir", &data.to_string_lossy()])
+        .args(["--runtime-dir", &root.to_string_lossy()])
+        .args(["--card", &card_spec])
+        .arg("--")
+        .arg("-skipToIIS");
+    Ok(child)
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -689,11 +931,19 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_STREAM_TIMING", "1");
     }
 
+    if !launch.gpu_adapter.trim().is_empty() && !launch.gpu_adapter.eq_ignore_ascii_case("auto") {
+        let hw_sel = crate::hardware::detect_for_adapter(&launch.gpu_adapter);
+        let token = hw_sel
+            .active_gpu_index
+            .map(|i| format!("#{i}"))
+            .unwrap_or_else(|| launch.gpu_adapter.trim().to_owned());
+        child.env("LARP_ADAPTER", token);
+    }
     // reMono Optimizations: ReBAR Direct Slab (`LARP_HEAP_DIRECT` + `LARP_OBJECT_DIRECT`)
     // and per-flag `LARP_REMONO_*` overrides.
     let rebar_on = rebar_direct_enabled(
         &launch.rebar_direct_mode,
-        crate::hardware::detect().rebar_recommended,
+        crate::hardware::detect_for_adapter(&launch.gpu_adapter).rebar_recommended,
     );
     if rebar_on {
         child
@@ -854,8 +1104,40 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
-        let root = runtime_dir(&config.paths.larp_exe)?;
-        let mut first = prepare_command(&config, &root, kind)?;
+        let hw = crate::hardware::detect_for_adapter(&config.launch.gpu_adapter);
+        let inv = crate::engines::detect_inventory(base, &config, &hw);
+        let use_modern = kind == Kind::Play && inv.effective == crate::engines::EngineKind::Modern;
+        let (root, mut first, launch_exe_label) = if use_modern {
+            let modern_exe = inv
+                .modern
+                .exe_path
+                .clone()
+                .context("Motor Modern não instalado (engines\\modern\\reMono-modern.exe ausente).")?;
+            let root = base.to_path_buf();
+            let cmd = prepare_modern_command(base, &config, &root, &modern_exe, &inv.modern.cache_dir, &hw)?;
+            (root, cmd, modern_exe)
+        } else {
+            let mut effective_cfg = config.clone();
+            if let Some(ref leg_exe) = inv.legacy.exe_path {
+                effective_cfg.paths.larp_exe = leg_exe.clone();
+            }
+            effective_cfg.paths.cache_dir = inv.legacy.cache_dir.clone();
+            let root = if effective_cfg
+                .paths
+                .larp_exe
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("legacy"))
+            {
+                base.to_path_buf()
+            } else {
+                runtime_dir(&effective_cfg.paths.larp_exe)?
+            };
+            let cmd = prepare_command(&effective_cfg, &root, kind)?;
+            let label = effective_cfg.paths.larp_exe.clone();
+            (root, cmd, label)
+        };
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
         }
@@ -947,7 +1229,7 @@ impl Runner {
             output.note(format!(
                 "{} • {}",
                 kind.label(),
-                config.paths.larp_exe.display()
+                launch_exe_label.display()
             ));
             let result = runner.run(first, &config, &root, diag_session_dir.as_deref(), &mut output);
             if kind == Kind::Play && config.launch.auto_save_backup_count > 0 {
@@ -1040,7 +1322,11 @@ impl Runner {
             && !self.active.lock().unwrap().cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
+            let modern_exe = crate::engines::resolve_engine_exe(root, config, crate::engines::EngineKind::Modern);
+            let modern_converted = crate::engines::effective_cache_dir(root, config, crate::engines::EngineKind::Modern)
+                .join("remono-game.exe");
+            let modern_pair = modern_exe.as_deref().map(|m| (m, modern_converted.as_path()));
+            if run_nvprofile_elevated(&config.paths.larp_exe, root, modern_pair) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
                 return self.execute(recheck, config, root, None, output);
@@ -1471,12 +1757,22 @@ pub fn zip_logs(base: &Path, config: &Config) -> Result<PathBuf> {
         }
     }
 
+    // Always include the exact version's Launcher & AI Tuning Guide so offline
+    // assistants (ChatGPT) have the complete menu map and Dual-Engine rules.
+    const LAUNCHER_GUIDE_MD: &str = include_str!("../../../docs/LAUNCHER-GUIDE.md");
+    if zip.start_file("LAUNCHER-GUIDE.md", opts).is_ok() {
+        let _ = zip.write_all(LAUNCHER_GUIDE_MD.as_bytes());
+    }
+
     // Always include a live hardware/launcher snapshot so support bundles remain
     // actionable even if Advanced Diagnostics was not enabled prior to launch.
+    let hw = crate::hardware::detect_for_adapter(&config.launch.gpu_adapter);
+    let engines_inv = crate::engines::detect_inventory(base, config, &hw);
     let hw_payload = serde_json::json!({
         "launcherVersion": crate::updater::CURRENT_VERSION,
         "timestampEpoch": stamp,
-        "hardware": crate::hardware::detect(),
+        "hardware": hw,
+        "engines": engines_inv,
         "launch": config.launch,
     });
     if let Ok(bytes) = serde_json::to_vec_pretty(&hw_payload)

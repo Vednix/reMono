@@ -33,6 +33,15 @@ pub enum ShaderTier {
 }
 
 impl ShaderTier {
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Essential => "essential",
+            Self::Basic => "basic",
+            Self::Recommended => "recommended",
+            Self::Complete => "complete",
+        }
+    }
+
     pub fn label_pt(self) -> &'static str {
         match self {
             Self::Essential => "Ultra-Rápido (~10k)",
@@ -55,6 +64,7 @@ impl ShaderTier {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShaderCacheStatus {
+    pub engine: String,
     pub dxil_count: u64,
     pub dxil_bytes: u64,
     pub blob_count: u64,
@@ -74,6 +84,10 @@ pub struct ShaderCacheStatus {
     pub orphan_blobs_detected: bool,
     pub checkpoint: Option<CompilerCheckpoint>,
     pub stats_exact: bool,
+    pub modern_pack_ready: bool,
+    pub modern_raw_pack_ready: bool,
+    pub modern_pack_bytes: u64,
+    pub modern_pack_abi_ok: bool,
 }
 
 fn detect_orphan_blobs(blob_count: u64, listed_pipelines: u64, checkpoint_tier: Option<ShaderTier>) -> bool {
@@ -678,6 +692,197 @@ fn count_files_up_to(dir: &Path, limit: u64) -> u64 {
     count
 }
 
+/// Queries `reMono-modern.exe pack-abi` once per binary mtime/size.
+fn modern_pack_abi(exe: &Path) -> Option<String> {
+    type Seen = (PathBuf, u64, Option<std::time::SystemTime>, Option<String>);
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let meta = fs::metadata(exe).ok().filter(|m| m.is_file())?;
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, l, m, id)) = seen.as_ref()
+        && path == exe
+        && *l == len
+        && *m == modified
+    {
+        return id.clone();
+    }
+    let abi = process::command(exe)
+        .arg("pack-abi")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let line = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())?
+                .to_owned();
+            (line.len() == 32 && line.bytes().all(|b| b.is_ascii_hexdigit())).then_some(line)
+        });
+    *seen = Some((exe.to_owned(), len, modified, abi.clone()));
+    abi
+}
+
+/// RAM-aware thread cap for Modern `prepare-pack` and `prepare-pipelines` when the user
+/// leaves thread count on Auto (`jobs = None`), preventing 16 GB PCs from hitting pagefile
+/// pressure under parallel D3D12 PSO compilation.
+fn modern_safe_threads(total_ram_bytes: Option<u64>, logical_cores: usize, user_jobs: Option<usize>) -> usize {
+    if let Some(j) = user_jobs.filter(|&n| n >= 1) {
+        return j;
+    }
+    let cores = logical_cores.max(2);
+    let cpu_cap = cores.saturating_sub(2).max(2);
+    let ram_gb = total_ram_bytes.map(|b| b as f64 / 1_073_741_824.0).unwrap_or(16.0);
+    let ram_cap = if ram_gb <= 12.5 {
+        2
+    } else if ram_gb <= 18.5 {
+        4
+    } else if ram_gb <= 28.5 {
+        6
+    } else {
+        12
+    };
+    cpu_cap.min(ram_cap).max(2)
+}
+
+fn modern_pack_abi_stamp_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("remono-pack-abi.txt")
+}
+
+fn modern_checkpoint_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("remono-modern-checkpoint.json")
+}
+
+fn load_modern_checkpoint(cache_dir: &Path) -> Option<CompilerCheckpoint> {
+    fs::read_to_string(modern_checkpoint_path(cache_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn save_modern_checkpoint(cache_dir: &Path, cp: &CompilerCheckpoint) {
+    if let Ok(bytes) = serde_json::to_vec(cp) {
+        let _ = crate::settings::atomic_write(&modern_checkpoint_path(cache_dir), &bytes);
+    }
+}
+
+fn modern_pack_stamp_value(abi: &str, card_spec: &str, game_dir: &Path) -> String {
+    format!("{abi}|{card_spec}|{}", current_rpf_signature(game_dir))
+}
+
+fn is_valid_modern_pack_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    if !meta.is_file() || meta.len() < 1024 * 1024 {
+        return false;
+    }
+    // Verify file is readable and non-zeroed header (catches manually truncated/corrupted packs).
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let mut head = [0u8; 16];
+    use std::io::Read as _;
+    f.read_exact(&mut head).is_ok() && head.iter().any(|&b| b != 0)
+}
+
+pub fn has_modern_pack_ready(cache_dir: &Path) -> bool {
+    is_valid_modern_pack_file(&cache_dir.join("render.pack"))
+}
+
+pub fn modern_cache_status(base: &Path, config: &Config) -> ShaderCacheStatus {
+    let hw = crate::hardware::detect_for_adapter(&config.launch.gpu_adapter);
+    let cache_dir = crate::engines::effective_cache_dir(base, config, crate::engines::EngineKind::Modern);
+    let main_pack = cache_dir.join("render.pack");
+    let raw_pack = cache_dir.join("render.raw.pack");
+    let main_bytes = fs::metadata(&main_pack).map(|m| if m.is_file() { m.len() } else { 0 }).unwrap_or(0);
+    let raw_bytes = fs::metadata(&raw_pack).map(|m| if m.is_file() { m.len() } else { 0 }).unwrap_or(0);
+    let modern_pack_ready = is_valid_modern_pack_file(&main_pack);
+    let modern_raw_pack_ready = raw_bytes >= 16 * 1024;
+
+    let modern_exe = crate::engines::resolve_engine_exe(base, config, crate::engines::EngineKind::Modern);
+    let expected_abi = modern_exe.as_deref().and_then(modern_pack_abi);
+    let card_spec = crate::engines::modern_card_spec(&hw);
+    let expected_stamp = expected_abi
+        .as_deref()
+        .map(|abi| modern_pack_stamp_value(abi, &card_spec, &config.paths.game_dir));
+    let saved_stamp = fs::read_to_string(modern_pack_abi_stamp_path(&cache_dir))
+        .ok()
+        .map(|s| s.trim().to_owned());
+    let abi_ok = match (&expected_stamp, &expected_abi, &saved_stamp) {
+        (Some(exp_full), Some(exp_abi), Some(got)) => {
+            // Accept exact full stamp (`abi|card_spec|rpf`) or upgrade legacy bare-ABI stamp seamlessly.
+            got == exp_full || got == exp_abi
+        }
+        (Some(_), _, None) => !modern_pack_ready,
+        _ => true,
+    };
+
+    let driver_changed = fs::read_to_string(cache_version_path(&cache_dir))
+        .ok()
+        .and_then(|raw| raw.trim().split_once('|').map(|(_, g)| g.to_owned()))
+        .zip(crate::hardware::gpu_driver_signature())
+        .is_some_and(|(old_gpu, cur_gpu)| old_gpu != cur_gpu);
+
+    let pc_pipes_dir = cache_dir.join("pipelines").join("pc");
+    let (blob_count, blob_bytes) = if pc_pipes_dir.is_dir() {
+        count_dir_files(&pc_pipes_dir, None)
+    } else {
+        (0, 0)
+    };
+    let checkpoint = load_modern_checkpoint(&cache_dir);
+    let pipelines_bootstrapped = blob_count > 0 || cache_version_path(&cache_dir).is_file();
+    let has_minimum_shaders = modern_pack_ready && pipelines_bootstrapped;
+
+    let (cache_outdated, outdated_reason, cache_needs_retranslate) = if modern_pack_ready && !abi_ok {
+        (true, Some(ENGINE_UPDATED.to_owned()), true)
+    } else if has_minimum_shaders && driver_changed {
+        (true, Some(DRIVER_UPDATED.to_owned()), false)
+    } else {
+        (false, None, false)
+    };
+
+    ShaderCacheStatus {
+        engine: "modern".into(),
+        dxil_count: u64::from(modern_pack_ready) + u64::from(modern_raw_pack_ready),
+        dxil_bytes: main_bytes + raw_bytes,
+        blob_count,
+        blob_bytes,
+        listed_pipelines: checkpoint.as_ref().map_or(blob_count, |c| c.total.max(blob_count)),
+        drawn_pipelines: blob_count,
+        has_minimum_shaders,
+        stage1_ready: modern_pack_ready && abi_ok,
+        predictor_available: false,
+        cache_outdated,
+        outdated_reason,
+        cache_needs_retranslate,
+        orphan_blobs_detected: false,
+        checkpoint,
+        stats_exact: true,
+        modern_pack_ready,
+        modern_raw_pack_ready,
+        modern_pack_bytes: main_bytes + raw_bytes,
+        modern_pack_abi_ok: abi_ok,
+    }
+}
+
+pub fn quick_cache_status_for_config(base: &Path, config: &Config) -> ShaderCacheStatus {
+    let hw = crate::hardware::detect_for_adapter(&config.launch.gpu_adapter);
+    let inv = crate::engines::detect_inventory(base, config, &hw);
+    if inv.effective == crate::engines::EngineKind::Modern {
+        modern_cache_status(base, config)
+    } else {
+        quick_cache_status(base, &inv.legacy.cache_dir)
+    }
+}
+
+pub fn cache_status_for_config(base: &Path, config: &Config) -> ShaderCacheStatus {
+    let hw = crate::hardware::detect_for_adapter(&config.launch.gpu_adapter);
+    let inv = crate::engines::detect_inventory(base, config, &hw);
+    if inv.effective == crate::engines::EngineKind::Modern {
+        modern_cache_status(base, config)
+    } else {
+        cache_status(base, &inv.legacy.cache_dir)
+    }
+}
+
 /// Fast play-gate check: returns `true` as soon as >= 500 translated shaders or >= 1000 blobs exist.
 /// Always reflects live disk state (detects deleted cache immediately in < 1 ms).
 pub fn has_minimum_shaders_fast(cache_dir: &Path) -> bool {
@@ -760,6 +965,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         && (saved.dxil_count >= 500 || saved.blob_count >= 1000)
     {
         return ShaderCacheStatus {
+            engine: "legacy".into(),
             dxil_count: saved.dxil_count,
             dxil_bytes: saved.dxil_bytes,
             blob_count: saved.blob_count,
@@ -779,6 +985,10 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
             ),
             checkpoint,
             stats_exact: true,
+            modern_pack_ready: false,
+            modern_raw_pack_ready: false,
+            modern_pack_bytes: 0,
+            modern_pack_abi_ok: true,
         };
     }
 
@@ -788,6 +998,7 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         .unwrap_or(0);
     let stage1_ready = !cache_needs_retranslate && stage1_stamp_path(cache_dir).is_file();
     ShaderCacheStatus {
+        engine: "legacy".into(),
         dxil_count: 0,
         dxil_bytes: 0,
         blob_count: 0,
@@ -803,6 +1014,10 @@ pub fn quick_cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         orphan_blobs_detected: false,
         checkpoint,
         stats_exact: false,
+        modern_pack_ready: false,
+        modern_raw_pack_ready: false,
+        modern_pack_bytes: 0,
+        modern_pack_abi_ok: true,
     }
 }
 
@@ -836,6 +1051,7 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
     );
     let stage1_ready = !cache_needs_retranslate && dxil_count >= 25_000;
     let status = ShaderCacheStatus {
+        engine: "legacy".into(),
         dxil_count,
         dxil_bytes,
         blob_count,
@@ -855,6 +1071,10 @@ pub fn cache_status(base: &Path, cache_dir: &Path) -> ShaderCacheStatus {
         ),
         checkpoint,
         stats_exact: true,
+        modern_pack_ready: false,
+        modern_raw_pack_ready: false,
+        modern_pack_bytes: 0,
+        modern_pack_abi_ok: true,
     };
     save_cached_stats(cache_dir, &status);
     status
@@ -895,7 +1115,43 @@ pub fn verify_cache(cache_dir: &Path) -> Result<CacheVerifyReport> {
             }
         }
     }
-    for bd in find_blob_dirs(&cache_dir.join("pipelines")) {
+    // Modern engine cache artifacts (`render.pack`, `render.raw.pack`, `pipelines/pc/`).
+    let main_pack = cache_dir.join("render.pack");
+    if main_pack.is_file() {
+        let len = fs::metadata(&main_pack).map(|m| m.len()).unwrap_or(0);
+        rep.total_bytes += len;
+        rep.total_shaders += 1;
+        if !is_valid_modern_pack_file(&main_pack) {
+            rep.corrupt_shaders += 1;
+        }
+    }
+    let raw_pack = cache_dir.join("render.raw.pack");
+    if raw_pack.is_file() {
+        let len = fs::metadata(&raw_pack).map(|m| m.len()).unwrap_or(0);
+        rep.total_bytes += len;
+        rep.total_shaders += 1;
+        if len < 16 * 1024 {
+            rep.corrupt_shaders += 1;
+        }
+    }
+    if let Ok(rd) = fs::read_dir(cache_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.ends_with(".tmp") || name.ends_with(".part") || name.ends_with(".new") {
+                    rep.temp_leftovers += 1;
+                    rep.total_bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+            }
+        }
+    }
+    let mut blob_dirs = find_blob_dirs(&cache_dir.join("pipelines"));
+    let modern_pc_dir = cache_dir.join("pipelines").join("pc");
+    if modern_pc_dir.is_dir() {
+        blob_dirs.push(modern_pc_dir);
+    }
+    for bd in blob_dirs {
         let mut bstack = vec![bd];
         while let Some(d) = bstack.pop() {
             let Ok(rd) = fs::read_dir(&d) else { continue };
@@ -950,7 +1206,49 @@ pub fn repair_cache(cache_dir: &Path) -> Result<CacheRepairReport> {
             }
         }
     }
-    for bd in find_blob_dirs(&cache_dir.join("pipelines")) {
+    // Modern engine packs & leftover temp files in cache root.
+    let main_pack = cache_dir.join("render.pack");
+    if main_pack.is_file() {
+        report.scanned_dxils += 1;
+        if !is_valid_modern_pack_file(&main_pack) {
+            let len = fs::metadata(&main_pack).map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&main_pack).is_ok() {
+                report.removed_corrupt_dxils += 1;
+                report.freed_bytes += len;
+                let _ = fs::remove_file(modern_pack_abi_stamp_path(cache_dir));
+            }
+        }
+    }
+    let raw_pack = cache_dir.join("render.raw.pack");
+    if raw_pack.is_file() {
+        report.scanned_dxils += 1;
+        let len = fs::metadata(&raw_pack).map(|m| m.len()).unwrap_or(0);
+        if len < 16 * 1024 && fs::remove_file(&raw_pack).is_ok() {
+            report.removed_corrupt_dxils += 1;
+            report.freed_bytes += len;
+        }
+    }
+    if let Ok(rd) = fs::read_dir(cache_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.ends_with(".tmp") || name.ends_with(".part") || name.ends_with(".new") {
+                    let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&p).is_ok() {
+                        report.removed_corrupt_dxils += 1;
+                        report.freed_bytes += len;
+                    }
+                }
+            }
+        }
+    }
+    let mut repair_blob_dirs = find_blob_dirs(&cache_dir.join("pipelines"));
+    let modern_pc_dir = cache_dir.join("pipelines").join("pc");
+    if modern_pc_dir.is_dir() {
+        repair_blob_dirs.push(modern_pc_dir);
+    }
+    for bd in repair_blob_dirs {
         let mut bstack = vec![bd];
         while let Some(d) = bstack.pop() {
             let Ok(rd) = fs::read_dir(&d) else { continue };
@@ -979,6 +1277,10 @@ pub fn reset_progress(cache_dir: &Path) -> Result<()> {
     let cp = checkpoint_path(cache_dir);
     if cp.is_file() {
         fs::remove_file(&cp)?;
+    }
+    let mcp = modern_checkpoint_path(cache_dir);
+    if mcp.is_file() {
+        fs::remove_file(&mcp)?;
     }
     Ok(())
 }
@@ -1155,11 +1457,407 @@ impl ShaderCompiler {
         force_retranslate: bool,
     ) -> Result<()> {
         ensure!(!self.busy(), "Compilação de shaders já está em andamento.");
-        ensure!(config.paths.larp_exe.is_file(), "reMono.exe não encontrado.");
+        let hw = crate::hardware::detect_for_adapter(&config.launch.gpu_adapter);
+        let inv = crate::engines::detect_inventory(&base, &config, &hw);
+        let is_modern = inv.effective == crate::engines::EngineKind::Modern;
         ensure!(
             crate::config::resolve_game_exe(&config.paths.game_dir).is_some(),
             "Pasta do jogo inválida (MicrosoftGame.config ou executável do título não encontrado)."
         );
+        if is_modern {
+            let modern_exe = inv
+                .modern
+                .exe_path
+                .clone()
+                .context("reMono-modern.exe não encontrado em engines\\modern\\.")?;
+            let cache_dir = inv.modern.cache_dir.clone();
+            let active = self.active.clone();
+            {
+                let mut st = active.lock().unwrap();
+                st.running = true;
+                st.cancelled = false;
+            }
+            thread::spawn(move || {
+                let _ = app.emit(
+                    "shader-progress",
+                    ShaderProgressEvent {
+                        active: true,
+                        phase: None,
+                        tier,
+                        stage: "pack".into(),
+                        phase_title: "Motor Modern — Preparando render.pack + render.raw.pack...".into(),
+                        done: 0,
+                        total: 100,
+                        made: 0,
+                        cached: 0,
+                        failed: 0,
+                        rate_per_sec: 0.0,
+                        eta_seconds: None,
+                        finished: false,
+                        error: None,
+                    },
+                );
+                let run_result: Result<()> = (|| {
+                    fs::create_dir_all(&cache_dir)?;
+                    let current_abi = modern_pack_abi(&modern_exe);
+                    let card_spec = crate::engines::modern_card_spec(&hw);
+                    let expected_stamp = current_abi
+                        .as_deref()
+                        .map(|abi| modern_pack_stamp_value(abi, &card_spec, &config.paths.game_dir));
+                    let saved_stamp = fs::read_to_string(modern_pack_abi_stamp_path(&cache_dir))
+                        .ok()
+                        .map(|s| s.trim().to_owned());
+                    let driver_changed = fs::read_to_string(cache_version_path(&cache_dir))
+                        .ok()
+                        .and_then(|raw| raw.trim().split_once('|').map(|(_, g)| g.to_owned()))
+                        .zip(crate::hardware::gpu_driver_signature())
+                        .is_some_and(|(old_gpu, cur_gpu)| old_gpu != cur_gpu);
+                    let pack_ready = !force_retranslate
+                        && is_valid_modern_pack_file(&cache_dir.join("render.pack"))
+                        && cache_dir.join("render.raw.pack").is_file()
+                        && expected_stamp.as_deref().is_some_and(|s| saved_stamp.as_deref() == Some(s));
+
+                    if !pack_ready {
+                        let mut cmd = process::command(&modern_exe);
+                        cmd.current_dir(&base)
+                            .arg("prepare-pack")
+                            .arg(&config.paths.game_dir)
+                            .arg(&cache_dir)
+                            .arg("--both");
+                        for flag in crate::engines::modern_pack_card_args(&hw) {
+                            cmd.arg(flag);
+                        }
+                        let safe_threads = modern_safe_threads(hw.total_ram_bytes, hw.logical_cores, jobs);
+                        cmd.args(["--threads", &safe_threads.to_string()]);
+                        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                        emit_console(
+                            &app,
+                            format!(
+                                "[reMono Modern] Passo 1/2 — Gerando render.pack + render.raw.pack em {} ({safe_threads} threads · RAM segura)...",
+                                cache_dir.display()
+                            ),
+                        );
+                        let mut child = cmd.spawn().context("Falha ao iniciar reMono-modern.exe prepare-pack")?;
+                        let stdout = child.stdout.take();
+                        let stderr = child.stderr.take();
+                        if let Some(err_stream) = stderr {
+                            let app_err = app.clone();
+                            thread::spawn(move || {
+                                for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                                    emit_console(&app_err, line);
+                                }
+                            });
+                        }
+                        {
+                            active.lock().unwrap().child = Some(child);
+                        }
+                        let t0 = Instant::now();
+                        if let Some(out) = stdout {
+                            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                                if let Some(rest) = line.strip_prefix("PACK_PROGRESS ") {
+                                    let mut kind = "main";
+                                    let mut done = 0u64;
+                                    let mut total = 0u64;
+                                    let mut pct = 0u64;
+                                    for kv in rest.split_whitespace() {
+                                        if let Some((k, v)) = kv.split_once('=') {
+                                            match k {
+                                                "kind" => kind = v,
+                                                "done" => done = v.parse().unwrap_or(0),
+                                                "total" => total = v.parse().unwrap_or(0),
+                                                "pct" => pct = v.parse().unwrap_or(0),
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    let dt = t0.elapsed().as_secs_f64().max(0.05);
+                                    let rate = done as f64 / dt;
+                                    let eta = (rate > 0.1 && total > done).then(|| ((total - done) as f64 / rate) as u64);
+                                    set_taskbar_progress(&app, ProgressBarStatus::Normal, Some(pct.min(100)));
+                                    let _ = app.emit(
+                                        "shader-progress",
+                                        ShaderProgressEvent {
+                                            active: true,
+                                            phase: None,
+                                            tier,
+                                            stage: "pack".into(),
+                                            phase_title: if kind == "raw" {
+                                                "Passo 1/2 — Gerando render.raw.pack (Ray Reconstruction)...".into()
+                                            } else {
+                                                "Passo 1/2 — Gerando render.pack nativo...".into()
+                                            },
+                                            done,
+                                            total,
+                                            made: done,
+                                            cached: 0,
+                                            failed: 0,
+                                            rate_per_sec: rate,
+                                            eta_seconds: eta,
+                                            finished: false,
+                                            error: None,
+                                        },
+                                    );
+                                } else {
+                                    emit_console(&app, line);
+                                }
+                            }
+                        }
+                        let status = {
+                            let mut st = active.lock().unwrap();
+                            let s = st.child.as_mut().and_then(|c| c.wait().ok());
+                            st.child = None;
+                            s
+                        };
+                        if active.lock().unwrap().cancelled {
+                            emit_console(&app, "[reMono Modern] Preparo do render.pack pausado pelo usuário.");
+                            return Ok(());
+                        }
+                        ensure!(
+                            status.is_some_and(|s| s.success()),
+                            "reMono-modern prepare-pack encerrou com erro"
+                        );
+                        if let Some(ref stamp) = expected_stamp {
+                            let _ = fs::write(modern_pack_abi_stamp_path(&cache_dir), format!("{stamp}\n"));
+                        }
+                        emit_console(&app, "[reMono Modern] render.pack + render.raw.pack prontos!");
+                    } else {
+                        emit_console(&app, "[reMono Modern] render.pack já está atualizado — avançando direto para pipelines da GPU!");
+                    }
+
+                    // If pack changed or driver changed (or forced clean), prune stale GPU pipeline blobs while
+                    // keeping `drawn` history intact so Step 2 rebuilds cleanly for the active driver/GPU.
+                    if force_retranslate || !pack_ready || driver_changed {
+                        let pc_dir = cache_dir.join("pipelines").join("pc");
+                        if pc_dir.is_dir() {
+                            if let Ok(rd) = fs::read_dir(&pc_dir) {
+                                for entry in rd.flatten() {
+                                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                                    if name.contains("drawn") || name.contains("pipelines") && name.ends_with(".bin") {
+                                        continue;
+                                    }
+                                    let p = entry.path();
+                                    if p.is_dir() {
+                                        let _ = fs::remove_dir_all(&p);
+                                    } else {
+                                        let _ = fs::remove_file(&p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Passo 2/2: Headless D3D12 pipeline pre-compilation INSIDE the reMono Launcher UI
+                    // respecting the selected tier (Ultra-Rápido ~10k / Recomendado / Completo) with zero popup window.
+                    set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);
+                    let _ = app.emit(
+                        "shader-progress",
+                        ShaderProgressEvent {
+                            active: true,
+                            phase: None,
+                            tier,
+                            stage: "warm".into(),
+                            phase_title: format!(
+                                "Passo 2/2 — Compilando pipelines D3D12 ({})...",
+                                tier.label_pt()
+                            ),
+                            done: 0,
+                            total: 0,
+                            made: 0,
+                            cached: 0,
+                            failed: 0,
+                            rate_per_sec: 0.0,
+                            eta_seconds: None,
+                            finished: false,
+                            error: None,
+                        },
+                    );
+                    let data_dir = crate::config::data_dir(&config.paths.data_dir)?;
+                    let mut pcmd = process::command(&modern_exe);
+                    pcmd.current_dir(&base)
+                        .arg("prepare-pipelines")
+                        .args(["--game-dir", &config.paths.game_dir.to_string_lossy()])
+                        .args(["--cache-dir", &cache_dir.to_string_lossy()])
+                        .args(["--data-dir", &data_dir.to_string_lossy()])
+                        .args(["--runtime-dir", &base.to_string_lossy()])
+                        .args(["--tier", tier.cli_name()]);
+                    if !config.launch.gpu_adapter.trim().is_empty()
+                        && !config.launch.gpu_adapter.trim().eq_ignore_ascii_case("auto")
+                    {
+                        let token = hw
+                            .active_gpu_index
+                            .map(|i| format!("#{i}"))
+                            .unwrap_or_else(|| config.launch.gpu_adapter.trim().to_owned());
+                        pcmd.env("LARP_ADAPTER", token);
+                    }
+                    let safe_pipe_threads = modern_safe_threads(hw.total_ram_bytes, hw.logical_cores, jobs);
+                    pcmd.args(["--threads", &safe_pipe_threads.to_string()]);
+                    pcmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                    emit_console(
+                        &app,
+                        format!(
+                            "[reMono Modern] Passo 2/2 — Aquecendo pipelines D3D12 ({}, {safe_pipe_threads} threads · RAM segura) dentro do Launcher...",
+                            tier.label_pt()
+                        ),
+                    );
+                    let mut pchild = pcmd.spawn().context("Falha ao iniciar reMono-modern.exe prepare-pipelines")?;
+                    let pout = pchild.stdout.take();
+                    let perr = pchild.stderr.take();
+                    if let Some(err_stream) = perr {
+                        let app_err = app.clone();
+                        thread::spawn(move || {
+                            for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                                emit_console(&app_err, line);
+                            }
+                        });
+                    }
+                    {
+                        active.lock().unwrap().child = Some(pchild);
+                    }
+                    let t1 = Instant::now();
+                    let mut last_done = 0u64;
+                    let mut last_total = 0u64;
+                    if let Some(out) = pout {
+                        for line in BufReader::new(out).lines().map_while(Result::ok) {
+                            if let Some(rest) = line.strip_prefix("PIPE_PROGRESS ") {
+                                let mut done = 0u64;
+                                let mut total = 0u64;
+                                let mut pct = 0u64;
+                                for kv in rest.split_whitespace() {
+                                    if let Some((k, v)) = kv.split_once('=') {
+                                        match k {
+                                            "done" => done = v.parse().unwrap_or(0),
+                                            "total" => total = v.parse().unwrap_or(0),
+                                            "pct" => pct = v.parse().unwrap_or(0),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                last_done = done;
+                                last_total = total;
+                                let dt = t1.elapsed().as_secs_f64().max(0.05);
+                                let rate = done as f64 / dt;
+                                let eta = (rate > 0.1 && total > done).then(|| ((total - done) as f64 / rate) as u64);
+                                set_taskbar_progress(&app, ProgressBarStatus::Normal, Some(pct.min(100)));
+                                let _ = app.emit(
+                                    "shader-progress",
+                                    ShaderProgressEvent {
+                                        active: true,
+                                        phase: None,
+                                        tier,
+                                        stage: "warm".into(),
+                                        phase_title: format!(
+                                            "Passo 2/2 — Compilando pipelines D3D12 ({})...",
+                                            tier.label_pt()
+                                        ),
+                                        done,
+                                        total,
+                                        made: done,
+                                        cached: 0,
+                                        failed: 0,
+                                        rate_per_sec: rate,
+                                        eta_seconds: eta,
+                                        finished: false,
+                                        error: None,
+                                    },
+                                );
+                            } else {
+                                emit_console(&app, line);
+                            }
+                        }
+                    }
+                    let pstatus = {
+                        let mut st = active.lock().unwrap();
+                        let s = st.child.as_mut().and_then(|c| c.wait().ok());
+                        st.child = None;
+                        s
+                    };
+                    if active.lock().unwrap().cancelled {
+                        save_modern_checkpoint(
+                            &cache_dir,
+                            &CompilerCheckpoint {
+                                tier,
+                                stage: "warm".into(),
+                                done: last_done,
+                                total: last_total,
+                                made: last_done,
+                                cached: 0,
+                                failed: 0,
+                                completed: false,
+                            },
+                        );
+                        emit_console(&app, "[reMono Modern] Compilação de pipelines pausada pelo usuário (progresso salvo).");
+                        return Ok(());
+                    }
+                    ensure!(
+                        pstatus.is_some_and(|s| s.success()),
+                        "reMono-modern prepare-pipelines encerrou com erro"
+                    );
+                    write_cache_version(&cache_dir);
+                    save_modern_checkpoint(
+                        &cache_dir,
+                        &CompilerCheckpoint {
+                            tier,
+                            stage: "done".into(),
+                            done: last_done.max(last_total),
+                            total: last_total.max(last_done),
+                            made: last_done,
+                            cached: 0,
+                            failed: 0,
+                            completed: true,
+                        },
+                    );
+                    emit_console(&app, "[reMono Modern] Shaders e pipelines D3D12 prontos para jogar!");
+                    Ok(())
+                })();
+                let cancelled = {
+                    let mut st = active.lock().unwrap();
+                    st.running = false;
+                    st.child = None;
+                    st.cancelled
+                };
+                let err = run_result.err().map(|e| format!("{e:#}"));
+                set_taskbar_progress(
+                    &app,
+                    if err.is_some() { ProgressBarStatus::Error } else { ProgressBarStatus::None },
+                    err.is_some().then_some(100),
+                );
+                let _ = app.emit(
+                    "shader-progress",
+                    ShaderProgressEvent {
+                        active: false,
+                        phase: None,
+                        tier,
+                        stage: if err.is_some() { "error" } else if cancelled { "paused" } else { "done" }.into(),
+                        phase_title: if err.is_some() {
+                            "Erro ao preparar render.pack do Motor Modern".into()
+                        } else if cancelled {
+                            "Preparo cancelado pelo usuário".into()
+                        } else {
+                            "render.pack do Motor Modern pronto para jogar!".into()
+                        },
+                        done: u64::from(!cancelled),
+                        total: u64::from(!cancelled),
+                        made: 0,
+                        cached: 0,
+                        failed: 0,
+                        rate_per_sec: 0.0,
+                        eta_seconds: Some(0),
+                        finished: err.is_none() && !cancelled,
+                        error: err,
+                    },
+                );
+            });
+            return Ok(());
+        }
+        let legacy_exe = inv
+            .legacy
+            .exe_path
+            .clone()
+            .unwrap_or_else(|| config.paths.larp_exe.clone());
+        ensure!(legacy_exe.is_file(), "reMono.exe não encontrado.");
+        let mut config = config;
+        config.paths.larp_exe = legacy_exe;
+        config.paths.cache_dir = inv.legacy.cache_dir;
 
         let active = self.active.clone();
         {
@@ -1931,5 +2629,47 @@ mod tests {
         assert_eq!(amd_rt_before, shader_replace_fingerprint_inner(Some(&sr), false, false));
         assert_eq!(non_rt_before, shader_replace_fingerprint_inner(Some(&sr), true, false));
         assert_ne!(nv_rt_before, shader_replace_fingerprint_inner(Some(&sr), false, true));
+    }
+
+    #[test]
+    fn modern_verify_repair_and_reset_handle_packs_and_pc_blobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache-modern");
+        let pc_dir = cache.join("pipelines").join("pc");
+        fs::create_dir_all(&pc_dir).unwrap();
+        // Truncated render.pack (< 1 MiB) + corrupt tiny blob + valid blob + temp leftover + checkpoint.
+        fs::write(cache.join("render.pack"), b"tiny-bad-pack").unwrap();
+        fs::write(cache.join("render.pack.tmp"), b"leftover").unwrap();
+        fs::write(pc_dir.join("bad.pso"), b"short").unwrap();
+        fs::write(pc_dir.join("good.pso"), vec![0xABu8; 128]).unwrap();
+        fs::write(modern_checkpoint_path(&cache), b"{}").unwrap();
+
+        let rep = verify_cache(&cache).unwrap();
+        assert_eq!(rep.total_shaders, 1);
+        assert_eq!(rep.corrupt_shaders, 1);
+        assert_eq!(rep.total_blobs, 2);
+        assert_eq!(rep.corrupt_blobs, 1);
+        assert_eq!(rep.temp_leftovers, 1);
+
+        let fixed = repair_cache(&cache).unwrap();
+        assert_eq!(fixed.removed_corrupt_dxils, 2); // bad render.pack + render.pack.tmp
+        assert_eq!(fixed.removed_corrupt_blobs, 1);
+        assert!(!cache.join("render.pack").exists());
+        assert!(!cache.join("render.pack.tmp").exists());
+        assert!(!pc_dir.join("bad.pso").exists());
+        assert!(pc_dir.join("good.pso").is_file());
+
+        reset_progress(&cache).unwrap();
+        assert!(!modern_checkpoint_path(&cache).exists());
+    }
+
+    #[test]
+    fn modern_safe_threads_caps_parallelism_by_system_ram() {
+        let gb = |n: u64| Some(n * 1_073_741_824);
+        assert_eq!(modern_safe_threads(gb(8), 16, None), 2);
+        assert_eq!(modern_safe_threads(gb(16), 16, None), 4);
+        assert_eq!(modern_safe_threads(gb(24), 16, None), 6);
+        assert_eq!(modern_safe_threads(gb(64), 16, None), 12);
+        assert_eq!(modern_safe_threads(gb(16), 16, Some(10)), 10);
     }
 }

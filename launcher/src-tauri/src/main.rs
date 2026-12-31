@@ -5,6 +5,7 @@ mod bindings;
 mod catalog_predictor;
 mod config;
 mod discord_rpc;
+mod engines;
 mod hardware;
 mod mods;
 mod pcsetup;
@@ -45,6 +46,7 @@ struct Prewarmed {
     settings: Values,
     settings_mtime: u64,
     shader_cache: shaders::ShaderCacheStatus,
+    engines: engines::EngineInventory,
 }
 
 fn build_prewarmed(base: &Path) -> Prewarmed {
@@ -52,7 +54,7 @@ fn build_prewarmed(base: &Path) -> Prewarmed {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(base), Some(format!("{error:#}"))),
     };
-    let hardware = hardware::detect();
+    let hardware = hardware::detect_for_adapter(&config.launch.gpu_adapter);
     let (settings, settings_mtime) = match config::data_dir(&config.paths.data_dir) {
         Ok(dir) => (
             settings::load(&dir).unwrap_or_default(),
@@ -60,7 +62,8 @@ fn build_prewarmed(base: &Path) -> Prewarmed {
         ),
         Err(_) => (Values::new(), 0),
     };
-    let shader_cache = shaders::quick_cache_status(base, &config.paths.cache_dir);
+    let engines = engines::detect_inventory(base, &config, &hardware);
+    let shader_cache = shaders::quick_cache_status_for_config(base, &config);
     Prewarmed {
         config,
         notice,
@@ -68,6 +71,7 @@ fn build_prewarmed(base: &Path) -> Prewarmed {
         settings,
         settings_mtime,
         shader_cache,
+        engines,
     }
 }
 
@@ -91,7 +95,14 @@ struct Bootstrap {
     settings: Values,
     settings_mtime: u64,
     shader_cache: shaders::ShaderCacheStatus,
+    engines: engines::EngineInventory,
     custom_profiles: Vec<Option<config::CustomProfileInfo>>,
+}
+
+#[tauri::command]
+fn engine_inventory(state: State<'_, Launcher>, config: Config) -> engines::EngineInventory {
+    let hw = hardware::detect_for_adapter(&config.launch.gpu_adapter);
+    engines::detect_inventory(&state.base, &config, &hw)
 }
 
 #[tauri::command]
@@ -120,13 +131,14 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         settings: pre.settings,
         settings_mtime: pre.settings_mtime,
         shader_cache: pre.shader_cache,
+        engines: pre.engines,
         custom_profiles: config::list_custom_profiles(&state.base),
     }
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+fn hardware_info(gpu_adapter: Option<String>) -> hardware::Hardware {
+    hardware::detect_for_adapter(gpu_adapter.as_deref().unwrap_or("auto"))
 }
 
 #[tauri::command]
@@ -193,9 +205,18 @@ fn reset_bindings(
     reply(bindings::save(&target, bindings::Bindings::default()))
 }
 
-fn ensure_play_ready(_base: &Path, config: &Config) -> Result<()> {
+fn ensure_play_ready(base: &Path, config: &Config) -> Result<()> {
+    let hw = hardware::detect();
+    let inv = engines::detect_inventory(base, config, &hw);
+    if inv.effective == engines::EngineKind::Modern {
+        ensure!(
+            shaders::has_modern_pack_ready(&inv.modern.cache_dir),
+            "Preparação obrigatória pendente (Motor Modern): abra a aba Shaders & Updates e gere o render.pack antes de jogar pela primeira vez."
+        );
+        return Ok(());
+    }
     ensure!(
-        shaders::has_minimum_shaders_fast(&config.paths.cache_dir),
+        shaders::has_minimum_shaders_fast(&inv.legacy.cache_dir),
         "Preparação obrigatória de shaders pendente: abra a aba Shaders & Updates e compile pelo menos o nível Rápido (Obrigatório) antes de jogar pela primeira vez."
     );
     Ok(())
@@ -256,22 +277,30 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
 async fn shader_cache_status(
     state: State<'_, Launcher>,
     cache_dir: PathBuf,
+    config: Option<Config>,
 ) -> Reply<shaders::ShaderCacheStatus> {
     let base = state.base.clone();
-    async_runtime::spawn_blocking(move || shaders::cache_status(&base, &cache_dir))
-        .await
-        .map_err(|error| error.to_string())
+    async_runtime::spawn_blocking(move || match config {
+        Some(cfg) => shaders::cache_status_for_config(&base, &cfg),
+        None => shaders::cache_status(&base, &cache_dir),
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn shader_cache_quick(
     state: State<'_, Launcher>,
     cache_dir: PathBuf,
+    config: Option<Config>,
 ) -> Reply<shaders::ShaderCacheStatus> {
     let base = state.base.clone();
-    async_runtime::spawn_blocking(move || shaders::quick_cache_status(&base, &cache_dir))
-        .await
-        .map_err(|error| error.to_string())
+    async_runtime::spawn_blocking(move || match config {
+        Some(cfg) => shaders::quick_cache_status_for_config(&base, &cfg),
+        None => shaders::quick_cache_status(&base, &cache_dir),
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -301,23 +330,47 @@ fn stop_shader_compile(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.shader_compiler.stop())
 }
 
+fn resolve_effective_cache_for_cmd(base: &Path, cache_dir: PathBuf, config: Option<Config>) -> PathBuf {
+    let Some(cfg) = config else {
+        return cache_dir;
+    };
+    let hw = hardware::detect_for_adapter(&cfg.launch.gpu_adapter);
+    let inv = engines::detect_inventory(base, &cfg, &hw);
+    engines::effective_cache_dir(base, &cfg, inv.effective)
+}
+
 #[tauri::command]
-async fn verify_shader_cache(cache_dir: PathBuf) -> Reply<shaders::CacheVerifyReport> {
-    async_runtime::spawn_blocking(move || reply(shaders::verify_cache(&cache_dir)))
+async fn verify_shader_cache(
+    state: State<'_, Launcher>,
+    cache_dir: PathBuf,
+    config: Option<Config>,
+) -> Reply<shaders::CacheVerifyReport> {
+    let target = resolve_effective_cache_for_cmd(&state.base, cache_dir, config);
+    async_runtime::spawn_blocking(move || reply(shaders::verify_cache(&target)))
         .await
         .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-async fn repair_shader_cache(cache_dir: PathBuf) -> Reply<shaders::CacheRepairReport> {
-    async_runtime::spawn_blocking(move || reply(shaders::repair_cache(&cache_dir)))
+async fn repair_shader_cache(
+    state: State<'_, Launcher>,
+    cache_dir: PathBuf,
+    config: Option<Config>,
+) -> Reply<shaders::CacheRepairReport> {
+    let target = resolve_effective_cache_for_cmd(&state.base, cache_dir, config);
+    async_runtime::spawn_blocking(move || reply(shaders::repair_cache(&target)))
         .await
         .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn reset_shader_progress(cache_dir: PathBuf) -> Reply<()> {
-    reply(shaders::reset_progress(&cache_dir))
+fn reset_shader_progress(
+    state: State<'_, Launcher>,
+    cache_dir: PathBuf,
+    config: Option<Config>,
+) -> Reply<()> {
+    let target = resolve_effective_cache_for_cmd(&state.base, cache_dir, config);
+    reply(shaders::reset_progress(&target))
 }
 
 #[tauri::command]
@@ -470,13 +523,54 @@ async fn install_release_tag(
 
 #[tauri::command]
 async fn check_update(
+    state: State<'_, Launcher>,
     git_url: Option<String>,
     include_prereleases: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
+    let base = state.base.clone();
     let beta = include_prereleases.unwrap_or(false);
-    async_runtime::spawn_blocking(move || reply(updater::check(git_url.as_deref(), beta)))
-        .await
-        .map_err(|error| error.to_string())?
+    async_runtime::spawn_blocking(move || {
+        reply(updater::check_for_base(Some(&base), git_url.as_deref(), beta))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn install_update_component(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    git_url: Option<String>,
+    include_prereleases: Option<bool>,
+    tag: Option<String>,
+    component: String,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    let beta = include_prereleases.unwrap_or(false);
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Outra instalação ou atualização já está em andamento."))?;
+            ensure!(
+                !state.runner.busy() && !state.shader_compiler.busy(),
+                "Feche o jogo e a compilação de shaders antes de atualizar componentes do reMono."
+            );
+            updater::install_component(
+                &app,
+                &state.base,
+                &larp_exe,
+                git_url.as_deref(),
+                beta,
+                tag.as_deref(),
+                &component,
+            )
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1310,6 +1404,8 @@ fn main() {
                 .and_then(|exe| exe.parent().map(Path::to_owned));
             let portable = exe_dir.filter(|dir| {
                 dir.join("reMono.exe").is_file()
+                    || dir.join("engines").join("modern").join("reMono-modern.exe").is_file()
+                    || dir.join("engines").join("legacy").join("reMono.exe").is_file()
                     || dir.join("larp.exe").is_file()
                     || dir.join("game-dir.txt").is_file()
                     || dir.join("launcher-config.json").is_file()
@@ -1352,6 +1448,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            engine_inventory,
             hardware_info,
             check_path,
             save_config,
@@ -1380,6 +1477,7 @@ fn main() {
             import_runtime,
             check_update,
             install_update,
+            install_update_component,
             list_releases,
             install_release_tag,
             list_mods,

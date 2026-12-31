@@ -143,6 +143,7 @@ const WARM_RAM_PROFILES: { id: string; label: string; hintPt: string; hintEn: st
 const NR_SCALES = ['100%', '75%', '50%', '25%']
 
 const SUPPORTED_RESOLUTIONS: [string, number, number][] = [
+  ['5120x2880', 5120, 2880],
   ['3840x2400', 3840, 2400],
   ['3840x2160', 3840, 2160],
   ['3440x1440', 3440, 1440],
@@ -158,6 +159,62 @@ const SUPPORTED_RESOLUTIONS: [string, number, number][] = [
   ['1024x576', 1024, 576],
   ['960x540', 960, 540],
 ]
+
+function parseResolutionDims(res: string): [number, number] | null {
+  const m = /^(\d+)x(\d+)$/i.exec(res.trim())
+  if (!m) return null
+  const w = Number(m[1])
+  const h = Number(m[2])
+  return w > 0 && h > 0 ? [w, h] : null
+}
+
+function aspectLabel(w: number, h: number): string {
+  const r = w / h
+  if (Math.abs(r - 16 / 9) < 0.04) return '16:9'
+  if (Math.abs(r - 16 / 10) < 0.04) return '16:10'
+  if (Math.abs(r - 21 / 9) < 0.08) return '21:9'
+  if (Math.abs(r - 32 / 9) < 0.12) return '32:9'
+  if (Math.abs(r - 4 / 3) < 0.04) return '4:3'
+  return `${r.toFixed(2)}:1`
+}
+
+/** Filters resolution choices in Simple mode to the monitor's own aspect ratio (preventing black bars). */
+function filterResolutionsForMode(
+  all: string[],
+  selected: string,
+  hw: Hardware | null,
+  advanced: boolean,
+): string[] {
+  if (advanced || !hw?.desktopWidth || !hw?.desktopHeight) return all
+  const dw = hw.desktopWidth
+  const dh = hw.desktopHeight
+  const monAspect = dw / dh
+  return all.filter((r) => {
+    if (r === 'default' || r === selected) return true
+    const dims = parseResolutionDims(r)
+    if (!dims) return true
+    const [w, h] = dims
+    // In Simple mode, avoid black bars (different aspect ratio) and avoid extreme sub-720p / 5K options unless monitor is <720p.
+    const sameAspect = Math.abs(w / h - monAspect) / monAspect <= 0.06
+    const reasonableBounds = (dh < 720 || h >= 720) && w <= Math.max(dw, 3840)
+    return sameAspect && reasonableBounds
+  })
+}
+
+function aspectMismatchNote(res: string, hw: Hardware | null, lang: 'pt-BR' | 'en'): string | null {
+  if (!res || res === 'default' || !hw?.desktopWidth || !hw?.desktopHeight) return null
+  const dims = parseResolutionDims(res)
+  if (!dims) return null
+  const [w, h] = dims
+  const monAspect = hw.desktopWidth / hw.desktopHeight
+  const resAspect = w / h
+  if (Math.abs(resAspect - monAspect) / monAspect <= 0.04) return null
+  const resLbl = aspectLabel(w, h)
+  const monLbl = aspectLabel(hw.desktopWidth, hw.desktopHeight)
+  return lang === 'en'
+    ? `Aspect ratio mismatch (${resLbl} on your ${monLbl} monitor) — may show black bars. Use Auto / Monitor or a ${monLbl} resolution to fill the screen.`
+    : `Proporção diferente do monitor (${resLbl} em tela ${monLbl}) — pode gerar bordas pretas. Use Auto / Monitor ou uma resolução ${monLbl} para preencher a tela.`
+}
 
 function resolveAutoResolution(
   configured: string,
@@ -192,6 +249,11 @@ function formatResolutionOption(r: string, lang: 'pt-BR' | 'en', resolvedAuto?: 
     return lang === 'en'
       ? '2560×1440 · 1440p (Xbox Series S Output)'
       : '2560×1440 · 1440p (Saída Xbox Series S)'
+  }
+  if (r === '5120x2880') {
+    return lang === 'en'
+      ? '5120×2880 · 5K (Ultra High-Res · Advanced)'
+      : '5120×2880 · 5K (Ultra Alta Resolução · Avançado)'
   }
   if (r === '3840x2160') {
     return lang === 'en'
@@ -515,13 +577,14 @@ export function classifyGpuComputeTier(hw: Hardware | null): GpuComputeTier {
   const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
   const name = (hw?.gpu ?? '').toLowerCase()
 
-  // Entry / legacy compute GPUs: cap at 720p + 30 FPS even on 1080p/1440p/4K displays.
+  // Entry / legacy compute GPUs: optimized Series S preset (1080p output + ~720p upscaled render,
+  // or monitor native if <1080p) with zero-visual-loss GPU trims.
   if (vramGb < 5.5) return 'entry'
   const isEntryGpu =
-    /\bgtx\s*(?:7\d{2}|9\d{2}|10[356]0|16[35]0)\b/.test(name) ||
+    /\bgtx\s*(?:7\d{2}|9\d{2}|10[356]0|16[356]0)\b/.test(name) ||
     /\bgt\s*10\d{2}\b|\bmx\s*\d{3}\b|\brtx\s*2050\b/.test(name) ||
     (/\brtx\s*3050\b/.test(name) && vramGb < 7.0) ||
-    /\brx\s*(?:4[678]0|5[456789]0|5500|6400|6500)\b|\br[79]\s|\bvega\s*(?:8|11|56)\b/.test(name) ||
+    /\brx\s*(?:4[678]0|5[456789]0|5500|5600|6400|6500)\b|\br[79]\s|\bvega\s*(?:8|11|56)\b/.test(name) ||
     /\barc(?:\(tm\))?\s*a3\d{2}\b|\buhd\b|\biris\b/.test(name)
   if (isEntryGpu) return 'entry'
 
@@ -604,6 +667,7 @@ export const ENTRY_GPU_OPT_SETTINGS: Record<string, string> = {
   vehicle_hd_count: '1',
   volumetrics_quality: 'low',
   volumetrics_lighting_quality: 'low',
+  volumetrics_raymarch_quality: 'low',
   volumetrics_raymarch_resolution_unclamped: 'off',
   water_quality: 'low',
   water_lighting_quality: 'low',
@@ -614,6 +678,10 @@ export const ENTRY_GPU_OPT_SETTINGS: Record<string, string> = {
   water_reflection_res_x: '256',
   water_reflection_res_y: '128',
   mirror_quality: 'low',
+  lens_flares_screen_res_div_exponent: '1',
+  rt_dynamic_shadows: 'off',
+  people_texture_limit: 'medium',
+  people_props_texture_limit: 'medium',
   depth_of_field: 'off',
   heat_haze: 'off',
 }
@@ -656,11 +724,34 @@ export function computeRecommendedPresetPlan(
   if (computeTier === 'entry') {
     const is4Gb = vramGb < 5.5
     const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
-    const res = '1280x720'
-    const entryUpMode = isLegacy4Gb ? 'performance' : 'quality'
-    const entryUpDisp = isLegacy4Gb ? 'Performance (50%)' : 'Quality (67%)'
+    // Output = 1920x1080 on >=1080p displays (internal 1280x720 via Quality 67%, or 1120x624 Balanced on 4GB legacy).
+    // On <1080p displays (e.g. 1664x936, 1600x900, 1366x768, 1280x720), stay at safe monitor-fitting TITLE_SIZES
+    // while keeping internal render near ~720p and avoiding Series S non-DLSS Native pool-overflow bugs.
+    const monitorBelow1080 = dw < 1920 || dh < 1080
+    const resolvedSmall = resolveAutoResolution('default', 'series-s', false, hw)
+    const res = monitorBelow1080
+      ? (resolvedSmall !== 'default' ? resolvedSmall : '1280x720')
+      : '1920x1080'
+    const resMatch = /^(\d+)x(\d+)$/.exec(res)
+    const outW = resMatch ? Number(resMatch[1]) : 1920
+    const entryUpMode =
+      outW >= 1920
+        ? (isLegacy4Gb ? 'balanced' : 'quality')
+        : outW >= 1600
+          ? 'ultra quality'
+          : supportsDlss
+            ? 'native'
+            : 'ultra quality'
+    const entryUpDisp =
+      entryUpMode === 'native'
+        ? 'Native (100%)'
+        : entryUpMode === 'ultra quality'
+          ? 'Ultra Quality (77%)'
+          : entryUpMode === 'balanced'
+            ? 'Balanced (58%)'
+            : 'Quality (67%)'
     const intHint = estimateInternalResText(res, upscalerDisp, entryUpMode, lang)
-    const resDisp = `1280×720 (720p HD · ${intHint})`
+    const resDisp = `${res.replace('x', '×')} (${outW >= 1920 ? '1080p Full HD' : en ? 'Monitor Native' : 'Nativa Monitor'} · ${intHint})`
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const texVal = isLegacy4Gb ? '2 levels down' : '1 level down'
     const texDisp = isLegacy4Gb
@@ -669,10 +760,11 @@ export function computeRecommendedPresetPlan(
         ? en ? '1 level down (-1) · Crisp + 16 MiB Heaps' : '1 nível abaixo (-1) · Nítido + Blocos 16 MiB'
         : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
     const entryStreamBudget = is4Gb ? null : 2800
-    const drawVal = isLegacy4Gb ? '50%' : is4Gb ? 'default' : '50%'
-    const trafficVal = isLegacy4Gb ? '40%' : is4Gb ? '25%' : '40%'
-    const crowdVal = isLegacy4Gb ? '40%' : is4Gb ? '25%' : '40%'
-    const densityDisp = isLegacy4Gb ? '50% / 40% / 40%' : is4Gb ? '100% / 25% / 25%' : '50% / 40% / 40%'
+    const drawVal = isLegacy4Gb ? '60%' : is4Gb ? '65%' : '75%'
+    const trafficVal = isLegacy4Gb ? '45%' : is4Gb ? '50%' : '60%'
+    const crowdVal = isLegacy4Gb ? '45%' : is4Gb ? '50%' : '60%'
+    const densityDisp = `${drawVal} / ${trafficVal} / ${crowdVal}`
+    const entryCap = isLegacy4Gb ? '30' : '60'
     const entryLowVramFg = is4Gb && includeFg
     const entryPreload = 'drawn'
     const entryReflex = includeFg ? (isNvidia ? 'on' : 'off') : 'off'
@@ -683,21 +775,21 @@ export function computeRecommendedPresetPlan(
     return {
       tier: '4gb',
       tierLabel: isLegacy4Gb
-        ? en ? 'Entry Legacy GPU (4 GB) · Ultra-Compact 720p Performance' : 'GPU Legada de Entrada (4 GB) · Ultra-Compacto 720p Performance'
+        ? en ? 'Entry Legacy GPU (4 GB) · 1080p Output / ~624p Balanced' : 'GPU Legada de Entrada (4 GB) · Saída 1080p / ~624p Balanced'
         : is4Gb
-          ? en ? 'Entry GPU (4 GB Native Mesh) · Crisp 720p Quality (-1 Textures)' : 'GPU de Entrada (4 GB Mesh Nativo) · 720p Quality Nítido (Texturas -1)'
-          : en ? 'Entry / Legacy GPU · Balanced 720p (-1 Textures)' : 'GPU de Entrada / Legada · 720p Equilibrado (Texturas -1)',
+          ? en ? 'Entry GPU (4 GB Native Mesh) · Crisp 1080p / 720p Quality (-1 Textures)' : 'GPU de Entrada (4 GB Mesh Nativo) · 1080p / 720p Quality Nítido (Texturas -1)'
+          : en ? 'Entry / 6 GB GPU · Crisp 1080p Output / 720p Quality (-1 Textures)' : 'GPU de Entrada / 6 GB · Saída 1080p / 720p Quality Nítido (Texturas -1)',
       tierNote: isLegacy4Gb
         ? en
-          ? '720p + Performance upscaling (640×368 internal) cuts GPU pixel load by 42% vs Quality, Textures -2 keeps streamed textures + Mesh Emulation inside 4 GB VRAM, Draw 50% / Traffic 35% / Crowd 35% + DoF/Heat Haze/Motion Blur/Water SSR off cuts draw pressure, Reflex Off + Frame Latency 2 maximizes native FPS, and Low-VRAM FG headroom activates automatically if you opt into FG 2×.'
-          : '720p + upscaling Performance (640×368 interno) reduz em 42% a carga de pixels na GPU frente ao Quality, Texturas -2 mantém texturas + Emulação Mesh dentro de 4 GB de VRAM, Distância 50% / Trânsito 35% / Multidão 35% + DoF/Heat Haze/Motion Blur/Water SSR desligados reduz draw calls, Reflex Off + Frame Latency 2 maximiza FPS nativo, e o Modo Low-VRAM FG ativa automaticamente se você ligar o FG 2×.'
+          ? '1080p UI/output (or native <1080p) with Balanced upscaling (~1120×624 internal) keeps sharp edges without sub-500p blur, Textures -2 + medium NPC limits fit 4 GB + Mesh Emulation, Draw 60% / Traffic 45% / Crowd 45% + zero-loss GPU trims cut GPU load, Reflex Off + Frame Latency 2 maximizes native FPS, and Low-VRAM FG headroom activates automatically if you opt into FG 2×.'
+          : 'Saída 1080p (ou nativa <1080p) com upscaling Balanced (~1120×624 interno) mantém nitidez sem borrão sub-500p, Texturas -2 + limite médio em NPCs cabe em 4 GB + Emulação Mesh, Distância 60% / Trânsito 45% / Multidão 45% + cortes sem perda visual aliviam a GPU, Reflex Off + Frame Latency 2 maximiza FPS nativo, e Low-VRAM FG ativa automaticamente se você ligar FG 2×.'
         : is4Gb
           ? en
-            ? '720p + Quality upscaling (848×480 internal) with crisp Textures -1 (fits 4 GB cleanly thanks to 16 MiB compact heaps), full 100% Draw Distance (zero pop-in) with light Traffic/Crowd (25%), DoF/Heat Haze/Motion Blur/Water SSR off, Reflex Off + Frame Latency 2 for max native FPS, and automatic Low-VRAM FG headroom if you enable FG 2×. (Tip: for raw native 720p without FSR, set Upscaler = Off and TAA = 0.)'
-            : '720p + upscaling Quality (848×480 interno) com Texturas -1 nítidas (cabe em 4 GB com folga graças aos blocos compactos de 16 MiB), Distância 100% (sem pop-in) com Trânsito/Multidão leves (25%), DoF/Heat Haze/Motion Blur/Water SSR desligados, Reflex Off + Frame Latency 2 para máximo FPS nativo e Low-VRAM FG automático ao ligar FG 2×. (Dica: para 720p nativo sem FSR, use Upscaler = Desligado e TAA = 0.)'
+            ? 'Crisp 1080p output (or safe monitor native <1080p) with 720p internal rendering via Quality (67%), Textures -1 + medium NPC limits + Sharper Textures (16× aniso) for sharp visuals inside 4 GB VRAM (native Mesh Shaders), balanced city density (65% / 50% / 50%), zero-loss volumetrics/water/POM trims, Reflex Off + Frame Latency 2 for max native FPS, and automatic Low-VRAM FG if you opt into FG 2×.'
+            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 720p via Quality (67%), Texturas -1 + limite médio em NPCs + Texturas mais nítidas (16× aniso) mantendo alta fidelidade dentro de 4 GB de VRAM (Mesh Shaders nativos), densidade equilibrada (65% / 50% / 50%), cortes sem perda visual em volumétricos/água/POM, Reflex Off + Frame Latency 2 para máximo FPS nativo e Low-VRAM FG automático ao ligar FG 2×.'
           : en
-            ? '720p output + Quality upscaling (848×480 internal) with Textures -1, a 2.8 GB streaming pool cap (prevents 6 GB VRAM spill to PCIe RAM), lighter traffic/draw, Reflex Off + Frame Latency 2 (native), and Motion Blur/DoF/Heat Haze/Water SSR off gives far higher FPS and stable pacing on legacy/entry GPUs.'
-            : 'Saída 720p + upscaling Quality (848×480 interno) com Texturas -1, limite de 2,8 GB no pool de streaming (evita estouro de VRAM de 6 GB para a RAM via PCIe), densidade reduzida, Reflex Off + Frame Latency 2 (nativo) e Motion Blur/DoF/Heat Haze/Water SSR desligados entrega muito mais FPS e fluidez estável em GPUs de entrada/legadas.',
+            ? 'Crisp 1080p output (or safe monitor native <1080p) with 1280×720 internal rendering via Quality (67%), Textures -1 + 16× Sharper Textures + medium NPC limits, 2.8 GB streaming pool cap (zero 6 GB PCIe spill), balanced city density (75% / 60% / 60%), zero-loss volumetrics/water/POM/flare trims, and Reflex Off + Frame Latency 2 for maximum native FPS on GTX 1660S / 6 GB entry GPUs.'
+            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 1280×720 via Quality (67%), Texturas -1 + Texturas mais nítidas (16× aniso) + limite médio em NPCs, limite de 2,8 GB no pool de streaming (zero estouro de VRAM de 6 GB via PCIe), cidade viva (75% / 60% / 60%), cortes sem perda visual em volumétricos/água/POM/flares e Reflex Off + Frame Latency 2 para máximo FPS nativo em GTX 1660S e GPUs 6 GB.' ,
       launch: {
         console: 'series-s',
         resolution: res,
@@ -713,18 +805,19 @@ export function computeRecommendedPresetPlan(
       settings: {
         upscaler,
         upscaler_mode: entryUpMode,
-        upscaler_sharpening: 'default',
+        upscaler_sharpening: '0.5',
         upscaler_sharpener: 'default',
         scaling_mode: 'default',
         taa: 'default',
         hdr: 'default',
         texture_detail: texVal,
+        sharper_textures: 'on',
         draw_scale: drawVal,
         traffic_density: trafficVal,
         crowd_density: crowdVal,
         motion_blur: 'off',
         ...ENTRY_GPU_OPT_SETTINGS,
-        frame_rate: '30',
+        frame_rate: entryCap,
         frame_generation: fgMode,
         frame_generator: fgGen,
         reflex: entryReflex,
@@ -751,7 +844,7 @@ export function computeRecommendedPresetPlan(
           value: densityDisp,
           note: en ? 'Mission-safe' : 'Não afeta missões',
         },
-        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '30 FPS' },
+        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: `${entryCap} FPS` },
         { label: 'Frame Generation', value: entryFgRowValue },
         {
           label: en ? 'Reflex / Latency' : 'Reflex / Latência',
@@ -761,12 +854,12 @@ export function computeRecommendedPresetPlan(
               ? 'Reflex Off · Frame Latency 2 (Max Native FPS)'
               : 'Reflex Off · Frame Latency 2 (Máx. FPS Nativo)',
         },
-        { label: en ? 'DLSS 5 / Heavy PostFX' : 'DLSS 5 / Efeitos Pesados', value: en ? 'Off + Entry GPU Opts (Geom/Vol/Water · ~13% GPU)' : 'Desligado + Opts GPU Entrada (Geom/Vol/Água · ~13% GPU)' },
+        { label: en ? 'DLSS 5 / Heavy PostFX' : 'DLSS 5 / Efeitos Pesados', value: en ? 'Off + Entry GPU Opts (Vol/Water/POM/Flares · ~15%+ GPU)' : 'Desligado + Opts GPU Entrada (Vol/Água/POM/Flares · ~15%+ GPU)' },
         { label: en ? 'Shader Preload (RAM) / ReBAR' : 'Pré-carga na RAM / ReBAR', value: `${formatPreloadLabel(entryPreload, lang)} · ReBAR Auto (Off)` },
       ],
       toastMsg: en
-        ? `Entry GPU Recommended Preset applied (Series S · 720p · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`
-        : `Preset Recomendado GPU de Entrada aplicado (Series S · 720p · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · 30 FPS)!`,
+        ? `Entry GPU Recommended Preset applied (Series S · ${res.replace('x', '×')} · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · ${entryCap} FPS)!`
+        : `Preset Recomendado GPU de Entrada aplicado (Series S · ${res.replace('x', '×')} · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · ${entryCap} FPS)!`,
     }
   }
 
@@ -1585,6 +1678,80 @@ function renderImpactBadges(key: string, advanced: boolean, lang: 'pt-BR' | 'en'
     .join('')
 }
 
+function renderGpuAdapterSelect(s: AppState, lang: Lang): string {
+  const hw = s.hardware
+  if (!hw || !hw.gpus || hw.gpus.length === 0) return ''
+  const selected = s.config?.launch.gpuAdapter || 'auto'
+  const compiling = Boolean(s.shaderProgress?.active)
+  const autoGpu = hw.gpus.find((g) => !g.isIntegrated) ?? hw.gpus[0]
+  const fmtGpuOption = (g: (typeof hw.gpus)[number]) => {
+    const gb = g.vramBytes > 0 ? `${(g.vramBytes / 1073741824).toFixed(g.vramBytes < 2147483648 ? 1 : 0)} GB` : ''
+    const tags: string[] = []
+    if (gb) tags.push(gb)
+    tags.push(g.supportsMeshShaders ? 'Modern OK' : (lang === 'en' ? 'Legacy only' : 'Só Legado'))
+    if (g.isIntegrated) tags.push('iGPU')
+    return `${g.token} · ${g.name}${tags.length ? ` (${tags.join(' · ')})` : ''}`
+  }
+  const autoLabel =
+    lang === 'en'
+      ? `Automatic (${autoGpu ? autoGpu.name : 'Best GPU'})`
+      : `Automático (${autoGpu ? autoGpu.name : 'Melhor GPU'})`
+  return `
+    <select class="input" data-action="set-gpu-adapter" ${compiling ? 'disabled' : ''} style="min-width:260px;max-width:440px">
+      <option value="auto" ${selected === 'auto' ? 'selected' : ''}>${esc(autoLabel)}</option>
+      ${hw.gpus.map((g) => `<option value="${esc(g.token)}" ${selected === g.token ? 'selected' : ''}>${esc(fmtGpuOption(g))}</option>`).join('')}
+    </select>
+  `
+}
+
+function renderModernUnsupportedBanner(s: AppState, lang: Lang): string {
+  const inv = s.engines
+  if (!inv?.modernUnsupported) return ''
+  const body = lang === 'en' ? inv.modernWarningEn : inv.modernWarningPt
+  return `
+    <div class="banner danger" style="border-left:3px solid #f87171">
+      <div style="min-width:0;flex:1">
+        <h3>${lang === 'en' ? 'Unsupported GPU for Modern Engine' : 'GPU não suportada para o Motor Modern'}</h3>
+        <p>${esc(body ?? '')}</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn primary sm" data-action="set-engine-mode" data-value="legacy">${lang === 'en' ? 'Switch to Legacy (Recommended)' : 'Usar Legado (Recomendado)'}</button>
+        <button type="button" class="btn sm" data-action="set-engine-mode" data-value="auto">${lang === 'en' ? 'Back to Auto' : 'Voltar p/ Automático'}</button>
+      </div>
+    </div>
+  `
+}
+
+function renderMultiGpuHomeBanner(s: AppState, lang: Lang): string {
+  const hw = s.hardware
+  if (!hw?.multiGpu || hw.gpus.length < 2) return ''
+  const activeGpu = hw.gpus.find((g) => g.index === hw.activeGpuIndex) ?? hw.gpus[0]
+  const isIgpuActive = Boolean(activeGpu?.isIntegrated)
+  return `
+    <div class="banner ${isIgpuActive ? 'warn' : 'info'}" style="border-left:3px solid ${isIgpuActive ? '#fbbf24' : '#38bdf8'}">
+      <div style="min-width:0;flex:1">
+        <h3>${
+          lang === 'en'
+            ? `Multiple GPUs detected (${hw.gpus.length}) — verify your active GPU`
+            : `Múltiplas GPUs detectadas (${hw.gpus.length}) — verifique a GPU selecionada`
+        }</h3>
+        <p>${
+          isIgpuActive
+            ? lang === 'en'
+              ? `An integrated GPU (${esc(hw.gpu ?? '')}) is currently selected. Switch to your dedicated GPU below for full performance and proper engine auto-detection.`
+              : `Uma GPU integrada (${esc(hw.gpu ?? '')}) está selecionada no momento. Troque abaixo para sua GPU dedicada para desempenho total e detecção correta do motor.`
+            : lang === 'en'
+              ? `The Launcher bases Modern/Legacy auto-detection, shader packs, and game launch (LARP_ADAPTER) on the GPU selected here.`
+              : `O Launcher baseia a detecção Modern/Legado, compilação de shaders e execução do jogo (LARP_ADAPTER) na GPU escolhida aqui.`
+        }</p>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        ${renderGpuAdapterSelect(s, lang)}
+      </div>
+    </div>
+  `
+}
+
 function renderImpactLegend(lang: 'pt-BR' | 'en', showUntested = false): string {
   return `
     <div class="impact-legend">
@@ -1639,12 +1806,22 @@ function estimateVramUsage(s: AppState): VramEstimate {
     }
   }
   const outPixelsM = (outW * outH) / 1_000_000
-  const upscaler = (s.settings['upscaler'] ?? 'default').toLowerCase()
+  const upscalerRaw = (s.settings['upscaler'] ?? 'default').toLowerCase()
+  const effectiveUp =
+    upscalerRaw === 'default'
+      ? hw?.supportsDlss
+        ? 'dlss'
+        : (hw?.gpu ?? '').toLowerCase().includes('intel') &&
+            !(hw?.gpu ?? '').toLowerCase().includes('nvidia') &&
+            !(hw?.gpu ?? '').toLowerCase().includes('radeon')
+          ? 'xess'
+          : 'fsr'
+      : upscalerRaw
   const upMode = (s.settings['upscaler_mode'] ?? 'default').toLowerCase()
   let scale = 2 / 3
-  if (upscaler === 'off') {
+  if (effectiveUp === 'off') {
     scale = 1.0
-  } else if (upscaler !== 'default') {
+  } else {
     if (upMode === 'native') scale = 1.0
     else if (upMode === 'ultra quality' || upMode === 'ultra-quality') scale = 0.77
     else if (upMode === 'quality') scale = 2 / 3
@@ -1654,38 +1831,60 @@ function estimateVramUsage(s: AppState): VramEstimate {
   }
   const renderPixelsM = outPixelsM * scale * scale
 
-  // 1. Base engine, geometry, buffers, targets & driver/PSO footprint
-  const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
-  let baseGb = seriesS ? 1.55 : isPs5Pro ? 2.8 : 2.25
+  const settingVal = (k: string) => (s.settings[k] ?? 'default').toLowerCase()
+  const isModernEngine =
+    s.engines?.effective === 'modern' ||
+    (cfg.launch.engineMode === 'modern' && hw?.supportsMeshShaders !== false)
+
+  // 1. Base engine, geometry, Title Memory Copies, Driver/Unpooled, Heaps Free Space & render targets
+  // Calibrated to v1.3.3–v1.3.6 / v2.0 measured gameplay peaks (4 GB, RX 5700 8 GB, RTX 5070 Ti 16 GB).
+  let baseGb = seriesS ? 2.05 : 2.5
   if (ultraTight) {
     // 4 GB ultra-tight mode spills Title Memory Copies & overflow geometry to PC RAM (L0)
-    baseGb -= 0.78
+    baseGb -= 0.95
   }
-  const targetsGb = 0.42 + outPixelsM * 0.14 + renderPixelsM * 0.24
+  const targetsGb = 0.42 + outPixelsM * 0.17 + renderPixelsM * 0.3
   const preload = (cfg.launch.preloadNoDepth || hw?.recommendedPreload || 'auto').toLowerCase()
   const psoGb =
     preload === 'off' || preload === 'drawn' || ultraTight
       ? 0.2
       : preload === 'all' || preload === 'force'
-        ? 0.42
+        ? 0.45
         : 0.32
+  // ReBAR Direct Slab keeps mapped upload/copy slabs resident in dedicated VRAM (never reduces VRAM).
   const rb = rebarDirectActive(s)
-  const rebarDelta = rb.active ? (gpuTotalGb != null && gpuTotalGb < 11.5 ? 0.45 : -0.3) : 0
-  const baseTargetsGb = Math.max(0.9, baseGb + targetsGb + psoGb + rebarDelta)
+  const rebarDelta = !isModernEngine && rb.active ? (gpuTotalGb != null && gpuTotalGb < 11.5 ? 0.25 : 0.15) : 0
+  const meshEmuActive = !isModernEngine && Boolean(cfg.launch.forceMeshEmulation || hw?.supportsMeshShaders === false)
+  const meshEmuGb = meshEmuActive ? (ultraTight ? 0.18 : 0.3) : 0
+  const baseTargetsGb = Math.max(0.9, baseGb + targetsGb + psoGb + rebarDelta + meshEmuGb)
 
-  // 2. Streamed textures & world density
+  // 2. Streamed textures, warm Texture Objects (sustained driving), individual Ultra/High texture keys & world density
   const defaultStreamMb = seriesS ? 3977 : 6236
   const streamFactor =
     cfg.launch.streamBudget != null
       ? Math.min(1.35, Math.max(0.45, cfg.launch.streamBudget / defaultStreamMb))
       : 1.0
-  const texDet = (s.settings['texture_detail'] ?? 'default').toLowerCase()
+  const texDet = settingVal('texture_detail')
   const texFactor =
     texDet.includes('2') || (ultraTight && texDet === 'default')
-      ? 0.38
+      ? 0.42
       : texDet.includes('1')
-        ? 0.62
+        ? 0.66
         : 1.0
+  let texExtraGb = 0
+  const addHiUl = (k: string, hi: number, ul: number) => {
+    const v = settingVal(k)
+    if (v === 'high') texExtraGb += hi
+    else if (v === 'ultra') texExtraGb += ul
+  }
+  addHiUl('texture_streaming_quality', 0.15, 0.3)
+  addHiUl('vehicle_max_texture_quality', 0.1, 0.2)
+  addHiUl('ped_max_texture_quality', 0.05, 0.1)
+  addHiUl('ped_prop_max_texture_quality', 0.05, 0.1)
+  addHiUl('weapon_max_texture_quality', 0.04, 0.08)
+  addHiUl('volumetrics_quality', 0.08, 0.16)
+  if (settingVal('hair_gpu_memory_budget') === 'high') texExtraGb += 0.08
+
   const parsePct = (k: string) => {
     const raw = s.settings[k]
     if (!raw || raw === 'default') return 100
@@ -1693,32 +1892,70 @@ function estimateVramUsage(s: AppState): VramEstimate {
     return Number.isFinite(n) ? n : 100
   }
   const worldScale = (parsePct('draw_scale') + parsePct('traffic_density') + parsePct('crowd_density')) / 300
-  const worldDelta = (worldScale - 1.0) * 0.45
-  let texturesGb = (seriesS ? 1.85 : isPs5Pro ? 3.23 : 2.75) * streamFactor * texFactor + worldDelta
+  const worldDelta = (worldScale - 1.0) * 0.55
+  // On 12 GB+ GPUs DXGI grants headroom so Texture Objects stays warmer across city zones (~+12%)
+  const residencyFactor = gpuTotalGb != null && gpuTotalGb >= 11.5 && texFactor >= 1.0 ? 1.12 : 1.0
+  let texturesGb = ((seriesS ? 2.65 : 3.25) + texExtraGb) * streamFactor * texFactor * residencyFactor + worldDelta
   if (ultraTight) {
     // Overflow streamed textures spill to PC RAM (L0) once VRAM reaches ceiling
-    texturesGb = Math.min(texturesGb, 0.72)
+    texturesGb = Math.min(texturesGb, texFactor <= 0.45 ? 0.65 : 0.9)
   }
   texturesGb = Math.max(0.42, texturesGb)
 
-  // 3. Ray Tracing, Upscaler, Ray Reconstruction, DLSS 5, Frame Generation
+  // 3. Ray Tracing, per-setting lighting/reflection/shadow Ultra/High overrides, Upscaler,
+  // Ray Reconstruction / RR Ultra, DLSS 5 Neural Rendering & Frame Generation (DLSS-G vs FSR/XeSS).
   const rtPreset = detectRtPreset(s)
   const rtOn = cfg.launch.rt !== 'off' && (hw ? hw.supportsRt : true)
-  const rtGb = !rtOn || rtPreset === 'off' ? 0 : rtPreset === 'light' ? 0.45 : seriesS ? 0.58 : 0.85
-  const upGb = upscaler === 'off' || upscaler === 'default' ? 0.08 : 0.22
-  const rrOn = (s.settings['ray_reconstruction'] ?? 'default').toLowerCase() === 'on' && upscaler === 'dlss' && rtOn
-  const rrGb = rrOn ? 0.35 + outPixelsM * 0.025 : 0
-  const nrOn = (s.settings['neural_rendering'] ?? 'off').toLowerCase() === 'on'
+  let rtGb = !rtOn || rtPreset === 'off' ? 0 : rtPreset === 'light' ? 0.5 : seriesS ? 0.65 : 0.9
+  const addRtHiUl = (k: string, hi: number, ul: number) => {
+    const v = settingVal(k)
+    if (v === 'high') rtGb += hi
+    else if (v === 'ultra') rtGb += ul
+  }
+  if (rtOn && rtPreset !== 'off') {
+    addRtHiUl('bvh_quality', 0.1, 0.2)
+    addRtHiUl('rt_directional_shadows', 0.07, 0.14)
+    addRtHiUl('rt_local_shadows', 0.07, 0.14)
+    if (settingVal('rt_lod_light_shadows') === 'on') rtGb += 0.08
+  }
+  addRtHiUl('reflection_quality', 0.08, 0.18)
+  addRtHiUl('global_illumination_quality', 0.1, 0.2)
+  if (settingVal('mirror_quality') === 'ultra') rtGb += 0.14
+  for (const sk of ['directional_shadow_quality', 'local_shadow_quality']) {
+    const sv = settingVal(sk)
+    if (sv === 'ultra') rtGb += 0.12
+    else if (sv === 'high' && seriesS) rtGb += 0.06
+  }
+
+  const upGb =
+    effectiveUp === 'off'
+      ? 0.05
+      : effectiveUp === 'dlss'
+        ? 0.24 + outPixelsM * 0.015
+        : 0.2 + outPixelsM * 0.01
+  const rrVal = settingVal('ray_reconstruction')
+  const rrUltra = rrVal === 'ultra' || rrVal === 'raw'
+  const rrOn = (rrVal === 'on' || rrUltra) && effectiveUp === 'dlss' && rtOn
+  const rrGb = !rrOn
+    ? 0
+    : rrUltra
+      ? 0.56 + outPixelsM * 0.045
+      : 0.42 + outPixelsM * 0.03
+  const nrOn = settingVal('neural_rendering') === 'on'
   const nrScaleNum = parseFloat(s.settings['neural_rendering_scale'] ?? '100') / 100 || 1
-  const nrGb = nrOn ? 0.35 + 0.4 * nrScaleNum : 0
-  const fg = (s.settings['frame_generation'] ?? 'default').toLowerCase()
+  const nrGb = nrOn ? 0.95 + 0.65 * nrScaleNum + outPixelsM * 0.06 * nrScaleNum : 0
+  const fg = settingVal('frame_generation')
   const fgMult = fg === '4x' ? 4 : fg === '3x' ? 3 : fg === '2x' ? 2 : 0
+  const fgGen = settingVal('frame_generator')
+  const fgDlss = fgGen === 'dlss' || (fgGen === 'default' && Boolean(hw?.supportsDlss))
   const lowVramFgActive = ultraTight && fgMult > 0
-  const fgGb = fgMult > 0
-    ? (0.28 + outPixelsM * 0.07 + (fgMult - 2) * 0.1) * (lowVramFgActive ? 0.65 : 1.0)
-    : 0
+  const fgGb =
+    fgMult > 0
+      ? (fgDlss ? 0.45 + outPixelsM * 0.095 + (fgMult - 2) * 0.16 : 0.18 + outPixelsM * 0.04) *
+        (lowVramFgActive ? 0.7 : 1.0)
+      : 0
   const rtFxGb = rtGb + upGb + rrGb + nrGb + fgGb
-  const totalGb = Math.max(0.9, baseTargetsGb - (lowVramFgActive ? 0.18 : 0)) + texturesGb + rtFxGb
+  const totalGb = Math.max(0.9, baseTargetsGb - (lowVramFgActive ? 0.15 : 0)) + texturesGb + rtFxGb
   let status: 'ok' | 'warn' | 'bad' = 'ok'
   if (usableBudgetGb != null) {
     if (totalGb > usableBudgetGb * 1.04) status = 'bad'
@@ -2728,7 +2965,9 @@ function renderHome(s: AppState): string {
 
   const upscaler = s.settings['upscaler'] ?? 'default'
   const upscalerMode = s.settings['upscaler_mode'] ?? 'default'
-  const RESOLUTIONS = ['default', ...[...(s.definitions.find(d => d.key === 'resolution')?.choices ?? [])].reverse()]
+  const rawRes = ['default', ...[...(s.definitions.find(d => d.key === 'resolution')?.choices ?? [])].reverse()]
+  const RESOLUTIONS = filterResolutionsForMode(rawRes, cfg.launch.resolution, hw, isAdvanced(s))
+  const resAspectWarn = aspectMismatchNote(cfg.launch.resolution, hw, lang)
   const UPSCALER_MODES = ['default', ...(s.definitions.find(d => d.key === 'upscaler_mode')?.choices ?? [])]
   const seriesS = cfg.launch.console === 'series-s'
   const fg = s.settings['frame_generation'] ?? 'default'
@@ -2765,6 +3004,15 @@ function renderHome(s: AppState): string {
         <p>${esc(t(lang, 'home.subtitle'))}</p>
       </div>
       <div class="header-actions">
+        <span class="pill ${s.engines?.effective === 'modern' ? 'ok' : 'info'}" title="${esc(lang === 'en' ? (s.engines?.reasonEn ?? '') : (s.engines?.reasonPt ?? ''))}">${
+          s.engines?.effective === 'modern'
+            ? lang === 'en'
+              ? `Engine: Modern${cfg.launch.engineMode === 'auto' || !cfg.launch.engineMode ? ' (Auto)' : ''}`
+              : `Motor: Modern${cfg.launch.engineMode === 'auto' || !cfg.launch.engineMode ? ' (Auto)' : ''}`
+            : lang === 'en'
+              ? `Engine: Legacy${cfg.launch.engineMode === 'auto' || !cfg.launch.engineMode ? ' (Auto)' : ''}`
+              : `Motor: Legado${cfg.launch.engineMode === 'auto' || !cfg.launch.engineMode ? ' (Auto)' : ''}`
+        }</span>
         <span class="pill info">${(() => {
           const cp = effectiveConsoleProfile(s)
           return cp === 'ps5-pro' ? 'PS5 Pro (Series X+)' : cp === 'series-x' ? 'Xbox Series X' : 'Xbox Series S'
@@ -2789,9 +3037,9 @@ function renderHome(s: AppState): string {
         <div class="s">${hw ? `${hw.logicalCores} threads` : ''}</div>
       </div>
       <div class="hw-chip">
-        <div class="k">GPU</div>
+        <div class="k">GPU${hw?.multiGpu ? ` · ${hw.gpus.length} ${lang === 'en' ? 'detected' : 'detectadas'}` : ''}</div>
         <div class="v" title="${esc(hw?.gpu ?? '')}">${esc(hw?.gpu ?? 'Detectando...')}</div>
-        <div class="s">${esc(vram)}</div>
+        <div class="s">${esc(vram)}${hw?.activeGpuIndex && hw?.multiGpu ? ` · #${hw.activeGpuIndex}` : ''}</div>
       </div>
       <div class="hw-chip">
         <div class="k">${lang === 'en' ? 'System RAM' : 'Memória RAM'}</div>
@@ -2799,22 +3047,36 @@ function renderHome(s: AppState): string {
         <div class="s">${esc(ramAvail)} · Rec: ${esc(formatPreloadLabel(preloadRec, lang))}</div>
       </div>
       <div class="hw-chip">
-        <div class="k">${isAdvanced(s) ? (lang === 'en' ? 'Local Cache' : 'Cache Local') : (lang === 'en' ? 'Ready Shaders' : 'Gráficos Prontos')}</div>
-        <div class="v">${
-          s.shaderCache && !s.shaderCache.statsExact && s.shaderCache.hasMinimumShaders
-            ? `<span style="color:var(--ok)">${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
+        <div class="k">${
+          s.engines?.effective === 'modern'
+            ? (lang === 'en' ? 'Modern Cache' : 'Cache Modern')
             : isAdvanced(s)
-              ? `${fmtNum(s.shaderCache?.dxilCount)} Shaders · ${fmtNum(s.shaderCache?.blobCount)} PSOs`
-              : `${fmtNum(s.shaderCache?.blobCount)} ${lang === 'en' ? 'GPU effects' : 'efeitos GPU'}`
+              ? (lang === 'en' ? 'Local Cache' : 'Cache Local')
+              : (lang === 'en' ? 'Ready Shaders' : 'Gráficos Prontos')
+        }</div>
+        <div class="v">${
+          s.engines?.effective === 'modern'
+            ? s.shaderCache?.modernPackReady
+              ? `<span style="color:var(--ok)">render.pack ${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
+              : `<span style="color:var(--warn)">${lang === 'en' ? 'Pending' : 'Pendente'}</span>`
+            : s.shaderCache && !s.shaderCache.statsExact && s.shaderCache.hasMinimumShaders
+              ? `<span style="color:var(--ok)">${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
+              : isAdvanced(s)
+                ? `${fmtNum(s.shaderCache?.dxilCount)} Shaders · ${fmtNum(s.shaderCache?.blobCount)} PSOs`
+                : `${fmtNum(s.shaderCache?.blobCount)} ${lang === 'en' ? 'GPU effects' : 'efeitos GPU'}`
         }</div>
         <div class="s">${
-          s.shaderCache && !s.shaderCache.statsExact && s.shaderCache.hasMinimumShaders
-            ? (lang === 'en' ? 'Updating count...' : 'Atualizando contagem...')
-            : fmtBytes((s.shaderCache?.dxilBytes ?? 0) + (s.shaderCache?.blobBytes ?? 0))
+          s.engines?.effective === 'modern'
+            ? `${fmtBytes(s.shaderCache?.modernPackBytes ?? 0)}${s.shaderCache?.modernRawPackReady ? ' · +RR raw' : ''}`
+            : s.shaderCache && !s.shaderCache.statsExact && s.shaderCache.hasMinimumShaders
+              ? (lang === 'en' ? 'Updating count...' : 'Atualizando contagem...')
+              : fmtBytes((s.shaderCache?.dxilBytes ?? 0) + (s.shaderCache?.blobBytes ?? 0))
         }</div>
       </div>
     </div>
 
+    ${renderModernUnsupportedBanner(s, lang)}
+    ${renderMultiGpuHomeBanner(s, lang)}
     ${renderHardwareLimitBanners(s, lang)}
 
     ${
@@ -3043,6 +3305,7 @@ function renderHome(s: AppState): string {
         <div class="setting-info">
           <div class="setting-label">${esc(t(lang, 'home.resolution'))}</div>
           <div class="setting-desc">${esc(t(lang, 'home.resolutionDesc'))}</div>
+          ${resAspectWarn ? `<div class="inline-alert warn" style="margin-top:6px">${esc(resAspectWarn)}</div>` : ''}
         </div>
         <div class="setting-ctrl">
           <select data-action="launch-resolution">
@@ -3642,6 +3905,65 @@ function renderShadersTab(s: AppState): string {
       `
           : ''
       }
+      ${
+        u?.componentUpdates && u.componentUpdates.length > 0
+          ? `
+        <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
+          <div style="font-size:11.5px;font-weight:700;color:var(--fg-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px">
+            ${lang === 'en' ? 'Modular Components (manifest.json)' : 'Componentes Modulares (manifest.json)'}${u.scope ? ` · ${esc(u.scope)}` : ''}
+          </div>
+          ${u.componentUpdates
+            .map((c) => {
+              const label =
+                c.id === 'modern'
+                  ? 'reMono Modern'
+                  : c.id === 'legacy'
+                    ? 'reMono Legado'
+                    : 'reMono Launcher'
+              const busy = s.installingComponent === c.id
+              return `
+            <div class="setting-row" style="padding:8px 4px;border-bottom:1px solid var(--border)">
+              <div class="setting-info">
+                <div class="setting-label">
+                  ${esc(label)}
+                  <span class="pill ${c.updateAvailable ? 'warn' : c.installed ? 'ok' : ''}">${
+                    c.installed
+                      ? c.updateAvailable
+                        ? `v${esc(c.installedVersion ?? '?')} → v${esc(c.latestVersion)}`
+                        : `v${esc(c.installedVersion ?? c.latestVersion)} ✓`
+                      : lang === 'en'
+                        ? `Install v${esc(c.latestVersion)}`
+                        : `Instalar v${esc(c.latestVersion)}`
+                  }</span>
+                </div>
+                <div class="setting-desc">${esc(c.assetName)} · ${fmtBytes(c.assetSize)}${!c.requiresRestart ? (lang === 'en' ? ' · No restart required' : ' · Sem reiniciar o Launcher') : ''}</div>
+              </div>
+              <div class="setting-ctrl">
+                ${
+                  c.updateAvailable || !c.installed
+                    ? `<button type="button" class="btn sm primary" data-action="install-update-component" data-component="${esc(c.id)}" ${busy || Boolean(s.installingComponent) ? 'disabled' : ''}>${
+                        busy
+                          ? lang === 'en'
+                            ? 'Updating...'
+                            : 'Atualizando...'
+                          : c.installed
+                            ? lang === 'en'
+                              ? `Update ${label}`
+                              : `Atualizar ${label}`
+                            : lang === 'en'
+                              ? `Install ${label}`
+                              : `Instalar ${label}`
+                      }</button>`
+                    : `<span class="pill ok">${lang === 'en' ? 'Up to date' : 'Atualizado'}</span>`
+                }
+              </div>
+            </div>`
+            })
+            .join('')}
+        </div>
+      `
+          : ''
+      }
       <div class="mod-repo-bar" style="margin-top:12px">
         <span style="font-size:11.5px;color:var(--fg-muted);font-weight:700">${lang === 'en' ? 'Git Repository / Fork:' : 'Repositório / Fork Git:'}</span>
         <input type="text" class="mono" id="remono-git-url-input" value="${esc(s.config?.community.gitUrl ?? '')}" placeholder="https://github.com/Vednix/reMono">
@@ -3767,6 +4089,48 @@ function renderShadersTab(s: AppState): string {
         ? `<div class="fluid-update-slot ${s.updateBannerRevealed ? 'open' : ''}" id="fluid-update-slot"><div class="fluid-update-inner">${updateCardHtml(true)}</div></div>`
         : ''
     }
+
+    ${(() => {
+      const inv = s.engines
+      const mode = s.config?.launch.engineMode || 'auto'
+      const eff = inv?.effective ?? 'legacy'
+      return `
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>${lang === 'en' ? 'Dual-Engine Selection (Modern v2.0 / Legacy v1.3.6)' : 'Seleção de Motor (Modern v2.0 / Legado v1.3.6)'}</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn sm ${mode === 'auto' ? 'primary' : ''}" data-action="set-engine-mode" data-value="auto" ${compiling ? 'disabled' : ''}>${lang === 'en' ? 'Auto (GPU)' : 'Automático (GPU)'}</button>
+            <button type="button" class="btn sm ${mode === 'modern' ? 'primary' : ''}" data-action="set-engine-mode" data-value="modern" ${compiling || (inv && !inv.modern.installed) ? 'disabled' : ''}>Modern (v2.0)</button>
+            <button type="button" class="btn sm ${mode === 'legacy' ? 'primary' : ''}" data-action="set-engine-mode" data-value="legacy" ${compiling || (inv && !inv.legacy.installed) ? 'disabled' : ''}>Legado (v1.3.6)</button>
+          </div>
+        </div>
+        <div style="font-size:12.5px;color:var(--fg-muted);margin-bottom:10px">${esc(lang === 'en' ? (inv?.reasonEn ?? 'Automatic GPU selection active.') : (inv?.reasonPt ?? 'Seleção automática por GPU ativa.'))}</div>
+        ${
+          s.hardware && s.hardware.gpus.length >= 2
+            ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border)">
+            <div style="font-size:12.5px"><strong>${lang === 'en' ? 'Target GPU (Multi-GPU):' : 'GPU de referência (Multi-GPU):'}</strong> <span style="color:var(--fg-muted)">${esc(s.hardware.gpu ?? '')}</span></div>
+            ${renderGpuAdapterSelect(s, lang)}
+          </div>
+        `
+            : ''
+        }
+        ${renderModernUnsupportedBanner(s, lang)}
+        <div class="hw-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));margin-bottom:0">
+          <div class="hw-chip" style="${eff === 'modern' ? 'border-left:3px solid #38bdf8' : ''}">
+            <div class="k">reMono Modern (Nativo D3D12) · ${eff === 'modern' ? (lang === 'en' ? 'ACTIVE' : 'ATIVO') : (inv?.modern.installed ? (lang === 'en' ? 'Installed' : 'Instalado') : (lang === 'en' ? 'Not installed' : 'Não instalado'))}</div>
+            <div class="v">${inv?.modern.installed ? `v${esc(inv.modern.version ?? '2.0.0')}` : (lang === 'en' ? 'Optional download' : 'Download sob demanda')}</div>
+            <div class="s">engines\\modern\\ · cache-modern\\ (${s.shaderCache?.engine === 'modern' && s.shaderCache.modernPackReady ? `render.pack OK · ${fmtBytes(s.shaderCache.modernPackBytes ?? 0)}` : 'render.pack'})</div>
+          </div>
+          <div class="hw-chip" style="${eff === 'legacy' ? 'border-left:3px solid #38bdf8' : ''}">
+            <div class="k">reMono Legado (D3D12.X + mesh_emu) · ${eff === 'legacy' ? (lang === 'en' ? 'ACTIVE' : 'ATIVO') : (inv?.legacy.installed ? (lang === 'en' ? 'Installed' : 'Instalado') : (lang === 'en' ? 'Not installed' : 'Não instalado'))}</div>
+            <div class="v">${inv?.legacy.installed ? `v${esc(inv.legacy.version ?? appVer)}` : (lang === 'en' ? 'Not installed' : 'Não instalado')}</div>
+            <div class="s">engines\\legacy\\ · cache-legacy\\ (GTX 10 / RX 5000 / Tier-1)</div>
+          </div>
+        </div>
+      </div>
+      `
+    })()}
 
     <div class="shader-action-bar ${actionBannerNeeds || !s.config?.paths.gameDir ? 'needs-action' : ''}">
       <div class="shader-action-top">
@@ -5032,7 +5396,9 @@ function renderSettingsTab(s: AppState): string {
   const lang = getLang(s)
   const cfg = s.config!
   const hw = s.hardware
-  const RESOLUTIONS = ['default', ...[...(s.definitions.find((d) => d.key === 'resolution')?.choices ?? [])].reverse()]
+  const rawRes = ['default', ...[...(s.definitions.find((d) => d.key === 'resolution')?.choices ?? [])].reverse()]
+  const RESOLUTIONS = filterResolutionsForMode(rawRes, cfg.launch.resolution, hw, isAdvanced(s))
+  const resAspectWarn = aspectMismatchNote(cfg.launch.resolution, hw, lang)
   const UPSCALER_MODES = ['default', ...(s.definitions.find((d) => d.key === 'upscaler_mode')?.choices ?? [])]
   const seriesS = cfg.launch.console === 'series-s'
   const upscaler = s.settings['upscaler'] ?? 'default'
@@ -5138,7 +5504,7 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row${hitCls('resolution')}" data-setting-key="resolution">
-          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Output Resolution' : 'Resolução de Saída'} ${renderImpactBadges('resolution', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Sets the actual output window/display resolution (LARP_RESOLUTION).' : 'Define a resolução real da janela/tela (LARP_RESOLUTION).'}</div></div>
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Output Resolution' : 'Resolução de Saída'} ${renderImpactBadges('resolution', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Sets the actual output window/display resolution (LARP_RESOLUTION).' : 'Define a resolução real da janela/tela (LARP_RESOLUTION).'}</div>${resAspectWarn ? `<div class="inline-alert warn" style="margin-top:6px">${esc(resAspectWarn)}</div>` : ''}</div>
           <div class="setting-ctrl">
             <select data-action="launch-resolution">
               ${RESOLUTIONS.map((r) => `<option value="${r}" ${cfg.launch.resolution === r ? 'selected' : ''}>${esc(formatResolutionOption(r, lang, resolveAutoResolution('default', cfg.launch.console, cfg.launch.ultrawide, hw)))}</option>`).join('')}

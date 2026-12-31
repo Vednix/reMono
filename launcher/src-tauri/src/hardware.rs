@@ -3,9 +3,34 @@ use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GpuAdapter {
+    /// 1-based index matching `LARP_ADAPTER=#N` order (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`).
+    pub index: usize,
+    pub token: String,
+    pub name: String,
+    pub vram_bytes: usize,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub supports_rt: bool,
+    pub supports_dlss: bool,
+    pub supports_mesh_shaders: bool,
+    pub supports_barycentrics: Option<bool>,
+    pub supports_rebar: bool,
+    pub is_intel_arc: bool,
+    pub rebar_bios_enabled: Option<bool>,
+    pub rebar_bar_bytes: Option<u64>,
+    pub is_integrated: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
     pub vram_bytes: Option<usize>,
+    pub gpus: Vec<GpuAdapter>,
+    pub selected_gpu_token: String,
+    pub active_gpu_index: Option<usize>,
+    pub multi_gpu: bool,
     pub cpu_name: Option<String>,
     pub logical_cores: usize,
     pub total_ram_bytes: Option<u64>,
@@ -24,6 +49,85 @@ pub struct Hardware {
     pub is_intel_arc: bool,
     pub desktop_width: Option<u32>,
     pub desktop_height: Option<u32>,
+}
+
+pub fn gpu_is_integrated(name: &str, vram_bytes: usize) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("intel") && !lower.contains("arc") {
+        return true;
+    }
+    if (lower.contains("amd") || lower.contains("radeon"))
+        && (lower == "amd radeon(tm) graphics"
+            || lower == "amd radeon graphics"
+            || lower.contains("radeon(tm) graphics")
+            || lower.contains("vega ")
+            || lower.contains("610m")
+            || lower.contains("660m")
+            || lower.contains("680m")
+            || lower.contains("740m")
+            || lower.contains("760m")
+            || lower.contains("780m")
+            || lower.contains("880m")
+            || lower.contains("890m"))
+    {
+        return true;
+    }
+    vram_bytes > 0 && vram_bytes < (2usize << 30)
+}
+
+pub fn select_adapter_from_list<'a>(
+    gpus: &'a [GpuAdapter],
+    selected: &str,
+) -> Option<&'a GpuAdapter> {
+    if gpus.is_empty() {
+        return None;
+    }
+    let trimmed = selected.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+        if let Ok(idx) = trimmed.trim_start_matches('#').parse::<usize>()
+            && let Some(found) = gpus.iter().find(|g| g.index == idx)
+        {
+            return Some(found);
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        if let Some(found) = gpus
+            .iter()
+            .find(|g| g.name.to_ascii_lowercase().contains(&needle))
+        {
+            return Some(found);
+        }
+    }
+    gpus.iter().find(|g| !g.is_integrated).or_else(|| gpus.first())
+}
+
+pub fn project_selected_gpu(mut hw: Hardware, selected: &str) -> Hardware {
+    let trimmed = selected.trim();
+    hw.selected_gpu_token = if trimmed.is_empty() {
+        "auto".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    hw.multi_gpu = hw.gpus.len() >= 2;
+    if let Some(chosen) = select_adapter_from_list(&hw.gpus, &hw.selected_gpu_token).cloned() {
+        hw.gpu = Some(chosen.name.clone());
+        hw.vram_bytes = Some(chosen.vram_bytes);
+        hw.active_gpu_index = Some(chosen.index);
+        hw.supports_rt = chosen.supports_rt;
+        hw.supports_dlss = chosen.supports_dlss;
+        hw.supports_mesh_shaders = chosen.supports_mesh_shaders;
+        hw.supports_barycentrics = chosen.supports_barycentrics;
+        hw.supports_rebar = chosen.supports_rebar;
+        hw.is_intel_arc = chosen.is_intel_arc;
+        hw.rebar_bios_enabled = chosen.rebar_bios_enabled;
+        hw.rebar_bar_bytes = chosen.rebar_bar_bytes;
+        hw.recommended_preload = recommend_preload(hw.total_ram_bytes, Some(chosen.vram_bytes));
+        hw.rebar_recommended = chosen.supports_rebar && recommend_rebar_direct(Some(chosen.vram_bytes));
+    }
+    hw
+}
+
+pub fn detect_for_adapter(selected: &str) -> Hardware {
+    project_selected_gpu(detect(), selected)
 }
 
 pub fn gpu_supports_dlss(gpu: Option<&str>) -> bool {
@@ -472,11 +576,12 @@ pub fn detect() -> Hardware {
                 dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
                 ..Default::default()
             };
-            let adapter = unsafe {
+            let adapters: Vec<(IDXGIAdapter1, windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1, String)> = unsafe {
                 CreateDXGIFactory1::<IDXGIFactory1>()
                     .ok()
-                    .and_then(|factory| {
+                    .map(|factory| {
                         let preferred = factory.cast::<IDXGIFactory6>().ok();
+                        let mut seen = Vec::<String>::new();
                         (0..)
                             .map_while(|index| {
                                 preferred
@@ -493,12 +598,26 @@ pub fn detect() -> Hardware {
                                     .ok()
                             })
                             .filter_map(|adapter| adapter.GetDesc1().ok().map(|desc| (adapter, desc)))
-                            .find(|(_, desc)| {
-                                let name = String::from_utf16_lossy(&desc.Description);
-                                desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-                                    && !is_virtual_gpu(name.trim_end_matches('\0'))
+                            .filter_map(|(adapter, desc)| {
+                                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                                    return None;
+                                }
+                                let name = String::from_utf16_lossy(&desc.Description)
+                                    .trim_end_matches('\0')
+                                    .trim()
+                                    .to_owned();
+                                if name.is_empty() || is_virtual_gpu(&name) {
+                                    return None;
+                                }
+                                if seen.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                                    return None;
+                                }
+                                seen.push(name.clone());
+                                Some((adapter, desc, name))
                             })
+                            .collect()
                     })
+                    .unwrap_or_default()
             };
             let mut mem = MEMORYSTATUSEX {
                 dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -526,48 +645,70 @@ pub fn detect() -> Hardware {
             } else {
                 ("Windows".into(), 0)
             };
-            let vram_bytes = adapter.as_ref().map(|(_, desc)| desc.DedicatedVideoMemory);
-            let (rebar_bios_enabled, rebar_bar_bytes) = adapter
-                .as_ref()
-                .map(|(_, desc)| detect_rebar_bios(desc.VendorId, desc.DeviceId))
-                .unwrap_or((None, None));
-            let gpu_name = adapter.as_ref().map(|(_, desc)| {
-                String::from_utf16_lossy(&desc.Description)
-                    .trim_end_matches('\0')
-                    .to_owned()
-            });
-            let d3d12_caps = adapter.as_ref().and_then(|(adp, _)| probe_d3d12_features(adp));
-            let supports_rt = d3d12_caps
-                .map(|(rt, _, _)| rt)
-                .unwrap_or_else(|| gpu_supports_rt(gpu_name.as_deref()));
-            let supports_mesh_shaders = d3d12_caps
-                .map(|(_, mesh, _)| mesh)
-                .unwrap_or_else(|| gpu_supports_mesh_shaders(gpu_name.as_deref()));
-            let supports_dlss = gpu_supports_dlss(gpu_name.as_deref());
-            let supports_rebar = gpu_supports_rebar(gpu_name.as_deref());
-            let is_intel_arc = gpu_is_intel_arc(gpu_name.as_deref());
-            Hardware {
-                gpu: gpu_name,
-                vram_bytes,
+            let gpus: Vec<GpuAdapter> = adapters
+                .iter()
+                .enumerate()
+                .map(|(idx, (adp, desc, name))| {
+                    let vram_bytes = desc.DedicatedVideoMemory;
+                    let (rebar_bios_enabled, rebar_bar_bytes) =
+                        detect_rebar_bios(desc.VendorId, desc.DeviceId);
+                    let d3d12_caps = probe_d3d12_features(adp);
+                    let supports_rt = d3d12_caps
+                        .map(|(rt, _, _)| rt)
+                        .unwrap_or_else(|| gpu_supports_rt(Some(name)));
+                    let supports_mesh_shaders = d3d12_caps
+                        .map(|(_, mesh, _)| mesh)
+                        .unwrap_or_else(|| gpu_supports_mesh_shaders(Some(name)));
+                    let supports_dlss = gpu_supports_dlss(Some(name));
+                    let supports_rebar = gpu_supports_rebar(Some(name));
+                    let is_intel_arc = gpu_is_intel_arc(Some(name));
+                    let index = idx + 1;
+                    GpuAdapter {
+                        index,
+                        token: format!("#{index}"),
+                        name: name.clone(),
+                        vram_bytes,
+                        vendor_id: desc.VendorId,
+                        device_id: desc.DeviceId,
+                        supports_rt,
+                        supports_dlss,
+                        supports_mesh_shaders,
+                        supports_barycentrics: d3d12_caps.and_then(|caps| caps.2),
+                        supports_rebar,
+                        is_intel_arc,
+                        rebar_bios_enabled,
+                        rebar_bar_bytes,
+                        is_integrated: gpu_is_integrated(name, vram_bytes),
+                    }
+                })
+                .collect();
+            let base_hw = Hardware {
+                gpu: None,
+                vram_bytes: None,
+                multi_gpu: gpus.len() >= 2,
+                gpus,
+                selected_gpu_token: "auto".into(),
+                active_gpu_index: None,
                 cpu_name: detect_cpu_name(),
                 logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
                 total_ram_bytes,
                 avail_ram_bytes,
                 os,
                 os_build,
-                recommended_preload: recommend_preload(total_ram_bytes, vram_bytes),
-                rebar_recommended: supports_rebar && recommend_rebar_direct(vram_bytes),
-                rebar_bios_enabled,
-                rebar_bar_bytes,
-                supports_rt,
-                supports_dlss,
-                supports_mesh_shaders,
-                supports_barycentrics: d3d12_caps.and_then(|caps| caps.2),
-                supports_rebar,
-                is_intel_arc,
+                recommended_preload: recommend_preload(total_ram_bytes, None),
+                rebar_recommended: false,
+                rebar_bios_enabled: None,
+                rebar_bar_bytes: None,
+                supports_rt: true,
+                supports_dlss: false,
+                supports_mesh_shaders: true,
+                supports_barycentrics: None,
+                supports_rebar: false,
+                is_intel_arc: false,
                 desktop_width: None,
                 desktop_height: None,
-            }
+            };
+            project_selected_gpu(base_hw, "auto")
         })
         .clone();
 
@@ -617,6 +758,10 @@ pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
         vram_bytes: None,
+        gpus: Vec::new(),
+        selected_gpu_token: "auto".into(),
+        active_gpu_index: None,
+        multi_gpu: false,
         cpu_name: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         total_ram_bytes: None,
@@ -701,6 +846,78 @@ mod tests {
             recommend_preload(Some(64u64 << 30), Some(16usize << 30)),
             "all"
         );
+    }
+
+    #[test]
+    fn detect_for_adapter_projects_selected_gpu_capabilities_in_multi_gpu_setup() {
+        let igpu = GpuAdapter {
+            index: 1,
+            token: "#1".into(),
+            name: "Intel(R) UHD Graphics".into(),
+            vram_bytes: 512 << 20,
+            vendor_id: 0x8086,
+            device_id: 0x9a49,
+            supports_rt: false,
+            supports_dlss: false,
+            supports_mesh_shaders: false,
+            supports_barycentrics: Some(false),
+            supports_rebar: false,
+            is_intel_arc: false,
+            rebar_bios_enabled: None,
+            rebar_bar_bytes: None,
+            is_integrated: true,
+        };
+        let dgpu = GpuAdapter {
+            index: 2,
+            token: "#2".into(),
+            name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
+            vram_bytes: 8usize << 30,
+            vendor_id: 0x10de,
+            device_id: 0x28a0,
+            supports_rt: true,
+            supports_dlss: true,
+            supports_mesh_shaders: true,
+            supports_barycentrics: Some(true),
+            supports_rebar: true,
+            is_intel_arc: false,
+            rebar_bios_enabled: Some(true),
+            rebar_bar_bytes: Some(8u64 << 30),
+            is_integrated: false,
+        };
+        let base = Hardware {
+            gpu: None,
+            vram_bytes: None,
+            gpus: vec![igpu, dgpu],
+            selected_gpu_token: "auto".into(),
+            active_gpu_index: None,
+            multi_gpu: true,
+            cpu_name: None,
+            logical_cores: 16,
+            total_ram_bytes: Some(32u64 << 30),
+            avail_ram_bytes: None,
+            os: "Windows 11".into(),
+            os_build: 26100,
+            recommended_preload: "auto".into(),
+            rebar_recommended: false,
+            rebar_bios_enabled: None,
+            rebar_bar_bytes: None,
+            supports_rt: false,
+            supports_dlss: false,
+            supports_mesh_shaders: false,
+            supports_barycentrics: None,
+            supports_rebar: false,
+            is_intel_arc: false,
+            desktop_width: None,
+            desktop_height: None,
+        };
+        let auto_hw = project_selected_gpu(base.clone(), "auto");
+        assert!(auto_hw.multi_gpu);
+        assert_eq!(auto_hw.active_gpu_index, Some(2));
+        assert!(auto_hw.supports_mesh_shaders && auto_hw.supports_dlss);
+
+        let igpu_hw = project_selected_gpu(base, "#1");
+        assert_eq!(igpu_hw.active_gpu_index, Some(1));
+        assert!(!igpu_hw.supports_mesh_shaders && !igpu_hw.supports_dlss);
     }
 
     #[test]

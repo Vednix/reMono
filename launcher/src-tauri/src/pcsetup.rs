@@ -468,17 +468,38 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     })
 }
 
-fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
-    if facts.vendor != 0x10de || !exe.is_file() {
+fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path, config: &Config) -> Option<Check> {
+    if facts.vendor != 0x10de {
         return None;
     }
+    let modern_exe = crate::engines::resolve_engine_exe(root, config, crate::engines::EngineKind::Modern);
+    let modern_converted = crate::engines::effective_cache_dir(root, config, crate::engines::EngineKind::Modern)
+        .join("remono-game.exe");
+    let legacy_code = if exe.is_file() {
+        command(exe).current_dir(root).arg("nvprofile").status().ok().and_then(|s| s.code())
+    } else {
+        Some(0)
+    };
+    let modern_code = if let Some(ref mexe) = modern_exe {
+        command(mexe)
+            .current_dir(root)
+            .args(["nv-profile", "--exe", &modern_converted.to_string_lossy(), "--check"])
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+    } else {
+        Some(0)
+    };
     let title = "NVIDIA shader cache profile";
-    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
-    Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for reMono.exe (fewer 0x887A0005 device resets). Tip: keep NVIDIA Control Panel -> Shader Cache Size set to Unlimited."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: raises reMono.exe heap to 2 GB to avoid 0x887A0005 device resets (requires Administrator / UAC).")
-            .fix("Apply NVIDIA profile", true, false),
-        _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
+    let needs_fix = legacy_code == Some(2) || modern_code == Some(2);
+    let both_ok = legacy_code == Some(0) && modern_code == Some(0);
+    Some(if both_ok {
+        Check::new("nvprofile", title, Status::Ok, "The driver's shader heap (2 GB) is raised for both reMono Legacy and Modern (fewer 0x887A0005 device resets). Tip: keep NVIDIA Control Panel -> Shader Cache Size set to Unlimited.")
+    } else if needs_fix {
+        Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: raises the heap to 2 GB for both reMono.exe and remono-game.exe (Modern) to avoid 0x887A0005 device resets (requires Administrator / UAC).")
+            .fix("Apply NVIDIA profile", true, false)
+    } else {
+        Check::new("nvprofile", title, Status::Info, "Could not be checked.")
     })
 }
 
@@ -1646,7 +1667,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_power_plan());
     checks.extend(check_energy_saver());
     checks.extend(check_vbs());
-    checks.extend(check_nvprofile(&facts, exe, root));
+    checks.extend(check_nvprofile(&facts, exe, root, config));
     checks.push(check_defender_exclusion(root, &config.paths.game_dir));
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
@@ -1677,8 +1698,12 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
-            if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied for reMono.exe.".into())
+            let modern_exe = crate::engines::resolve_engine_exe(root, config, crate::engines::EngineKind::Modern);
+            let modern_converted = crate::engines::effective_cache_dir(root, config, crate::engines::EngineKind::Modern)
+                .join("remono-game.exe");
+            let modern_pair = modern_exe.as_deref().map(|m| (m, modern_converted.as_path()));
+            if crate::process::run_nvprofile_elevated(exe, root, modern_pair) {
+                Ok("NVIDIA shader cache profile (2 GB) applied for reMono Legacy and Modern.".into())
             } else {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }

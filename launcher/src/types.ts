@@ -23,7 +23,52 @@ export interface CommunityConfig {
   modsRegistryUrl: string
 }
 
+export type EngineKind = 'modern' | 'legacy'
+export type EngineMode = 'auto' | 'modern' | 'legacy'
+
+export interface EngineSlotInfo {
+  kind: EngineKind
+  installed: boolean
+  exePath: string | null
+  dllPresent: boolean
+  cacheDir: string
+  version: string | null
+  buildId: string | null
+  translatorId: string | null
+  packAbi: string | null
+}
+
+export interface EngineInventory {
+  mode: EngineMode | string
+  recommended: EngineKind
+  effective: EngineKind
+  reasonPt: string
+  reasonEn: string
+  modernUnsupported: boolean
+  modernWarningPt: string | null
+  modernWarningEn: string | null
+  modern: EngineSlotInfo
+  legacy: EngineSlotInfo
+}
+
+export interface ComponentUpdateStatus {
+  id: 'launcher' | 'modern' | 'legacy' | string
+  installedVersion: string | null
+  latestVersion: string
+  installed: boolean
+  updateAvailable: boolean
+  requiresRestart: boolean
+  assetName: string
+  assetUrl: string
+  assetSize: number
+  sha256: string
+  translatorId: string | null
+  packAbi: string | null
+}
+
 export interface LaunchOptions {
+  engineMode?: EngineMode | string
+  gpuAdapter?: string
   console: string
   resolution: string
   skipIntro: boolean
@@ -146,12 +191,35 @@ export interface Bootstrap {
   settings: Values
   settingsMtime: number
   shaderCache: ShaderCacheStatus
+  engines?: EngineInventory
   customProfiles: (CustomProfileInfo | null)[]
+}
+
+export interface GpuAdapter {
+  index: number
+  token: string
+  name: string
+  vramBytes: number
+  vendorId: number
+  deviceId: number
+  supportsRt: boolean
+  supportsDlss: boolean
+  supportsMeshShaders: boolean
+  supportsBarycentrics: boolean | null
+  supportsRebar: boolean
+  isIntelArc: boolean
+  rebarBiosEnabled: boolean | null
+  rebarBarBytes: number | null
+  isIntegrated: boolean
 }
 
 export interface Hardware {
   gpu: string | null
   vramBytes: number | null
+  gpus: GpuAdapter[]
+  selectedGpuToken: string
+  activeGpuIndex: number | null
+  multiGpu: boolean
   cpuName: string | null
   logicalCores: number
   totalRamBytes: number | null
@@ -307,6 +375,8 @@ export interface UpdateInfo {
   assetSize: number | null
   checksumsUrl: string | null
   source: string
+  scope?: string | null
+  componentUpdates?: ComponentUpdateStatus[]
 }
 
 export interface UpdateProgress {
@@ -328,6 +398,7 @@ export interface CompilerCheckpoint {
 }
 
 export interface ShaderCacheStatus {
+  engine?: EngineKind | string
   dxilCount: number
   dxilBytes: number
   blobCount: number
@@ -343,6 +414,10 @@ export interface ShaderCacheStatus {
   orphanBlobsDetected?: boolean
   checkpoint: CompilerCheckpoint | null
   statsExact: boolean
+  modernPackReady?: boolean
+  modernRawPackReady?: boolean
+  modernPackBytes?: number
+  modernPackAbiOk?: boolean
 }
 
 export interface ShaderProgressEvent {

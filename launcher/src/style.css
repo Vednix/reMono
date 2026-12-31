@@ -3048,6 +3048,9 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
 .page-wrap {
   animation: remono-page-in 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+.page-wrap.no-anim {
+  animation: none !important;
+}
 
 @media (max-width: 1120px) {
   .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

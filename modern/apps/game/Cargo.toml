@@ -1,0 +1,31 @@
+[package]
+name = "remono-modern"
+description = "reMono Modern (v2.0): native PC D3D12 runtime library and unified orchestrator CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "remono_modern"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[[bin]]
+name = "reMono-modern"
+path = "src/main.rs"
+
+[features]
+bench-remote = ["remono-pc/bench-remote"]
+
+[dependencies]
+blake3.workspace = true
+mimalloc.workspace = true
+remono-pack.workspace = true
+remono-pc.workspace = true
+remono-shader.workspace = true
+
+[lints]
+workspace = true
