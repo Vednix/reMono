@@ -669,8 +669,8 @@ export const ENTRY_GPU_OPT_SETTINGS: Record<string, string> = {
   volumetrics_raymarch_resolution_unclamped: 'off',
   lens_flares_screen_res_div_exponent: '1',
   rt_dynamic_shadows: 'off',
-  people_texture_limit: 'medium',
-  people_props_texture_limit: 'medium',
+  ped_max_texture_quality: 'medium',
+  ped_prop_max_texture_quality: 'medium',
   water_quality: 'low',
   water_lighting_quality: 'low',
   water_tessellation_quality: 'low',
@@ -725,15 +725,17 @@ export function computeRecommendedPresetPlan(
     const monitorBelow1080 = dw < 1920 || dh < 1080
     const safeAutoRes = resolveAutoResolution('default', 'series-s', false, hw)
     const safeEntryRes =
-      safeAutoRes === '1664x936' || safeAutoRes === '1280x720' ? safeAutoRes : '1280x720'
+      safeAutoRes && safeAutoRes !== 'default' ? safeAutoRes : '1280x720'
     const res = monitorBelow1080 ? safeEntryRes : '1920x1080'
     const outW = Number(res.split('x')[0]) || 1920
+    // Keep internal render near ~720p on sub-1080p monitors without triggering
+    // the Series S non-DLSS Native block (FSR/XeSS use Ultra Quality 77%; DLSS uses Native on <= 1366px).
     const entryUpMode =
       outW >= 1920
         ? isLegacy4Gb
           ? 'balanced'
           : 'quality'
-        : outW >= 1600
+        : outW >= 1500
           ? 'ultra quality'
           : supportsDlss
             ? 'native'
@@ -804,7 +806,6 @@ export function computeRecommendedPresetPlan(
         upscaler_mode: entryUpMode,
         upscaler_sharpening: '0.5',
         upscaler_sharpener: 'default',
-        sharper_textures: 'on',
         scaling_mode: 'default',
         taa: 'default',
         hdr: 'default',
@@ -865,10 +866,12 @@ export function computeRecommendedPresetPlan(
     const is8Gb = vramGb >= 6.5 && vramGb < 9.5
     const is12GbMid = vramGb >= 11.5 // e.g. RTX 3060 12 GB / RX 7600 XT / Arc A770
     const consoleProf: 'series-s' | 'series-x' = is12GbMid ? 'series-x' : 'series-s'
-    // 8 GB GPUs with Hardware RT allocate ~900 MB for BVH/V-buffers; Textures -1 prevents VRAM eviction/CPU detile thrash.
-    const compactTextures = is6Gb || (is8Gb && supportsRt)
-    // 6-core CPUs with Hardware RT BVH builds benefit significantly from slightly lighter draw/traffic/crowd.
-    const trimCpuDensity = logicalCores <= 12 && supportsRt
+    // 8 GB GPUs with Hardware RT (~900 MB BVH) or Mesh Emulation (~256 MB ring + larger AliasPool)
+    // hit VRAM eviction & CPU-detile thrash in dense city driving on Full textures; Textures -1 prevents it.
+    const isMeshEmu = hw?.supportsMeshShaders === false
+    const compactTextures = is6Gb || (is8Gb && (supportsRt || isMeshEmu))
+    // 6-core CPUs with Hardware RT BVH builds or Mesh Emulation benefit from lighter draw/traffic/crowd.
+    const trimCpuDensity = logicalCores <= 12 && (supportsRt || isMeshEmu)
     const drawVal = trimCpuDensity ? '80%' : 'default'
     const trafficVal = trimCpuDensity ? '75%' : 'default'
     const crowdVal = trimCpuDensity ? '75%' : 'default'
@@ -883,7 +886,22 @@ export function computeRecommendedPresetPlan(
           : 'default'
     const resolvedDefault = resolveAutoResolution('default', consoleProf, false, hw)
     const effectiveRes = res === 'default' ? (resolvedDefault !== 'default' ? resolvedDefault : `${dw}x${dh}`) : res
-    const intHint = estimateInternalResText(effectiveRes, upscalerDisp, defaultUpMode, lang)
+    const midOutW = Number(effectiveRes.split('x')[0]) || dw
+    // On sub-1080p monitors (e.g. 1280x800, 1366x768, 1600x900), raise upscaler mode so
+    // internal resolution stays near ~720p instead of dropping to ~480p-540p.
+    const midUpMode =
+      midOutW < 1920
+        ? midOutW <= 1366 && supportsDlss
+          ? 'native'
+          : 'ultra quality'
+        : defaultUpMode
+    const midUpModeDisp =
+      midUpMode === 'native'
+        ? 'Native (100%)'
+        : midUpMode === 'ultra quality'
+          ? 'Ultra Quality (77%)'
+          : defaultUpModeDisp
+    const intHint = estimateInternalResText(effectiveRes, upscalerDisp, midUpMode, lang)
     const baseResDisp =
       res === 'default'
         ? resolvedDefault !== 'default' && resolvedDefault !== `${dw}x${dh}`
@@ -952,7 +970,7 @@ export function computeRecommendedPresetPlan(
       },
       settings: {
         upscaler,
-        upscaler_mode: defaultUpMode,
+        upscaler_mode: midUpMode,
         upscaler_sharpening: 'default',
         upscaler_sharpener: 'default',
         scaling_mode: 'default',
@@ -976,7 +994,7 @@ export function computeRecommendedPresetPlan(
       rows: [
         { label: en ? 'Console Profile' : 'Perfil de Console', value: consoleProf === 'series-x' ? 'Xbox Series X' : 'Xbox Series S' },
         { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
-        { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
+        { label: 'Upscaler', value: `${upscalerDisp} · ${midUpModeDisp}` },
         {
           label: 'Ray Tracing',
           value: supportsRt ? 'Hardware DXR (Console)' : en ? 'Off · SM 6.6 Non-RT' : 'Desligado · SM 6.6 Sem RT',
@@ -996,8 +1014,8 @@ export function computeRecommendedPresetPlan(
         },
       ],
       toastMsg: en
-        ? `Recommended Preset applied (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
-        : `Preset Recomendado aplicado (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
+        ? `Recommended Preset applied (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
+        : `Preset Recomendado aplicado (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
     }
   }
 

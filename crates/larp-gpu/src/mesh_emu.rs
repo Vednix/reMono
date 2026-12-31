@@ -81,7 +81,7 @@ fn parse_ring_budget_mb(raw: Option<&str>, effective_vram: Option<u64>) -> u64 {
     parse_ring_budget_mb_for(raw, effective_vram, crate::dlssfg::requested() || crate::dlssfg::generated_each() > 0)
 }
 
-fn parse_ring_budget_mb_for(raw: Option<&str>, effective_vram: Option<u64>, fg_active: bool) -> u64 {
+fn parse_ring_budget_mb_for(raw: Option<&str>, effective_vram: Option<u64>, _fg_active: bool) -> u64 {
     if let Some(mb) = raw
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&mb| mb > 0)
@@ -89,13 +89,13 @@ fn parse_ring_budget_mb_for(raw: Option<&str>, effective_vram: Option<u64>, fg_a
         return mb.clamp(MIN_RING_MB, MAX_RING_MB);
     }
     // The budget a card reports is below its size (an 8 GiB card: about 7).
-    // On 8 GiB non-RT cards (e.g. RX 5700) without Frame Generation, 4 x 64 MiB
-    // slabs (256 MiB) cut RingFull flushes sharply while leaving ample VRAM headroom;
-    // with FG active keep 192 MiB (3 x 64 MiB) to protect FG swapchain/optical-flow room.
+    // On 8 GiB non-RT cards (e.g. RX 5700), keep 4 x 64 MiB slabs (256 MiB)
+    // even when Frame Generation is active: real 1080p FG 2x telemetry showed
+    // 192 MiB (3 slabs) hitting 793 ring flushes and 1,667 indirect overflows
+    // during city driving. Automatic halving fallback still protects allocation.
     match effective_vram {
         Some(b) if b >= (12 << 30) => HIGH_VRAM_RING_MB,
-        Some(b) if b >= (13 << 29) && !fg_active => EIGHT_GB_RING_MB,
-        Some(b) if b >= (13 << 29) => DEFAULT_RING_MB,
+        Some(b) if b >= (13 << 29) => EIGHT_GB_RING_MB,
         Some(b) if b >= (9 << 29) => SIX_GB_RING_MB,
         Some(_) => LOW_VRAM_RING_MB,
         None => DEFAULT_RING_MB,
@@ -2139,9 +2139,10 @@ mod tests {
     fn ring_budget_defaults_and_clamps_safely() {
         assert_eq!(parse_ring_budget_mb(None, None), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(16 << 30)), 256);
-        // An 8 GiB card reports about 7 GiB (4 x 64 MiB = 256 MiB when FG is off, 3 x 64 MiB = 192 MiB with FG),
+        // An 8 GiB card reports about 7 GiB (4 x 64 MiB = 256 MiB both with FG off and FG on),
         // a 6 GiB one about 5.2 (3 x 64 MiB = 192 MiB).
         assert_eq!(parse_ring_budget_mb(None, Some(7152 << 20)), 256);
+        assert_eq!(parse_ring_budget_mb_for(None, Some(7152 << 20), true), 256);
         assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(3400 << 20)), 32);
         assert_eq!(parse_ring_budget_mb(Some(""), Some(16 << 30)), 256);

@@ -102,6 +102,8 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_STATIC_ANISO_16X",
     // v1.3.7 Polaris/Vega Wave64 Mesh-as-Vertex-Shader (auto / 1 / 0)
     "LARP_REMONO_MESH_VS",
+    // v1.3.8 Non-RT outdoor wet-car/asphalt specular firefly despike (default ON when !rt::on(), =0 opt-out)
+    "LARP_REMONO_WET_FIREFLY_CLAMP",
     // Legacy v1.3.4 keys kept recognized for existing saved configs
     "LARP_FOLIAGE_PBR_REPLACE",
     "LARP_VRS_DISTANT_WINDOWS",

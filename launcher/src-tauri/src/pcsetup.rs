@@ -505,6 +505,15 @@ fn defender_realtime_disabled() -> bool {
     out.trim().eq_ignore_ascii_case("false")
 }
 
+fn parse_defender_exclusion_paths(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.trim().trim_end_matches('\\').to_ascii_lowercase())
+        // Windows 11 22H2–24H2 redacts un-elevated ExclusionPath to "N/A" or empty;
+        // ignore redacted / non-path placeholders so the verified state fallback works.
+        .filter(|l| l.contains(":\\") || l.starts_with("\\\\"))
+        .collect()
+}
+
 fn check_defender_exclusion(root: &Path, game_dir: &Path) -> Check {
     let title = "Windows Defender exclusion";
     if defender_realtime_disabled() {
@@ -521,15 +530,11 @@ fn check_defender_exclusion(root: &Path, game_dir: &Path) -> Check {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-MpPreference).ExclusionPath -join \"`n\"",
+            "(Get-MpPreference).ExclusionPath | ForEach-Object { $_ }",
         ],
     )
     .unwrap_or_default();
-    let paths: Vec<String> = out
-        .lines()
-        .map(|l| l.trim().trim_end_matches('\\').to_ascii_lowercase())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let paths = parse_defender_exclusion_paths(&out);
     let root_norm = normalize_win_path(root);
     let game_norm = normalize_win_path(game_dir);
     let has_root = !root_norm.is_empty() && path_covered_by(&root_norm, &paths);
@@ -1731,8 +1736,10 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                      if ($txt -notmatch [regex]::Escape($tok)) {{ \
                        $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=\\s*.*)$', ('$1,' + $tok)); \
                      }} \
+                   }} elseif ($txt -match '(?m)^\\[Privilege Rights\\]\\r?\\n') {{ \
+                     $txt = [regex]::Replace($txt, '(?m)^(\\[Privilege Rights\\]\\r?\\n)', ('$1SeLockMemoryPrivilege = ' + $tok + \"`r`n\"), 1); \
                    }} else {{ \
-                     $txt = $txt + \"`r`nSeLockMemoryPrivilege = $tok`r`n\"; \
+                     $txt = \"[Unicode]`r`nUnicode=yes`r`n[Privilege Rights]`r`nSeLockMemoryPrivilege = $tok`r`n[Version]`r`nsignature=`\"`$CHICAGO`$`\"`r`nRevision=1`r`n\"; \
                    }}; \
                    Set-Content -Path $inf -Value $txt -Encoding Unicode; \
                    secedit /configure /db $sdb /cfg $inf /areas USER_RIGHTS | Out-Null; \
@@ -2216,5 +2223,19 @@ mod tests {
         let with_rtss = check_overlays(&["msiafterburner.exe".to_owned(), "rtss.exe".to_owned()]).unwrap();
         assert_eq!(with_rtss.status, Status::Warn);
         assert!(check_overlays(&["explorer.exe".to_owned()]).is_none());
+    }
+
+    #[test]
+    fn defender_exclusion_parser_ignores_win11_na_and_keeps_valid_paths() {
+        assert!(parse_defender_exclusion_paths("N/A\r\n").is_empty());
+        assert!(parse_defender_exclusion_paths("   \nN/A\n").is_empty());
+        let parsed = parse_defender_exclusion_paths(
+            "N/A\r\nC:\\Users\\dev\\GTA\\reMono\\\r\n\\\\NAS\\Games\\GTA6\\\r\n",
+        );
+        assert_eq!(
+            parsed,
+            vec!["c:\\users\\dev\\gta\\remono", "\\\\nas\\games\\gta6"]
+        );
+        assert!(path_covered_by("c:\\users\\dev\\gta\\remono\\cache", &parsed));
     }
 }

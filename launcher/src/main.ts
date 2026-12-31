@@ -510,8 +510,8 @@ async function saveSetting(key: string, value: string): Promise<void> {
   render()
 }
 
-async function saveSettingsBatch(changes: Values): Promise<void> {
-  if (!state.config) return
+async function saveSettingsBatch(changes: Values): Promise<boolean> {
+  if (!state.config) return false
   try {
     state.settings = await invoke<Values>('save_settings', {
       dataDir: state.config.paths.dataDir,
@@ -520,8 +520,10 @@ async function saveSettingsBatch(changes: Values): Promise<void> {
     state.lastSettingsMtime = await invoke<number>('settings_mtime', {
       dataDir: state.config.paths.dataDir,
     }).catch(() => state.lastSettingsMtime)
+    return true
   } catch (err) {
     showToast(`Erro ao gravar settings.ini: ${err}`, true)
+    return false
   }
 }
 
@@ -1565,8 +1567,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.diagnosticCapture = false
       state.config.launch.remonoOptOverrides = {}
       await persistConfigNow()
-      await saveSettingsBatch(plan.settings)
-      showToast(plan.toastMsg)
+      const savedOk = await saveSettingsBatch(plan.settings)
+      if (savedOk) showToast(plan.toastMsg)
       render()
       return
     }

@@ -2,6 +2,30 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.8
+
+**Non-RT Rain Wet-Surface Firefly Clamp (`LARP_REMONO_WET_FIREFLY_CLAMP`), 8 GB Mesh-Emulation FG Ring Stability (`256 MiB`), Auto-Hardware Save Integrity & PC Setup (`Large Pages` / `Windows Defender`) Fixes** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.7`, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs). Directly resolves every issue reproduced during real-world `1920×1080` gameplay on AMD RX 5700 (8 GB RDNA 1 + Ryzen 5 5500 6C/12T) and Windows 11 PC Setup.
+
+### Engine Non-RT Reflections & Mesh-Emulation Fixes (`reMono.exe`)
+- **Non-RT Outdoor Wet-Car Firefly & Wet-Asphalt Mitigation (`crates/larp-gpu/src/ambient.rs` · `LARP_REMONO_WET_FIREFLY_CLAMP`, default ON when `!rt::on()`, `=0` opt-out):**
+  - Previously, both `bound_light` (`CS_RayMiss`) and `clamp_spec_packed` / `clamp_spec_float` (`CS_ScreenProbes_TemporalResolve` specular UAVs) returned early whenever `outdoor_factor() >= 0.999`, leaving raw non-RT outdoor specular fireflies (1-px white speckles across wet vehicle clearcoat during camera motion) and stairstepped half-res wet-asphalt reflections unfiltered in rain.
+  - Adds a zero-divergence `10×10` `groupshared` `3×3` second-brightest-neighbor firefly despike (`despike_tile`) in both passes plus gentle edge-preserving smoothing (`0.35 × outdoor`) on half-res `CS_RayMiss` reflections, eliminating isolated 1-px/2-px white speckles on wet cars and softening blocky wet asphalt without darkening daytime sky reflections or multi-pixel headlights.
+- **8 GB Non-RT Mesh-Emulation Ring with Frame Generation (`crates/larp-gpu/src/mesh_emu.rs`):**
+  - Keeps `256 MiB` (`4 × 64 MiB` slabs) on 8 GB GPUs (`effective_vram >= 6.5 GiB`) even when Frame Generation is active (previously dropped to `192 MiB` / `3` slabs, which hit `793` ring flushes and `1,667` GPU indirect overflows during `1080p` city driving with FSR FG `2×`). Automatic halving fallback and `LARP_MESH_EMU_MB` override remain intact.
+
+### Launcher Auto-Hardware & PC Setup Fixes (`reMono-Launcher.exe`)
+- **Fixed Auto-Hardware Silent Batch Save Abort (`launcher/src/{views,main}.ts`, `launcher/src-tauri/src/settings.rs`):**
+  - Fixes three stale keys in `ENTRY_GPU_OPT_SETTINGS` (`people_texture_limit` → `ped_max_texture_quality`, `people_props_texture_limit` → `ped_prop_max_texture_quality`, removed nonexistent `sharper_textures`) that caused `settings::rewrite()` to abort the entire `settings.ini` write (leaving `frame_generation` and all other settings unchanged) while `main.ts` overwrote the error toast with a green success toast.
+  - `saveSettingsBatch()` now returns `boolean` and `confirm-apply-recommended` only shows the success toast when saving actually succeeds.
+  - Adds an automated Rust unit test (`views_ts_preset_tables_and_auto_hardware_keys_are_all_valid`) that parses `PS5_PRO_SETTINGS` and `ENTRY_GPU_OPT_SETTINGS` directly from `views.ts` and validates every key and `%` step against `crates/larp-game/src/settings.rs`.
+  - Adds safe downward percentage rounding (`floor`) in both the Launcher (`launcher/src-tauri/src/settings.rs`) and runtime engine (`crates/larp-hle/src/settings.rs`) so manually entered intermediate `%` values (e.g. `draw_scale = 75%` → `70%`, `traffic_density = 60%` → `50%`) snap cleanly to the nearest lower valid step instead of failing or reverting to `100%`.
+  - Adds [`docs/AUTO-HARDWARE-MATRIX.md`](docs/AUTO-HARDWARE-MATRIX.md) documenting every CPU/GPU/RAM/VRAM Auto-Hardware combination, Legacy vs Modern engine differences, and the calibration backlog.
+- **8 GB Mesh-Emulation Auto-Hardware VRAM & CPU Balance (`launcher/src/views.ts`):**
+  - Enables `Textures -1` (`1 level down`, freeing ~1.2–1.5 GB VRAM to eliminate `~2 GB` PCIe `Shared VRAM` spill and `108 MB/s` CPU detile thrash in `1080p` open-world driving) and `80% / 75% / 75%` (`draw_scale` / `traffic_density` / `crowd_density`) on `<= 12T` CPUs for 8 GB non-mesh-shader GPUs (e.g. RX 5700 / Vega 56/64).
+- **Fixed PC Setup `Large Pages` (`secedit`) & `Windows Defender` Detection (`launcher/src-tauri/src/pcsetup.rs`):**
+  - Inserts `SeLockMemoryPrivilege = *SID` immediately under `[Privilege Rights]` instead of appending at EOF (inside `[Version]`, where `secedit /configure` ignored it and failed verification).
+  - Replaces invalid PowerShell `-join "\`n"` with `ForEach-Object { $_ }` and filters out Windows 11 un-elevated `"N/A"` redaction strings so verified exclusions in `remono-pcsetup-state.json` cleanly show `OK`.
+
 ## 1.3.7
 
 **Polaris/Vega Wave64 Guard + Clean-Room Mesh-as-Vertex-Shader (`LARP_REMONO_MESH_VS`), Calibrated VRAM Estimator, Zero-Flicker Launcher Startup, Aspect-Ratio Protection & F9 Dual-Engine Parity** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.6` on hardware Mesh-Shader GPUs, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs). Consolidates the Legacy `v1.3.x` branch cleanly ahead of `v2.0` convergence.

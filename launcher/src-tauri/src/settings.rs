@@ -51,6 +51,32 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.split([';', '#']).next()?.trim()))
 }
 
+fn floor_percent_choice(def: &title::Setting, value: &str) -> Option<&'static str> {
+    if !matches!(def.key, "draw_scale" | "crowd_density" | "traffic_density") {
+        return None;
+    }
+    let t = value.trim();
+    let factor = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        let raw = t.parse::<f64>().ok()?;
+        if !raw.is_finite() || raw < 0.0 {
+            return None;
+        }
+        if raw > 2.5 { raw / 100.0 } else { raw }
+    };
+    if !factor.is_finite() || factor < 0.0 || def.choices.is_empty() {
+        return None;
+    }
+    let mut best: Option<&'static str> = None;
+    for choice in def.choices {
+        if choice.value <= factor + 1e-4 {
+            best = Some(choice.text);
+        }
+    }
+    Some(best.unwrap_or(def.choices[0].text))
+}
+
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
@@ -72,6 +98,7 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
                 .find(|choice| (choice.value - number).abs() < 1e-4)
         })
         .map(|choice| choice.text)
+        .or_else(|| floor_percent_choice(def, value))
 }
 
 fn parse(text: &str) -> Values {
@@ -145,17 +172,21 @@ fn comment_only(line: &str) -> Option<String> {
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
+    let mut normalized = Values::new();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(!def.at_launch(), "{key} is a launch setting");
-        ensure!(
-            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
-            "Invalid value for {}",
-            def.label
-        );
+        if value == DEFAULT || def.choices.iter().any(|choice| choice.text == value) {
+            normalized.insert(key.clone(), value.clone());
+        } else if let Some(floored) = floor_percent_choice(def, value) {
+            normalized.insert(key.clone(), floored.to_owned());
+        } else {
+            anyhow::bail!("Invalid value for {}", def.label);
+        }
     }
+    let changes = &normalized;
 
     let (bom, source) = text
         .strip_prefix('\u{feff}')
@@ -382,5 +413,84 @@ mod tests {
         assert!(raw.contains("future_unknown_key = keep_me"));
         assert!(!raw.contains("texture_detail"));
         assert!(!raw.contains("bvh_quality"));
+    }
+
+    #[test]
+    fn views_ts_preset_tables_and_auto_hardware_keys_are_all_valid() {
+        let views_src = include_str!("../../src/views.ts");
+        for table_name in ["PS5_PRO_SETTINGS", "ENTRY_GPU_OPT_SETTINGS"] {
+            let start = views_src
+                .find(&format!("export const {table_name}"))
+                .unwrap_or_else(|| panic!("missing {table_name} in views.ts"));
+            let body_start = views_src[start..].find('{').unwrap() + start + 1;
+            let body_end = views_src[body_start..].find("\n}").unwrap() + body_start;
+            let body = &views_src[body_start..body_end];
+            let mut batch = Values::new();
+            for line in body.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with("//") {
+                    continue;
+                }
+                if let Some((k, rest)) = line.split_once(':') {
+                    let key = k.trim().trim_matches('\'').trim_matches('"');
+                    let val = rest
+                        .trim()
+                        .trim_end_matches(',')
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"');
+                    if !key.is_empty() && !val.is_empty() {
+                        batch.insert(key.to_owned(), val.to_owned());
+                    }
+                }
+            }
+            assert!(!batch.is_empty(), "{table_name} parsed empty");
+            // Strict exact-choice check on developer preset tables (never silently rely on flooring).
+            for (k, v) in &batch {
+                let def = SETTINGS
+                    .iter()
+                    .find(|d| d.key == k)
+                    .unwrap_or_else(|| panic!("{table_name} has unknown key {k}"));
+                assert!(!def.at_launch(), "{table_name} contains launch-only key {k}");
+                assert!(
+                    v == DEFAULT || def.choices.iter().any(|c| c.text == v),
+                    "{table_name} has non-exact value {k}={v}"
+                );
+            }
+            rewrite("", &batch).unwrap_or_else(|e| {
+                panic!("{table_name} contains invalid key/value for settings.ini: {e}")
+            });
+        }
+        // Verify exact Auto-Hardware RX 5700 / 8 GB Mesh-Emu & Entry GPU batch values
+        let rx5700_batch = Values::from([
+            ("upscaler".into(), "fsr".into()),
+            ("upscaler_mode".into(), "quality".into()),
+            ("frame_generation".into(), "off".into()),
+            ("frame_generator".into(), "fsr".into()),
+            ("texture_detail".into(), "1 level down".into()),
+            ("draw_scale".into(), "80%".into()),
+            ("traffic_density".into(), "75%".into()),
+            ("crowd_density".into(), "75%".into()),
+            ("reflex".into(), "off".into()),
+        ]);
+        rewrite("", &rx5700_batch).expect("RX 5700 Auto-Hardware batch must be 100% valid");
+        // Verify user-entered intermediate percentages floor safely to the nearest lower valid step
+        let floored = rewrite(
+            "",
+            &Values::from([
+                ("draw_scale".into(), "75%".into()),
+                ("traffic_density".into(), "60%".into()),
+                ("crowd_density".into(), "45%".into()),
+            ]),
+        )
+        .unwrap();
+        let parsed = parse(&floored);
+        assert_eq!(parsed.get("draw_scale").map(String::as_str), Some("70%"));
+        assert_eq!(parsed.get("traffic_density").map(String::as_str), Some("50%"));
+        assert_eq!(parsed.get("crowd_density").map(String::as_str), Some("40%"));
+        assert_eq!(
+            parse("[picture]\ndraw_scale = 15%\ndraw_scale = 140%\n").get("draw_scale").map(String::as_str),
+            Some("125%")
+        );
     }
 }
