@@ -911,9 +911,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.no_mods {
         child.env("LARP_NO_MODS", "1");
-    } else if let Some(exe_dir) = paths.larp_exe.parent() {
-        let mods_dir = exe_dir.join("mods");
-        if mods_dir.is_dir() {
+    } else {
+        let root_mods = root.join("mods");
+        let mods_dir = if root_mods.is_dir() {
+            Some(root_mods)
+        } else {
+            paths.larp_exe.parent().map(|d| d.join("mods")).filter(|d| d.is_dir())
+        };
+        if let Some(mods_dir) = mods_dir {
             child.env("LARP_MODS", &mods_dir);
         }
     }
@@ -1156,7 +1161,18 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping reMono.exe")?;
+                let pid = child.id();
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    // Kill the entire process tree (`/T`) so `reMono-modern.exe` also terminates
+                    // its child game process (`remono-game.exe`) instead of leaving it orphaned.
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .creation_flags(0x0800_0000)
+                        .status();
+                }
+                let _ = child.kill();
             }
         }
         Ok(())
@@ -1227,12 +1243,16 @@ impl Runner {
             (root, cmd, label)
         };
         if kind == Kind::Play {
-            settings::save(&config.paths.data_dir, &changes)?;
+            let mut effective_changes = changes.clone();
             if anr_enabled {
-                // ANR + OptiScaler intercepts DLSS / Streamline (`nvngxfg`) hooks.
+                // Both Legacy (`settings.ini`) and Modern (`LARP_*` env) need DLSS selected so
+                // ANR + OptiScaler can intercept the DLSS / Streamline (`nvngxfg`) hooks.
+                effective_changes.insert("upscaler".into(), "dlss".into());
+                effective_changes.insert("frame_generator".into(), "dlss".into());
                 first.env("LARP_UPSCALER", "dlss");
                 first.env("LARP_FRAME_GENERATOR", "dlss");
             }
+            settings::save(&config.paths.data_dir, &effective_changes)?;
         }
         let write_disk_logs = kind != Kind::Play
             || config.launch.keep_gameplay_logs

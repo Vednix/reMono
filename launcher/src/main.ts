@@ -2262,6 +2262,28 @@ async function handleClick(el: HTMLElement): Promise<void> {
 
     case 'play-game':
       if (!ensureShadersReadyForPlay()) return
+      if (state.config.launch.useAnrOptiscaler) {
+        const anrOk = state.runtimes.some((r) => r.id === 'anr-optiscaler' && r.status === 'Verified')
+        const slOk = state.runtimes.some((r) => r.id === 'streamline' && r.status === 'Verified')
+        const isLegacy = state.engines?.effective === 'legacy'
+        if (!anrOk) {
+          showToast(
+            tr(
+              'ANR (Exp.) está ativo mas não instalado — instale em PC Setup → Runtimes ou abaixo do seletor de Frame Gen.',
+              'ANR (Exp.) is enabled but not installed — install it in PC Setup → Runtimes or under Frame Gen.',
+            ),
+            true,
+          )
+        } else if (isLegacy && !slOk) {
+          showToast(
+            tr(
+              'ANR no Motor Legado requer NVIDIA Streamline — instale em PC Setup → Runtimes para ativar o Frame Gen.',
+              'ANR on Legacy Engine requires NVIDIA Streamline — install it in PC Setup → Runtimes for Frame Gen.',
+            ),
+            true,
+          )
+        }
+      }
       try {
         await persistConfigNow()
         const cleanPlayConfig: Config = {
@@ -3212,11 +3234,21 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.runtimeProgress[id] = { id, message: getLang(state) === 'en' ? 'Connecting...' : 'Conectando...', bytes: 0, total: null }
       render()
       try {
-        state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {
-          larpExe: state.config.paths.larpExe,
-          id,
-        })
-        showToast('Runtime instalado e verificado (SHA-256)!')
+        if (id === 'anr-optiscaler') {
+          const needed = ['anr-optiscaler', 'dlss', 'streamline'].filter(
+            (pkgId) => !state.runtimes.some((r) => r.id === pkgId && r.status === 'Verified'),
+          )
+          state.runtimes = await invoke<RuntimePackage[]>('install_runtime_list', {
+            larpExe: state.config.paths.larpExe,
+            ids: needed.length > 0 ? needed : ['anr-optiscaler'],
+          })
+        } else {
+          state.runtimes = await invoke<RuntimePackage[]>('install_runtimes', {
+            larpExe: state.config.paths.larpExe,
+            id,
+          })
+        }
+        showToast(tr('Runtime instalado e verificado (SHA-256)!', 'Runtime installed and verified (SHA-256)!'))
         if (id === 'presentmon') {
           void refreshBenchmarkStatus()
         }

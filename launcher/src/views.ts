@@ -1347,10 +1347,11 @@ export function essentialRuntimeIdsForGpu(gpu: string): string[] {
       ids.push('fsr')
     }
   } else if (isIntel) {
-    ids.push('xess', 'fsr', 'anr-optiscaler')
+    // Intel Arc: XeSS + FSR + ANR (Exp.), plus DLSS/Streamline bridges required for OptiScaler FGInput=nvngxfg
+    ids.push('xess', 'fsr', 'anr-optiscaler', 'dlss', 'streamline')
   } else {
-    // AMD Radeon, NVIDIA GTX (no Tensor Cores / no DLSS), or unknown GPU -> universal FSR + ANR (Exp.)
-    ids.push('fsr', 'anr-optiscaler')
+    // AMD Radeon, NVIDIA GTX (no Tensor Cores / no DLSS): FSR + ANR (Exp.) + DLSS/Streamline bridges for OptiScaler
+    ids.push('fsr', 'anr-optiscaler', 'dlss', 'streamline')
   }
   return ids
 }
@@ -1835,6 +1836,15 @@ function renderAnrInlineNote(s: AppState, lang: Lang): string {
     return `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--warn)">
       <span>${en ? 'ANR + OptiScaler not installed yet (~79 MB).' : 'ANR + OptiScaler ainda não instalado (~79 MB).'}</span>
       <button type="button" class="btn sm primary" data-action="install-runtime" data-id="anr-optiscaler" ${busy ? 'disabled' : ''}>${busy ? (en ? 'Downloading...' : 'Baixando...') : en ? 'Install ANR (79 MB)' : 'Instalar ANR (79 MB)'}</button>
+    </div>`
+  }
+  const slVerified = s.runtimes.some((r) => r.id === 'streamline' && r.status === 'Verified')
+  const dlssVerified = s.runtimes.some((r) => r.id === 'dlss' && r.status === 'Verified')
+  const slBusy = s.downloadingRuntime === 'streamline' || s.downloadingRuntime === 'dlss'
+  if (!slVerified || !dlssVerified) {
+    return `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--warn)">
+      <span>${en ? 'ANR + OptiScaler requires Streamline & DLSS bridge DLLs to activate Frame Gen.' : 'ANR + OptiScaler precisa das DLLs ponte de Streamline e DLSS para ativar o Frame Gen.'}</span>
+      <button type="button" class="btn sm primary" data-action="install-runtime" data-id="anr-optiscaler" ${slBusy ? 'disabled' : ''}>${slBusy ? (en ? 'Downloading...' : 'Baixando...') : en ? 'Install Bridges' : 'Instalar Dependências'}</button>
     </div>`
   }
   const supportsDlss = !s.hardware || s.hardware.supportsDlss

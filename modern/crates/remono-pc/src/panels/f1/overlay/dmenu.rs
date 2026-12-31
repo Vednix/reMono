@@ -362,18 +362,22 @@ struct Geo {
 
 impl Geo {
     fn boxed() -> Self {
+        // Legacy `menu_ui.rs` Advanced layout: full-width 8-row list on top, full-width description card below.
+        let rows = 8;
+        let list_top = LIST_TOP;
+        let about_top = list_top + rows as f32 * ROW_H + 12.0;
         Geo {
             dock: false,
             w: BOX_W,
             h: BOX_H,
-            list_right: LIST_RIGHT,
-            list_top: LIST_TOP,
-            rows: ROWS,
-            rows_over_bar: ROWS_OVER_BAR,
+            list_right: BOX_W - 36.0,
+            list_top,
+            rows,
+            rows_over_bar: rows,
             bar_top: BAR_TOP,
             menus_top: BAR_TOP,
-            about_left: ABOUT_LEFT,
-            about_top: 140.0,
+            about_left: LIST_LEFT,
+            about_top,
             foot_line: FOOT_LINE,
             foot_text: FOOT_TEXT,
             shift: 0.0,
@@ -1587,23 +1591,74 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
                 px(x0)
             }
             None => {
-                c.text_mid(px(right), mid, ">", face, colour, true);
-                c.text_mid(px(right - 26.0), mid, "<", face, colour, true);
-                back = Some(((p(right - 40.0)) as u32, (p(right - 14.0)) as u32));
-                let mut end = px(right - 48.0);
-                if let Some((at, of)) = place {
-                    let count = format!("{at}/{of}");
-                    end -= c.text_mid(
-                        end,
-                        mid,
-                        &count,
-                        font(13.0, false),
-                        if picked { theme::LABEL } else { theme::MUTED },
-                        true,
-                    ) + px(12.0);
+                // Legacy `menu_ui.rs` selector widget: `<  [   Value   v ]  >` (+ semantic badge pill in Advanced mode).
+                let badge_reserve = if !g.dock { 104.0 } else { 0.0 };
+                let badge_col = if pending {
+                    ((245, 158, 11), (251, 191, 36), (253, 230, 138), "RESTART")
+                } else if tags.iter().any(|(_, m)| *m == Mark::Warn) {
+                    ((245, 158, 11), (251, 191, 36), (253, 230, 138), "RESTART")
+                } else if tags.iter().any(|(_, m)| *m == Mark::Info) {
+                    ((14, 165, 233), (56, 189, 248), (125, 211, 252), "RELOADS")
+                } else {
+                    ((16, 185, 129), (52, 211, 153), (110, 231, 183), "INSTANT")
+                };
+                if !g.dock {
+                    let (bfill, bborder, btxt, blbl) = badge_col;
+                    let bx0 = right - 92.0;
+                    let bx1 = right;
+                    let by0 = top + 9.0;
+                    let by1 = top + ROW_H - 9.0;
+                    c.round_rect((p(bx0), p(by0), p(bx1), p(by1)), p(11.0), bfill, bfill, 0.16, None);
+                    c.round_rect((p(bx0), p(by0), p(bx1), p(by1)), p(11.0), bborder, bborder, 0.72, Some(hair));
+                    let bface = font(11.0, true);
+                    let bw = c.text_size(blbl, bface).0;
+                    c.text_mid(px((bx0 + bx1) * 0.5) - bw / 2, mid, blbl, bface, btxt, false);
                 }
-                let shown = cut(&mut c, value, face, px(if g.dock { 220.0 } else if v.expert { 330.0 } else { 405.0 }));
-                end - c.text_mid(end, mid, &shown, face, colour, true)
+                let ctrl_right = right - badge_reserve;
+                let arrow_w = 24.0;
+                let box_w = if g.dock { 168.0 } else { 270.0 };
+                let gap = 4.0;
+                let next_x0 = ctrl_right - arrow_w;
+                let next_x1 = ctrl_right;
+                let box_x1 = next_x0 - gap;
+                let box_x0 = box_x1 - box_w;
+                let prev_x1 = box_x0 - gap;
+                let prev_x0 = prev_x1 - arrow_w;
+                let wy0 = top + 6.0;
+                let wy1 = top + ROW_H - 6.0;
+
+                // Dark rounded value well `< [ value v ] >`
+                c.round_rect((p(box_x0), p(wy0), p(box_x1), p(wy1)), p(6.0), theme::WELL, theme::WELL, 0.88, None);
+                c.round_rect(
+                    (p(box_x0), p(wy0), p(box_x1), p(wy1)),
+                    p(6.0),
+                    if picked { theme::CYAN } else { theme::GLASS_BORDER },
+                    if picked { theme::NEON_PINK } else { theme::GLASS_BORDER },
+                    if picked { 0.85 } else { 0.22 },
+                    Some(hair),
+                );
+                if picked {
+                    c.round_rect((p(prev_x0), p(wy0), p(prev_x1), p(wy1)), p(5.0), theme::WELL, theme::WELL, 0.72, None);
+                    c.round_rect((p(next_x0), p(wy0), p(next_x1), p(wy1)), p(5.0), theme::WELL, theme::WELL, 0.72, None);
+                }
+                let arrow_col = if dim { theme::MUTED } else if picked { theme::NEON_PINK } else { theme::MUTED };
+                let aface = font(15.0, true);
+                let lw = c.text_size("<", aface).0;
+                let rw = c.text_size(">", aface).0;
+                c.text_mid(px((prev_x0 + prev_x1) * 0.5) - lw / 2, mid, "<", aface, arrow_col, false);
+                c.text_mid(px((next_x0 + next_x1) * 0.5) - rw / 2, mid, ">", aface, arrow_col, false);
+                let chev_face = font(11.0, true);
+                let cw = c.text_size("v", chev_face).0;
+                c.text_mid(px(box_x1 - 12.0) - cw / 2, mid, "v", chev_face, if picked { theme::CYAN } else { theme::MUTED }, false);
+
+                let vface = font(15.0, true);
+                let val_col = if dim { theme::MUTED } else if picked { theme::TEXT } else { theme::LABEL };
+                let shown = cut(&mut c, value, vface, px(box_w - 28.0));
+                let sw = c.text_size(&shown, vface).0;
+                c.text_mid(px((box_x0 + box_x1 - 10.0) * 0.5) - sw / 2, mid, &shown, vface, val_col, false);
+
+                back = Some((p(prev_x0) as u32, p(prev_x1) as u32));
+                px(prev_x0 - 8.0)
             }
         };
         // The tags, right to left before the value.
@@ -1667,21 +1722,41 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
         );
     }
 
-    // Beside the list: what the row picked is and does.
-    let right = px(w - 36.0);
-    let left = px(g.about_left);
+    // Full-width description card (`DESC_BG` #070B14 + subtle glass border) below the list in BOTH Simple & Advanced modes.
+    let card_left = px(g.about_left);
+    let card_right = px(w - 36.0);
+    let left = card_left + px(14.0);
+    let right = card_right - px(14.0);
     // The description stops above the bar.
     let mut floor = if g.dock {
-        // The column: over the note's line above the buttons.
-        px(g.menus_top - 30.0)
+        px(g.menus_top - 16.0)
     } else if v.bar.is_none() {
         px(g.foot_line - 10.0)
     } else {
         px(g.menus_top - 12.0)
     };
-    // The column stacks the cards under the list, the description under them; no gap
-    // between the description and the cards at the foot (anth_iv, 12-17).
-    let mut stack = g.dock.then(|| px(g.about_top));
+    let card_top = px(g.about_top);
+    if floor > card_top + px(36.0) {
+        c.round_rect(
+            (card_left as f32, card_top as f32, card_right as f32, floor as f32),
+            p(8.0),
+            theme::DESC_BG,
+            theme::DESC_BG,
+            0.90,
+            None,
+        );
+        c.round_rect(
+            (card_left as f32, card_top as f32, card_right as f32, floor as f32),
+            p(8.0),
+            theme::GLASS_BORDER,
+            theme::GLASS_BORDER,
+            0.18,
+            Some(hair),
+        );
+    }
+    floor -= px(8.0);
+    // Both Simple and Advanced stack cleanly inside the bottom description card.
+    let mut stack = Some(card_top + px(8.0));
     // The cards at the foot of the column: what the game runs at, and what waits for a restart.
     let card_face = font(13.0, true);
     let line_face = font(14.0, false);
@@ -1742,19 +1817,14 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
         }
         match stack.as_mut() { Some(t) => *t = y + px(96.), None => floor = y }
     }
-    let head = font(23.0, true);
-    let mut top = stack.map_or(px(g.about_top), |t| t + px(10.0));
-    if v.preview && !g.dock && v.question.is_none() && v.bar.as_ref().is_none_or(|b|b.open.is_none()) && floor>px(440.) {
-        hits.window=Some(rect(g.about_left,140.,w-36.,242.));
-        c.text_mid(left,px(256.),&v.live_scene_label,font(14.,true),theme::CYAN,false);
-        top=px(274.);
-    }
+    let head = font(18.0, true);
+    let mut top = stack.map_or(px(g.about_top), |t| t + px(6.0));
     for line in wrapped(&mut c, &v.about_title, head, right - left) {
         let lh = c.text_size(&line, head).1;
         if top + lh > floor {
             break;
         }
-        c.text_mid(left, top + lh / 2, &line, head, theme::TEXT, false);
+        c.text_mid(left, top + lh / 2, &line, head, theme::CYAN, false);
         top += lh;
     }
     top += px(8.0);
