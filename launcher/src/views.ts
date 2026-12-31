@@ -1340,7 +1340,8 @@ export function essentialRuntimeIdsForGpu(gpu: string): string[] {
   const isIntel = /\bintel\b|\barc\b/i.test(gpu)
   const ids = ['agility', 'sdl']
   if (isRtx) {
-    ids.push('dlss')
+    // Auto-Hardware enables DLSS + Ray Reconstruction on compatible RTX GPUs for clean RT reflections.
+    ids.push('dlss', 'dlss-rr')
     // Streamline enables native DLSS Frame Generation (2x on RTX 40, 2x/3x/4x on RTX 50) + Reflex.
     // Older RTX 20/30 use DLSS upscaling + universal FSR 2x FG without forcing Streamline/MFG.
     if (isRtx50 || isRtx40) {
@@ -6899,7 +6900,6 @@ function renderSettingsTab(s: AppState): string {
       <button type="button" class="subtab ${s.settingsSub === 'desempenho' ? 'active' : ''}" data-action="settings-sub" data-value="desempenho">${lang === 'en' ? 'Performance, HUD & Logs' : 'Desempenho, HUD & Logs'}</button>
       <button type="button" class="subtab ${s.settingsSub === 'avancado' ? 'active' : ''}" data-action="settings-sub" data-value="avancado">${lang === 'en' ? 'Advanced & Paths' : 'Avançado & Caminhos'}</button>
     </div>
-    ${renderCustomProfilesBar(s, lang)}
 
     ${renderVramEstimator(s, lang)}
     ${s.settingsSub !== 'otimizacoes' ? renderImpactLegend(lang, isAdvanced(s)) : ''}

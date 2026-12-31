@@ -15,6 +15,299 @@ pub use title::{Page, SETTINGS};
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
+struct ExtraChoice {
+    text: &'static str,
+    value: f64,
+}
+
+const fn ec(text: &'static str, value: f64) -> ExtraChoice {
+    ExtraChoice { text, value }
+}
+
+const EXTRA_SWITCH: &[ExtraChoice] = &[ec("on", 1.0), ec("off", 0.0)];
+const EXTRA_FOV: &[ExtraChoice] = &[
+    ec("70", 70.0), ec("75", 75.0), ec("80", 80.0), ec("84", 84.0), ec("85", 85.0),
+    ec("90", 90.0), ec("95", 95.0), ec("100", 100.0), ec("105", 105.0), ec("110", 110.0),
+    ec("115", 115.0), ec("120", 120.0),
+];
+const EXTRA_FOV_OR_GAME: &[ExtraChoice] = &[
+    ec("game", 0.0),
+    ec("70", 70.0), ec("75", 75.0), ec("80", 80.0), ec("84", 84.0), ec("85", 85.0),
+    ec("90", 90.0), ec("95", 95.0), ec("100", 100.0), ec("105", 105.0), ec("110", 110.0),
+    ec("115", 115.0), ec("120", 120.0),
+];
+
+struct ExtraSetting {
+    key: &'static str,
+    page: Page,
+    label: &'static str,
+    about: &'static str,
+    choices: &'static [ExtraChoice],
+    default_detail: Option<&'static str>,
+}
+
+/// Modern-engine `[picture]` settings not present in legacy `crates/larp-game/src/settings.rs`.
+/// Exposed to Launcher Settings UI, `Ctrl+F` Spotlight search, and `settings.ini` round-trip.
+const MODERN_EXTRA: &[ExtraSetting] = &[
+    ExtraSetting {
+        key: "light_estimate",
+        page: Page::Picture,
+        label: "Light estimate (RT Off)",
+        about: "Estimates indirect wall/floor light when Ray Tracing is off. Higher brightens shade; off leaves interiors dark.",
+        choices: &[ec("0.8", 0.8), ec("1", 1.0), ec("0.5", 0.5), ec("off", 0.0)],
+        default_detail: Some("0.8"),
+    },
+    ExtraSetting {
+        key: "probe_light",
+        page: Page::Picture,
+        label: "Light estimate by probes (RT Off)",
+        about: "On: the engine lights surfaces & glass temporally from remembered directional probes (cleaner windows/frames at distance). Off: screen-space overlay.",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "reflection_estimate",
+        page: Page::Picture,
+        label: "Reflection estimate (RT Off)",
+        about: "On: fills missed glossy/glass reflections with an environment estimate instead of pure black patches. Only with Ray Tracing off.",
+        choices: &[ec("off", 0.0), ec("on", 1.0)],
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "neutral_probe",
+        page: Page::Picture,
+        label: "Neutral probe light (RT Off)",
+        about: "Uses uniform faint grey light instead of the screen-based light estimate. Only with Ray Tracing off.",
+        choices: &[ec("off", 0.0), ec("on", 0.3)],
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "fog_cap",
+        page: Page::Picture,
+        label: "Fog brightness cap (RT Off)",
+        about: "Caps fog/haze brightness relative to surrounding light. Lower reduces glow. Only with Ray Tracing off.",
+        choices: &[ec("1", 1.0), ec("0.5", 0.5), ec("0.6", 0.6), ec("0.75", 0.75), ec("1.5", 1.5), ec("2", 2.0), ec("no cap", 0.0)],
+        default_detail: Some("1"),
+    },
+    ExtraSetting {
+        key: "mirror_light",
+        page: Page::Picture,
+        label: "Mirror light (RT Off)",
+        about: "Lights rooms inside mirrors when Ray Tracing is off (otherwise black). Higher is brighter.",
+        choices: &[ec("1", 1.0), ec("off", 0.0), ec("2", 2.0), ec("4", 4.0)],
+        default_detail: Some("1"),
+    },
+    ExtraSetting {
+        key: "shadow_lift",
+        page: Page::Picture,
+        label: "Gray shadow lift",
+        about: "Lifts the darkest parts of the finished SDR picture while keeping highlights and HUD untouched.",
+        choices: &[
+            ec("off", 0.0), ec("10%", 0.03), ec("20%", 0.06), ec("30%", 0.09), ec("40%", 0.12),
+            ec("50%", 0.15), ec("60%", 0.18), ec("70%", 0.21), ec("80%", 0.24), ec("90%", 0.27), ec("100%", 0.3),
+        ],
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "distant_rt_shadows",
+        page: Page::Picture,
+        label: "Distant RT shadows",
+        about: "Off: far lights cast no ray-traced shadows, saving GPU time when RT is on.",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("on"),
+    },
+    ExtraSetting {
+        key: "water_light",
+        page: Page::Picture,
+        label: "Water light",
+        about: "Off: disables volumetric depth light in water (darker/bluer water, slightly faster).",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("on"),
+    },
+    ExtraSetting {
+        key: "sharper_textures",
+        page: Page::Picture,
+        label: "Sharper textures",
+        about: "Streams textures for display resolution rather than upscaler render resolution (uses more VRAM).",
+        choices: &[ec("off", 0.0), ec("on", 1.0)],
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "car_detail_distance",
+        page: Page::Picture,
+        label: "Car detail distance",
+        about: "Scales how far vehicles keep full detail (12.5% to 150%). Lower helps CPU/GPU in dense traffic.",
+        choices: &[
+            ec("12.5%", 0.125), ec("25%", 0.25), ec("37.5%", 0.375), ec("50%", 0.5),
+            ec("62.5%", 0.625), ec("75%", 0.75), ec("100%", 1.0), ec("125%", 1.25), ec("150%", 1.5),
+        ],
+        default_detail: Some("100%"),
+    },
+    ExtraSetting {
+        key: "lens_flare",
+        page: Page::Picture,
+        label: "Lens flare",
+        about: "Off: disables sun and lamp lens flares.",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("on"),
+    },
+    ExtraSetting {
+        key: "screen_overlay",
+        page: Page::Picture,
+        label: "Screen overlay",
+        about: "Off: disables full-screen post-process overlay textures.",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("on"),
+    },
+    ExtraSetting {
+        key: "darkening_strength",
+        page: Page::Picture,
+        label: "Screen darkening strength",
+        about: "Controls intensity of dark screen edges and overlay effects (custom uses individual toggles).",
+        choices: &[ec("custom", -1.0), ec("0%", 0.0), ec("25%", 0.25), ec("50%", 0.5), ec("75%", 0.75), ec("100%", 1.0)],
+        default_detail: Some("custom"),
+    },
+    ExtraSetting {
+        key: "color_temperature",
+        page: Page::Picture,
+        label: "Color temperature",
+        about: "Shifts finished picture cooler (negative) or warmer (positive) without affecting the HUD.",
+        choices: &[
+            ec("-100%", -1.0), ec("-80%", -0.8), ec("-60%", -0.6), ec("-50%", -0.5), ec("-40%", -0.4),
+            ec("-30%", -0.3), ec("-20%", -0.2), ec("-10%", -0.1), ec("0%", 0.0),
+            ec("+10%", 0.1), ec("+20%", 0.2), ec("+30%", 0.3), ec("+40%", 0.4), ec("+50%", 0.5),
+            ec("+60%", 0.6), ec("+80%", 0.8), ec("+100%", 1.0),
+        ],
+        default_detail: Some("0%"),
+    },
+    ExtraSetting {
+        key: "exposure",
+        page: Page::Picture,
+        label: "Exposure (EV)",
+        about: "Adjusts finished picture brightness (-2.0 to +2.0 EV) without affecting the HUD.",
+        choices: &[
+            ec("-2.0", -2.0), ec("-1.5", -1.5), ec("-1.0", -1.0), ec("-0.75", -0.75), ec("-0.5", -0.5),
+            ec("-0.25", -0.25), ec("0.0", 0.0), ec("+0.25", 0.25), ec("+0.5", 0.5), ec("+0.75", 0.75),
+            ec("+1.0", 1.0), ec("+1.5", 1.5), ec("+2.0", 2.0),
+        ],
+        default_detail: Some("0.0"),
+    },
+    ExtraSetting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Places radar centered (16:9 safe zone) or at screen edges on ultrawide monitors.",
+        choices: &[ec("centered", 0.0), ec("screen edges", 1.0)],
+        default_detail: Some("centered"),
+    },
+    ExtraSetting {
+        key: "hud_scale",
+        page: Page::Picture,
+        label: "HUD scale",
+        about: "Scales the radar size in the lower-left corner (50% to 150%).",
+        choices: &[ec("50%", 0.5), ec("75%", 0.75), ec("100%", 1.0), ec("125%", 1.25), ec("150%", 1.5)],
+        default_detail: Some("100%"),
+    },
+    ExtraSetting {
+        key: "third_person_fov",
+        page: Page::Picture,
+        label: "Third-person FOV on foot",
+        about: "Base horizontal field of view at 16:9 behind the character on foot.",
+        choices: EXTRA_FOV,
+        default_detail: None,
+    },
+    ExtraSetting {
+        key: "third_person_vehicle_fov",
+        page: Page::Picture,
+        label: "Third-person FOV in vehicles",
+        about: "Base horizontal field of view at 16:9 behind a vehicle.",
+        choices: EXTRA_FOV,
+        default_detail: None,
+    },
+    ExtraSetting {
+        key: "first_person_vehicle_fov",
+        page: Page::Picture,
+        label: "First-person FOV in vehicles",
+        about: "Base horizontal field of view at 16:9 inside a vehicle.",
+        choices: EXTRA_FOV_OR_GAME,
+        default_detail: Some("game"),
+    },
+    ExtraSetting {
+        key: "first_person_prompt",
+        page: Page::Picture,
+        label: "First-person button prompt",
+        about: "Shows the in-game button prompt for first/third person toggle.",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("on"),
+    },
+    ExtraSetting {
+        key: "stay_under_screen",
+        page: Page::Picture,
+        label: "Stay under display refresh rate",
+        about: "Keeps output frames (including Frame Generation) just under display refresh rate (VRR/G-Sync friendly).",
+        choices: &[ec("off", 0.0), ec("on", 1.0)],
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "rr_preset",
+        page: Page::Picture,
+        label: "Ray Reconstruction preset",
+        about: "Selects the NVIDIA Ray Reconstruction model preset (D or E).",
+        choices: &[ec("d", 4.0), ec("e", 5.0)],
+        default_detail: None,
+    },
+    ExtraSetting {
+        key: "rr_raw",
+        page: Page::Picture,
+        label: "Raw reflections (RR Ultra)",
+        about: "Feeds raw reflection rays into Ray Reconstruction for maximum detail (costs FPS; restart).",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "fsr4_int8",
+        page: Page::Picture,
+        label: "FSR 4 INT8 model",
+        about: "Uses a custom FSR 4 INT8 amd_fidelityfx_upscaler_dx12.dll from fsr4-int8 folder (restart).",
+        choices: EXTRA_SWITCH,
+        default_detail: Some("off"),
+    },
+    ExtraSetting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp reach",
+        about: "Maximum turn angle compensated by NVIDIA Frame Warp (1.0° to 4.0°).",
+        choices: &[ec("1.0°", 1.0), ec("1.5°", 1.5), ec("1.9°", 1.9), ec("2.5°", 2.5), ec("3.0°", 3.0), ec("4.0°", 4.0)],
+        default_detail: Some("1.9°"),
+    },
+    ExtraSetting {
+        key: "nvapi_cvv",
+        page: Page::Picture,
+        label: "NVAPI CPU-Visible VRAM (CVV)",
+        about: "Enables NVIDIA NVAPI CPU-Visible VRAM on ReBAR-capable cards when Windows does not expose it (restart).",
+        choices: &[ec("off", 0.0), ec("on", 1.0)],
+        default_detail: Some("off"),
+    },
+];
+
+fn find_extra(key: &str) -> Option<&'static ExtraSetting> {
+    MODERN_EXTRA.iter().find(|e| e.key == key)
+}
+
+fn parse_extra_value(def: &ExtraSetting, value: &str) -> Option<&'static str> {
+    if value.eq_ignore_ascii_case(DEFAULT) {
+        return Some(DEFAULT);
+    }
+    def.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(value))
+        .or_else(|| {
+            let number = value.parse::<f64>().ok()?;
+            def.choices.iter().find(|c| (c.value - number).abs() < 1e-4)
+        })
+        .map(|c| c.text)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
@@ -28,7 +321,7 @@ pub struct Definition {
 }
 
 pub fn definitions() -> Vec<Definition> {
-    SETTINGS
+    let mut out: Vec<Definition> = SETTINGS
         .iter()
         .map(|def| Definition {
             key: def.key,
@@ -39,7 +332,22 @@ pub fn definitions() -> Vec<Definition> {
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
         })
-        .collect()
+        .collect();
+    for extra in MODERN_EXTRA {
+        if out.iter().any(|d| d.key == extra.key) {
+            continue;
+        }
+        out.push(Definition {
+            key: extra.key,
+            label: extra.label,
+            description: extra.about,
+            choices: extra.choices.iter().map(|c| c.text).collect(),
+            default_detail: extra.default_detail,
+            advanced: extra.page == Page::Untested,
+            launch_only: false,
+        });
+    }
+    out
 }
 
 fn entry(line: &str) -> Option<(&str, &str)> {
@@ -118,24 +426,43 @@ pub enum SettingCheck {
 /// without aborting the entire batch, distinguishing exact matches, normalized/
 /// floored adjustments, unknown keys, launch-only keys, and invalid values.
 pub fn check_setting_value(key: &str, raw_value: &str) -> SettingCheck {
-    let Some(def) = SETTINGS.iter().find(|d| d.key == key) else {
+    let trimmed = raw_value.trim();
+    if let Some(def) = SETTINGS.iter().find(|d| d.key == key) {
+        if def.at_launch() {
+            return SettingCheck::LaunchOnly;
+        }
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT) {
+            return SettingCheck::Default;
+        }
+        if let Some(exact) = def
+            .choices
+            .iter()
+            .find(|choice| choice.text.eq_ignore_ascii_case(trimmed))
+        {
+            return SettingCheck::Exact(exact.text);
+        }
+        if let Some(normalized) = parse_value(def, trimmed) {
+            if normalized == DEFAULT {
+                return SettingCheck::Default;
+            }
+            return SettingCheck::Adjusted(normalized);
+        }
+        return SettingCheck::Invalid;
+    }
+    let Some(extra) = find_extra(key) else {
         return SettingCheck::Unknown;
     };
-    if def.at_launch() {
-        return SettingCheck::LaunchOnly;
-    }
-    let trimmed = raw_value.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT) {
         return SettingCheck::Default;
     }
-    if let Some(exact) = def
+    if let Some(exact) = extra
         .choices
         .iter()
         .find(|choice| choice.text.eq_ignore_ascii_case(trimmed))
     {
         return SettingCheck::Exact(exact.text);
     }
-    if let Some(normalized) = parse_value(def, trimmed) {
+    if let Some(normalized) = parse_extra_value(extra, trimmed) {
         if normalized == DEFAULT {
             return SettingCheck::Default;
         }
@@ -155,6 +482,14 @@ fn parse(text: &str) -> Values {
             .iter()
             .find(|def| !def.at_launch() && def.key == key)
             && let Some(value) = parse_value(def, value)
+        {
+            if value == DEFAULT {
+                values.remove(key);
+            } else {
+                values.insert(key.into(), value.into());
+            }
+        } else if let Some(extra) = find_extra(key)
+            && let Some(value) = parse_extra_value(extra, value)
         {
             if value == DEFAULT {
                 values.remove(key);
@@ -215,18 +550,28 @@ fn comment_only(line: &str) -> Option<String> {
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
+    let extras: HashMap<_, _> = MODERN_EXTRA.iter().map(|def| (def.key, def)).collect();
     let mut normalized = Values::new();
     for (key, value) in changes {
-        let def = defs
-            .get(key.as_str())
-            .with_context(|| format!("Unknown setting {key}"))?;
-        ensure!(!def.at_launch(), "{key} is a launch setting");
-        if value == DEFAULT || def.choices.iter().any(|choice| choice.text == value) {
-            normalized.insert(key.clone(), value.clone());
-        } else if let Some(floored) = floor_percent_choice(def, value) {
-            normalized.insert(key.clone(), floored.to_owned());
+        if let Some(def) = defs.get(key.as_str()) {
+            ensure!(!def.at_launch(), "{key} is a launch setting");
+            if value == DEFAULT || def.choices.iter().any(|choice| choice.text == value) {
+                normalized.insert(key.clone(), value.clone());
+            } else if let Some(floored) = floor_percent_choice(def, value) {
+                normalized.insert(key.clone(), floored.to_owned());
+            } else {
+                anyhow::bail!("Invalid value `{value}` for {}", def.label);
+            }
+        } else if let Some(extra) = extras.get(key.as_str()) {
+            if value == DEFAULT || extra.choices.iter().any(|choice| choice.text == value) {
+                normalized.insert(key.clone(), value.clone());
+            } else if let Some(parsed) = parse_extra_value(extra, value) {
+                normalized.insert(key.clone(), parsed.to_owned());
+            } else {
+                anyhow::bail!("Invalid value `{value}` for {}", extra.label);
+            }
         } else {
-            anyhow::bail!("Invalid value `{value}` for {}", def.label);
+            anyhow::bail!("Unknown setting {key}");
         }
     }
     let changes = &normalized;
@@ -255,6 +600,14 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else {
                 explicit_defaults.remove(key);
             }
+        } else if let Some(extra) = extras.get(key)
+            && let Some(value) = parse_extra_value(extra, value)
+        {
+            if value == DEFAULT {
+                explicit_defaults.insert(key);
+            } else {
+                explicit_defaults.remove(key);
+            }
         }
     }
     let mut written = HashSet::new();
@@ -264,10 +617,11 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             out.push(line.to_owned());
             continue;
         };
-        let Some(def) = defs.get(key) else {
+        let is_launch = defs.get(key).is_some_and(|d| d.at_launch());
+        if !defs.contains_key(key) && !extras.contains_key(key) {
             out.push(line.to_owned());
             continue;
-        };
+        }
 
         if let Some(new) = changes.get(key) {
             if new != DEFAULT && last.get(key) == Some(&i) {
@@ -288,7 +642,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch()
+        } else if is_launch
             || explicit_defaults.contains(key)
             || value.eq_ignore_ascii_case(DEFAULT)
         {
@@ -301,7 +655,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     }
 
     for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
-        let additions: Vec<_> = SETTINGS
+        let mut additions: Vec<_> = SETTINGS
             .iter()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -309,6 +663,18 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
                     .then(|| format!("{} = {value}", def.key))
             })
             .collect();
+        for extra in MODERN_EXTRA {
+            if defs.contains_key(extra.key) {
+                continue;
+            }
+            if let Some(value) = changes.get(extra.key)
+                && extra.page == page
+                && value != DEFAULT
+                && !written.contains(extra.key)
+            {
+                additions.push(format!("{} = {value}", extra.key));
+            }
+        }
         if additions.is_empty() {
             continue;
         }
@@ -354,11 +720,16 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 /// Clears all known non-launch title overrides in `settings.ini` back to 1:1 console defaults,
 /// preserving user comments and unknown keys.
 pub fn reset_to_defaults(data_dir: &Path) -> Result<Values> {
-    let defaults: Values = SETTINGS
+    let mut defaults: Values = SETTINGS
         .iter()
         .filter(|def| !def.at_launch())
         .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
         .collect();
+    for extra in MODERN_EXTRA {
+        defaults
+            .entry(extra.key.to_owned())
+            .or_insert_with(|| DEFAULT.to_owned());
+    }
     save(data_dir, &defaults)
 }
 

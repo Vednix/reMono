@@ -509,6 +509,36 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
   // entries completely while the launcher is in Simple Mode.
   const isAdv = s.config?.launch.uiMode === 'advanced'
   const existingKeys = new Set(items.map((i) => i.targetKey).filter(Boolean))
+  const extraKeywordsByKey: Record<string, string> = {
+    probe_light: 'probe_light probes luz iluminacao vidro janela halo rt off non-rt',
+    reflection_estimate: 'reflection_estimate reflexo reflexos moto vidro mancha preta rt off non-rt',
+    light_estimate: 'light_estimate luz iluminacao ambiente interior escuro rt off non-rt',
+    neutral_probe: 'neutral_probe luz neutra cinza probe rt off non-rt',
+    fog_cap: 'fog_cap neblina brilho glow nevoa rt off non-rt',
+    mirror_light: 'mirror_light espelho espelhos luz interior rt off non-rt',
+    shadow_lift: 'shadow_lift sombra sombras cinza contraste brilho',
+    distant_rt_shadows: 'distant_rt_shadows sombras distantes rt ray tracing',
+    water_light: 'water_light agua luz volumetrica',
+    sharper_textures: 'sharper_textures texturas nitidas mip vram',
+    car_detail_distance: 'car_detail_distance carros veiculos lod distancia',
+    lens_flare: 'lens_flare brilho lente sol lampada',
+    screen_overlay: 'screen_overlay sobreposicao tela efeito',
+    darkening_strength: 'darkening_strength escurecimento bordas vinheta',
+    color_temperature: 'color_temperature temperatura cor quente frio azul amarelo',
+    exposure: 'exposure exposicao brilho ev claro escuro',
+    hud_placement: 'hud_placement radar ultrawide posicao bordas',
+    hud_scale: 'hud_scale radar tamanho escala minimapa',
+    third_person_fov: 'third_person_fov fov camera terceira pessoa pe',
+    third_person_vehicle_fov: 'third_person_vehicle_fov fov camera terceira pessoa carro veiculo',
+    first_person_vehicle_fov: 'first_person_vehicle_fov fov camera primeira pessoa carro veiculo',
+    first_person_prompt: 'first_person_prompt botao primeira pessoa hud',
+    stay_under_screen: 'stay_under_screen vrr gsync freesync taxa atualizacao hz',
+    rr_preset: 'rr_preset ray reconstruction dlss preset d e',
+    rr_raw: 'rr_raw ray reconstruction reflexos brutos ultra',
+    fsr4_int8: 'fsr4_int8 fsr4 modelo int8 upscaler',
+    frame_warp_reach: 'frame_warp_reach frame warp latencia angulo',
+    nvapi_cvv: 'nvapi_cvv rebar cpu visible vram nvidia',
+  }
   for (const def of s.definitions) {
     if (def.launchOnly || existingKeys.has(def.key)) continue
     if (def.advanced && !isAdv) continue
@@ -517,6 +547,7 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
       : ['upscaler_sharpening', 'upscaler_sharpener', 'ray_reconstruction', 'reflex', 'neural_rendering', 'neural_rendering_scale', 'frame_generation', 'frame_generator'].includes(def.key)
         ? 'upscaling'
         : 'principais'
+    const extraKw = extraKeywordsByKey[def.key] ?? ''
     items.push({
       id: `def-${def.key}`,
       title: def.label,
@@ -528,7 +559,7 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
         : en
           ? 'Settings · Game'
           : 'Configurações · Jogo',
-      keywords: `${def.key} ${def.label} ${def.description} ${def.choices.join(' ')}`,
+      keywords: `${def.key} ${def.label} ${def.description} ${def.choices.join(' ')} ${extraKw}`,
       tab: 'settings',
       settingsSub: sub,
       targetKey: def.key,

@@ -22,6 +22,7 @@ pub(crate) enum Kind {
     Vram,
     Shaders,
     GpuPower,
+    GpuStall,
     Gpu,
     BgCpu,
     Cpu,
@@ -75,6 +76,19 @@ const SHARED_VRAM_HEAVY_SPILL: u64 = 2048 << 20;
 const RAM_LOW_BYTES: u64 = 1_200 << 20;
 const COMMIT_HIGH_PCT: f32 = 92.0;
 const BG_CPU_DELTA: f32 = 20.0;
+
+const GPU_STALL_MIN_LIMIT_W: f32 = 40.0;
+const GPU_STALL_MIN_POWER_W: f32 = 5.0;
+const GPU_STALL_TDP_RATIO: f32 = 0.68;
+
+fn gpu_stall_detect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REMONO_GPU_STALL_DETECT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 pub(crate) fn classify(r: &Readings) -> Kind {
     let Some(fps) = r.fps.filter(|f| f.is_finite() && *f > 0.0) else {
@@ -143,7 +157,18 @@ pub(crate) fn classify(r: &Readings) -> Kind {
         }
     }
     if gpu >= GPU_BOUND {
-        return if r.gpu_power_throttle { Kind::GpuPower } else { Kind::Gpu };
+        if r.gpu_power_throttle {
+            return Kind::GpuPower;
+        }
+        if gpu_stall_detect_enabled()
+            && let (Some(power_w), Some(limit_w)) = (r.gpu_power_w, r.gpu_limit_w)
+            && limit_w >= GPU_STALL_MIN_LIMIT_W
+            && power_w > GPU_STALL_MIN_POWER_W
+            && (power_w / limit_w) < GPU_STALL_TDP_RATIO
+        {
+            return Kind::GpuStall;
+        }
+        return Kind::Gpu;
     }
     if let (Some(own), Some(pc)) = (r.own_cpu, r.pc)
         && pc >= 65.0
@@ -295,6 +320,20 @@ pub(crate) fn describe(kind: Kind, r: &Readings, pt: bool) -> (String, PerfTone,
                 val,
                 PerfTone::Warn,
                 tr("GPU hitting power/TDP limit.", "GPU no limite de energia/TDP."),
+            )
+        }
+        Kind::GpuStall => {
+            let val = match (r.gpu_power_w, r.gpu_limit_w) {
+                (Some(w), Some(lim)) if lim > 0.0 => {
+                    let pct = (w / lim * 100.0).clamp(0.0, 100.0);
+                    format!("GPU STALL ({pct:.0}% TDP)")
+                }
+                _ => "GPU STALL".into(),
+            };
+            (
+                val,
+                PerfTone::Warn,
+                tr("GPU waiting on PCIe/barriers (below TDP).", "GPU em espera (PCIe/barreiras, abaixo do TDP)."),
             )
         }
         Kind::BgCpu => {

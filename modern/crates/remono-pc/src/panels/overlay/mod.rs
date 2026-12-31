@@ -887,6 +887,10 @@ impl Snapshot {
                 if let Some(power) = s.power_w {
                     let near = s.limit_w.is_some_and(|lim| lim > 0.0 && power >= lim * 0.98);
                     let val = match s.limit_w {
+                        Some(lim) if lim > 0.0 => {
+                            let pct = (power / lim * 100.0).clamp(0.0, 200.0);
+                            format!("{power:.0} / {lim:.0} W ({pct:.0}%)")
+                        }
                         Some(lim) => format!("{power:.0} / {lim:.0} W"),
                         None => format!("{power:.0} W"),
                     };
