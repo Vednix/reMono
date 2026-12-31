@@ -215,8 +215,36 @@ struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads these sidecars.
     shadow_od: OnceLock<Option<File>>,
+    shadow_soft: OnceLock<Option<File>>,
     no_rt: OnceLock<HashMap<ReplacementKey, File>>,
     nvapi: OnceLock<HashMap<ReplacementKey, File>>,
+}
+
+/// Optional 5-tap rotated Poisson PCF fallback sidecar for
+/// `191ecaed66eea3b1.compute` (`CS_ShadowRenderTiledCascades`).
+///
+/// Opt-in (`LARP_REMONO_SOFT_SUN_SHADOWS=1`, default OFF) so both RT and
+/// Non-RT runs keep the verified retail shadow cascade pipeline and zero
+/// pipeline-manifest rebuilds by default.
+pub(crate) fn soft_sun_shadows_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            crate::remono_env("LARP_REMONO_SOFT_SUN_SHADOWS", None)
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if on {
+            tracing::info!(
+                enabled = on,
+                "reMono (LARP_REMONO_SOFT_SUN_SHADOWS=1): opt-in 5-tap rotated PCF shadow sidecar enabled"
+            );
+        }
+        on
+    })
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -259,6 +287,7 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
         crate::host::shadow_od(),
         crate::host::rt_absent(),
         crate::nvapi::rt_positions_qualified(),
+        soft_sun_shadows_enabled(),
     )
 }
 
@@ -282,6 +311,7 @@ pub(crate) fn identity() -> [u8; 32] {
             crate::host::shadow_od(),
             crate::host::rt_absent(),
             crate::nvapi::rt_positions_qualified(),
+            soft_sun_shadows_enabled(),
         ),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
@@ -324,13 +354,13 @@ pub(crate) fn replacements_read_positions() -> bool {
             return cached == 2;
         }
         let reads = files.files.keys().any(|&key| {
-            files.active(key, use_od, rt_absent, use_nvapi).is_some_and(reads_positions)
+            files.active(key, use_od, rt_absent, use_nvapi, false).is_some_and(reads_positions)
         });
         CACHE[mode].store(if reads { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
         return reads;
     }
     files.files.keys().any(|&key| {
-        files.active(key, use_od, rt_absent, use_nvapi).is_some_and(reads_positions)
+        files.active(key, use_od, rt_absent, use_nvapi, false).is_some_and(reads_positions)
     })
 }
 
@@ -435,7 +465,14 @@ impl Replacements {
 
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
-    fn active(&self, key: ReplacementKey, use_od: bool, rt_absent: bool, use_nvapi: bool) -> Option<&File> {
+    fn active(
+        &self,
+        key: ReplacementKey,
+        use_od: bool,
+        rt_absent: bool,
+        use_nvapi: bool,
+        use_soft_sun: bool,
+    ) -> Option<&File> {
         let base = self.files.get(&key)?;
         if rt_absent && (!base.views.is_empty() || base.heap) {
             return self.no_rt_files().get(&key);
@@ -445,37 +482,70 @@ impl Replacements {
                 return Some(nv);
             }
         }
-        if !self.needs_sidecar(key, use_od) {
-            return Some(base);
+        if self.needs_sidecar(key, use_od) {
+            return self
+                .shadow_od
+                .get_or_init(|| {
+                    let path = base.path.parent()?.join("nvidia-od").join(base.path.file_name()?);
+                    match load(&path) {
+                        Ok((_, mut od)) if od.bytes != base.bytes => {
+                            od.views.clone_from(&base.views);
+                            od.interface.clone_from(&base.interface);
+                            od.heap = base.heap;
+                            tracing::info!(file = %path.display(), "Blackwell 616-620: using -Od shadow replacement");
+                            Some(od)
+                        }
+                        result => {
+                            let why = result.err().unwrap_or_else(|| "identical to the optimized shader".to_owned());
+                            tracing::warn!(file = %path.display(), %why, "Blackwell 616-620: skipping shadow replacement");
+                            None
+                        }
+                    }
+                })
+                .as_ref();
         }
-        self.shadow_od
-            .get_or_init(|| {
-                let path = base.path.parent()?.join("nvidia-od").join(base.path.file_name()?);
-                match load(&path) {
-                    Ok((_, mut od)) if od.bytes != base.bytes => {
-                        od.views.clone_from(&base.views);
-                        od.interface.clone_from(&base.interface);
-                        od.heap = base.heap;
-                        tracing::info!(file = %path.display(), "Blackwell 616-620: using -Od shadow replacement");
-                        Some(od)
+        if key == SHADOW && use_soft_sun {
+            if let Some(soft) = self
+                .shadow_soft
+                .get_or_init(|| {
+                    let path = base.path.parent()?.join("soft-sun").join(base.path.file_name()?);
+                    match load(&path) {
+                        Ok((_, mut soft)) if soft.bytes != base.bytes => {
+                            soft.views.clone_from(&base.views);
+                            soft.interface.clone_from(&base.interface);
+                            soft.heap = base.heap;
+                            tracing::info!(
+                                file = %path.display(),
+                                "reMono (LARP_REMONO_SOFT_SUN_SHADOWS): loaded soft-sun cascade shadow sidecar"
+                            );
+                            Some(soft)
+                        }
+                        Ok(_) => None,
+                        Err(why) => {
+                            tracing::debug!(
+                                file = %path.display(),
+                                %why,
+                                "soft-sun cascade shadow sidecar absent; using default shadow replacement"
+                            );
+                            None
+                        }
                     }
-                    result => {
-                        let why = result.err().unwrap_or_else(|| "identical to the optimized shader".to_owned());
-                        tracing::warn!(file = %path.display(), %why, "Blackwell 616-620: skipping shadow replacement");
-                        None
-                    }
-                }
-            })
-            .as_ref()
+                })
+                .as_ref()
+            {
+                return Some(soft);
+            }
+        }
+        Some(base)
     }
 
-    fn identity(&self, use_od: bool, rt_absent: bool, use_nvapi: bool) -> [u8; 32] {
+    fn identity(&self, use_od: bool, rt_absent: bool, use_nvapi: bool, use_soft_sun: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         let mut keys: Vec<_> = self.files.keys().copied().collect();
         keys.sort_unstable_by_key(|k| (k.0.0, k.1));
         hash.update(&(keys.len() as u64).to_le_bytes());
         for key in keys {
-            let file = self.active(key, use_od, rt_absent, use_nvapi);
+            let file = self.active(key, use_od, rt_absent, use_nvapi, use_soft_sun);
             if rt_absent && self.files.get(&key).is_some_and(|b| !b.views.is_empty() || b.heap) {
                 hash.update(b"no-rt");
                 hash.update(&[u8::from(file.is_some())]);
@@ -487,6 +557,14 @@ impl Replacements {
             if self.needs_sidecar(key, use_od) {
                 hash.update(b"nvidia-od");
                 hash.update(&[u8::from(file.is_some())]);
+            } else if key == SHADOW && use_soft_sun {
+                hash.update(b"soft-sun");
+                let used_soft = self
+                    .files
+                    .get(&key)
+                    .zip(file)
+                    .is_some_and(|(b, f)| !std::ptr::eq(b, f));
+                hash.update(&[u8::from(used_soft)]);
             }
             let Some(file) = file else { continue };
             hash.update(&key.0.0.to_le_bytes());
@@ -685,7 +763,13 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new(), no_rt: OnceLock::new(), nvapi: OnceLock::new() })
+    Ok(Replacements {
+        files,
+        shadow_od: OnceLock::new(),
+        shadow_soft: OnceLock::new(),
+        no_rt: OnceLock::new(),
+        nvapi: OnceLock::new(),
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1317,8 +1401,8 @@ mod tests {
             needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
         };
         let name = "191ecaed66eea3b1.compute.dxil";
-        let guarded = replacements.active(SHADOW, selected(1692), false, false);
-        let normal = replacements.active(SHADOW, selected(2147), false, false).expect("load standard shader");
+        let guarded = replacements.active(SHADOW, selected(1692), false, false, false);
+        let normal = replacements.active(SHADOW, selected(2147), false, false, false).expect("load standard shader");
         assert_eq!(normal.path, dir.join(name));
         // Pin both DXC 1.8.2502.11 release fixtures independently of the
         // selection logic. A stale allowlist must fail the structured case.
@@ -1327,8 +1411,8 @@ mod tests {
                 assert_eq!(normal.bytes[4..20], 0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
                 assert_eq!(guarded.expect("structured shader").path, normal.path);
                 assert_eq!(
-                    replacements.identity(selected(1692), false, false),
-                    replacements.identity(selected(2147), false, false)
+                    replacements.identity(selected(1692), false, false, false),
+                    replacements.identity(selected(2147), false, false, false)
                 );
                 assert!(replacements.shadow_od.get().is_none());
             }
@@ -1346,8 +1430,8 @@ mod tests {
                     assert!(guarded.is_none());
                 }
                 assert_ne!(
-                    replacements.identity(selected(1692), false, false),
-                    replacements.identity(selected(2147), false, false)
+                    replacements.identity(selected(1692), false, false, false),
+                    replacements.identity(selected(2147), false, false, false)
                 );
                 check_rejected_shadow_variants(&normal.bytes, name);
             }
@@ -1367,10 +1451,10 @@ mod tests {
                 std::fs::write(dir.join("nvidia-od").join(name), data).unwrap();
             }
             let files = super::read(&dir).unwrap();
-            assert!(files.active(SHADOW, true, false, false).is_none());
-            assert_eq!(files.active(SHADOW, false, false, false).unwrap().bytes, legacy);
-            let identity = files.identity(true, false, false);
-            assert_ne!(identity, files.identity(false, false, false));
+            assert!(files.active(SHADOW, true, false, false, false).is_none());
+            assert_eq!(files.active(SHADOW, false, false, false, false).unwrap().bytes, legacy);
+            let identity = files.identity(true, false, false, false);
+            assert_ne!(identity, files.identity(false, false, false, false));
             assert_eq!(*skipped.get_or_insert(identity), identity);
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1391,42 +1475,73 @@ mod tests {
         };
         let pixel = (SHADOW.0, "pixel");
         let other = (ReplacementHash(42), "compute");
-        let folder = |base, od: Option<u8>| Replacements {
+        let folder = |base, od: Option<u8>, soft: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            shadow_soft: soft.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
             no_rt: OnceLock::new(),
             nvapi: OnceLock::new(),
         };
-        let mut structured = folder(1, None);
+        let mut structured = folder(1, None, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);
         base.bytes[4..20].copy_from_slice(&0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
         assert!(std::ptr::eq(
-            structured.active(SHADOW, true, false, false).unwrap(),
-            structured.active(SHADOW, false, false, false).unwrap()
+            structured.active(SHADOW, true, false, false, false).unwrap(),
+            structured.active(SHADOW, false, false, false, false).unwrap()
         ));
-        assert_eq!(structured.identity(true, false, false), structured.identity(false, false, false));
+        assert_eq!(
+            structured.identity(true, false, false, false),
+            structured.identity(false, false, false, false)
+        );
         assert!(structured.shadow_od.get().is_none());
         structured.files.get_mut(&SHADOW).unwrap().bytes[4] ^= 1;
-        assert!(structured.active(SHADOW, true, false, false).is_none());
-        assert_ne!(structured.identity(true, false, false), structured.identity(false, false, false));
+        assert!(structured.active(SHADOW, true, false, false, false).is_none());
+        assert_ne!(
+            structured.identity(true, false, false, false),
+            structured.identity(false, false, false, false)
+        );
 
-        let ready = folder(1, Some(2));
-        let missing = folder(1, None);
-        assert_eq!(ready.active(SHADOW, false, false, false).unwrap().bytes, [1]);
-        assert_eq!(ready.active(SHADOW, true, false, false).unwrap().bytes, [2]);
-        assert_eq!(ready.active(pixel, true, false, false).unwrap().bytes, [3]);
-        assert_eq!(ready.active(other, true, false, false).unwrap().bytes, [4]);
-        assert_eq!(missing.active(SHADOW, false, false, false).unwrap().bytes, [1]);
-        assert_eq!(ready.identity(false, false, false), missing.identity(false, false, false));
+        let ready = folder(1, Some(2), Some(9));
+        let missing = folder(1, None, None);
+        assert_eq!(ready.active(SHADOW, false, false, false, false).unwrap().bytes, [1]);
+        assert_eq!(ready.active(SHADOW, false, false, false, true).unwrap().bytes, [9]);
+        assert_eq!(ready.active(SHADOW, true, false, false, true).unwrap().bytes, [2]);
+        assert_eq!(ready.active(pixel, true, false, false, true).unwrap().bytes, [3]);
+        assert_eq!(ready.active(other, true, false, false, true).unwrap().bytes, [4]);
+        assert_eq!(missing.active(SHADOW, false, false, false, false).unwrap().bytes, [1]);
+        assert_eq!(missing.active(SHADOW, false, false, false, true).unwrap().bytes, [1]);
+        assert_eq!(
+            ready.identity(false, false, false, false),
+            missing.identity(false, false, false, false)
+        );
+        assert_ne!(
+            ready.identity(false, false, false, true),
+            ready.identity(false, false, false, false)
+        );
         assert!(missing.shadow_od.get().is_none());
-        assert!(missing.active(SHADOW, true, false, false).is_none());
+        assert!(missing.active(SHADOW, true, false, false, false).is_none());
         assert!(matches!(missing.shadow_od.get(), Some(None)));
-        assert_ne!(ready.identity(true, false, false), ready.identity(false, false, false));
-        assert_ne!(ready.identity(true, false, false), missing.identity(true, false, false));
-        assert_ne!(missing.identity(true, false, false), missing.identity(false, false, false));
-        assert_eq!(ready.identity(true, false, false), folder(5, Some(2)).identity(true, false, false));
-        assert_ne!(ready.identity(true, false, false), folder(1, Some(5)).identity(true, false, false));
+        assert_ne!(
+            ready.identity(true, false, false, false),
+            ready.identity(false, false, false, false)
+        );
+        assert_ne!(
+            ready.identity(true, false, false, false),
+            missing.identity(true, false, false, false)
+        );
+        assert_ne!(
+            missing.identity(true, false, false, false),
+            missing.identity(false, false, false, false)
+        );
+        assert_eq!(
+            ready.identity(true, false, false, false),
+            folder(5, Some(2), None).identity(true, false, false, false)
+        );
+        assert_ne!(
+            ready.identity(true, false, false, false),
+            folder(1, Some(5), None).identity(true, false, false, false)
+        );
     }
 
     #[test]

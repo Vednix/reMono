@@ -17,6 +17,8 @@ import type {
   ModsPayload,
   PhaseInfo,
   ProcessStatus,
+  ProfileImportPreview,
+  ProfileImportReport,
   ReleaseEntry,
   RuntimePackage,
   RuntimeProgress,
@@ -171,6 +173,24 @@ export interface AppState {
   customProfiles: (CustomProfileInfo | null)[]
   savingProfileSlot: number | null
   profileNameDraft: string
+  importingCodeOpen: boolean
+  importingCodeSlot: number | null
+  profileCodeDraft: string
+  pendingProfileImport: {
+    preview: ProfileImportPreview
+    targetSlot: number | null
+    /** `'slot'` saves into `targetSlot` (1..5), `'apply-only'` applies directly without overwriting any slot. */
+    mode: 'slot' | 'apply-only'
+    /** Also apply immediately after saving to a slot. */
+    applyNow: boolean
+    /** Editable profile name (max 32 chars). */
+    nameDraft: string
+    /** 1 = review list & compatibility; 2 = double confirmation step. */
+    step: 1 | 2
+    /** Show all raw changed keys toggle inside the preview list. */
+    showAllSettings: boolean
+  } | null
+  profileCompatReport: { context: 'import' | 'load'; report: ProfileImportReport } | null
   activeCustomProfileSlot: number | null
 }
 
@@ -267,6 +287,11 @@ export function createInitialState(): AppState {
     customProfiles: [null, null, null, null, null],
     savingProfileSlot: null,
     profileNameDraft: '',
+    importingCodeOpen: false,
+    importingCodeSlot: null,
+    profileCodeDraft: '',
+    pendingProfileImport: null,
+    profileCompatReport: null,
     activeCustomProfileSlot: null,
   }
 }

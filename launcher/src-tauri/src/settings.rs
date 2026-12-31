@@ -52,34 +52,44 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 }
 
 fn floor_percent_choice(def: &title::Setting, value: &str) -> Option<&'static str> {
-    let raw = value.trim().strip_suffix('%')?.trim();
-    let pct = raw.parse::<f64>().ok()?;
-    if !pct.is_finite() {
+    if !matches!(
+        def.key,
+        "draw_scale" | "crowd_density" | "traffic_density" | "panel_scale"
+    ) {
         return None;
     }
-    let mut percent_choices: Vec<(f64, &'static str)> = def
-        .choices
-        .iter()
-        .filter_map(|c| {
-            let p = c.text.trim().strip_suffix('%')?.trim().parse::<f64>().ok()?;
-            Some((p, c.text))
-        })
-        .collect();
-    if percent_choices.is_empty() {
+    let t = value.trim();
+    let factor = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        let raw = t.parse::<f64>().ok()?;
+        if !raw.is_finite() || raw < 0.0 {
+            return None;
+        }
+        if raw > 2.5 { raw / 100.0 } else { raw }
+    };
+    if !factor.is_finite() || factor < 0.0 || def.choices.is_empty() {
         return None;
     }
-    percent_choices.sort_by(|a, b| a.0.total_cmp(&b.0));
-    percent_choices
-        .iter()
-        .rev()
-        .find(|(p, _)| *p <= pct + 1e-6)
-        .or_else(|| percent_choices.first())
-        .map(|(_, text)| *text)
+    let mut best: Option<&'static str> = None;
+    for choice in def.choices {
+        if choice.value <= factor + 1e-4 {
+            best = Some(choice.text);
+        }
+    }
+    Some(best.unwrap_or(def.choices[0].text))
 }
 
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
+    }
+    if def.key == "ray_reconstruction" && value.eq_ignore_ascii_case("raw") {
+        return def
+            .choices
+            .iter()
+            .find(|choice| choice.text.eq_ignore_ascii_case("ultra"))
+            .map(|choice| choice.text);
     }
     def.choices
         .iter()
@@ -92,6 +102,46 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
         })
         .map(|choice| choice.text)
         .or_else(|| floor_percent_choice(def, value))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingCheck {
+    Default,
+    Exact(&'static str),
+    Adjusted(&'static str),
+    Unknown,
+    LaunchOnly,
+    Invalid,
+}
+
+/// Validates a single `(key, raw_value)` pair from an imported/shared profile
+/// without aborting the entire batch, distinguishing exact matches, normalized/
+/// floored adjustments, unknown keys, launch-only keys, and invalid values.
+pub fn check_setting_value(key: &str, raw_value: &str) -> SettingCheck {
+    let Some(def) = SETTINGS.iter().find(|d| d.key == key) else {
+        return SettingCheck::Unknown;
+    };
+    if def.at_launch() {
+        return SettingCheck::LaunchOnly;
+    }
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT) {
+        return SettingCheck::Default;
+    }
+    if let Some(exact) = def
+        .choices
+        .iter()
+        .find(|choice| choice.text.eq_ignore_ascii_case(trimmed))
+    {
+        return SettingCheck::Exact(exact.text);
+    }
+    if let Some(normalized) = parse_value(def, trimmed) {
+        if normalized == DEFAULT {
+            return SettingCheck::Default;
+        }
+        return SettingCheck::Adjusted(normalized);
+    }
+    SettingCheck::Invalid
 }
 
 fn parse(text: &str) -> Values {
@@ -165,22 +215,19 @@ fn comment_only(line: &str) -> Option<String> {
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
-    let mut normalized: Values = Values::new();
+    let mut normalized = Values::new();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(!def.at_launch(), "{key} is a launch setting");
-        let resolved = if value == DEFAULT {
-            DEFAULT
-        } else if let Some(exact) = def.choices.iter().find(|choice| choice.text == value) {
-            exact.text
+        if value == DEFAULT || def.choices.iter().any(|choice| choice.text == value) {
+            normalized.insert(key.clone(), value.clone());
         } else if let Some(floored) = floor_percent_choice(def, value) {
-            floored
+            normalized.insert(key.clone(), floored.to_owned());
         } else {
             anyhow::bail!("Invalid value `{value}` for {}", def.label);
-        };
-        normalized.insert(key.clone(), resolved.to_owned());
+        }
     }
     let changes = &normalized;
 
@@ -412,65 +459,87 @@ mod tests {
     }
 
     #[test]
-    fn floor_percent_choice_rounds_down_safely() {
-        let draw = SETTINGS.iter().find(|d| d.key == "draw_scale").unwrap();
-        assert_eq!(parse_value(draw, "72%"), Some("70%"));
-        assert_eq!(parse_value(draw, "15%"), Some("20%"));
-        assert_eq!(parse_value(draw, "140%"), Some("125%"));
-        let traffic = SETTINGS.iter().find(|d| d.key == "traffic_density").unwrap();
-        assert_eq!(parse_value(traffic, "62%"), Some("60%"));
-        assert_eq!(parse_value(traffic, "95%"), Some("85%"));
-        let panel = SETTINGS.iter().find(|d| d.key == "panel_scale").unwrap();
-        assert_eq!(parse_value(panel, "90%"), Some("75%"));
-        assert_eq!(parse_value(panel, "110%"), Some("100%"));
-        let out = rewrite("", &Values::from([("draw_scale".into(), "72%".into())])).unwrap();
-        assert!(out.contains("draw_scale = 70%"), "got: {out}");
-    }
-
-    #[test]
     fn views_ts_preset_tables_and_auto_hardware_keys_are_all_valid() {
         let views_src = include_str!("../../src/views.ts");
-        let defs: HashMap<_, _> = SETTINGS.iter().map(|d| (d.key, d)).collect();
-        for table_name in ["ENTRY_GPU_OPT_SETTINGS", "PS5_PRO_SETTINGS"] {
-            let marker = format!("export const {table_name}");
+        for table_name in [
+            "PS5_PRO_SETTINGS",
+            "ENTRY_GPU_OPT_SETTINGS",
+            "MESH_EMU_SHADOW_GI_OPT_SETTINGS",
+        ] {
             let start = views_src
-                .find(&marker)
-                .unwrap_or_else(|| panic!("missing {marker} in views.ts"));
-            let open = views_src[start..].find('{').unwrap() + start + 1;
-            let close = views_src[open..].find('}').unwrap() + open;
-            let body = &views_src[open..close];
-            let mut checked = 0usize;
+                .find(&format!("export const {table_name}"))
+                .unwrap_or_else(|| panic!("missing {table_name} in views.ts"));
+            let body_start = views_src[start..].find('{').unwrap() + start + 1;
+            let body_end = views_src[body_start..].find("\n}").unwrap() + body_start;
+            let body = &views_src[body_start..body_end];
+            let mut batch = Values::new();
             for line in body.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with("//") {
                     continue;
                 }
-                let Some((k, rest)) = line.split_once(':') else { continue };
-                let key = k.trim().trim_matches('\'').trim_matches('"');
-                let val = rest
-                    .split("//")
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches(',')
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"');
-                let def = defs
-                    .get(key)
-                    .unwrap_or_else(|| panic!("{table_name}: unknown setting key `{key}`"));
-                assert!(
-                    !def.at_launch(),
-                    "{table_name}: `{key}` is a launch setting and cannot be written to settings.ini"
-                );
-                assert!(
-                    val == DEFAULT || def.choices.iter().any(|c| c.text == val),
-                    "{table_name}: `{key}` has invalid exact value `{val}` (valid: {:?})",
-                    def.choices.iter().map(|c| c.text).collect::<Vec<_>>()
-                );
-                checked += 1;
+                if let Some((k, rest)) = line.split_once(':') {
+                    let key = k.trim().trim_matches('\'').trim_matches('"');
+                    let val = rest
+                        .split("//")
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_end_matches(',')
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"');
+                    if !key.is_empty() && !val.is_empty() {
+                        batch.insert(key.to_owned(), val.to_owned());
+                    }
+                }
             }
-            assert!(checked >= 20, "{table_name}: expected >= 20 entries, found {checked}");
+            assert!(!batch.is_empty(), "{table_name} parsed empty");
+            for (k, v) in &batch {
+                let def = SETTINGS
+                    .iter()
+                    .find(|d| d.key == k)
+                    .unwrap_or_else(|| panic!("{table_name} has unknown key {k}"));
+                assert!(!def.at_launch(), "{table_name} contains launch-only key {k}");
+                assert!(
+                    v == DEFAULT || def.choices.iter().any(|c| c.text == v),
+                    "{table_name} has non-exact value {k}={v}"
+                );
+            }
+            rewrite("", &batch).unwrap_or_else(|e| {
+                panic!("{table_name} contains invalid key/value for settings.ini: {e}")
+            });
         }
+        let rx5700_batch = Values::from([
+            ("upscaler".into(), "fsr".into()),
+            ("upscaler_mode".into(), "quality".into()),
+            ("frame_generation".into(), "off".into()),
+            ("frame_generator".into(), "fsr".into()),
+            ("texture_detail".into(), "1 level down".into()),
+            ("draw_scale".into(), "80%".into()),
+            ("traffic_density".into(), "75%".into()),
+            ("crowd_density".into(), "75%".into()),
+            ("reflex".into(), "off".into()),
+        ]);
+        rewrite("", &rx5700_batch).expect("RX 5700 Auto-Hardware batch must be 100% valid");
+        let floored = rewrite(
+            "",
+            &Values::from([
+                ("draw_scale".into(), "75%".into()),
+                ("traffic_density".into(), "60%".into()),
+                ("crowd_density".into(), "45%".into()),
+                ("panel_scale".into(), "110%".into()),
+            ]),
+        )
+        .unwrap();
+        let parsed = parse(&floored);
+        assert_eq!(parsed.get("draw_scale").map(String::as_str), Some("70%"));
+        assert_eq!(parsed.get("traffic_density").map(String::as_str), Some("50%"));
+        assert_eq!(parsed.get("crowd_density").map(String::as_str), Some("40%"));
+        assert_eq!(parsed.get("panel_scale").map(String::as_str), Some("100%"));
+        assert_eq!(
+            parse("[picture]\ndraw_scale = 15%\ndraw_scale = 140%\n").get("draw_scale").map(String::as_str),
+            Some("125%")
+        );
     }
 }

@@ -176,6 +176,8 @@ pub struct PerfView {
     pub rows: Vec<PerfRow>,
     pub vram_stack: Option<StackedBar>,
     pub pool_rows: Vec<PerfRow>,
+    /// Optional discrete benchmark/test scenario note rendered in the card footer (`LARP_REMONO_BENCH_NOTE`).
+    pub footer_note: Option<String>,
 }
 
 /// Continuous resolution-aware scale for the compact F9 card, respecting `panel_scale` (75..200%).
@@ -253,7 +255,17 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         y += 22.8;
     }
     let right_h = rows_y + view.advanced.len() as f32 * row_step;
-    let design_h = (y.max(right_h) + 9.0).max(96.0);
+    let footer_text = view
+        .footer_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let footer_y = footer_text.map(|_| y.max(right_h) + 5.0);
+    let design_h = (match footer_y {
+        Some(fy) => fy + 25.0,
+        None => y.max(right_h) + 9.0,
+    })
+    .max(96.0);
 
     let mut k = perf_scale(output_w, output_h, panel_percent, design_w, design_h);
     if wide { k = k.min(output_w as f32 * 0.38 / total_w); }
@@ -503,7 +515,8 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     // Divider
     c.fill_rect(pad * k, div_y * k, (total_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.18);
     if wide {
-        c.fill_rect(design_w * k, rows_y * k, k, (design_h - rows_y - pad) * k, BORDER, 0.18);
+        let col_bottom = footer_y.map_or(design_h - pad, |fy| fy - 3.0);
+        c.fill_rect(design_w * k, rows_y * k, k, (col_bottom - rows_y).max(0.0) * k, BORDER, 0.18);
         for (i, row) in view.advanced.iter().enumerate() {
             let y = (rows_y + i as f32 * row_step) * k;
             let heading = row.value.is_empty();
@@ -630,6 +643,18 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
             }
         }
         py += 22.8;
+    }
+
+    if let (Some(fy), Some(note)) = (footer_y, footer_text) {
+        c.fill_rect(pad * k, fy * k, (total_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.18);
+        let band_mid_y = (fy + 1.0 + design_h) * 0.5;
+        let dot_r = 2.6 * k;
+        let dot_cx = (pad + 3.0) * k;
+        c.fill_circle(dot_cx, band_mid_y * k, dot_r, CYAN, 0.85);
+        let text_x = (pad + 10.5) * k;
+        let max_w = ((total_w - pad * 2.0 - 10.5) * k).max(40.0);
+        let fit = Canvas::fit_text(Face::Ui, 11.0 * k, 600, note, max_w);
+        c.text_ui_mid_y(Face::Ui, text_x, band_mid_y * k, 11.0 * k, 600, FG_MUTED, 0.92, Align::Left, &fit);
     }
 
     // Crisp outer glass border
@@ -880,6 +905,7 @@ mod tests {
             ],
             vram_stack: None,
             pool_rows: Vec::new(),
+            footer_note: None,
         };
         let summary = PerfView {
             compact: false,
@@ -930,6 +956,7 @@ mod tests {
                 PerfRow { label_tone: PerfTone::Rgb([74, 222, 128]), bar: Some((0.14, [74, 222, 128])), ..mk("Title Memory Copies", "1.2 GB", PerfTone::Normal) },
                 PerfRow { label_tone: PerfTone::Rgb([248, 113, 113]), bar: Some((0.09, [248, 113, 113])), ..mk("Ray Tracing", "612 MB", PerfTone::Normal) },
             ],
+            footer_note: Some("RX 5700 · LARP_REMONO_MESH_VS=1".into()),
         };
         let mut sparkline = summary.clone();
         sparkline.graph_style = GraphStyle::Sparkline;

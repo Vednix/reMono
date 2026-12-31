@@ -468,38 +468,17 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     })
 }
 
-fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path, config: &Config) -> Option<Check> {
-    if facts.vendor != 0x10de {
+fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
+    if facts.vendor != 0x10de || !exe.is_file() {
         return None;
     }
-    let modern_exe = crate::engines::resolve_engine_exe(root, config, crate::engines::EngineKind::Modern);
-    let modern_converted = crate::engines::effective_cache_dir(root, config, crate::engines::EngineKind::Modern)
-        .join("remono-game.exe");
-    let legacy_code = if exe.is_file() {
-        command(exe).current_dir(root).arg("nvprofile").status().ok().and_then(|s| s.code())
-    } else {
-        Some(0)
-    };
-    let modern_code = if let Some(ref mexe) = modern_exe {
-        command(mexe)
-            .current_dir(root)
-            .args(["nv-profile", "--exe", &modern_converted.to_string_lossy(), "--check"])
-            .status()
-            .ok()
-            .and_then(|s| s.code())
-    } else {
-        Some(0)
-    };
     let title = "NVIDIA shader cache profile";
-    let needs_fix = legacy_code == Some(2) || modern_code == Some(2);
-    let both_ok = legacy_code == Some(0) && modern_code == Some(0);
-    Some(if both_ok {
-        Check::new("nvprofile", title, Status::Ok, "The driver's shader heap (2 GB) is raised for both reMono Legacy and Modern (fewer 0x887A0005 device resets). Tip: keep NVIDIA Control Panel -> Shader Cache Size set to Unlimited.")
-    } else if needs_fix {
-        Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: raises the heap to 2 GB for both reMono.exe and remono-game.exe (Modern) to avoid 0x887A0005 device resets (requires Administrator / UAC).")
-            .fix("Apply NVIDIA profile", true, false)
-    } else {
-        Check::new("nvprofile", title, Status::Info, "Could not be checked.")
+    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
+    Some(match code {
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for reMono.exe (fewer 0x887A0005 device resets). Tip: keep NVIDIA Control Panel -> Shader Cache Size set to Unlimited."),
+        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: raises reMono.exe heap to 2 GB to avoid 0x887A0005 device resets (requires Administrator / UAC).")
+            .fix("Apply NVIDIA profile", true, false),
+        _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
     })
 }
 
@@ -526,6 +505,15 @@ fn defender_realtime_disabled() -> bool {
     out.trim().eq_ignore_ascii_case("false")
 }
 
+fn parse_defender_exclusion_paths(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.trim().trim_end_matches('\\').to_ascii_lowercase())
+        // Windows 11 22H2–24H2 redacts un-elevated ExclusionPath to "N/A" or empty;
+        // ignore redacted / non-path placeholders so the verified state fallback works.
+        .filter(|l| l.contains(":\\") || l.starts_with("\\\\"))
+        .collect()
+}
+
 fn check_defender_exclusion(root: &Path, game_dir: &Path) -> Check {
     let title = "Windows Defender exclusion";
     if defender_realtime_disabled() {
@@ -546,13 +534,7 @@ fn check_defender_exclusion(root: &Path, game_dir: &Path) -> Check {
         ],
     )
     .unwrap_or_default();
-    // Windows 11 22H2-24H2 returns "N/A" for un-elevated queries of ExclusionPath;
-    // ignore any non-path placeholder so we fall back cleanly to our verified local stamp.
-    let paths: Vec<String> = out
-        .lines()
-        .map(|l| l.trim().trim_end_matches('\\').to_ascii_lowercase())
-        .filter(|l| !l.is_empty() && (l.contains(":\\") || l.starts_with("\\\\")))
-        .collect();
+    let paths = parse_defender_exclusion_paths(&out);
     let root_norm = normalize_win_path(root);
     let game_norm = normalize_win_path(game_dir);
     let has_root = !root_norm.is_empty() && path_covered_by(&root_norm, &paths);
@@ -1669,7 +1651,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_power_plan());
     checks.extend(check_energy_saver());
     checks.extend(check_vbs());
-    checks.extend(check_nvprofile(&facts, exe, root, config));
+    checks.extend(check_nvprofile(&facts, exe, root));
     checks.push(check_defender_exclusion(root, &config.paths.game_dir));
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
@@ -1700,12 +1682,8 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
-            let modern_exe = crate::engines::resolve_engine_exe(root, config, crate::engines::EngineKind::Modern);
-            let modern_converted = crate::engines::effective_cache_dir(root, config, crate::engines::EngineKind::Modern)
-                .join("remono-game.exe");
-            let modern_pair = modern_exe.as_deref().map(|m| (m, modern_converted.as_path()));
-            if crate::process::run_nvprofile_elevated(exe, root, modern_pair) {
-                Ok("NVIDIA shader cache profile (2 GB) applied for reMono Legacy and Modern.".into())
+            if crate::process::run_nvprofile_elevated(exe, root) {
+                Ok("NVIDIA shader cache profile applied for reMono.exe.".into())
             } else {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }
@@ -1754,22 +1732,23 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                    if ($LASTEXITCODE -ne 0) {{ throw ('secedit /export failed with exit code ' + $LASTEXITCODE) }}; \
                    $txt = Get-Content -Raw -Path $inf; \
                    $tok = '*{sid}'; \
-                   $acct = $env:USERNAME; \
+                   $usr = $env:USERNAME; \
+                   $hasPriv = $txt -match ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(?:' + [regex]::Escape($tok) + '|(?<![A-Za-z0-9_\\\\-])' + [regex]::Escape($usr) + '(?![A-Za-z0-9_\\\\-]))'); \
                    if ($txt -match '(?m)^SeLockMemoryPrivilege\\s*=') {{ \
-                     if ($txt -notmatch ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(' + [regex]::Escape($tok) + '|\\b' + [regex]::Escape($acct) + '\\b)')) {{ \
-                       $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=\\s*[^\\r\\n]*)', ('$1,' + $tok)); \
+                     if (-not $hasPriv) {{ \
+                       $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=[^\\r\\n]*)', ('$1,' + $tok)); \
                      }} \
-                   }} elseif ($txt -match '(?m)^\\[Privilege Rights\\]\\s*$') {{ \
-                     $txt = [regex]::Replace($txt, '(?m)^(\\[Privilege Rights\\][^\\r\\n]*)', (\"`$1`r`nSeLockMemoryPrivilege = \" + $tok)); \
+                   }} elseif ($txt -match '(?m)^\\[Privilege Rights\\]\\r?\\n') {{ \
+                     $txt = [regex]::Replace($txt, '(?m)^(\\[Privilege Rights\\]\\r?\\n)', ('$1SeLockMemoryPrivilege = ' + $tok + \"`r`n\"), 1); \
                    }} else {{ \
-                     $txt = \"[Privilege Rights]`r`nSeLockMemoryPrivilege = $tok`r`n\" + $txt; \
+                     $txt = \"[Unicode]`r`nUnicode=yes`r`n[Privilege Rights]`r`nSeLockMemoryPrivilege = $tok`r`n[Version]`r`nsignature=`\"`$CHICAGO`$`\"`r`nRevision=1`r`n\"; \
                    }}; \
                    Set-Content -Path $inf -Value $txt -Encoding Unicode; \
                    secedit /configure /db $sdb /cfg $inf /areas USER_RIGHTS | Out-Null; \
                    if ($LASTEXITCODE -ne 0) {{ throw ('secedit /configure failed with exit code ' + $LASTEXITCODE) }}; \
                    secedit /export /cfg $inf2 /areas USER_RIGHTS | Out-Null; \
                    $verify = Get-Content -Raw -Path $inf2; \
-                   if ($verify -notmatch ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(' + [regex]::Escape($tok) + '|\\b' + [regex]::Escape($acct) + '\\b)')) {{ \
+                   if ($verify -notmatch ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(?:' + [regex]::Escape($tok) + '|(?<![A-Za-z0-9_\\\\-])' + [regex]::Escape($usr) + '(?![A-Za-z0-9_\\\\-]))')) {{ \
                      throw 'SeLockMemoryPrivilege verification failed after secedit /configure'; \
                    }}; \
                  }} finally {{ \
@@ -2246,5 +2225,19 @@ mod tests {
         let with_rtss = check_overlays(&["msiafterburner.exe".to_owned(), "rtss.exe".to_owned()]).unwrap();
         assert_eq!(with_rtss.status, Status::Warn);
         assert!(check_overlays(&["explorer.exe".to_owned()]).is_none());
+    }
+
+    #[test]
+    fn defender_exclusion_parser_ignores_win11_na_and_keeps_valid_paths() {
+        assert!(parse_defender_exclusion_paths("N/A\r\n").is_empty());
+        assert!(parse_defender_exclusion_paths("   \nN/A\n").is_empty());
+        let parsed = parse_defender_exclusion_paths(
+            "N/A\r\nC:\\Users\\dev\\GTA\\reMono\\\r\n\\\\NAS\\Games\\GTA6\\\r\n",
+        );
+        assert_eq!(
+            parsed,
+            vec!["c:\\users\\dev\\gta\\remono", "\\\\nas\\games\\gta6"]
+        );
+        assert!(path_covered_by("c:\\users\\dev\\gta\\remono\\cache", &parsed));
     }
 }

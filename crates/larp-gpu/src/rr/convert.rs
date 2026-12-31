@@ -58,7 +58,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0, numDescriptors=8), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -73,15 +73,20 @@ cbuffer Constants : register(b0) {
     float near_plane;
     float far_plane;
     float toksvig_strength;
+    uint hit_filled_w;
+    uint hit_filled_h;
+    uint water_filled_w;
+    uint water_filled_h;
     uint _pad0;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
-Texture2D<float> hit_in : register(t4);
+Texture2D<float4> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
 Texture2D<float> depth_in : register(t6);
+Texture2D<float4> water_hit_in : register(t7);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -174,8 +179,110 @@ void toksvig(int2 p, float z, inout float3 n, inout float roughness) {
     float grazing = saturate((0.85 - abs(dot(axis, normalize(ray)))) / 0.55);
     float amount = toksvig_strength * saturate((0.65 - roughness) / 0.20)
         * max(0.96 * grazing, 0.85 * saturate(14.0 * variance));
+    if ((flags & 128u) != 0u) {
+        // Real reflection hit distance + specular MVs are active: keep gentle
+        // normal AA on mirror-smooth wet surfaces (<0.18 roughness) without
+        // frosting crisp puddle/asphalt reflections, while keeping full
+        // protection on glossy wood/satin floors (>=0.22).
+        amount *= lerp(0.22, 1.0, saturate((roughness - 0.06) / 0.16));
+    }
     n = normalize(lerp(n, axis, amount));
     roughness = lerp(roughness, max(roughness, broadened), amount);
+}
+
+static const float FAR_HIT = 65504.0;
+
+float decode_scene_hit(float raw) {
+    if (!isfinite(raw)) {
+        return 0.0;
+    }
+    float d = (flags & 16u) != 0u ? abs(raw) : max(raw, 0.0);
+    if (d >= 9999.0) {
+        return FAR_HIT;
+    }
+    return min(d, FAR_HIT);
+}
+
+float decode_water_hit(float raw) {
+    if (!isfinite(raw)) {
+        return 0.0;
+    }
+    if (raw < 0.0) {
+        return FAR_HIT;
+    }
+    return min(raw, FAR_HIT);
+}
+
+float sample_scene_hit(uint2 pixel) {
+    uint2 hit_size;
+    hit_in.GetDimensions(hit_size.x, hit_size.y);
+    uint2 active_size = (hit_filled_w > 0u && hit_filled_h > 0u)
+        ? min(uint2(hit_filled_w, hit_filled_h), hit_size)
+        : hit_size;
+    uint2 base = min(pixel * active_size / uint2(width, height), active_size - 1u);
+    float d = decode_scene_hit(hit_in[base].r);
+    if (d > 0.0 || (flags & 16u) == 0u) {
+        return d;
+    }
+    // Sparse half-res / checkerboard hole repair: prefer nearest finite hit over sky miss.
+    float best = 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            int2 q = int2(base) + int2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= (int)active_size.x || q.y >= (int)active_size.y) {
+                continue;
+            }
+            float qd = decode_scene_hit(hit_in[uint2(q)].r);
+            if (qd > 0.0) {
+                if (best == 0.0 || (qd < FAR_HIT && (best >= FAR_HIT || qd < best))) {
+                    best = qd;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+float sample_water_hit(uint2 pixel) {
+    uint2 w_size;
+    water_hit_in.GetDimensions(w_size.x, w_size.y);
+    uint2 active_size = (water_filled_w > 0u && water_filled_h > 0u)
+        ? min(uint2(water_filled_w, water_filled_h), w_size)
+        : w_size;
+    uint2 base = min(pixel * active_size / uint2(width, height), active_size - 1u);
+    float d = decode_water_hit(water_hit_in[base].r);
+    if (d > 0.0) {
+        return d;
+    }
+    float best = 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            int2 q = int2(base) + int2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= (int)active_size.x || q.y >= (int)active_size.y) {
+                continue;
+            }
+            float qd = decode_water_hit(water_hit_in[uint2(q)].r);
+            if (qd > 0.0) {
+                if (best == 0.0 || (qd < FAR_HIT && (best >= FAR_HIT || qd < best))) {
+                    best = qd;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+float safe_luma(int2 q) {
+    q = clamp(q, int2(0, 0), int2((int)width - 1, (int)height - 1));
+    float3 c = color_in[uint2(q)].rgb;
+    float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+    return dot(safe, float3(0.2126, 0.7152, 0.0722));
 }
 
 float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
@@ -207,15 +314,35 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float d = (flags & 256u) != 0u ? sample_scene_hit(id.xy) : 0.0;
+        if ((flags & 32u) != 0u) {
+            float wd = sample_water_hit(id.xy);
+            if (wd > 0.0 && (d <= 0.0 || (wd < FAR_HIT && d >= FAR_HIT))) {
+                d = wd;
+            }
+        }
+        hit_out[id.xy] = d;
     }
     if ((flags & 2u) != 0u) {
-        float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        float luma = safe_luma(int2(id.xy));
+        float react = 0.0;
+        if (luma > 4.0) {
+            if ((flags & 64u) != 0u) {
+                // Spatial contrast guard: flag isolated firefly sparks while keeping
+                // temporal history intact across broad sunlit roads & bright puddles.
+                int2 p = int2(id.xy);
+                float n_mean = 0.25 * (
+                    safe_luma(p + int2(-1, 0)) + safe_luma(p + int2(1, 0))
+                    + safe_luma(p + int2(0, -1)) + safe_luma(p + int2(0, 1))
+                );
+                if (luma > max(n_mean * 2.5, 2.0)) {
+                    react = saturate((luma - 4.0) / 12.0) * 0.85;
+                }
+            } else {
+                react = saturate((luma - 4.0) / 12.0) * 0.85;
+            }
+        }
+        reactive_out[id.xy] = react;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo_raw = albedo_in[id.xy].rgb;
@@ -313,8 +440,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the seven inputs' (`t0..t6`) and the five outputs' (`u0..u4`).
-const VIEWS: u32 = 12;
+/// The views of one conversion: the eight inputs' (`t0..t7`) and the five outputs' (`u0..u4`).
+const VIEWS: u32 = 13;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -599,9 +726,26 @@ fn toksvig_strength() -> f32 {
     })
 }
 
+fn spark_reactive_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_RR_SPARK_REACTIVE", None))
+}
+
+fn toksvig_wet_attenuate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_RR_TOKSVIG_WET", None))
+}
+
+pub(super) struct HitInput<'a> {
+    pub texture: &'a ID3D12Resource,
+    pub filled: [u32; 2],
+    pub signed_scene: bool,
+}
+
 /// Writes the conversion's views into slot `slot` of `heap`, a null view
 /// for an output not made this frame (the shader's writes to it go
 /// nowhere); the slot's start for the root table.
+#[allow(clippy::too_many_arguments)]
 fn make_views(
     device: &ID3D12Device,
     heap: &ID3D12DescriptorHeap,
@@ -610,6 +754,7 @@ fn make_views(
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     depth: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    water_hit: Option<&ID3D12Resource>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -636,13 +781,15 @@ fn make_views(
             None => (None, DXGI_FORMAT_R32_FLOAT),
         };
         device.CreateShaderResourceView(depth_res, Some(&srv(depth_fmt)), at(6));
+        let water_format = water_hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+        device.CreateShaderResourceView(water_hit, Some(&srv(water_format)), at(7));
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(7 + i));
+            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(8 + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
@@ -651,24 +798,36 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
+#[allow(clippy::too_many_arguments)]
 fn constants(
     render: [u32; 2],
     view: Option<super::View>,
-    hit: bool,
+    hit: Option<&HitInput<'_>>,
+    water_hit: Option<&HitInput<'_>>,
     reactive: bool,
     depth_bound: bool,
     planes: [f32; 2],
     depth_inverted: bool,
     toksvig: f32,
-) -> [u32; 20] {
+) -> [u32; 24] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
     let toksvig_on = depth_bound && camera.is_some() && near > 0.0 && far > near && far.is_finite() && toksvig > 0.0;
-    let flags = u32::from(hit)
+    let has_any_hit = hit.is_some() || water_hit.is_some();
+    let signed_scene = hit.is_some_and(|h| h.signed_scene);
+    let wet_attenuate = has_any_hit && toksvig_wet_attenuate_enabled();
+    let flags = u32::from(has_any_hit)
         | (u32::from(reactive) << 1)
         | (u32::from(toksvig_on) << 2)
-        | (u32::from(depth_inverted) << 3);
+        | (u32::from(depth_inverted) << 3)
+        | (u32::from(signed_scene) << 4)
+        | (u32::from(water_hit.is_some()) << 5)
+        | (u32::from(spark_reactive_enabled()) << 6)
+        | (u32::from(wet_attenuate) << 7)
+        | (u32::from(hit.is_some()) << 8);
+    let hit_filled = hit.map_or([0, 0], |h| h.filled);
+    let water_filled = water_hit.map_or([0, 0], |h| h.filled);
     let mut words = [
         render[0],
         render[1],
@@ -689,6 +848,10 @@ fn constants(
         near.to_bits(),
         far.to_bits(),
         toksvig.to_bits(),
+        hit_filled[0],
+        hit_filled[1],
+        water_filled[0],
+        water_filled[1],
         0,
     ];
     if let Some(v) = camera {
@@ -711,7 +874,8 @@ pub(super) fn record(
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
+    hit: Option<HitInput<'_>>,
+    water_hit: Option<HitInput<'_>>,
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
     planes: [f32; 2],
@@ -722,7 +886,8 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
+    let want_hit = hit.is_some() || water_hit.is_some();
+    let outputs = targets(&host.device, render, [want_hit, color.is_some()])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
@@ -733,8 +898,28 @@ pub(super) fn record(
             .then(|| depth_srv_format(desc.Format).map(|fmt| (res, fmt)))
             .flatten()
     });
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, depth_view, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some(), depth_view.is_some(), planes, depth_inverted, toksvig_strength());
+    let table = make_views(
+        &host.device,
+        &heap,
+        slot,
+        inputs,
+        hit.as_ref().map(|h| h.texture),
+        color,
+        depth_view,
+        water_hit.as_ref().map(|h| h.texture),
+        &present,
+    );
+    let words = constants(
+        render,
+        view,
+        hit.as_ref(),
+        water_hit.as_ref(),
+        color.is_some(),
+        depth_view.is_some(),
+        planes,
+        depth_inverted,
+        toksvig_strength(),
+    );
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -748,7 +933,7 @@ pub(super) fn record(
         list.list().SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list().SetComputeRootSignature(&made.root);
         list.list().SetPipelineState(&made.pso);
-        list.list().SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
+        list.list().SetComputeRoot32BitConstants(0, 24, words.as_ptr().cast(), 0);
         list.list().SetComputeRootDescriptorTable(1, table);
         list.list().Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
@@ -827,18 +1012,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_twelve_views_a_slot() {
-        assert_eq!(VIEWS, 12);
-        assert_eq!(ring_descriptors(RING_SLOTS), 12 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 24 * RING_SLOTS as u32);
+    fn ring_holds_thirteen_views_a_slot() {
+        assert_eq!(VIEWS, 13);
+        assert_eq!(ring_descriptors(RING_SLOTS), 13 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 26 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 12 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 12 * 32);
+        assert_eq!(slot_offset(1, step), 13 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 13 * 32);
     }
 
     #[test]
@@ -923,8 +1108,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None, [0.1, 1000.0], true, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, [0.1, 1000.0], true, None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, None, None, [0.1, 1000.0], true, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, None, Some(&textures[0]), None, [0.1, 1000.0], true, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

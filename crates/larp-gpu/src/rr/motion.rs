@@ -14,7 +14,6 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::Interface;
 
 use super::View;
 use crate::host::{HostList, transition};
@@ -134,6 +133,7 @@ fn ensure_target(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource
             .map_err(|e| format!("RR spec-mv target failed: {e}"))?;
     }
     let tex = tex.ok_or_else(|| "RR spec-mv target returned null".to_owned())?;
+    crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap_props, &tex);
     crate::host::name(&tex, || format!("RR specular motion {}x{}", size[0], size[1]));
     *guard = Some(Target { size, tex: tex.clone() });
     Ok(tex)
@@ -162,7 +162,12 @@ fn next_heap_slot(device: &ID3D12Device) -> Result<(ID3D12DescriptorHeap, usize)
 fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match fmt {
         DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
-        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        | DXGI_FORMAT_R32G8X24_TYPELESS
+        | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => {
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        }
         DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
         _ => None,
     }
@@ -269,11 +274,21 @@ pub(super) fn record(
         {
             return None;
         }
-        (
-            depth_srv_format(dd.Format)?,
-            vector_srv_format(vd.Format)?,
-            hd.Format,
-        )
+        let Some(df) = depth_srv_format(dd.Format) else {
+            static SKIP_D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SKIP_D.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(format = dd.Format.0, "RR spec-mv skipped: unsupported depth format");
+            }
+            return None;
+        };
+        let Some(mf) = vector_srv_format(vd.Format) else {
+            static SKIP_M: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SKIP_M.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(format = vd.Format.0, "RR spec-mv skipped: unsupported motion-vector format");
+            }
+            return None;
+        };
+        (df, mf, hd.Format)
     };
     let host = crate::host::host()?;
     let pipe = pipeline(&host.device).ok()?;
@@ -407,5 +422,28 @@ mod tests {
         assert_eq!(rows[0], [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(rows[1], [0.0, 1.0, 0.0, 0.0]);
         assert_eq!(rows[2], [0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn depth_srv_format_supports_depth32_stencil_and_typeless_variants() {
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D32_FLOAT), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(
+            depth_srv_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            depth_srv_format(DXGI_FORMAT_R32G8X24_TYPELESS),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            depth_srv_format(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            depth_srv_format(DXGI_FORMAT_D24_UNORM_S8_UINT),
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        );
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
     }
 }

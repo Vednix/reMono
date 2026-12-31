@@ -688,6 +688,10 @@ export const ENTRY_GPU_OPT_SETTINGS: Record<string, string> = {
   volumetrics_lighting_quality: 'low',
   volumetrics_raymarch_quality: 'low',
   volumetrics_raymarch_resolution_unclamped: 'off',
+  lens_flares_screen_res_div_exponent: '1',
+  rt_dynamic_shadows: 'off',
+  ped_max_texture_quality: 'medium',
+  ped_prop_max_texture_quality: 'medium',
   water_quality: 'low',
   water_lighting_quality: 'low',
   water_tessellation_quality: 'low',
@@ -729,6 +733,34 @@ export function resolveActiveEngineForAuto(
   return 'legacy'
 }
 
+/**
+ * Additional Shadow / GI / Cull optimizations calibrated on physical AMD RX 5700
+ * (1920×1080 VIrage fast-drive 150+220 km/h) alongside `ENTRY_GPU_OPT_SETTINGS`
+ * and `70% / 50% / 50%` density to lift native FPS to 31–32+ FPS (~57–58 FPS with FSR FG 2×).
+ */
+export const MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = {
+  directional_shadow_quality: 'low',
+  local_shadow_quality: 'low',
+  directional_screen_space_shadow_quality: '1',
+  shadow_grass_shadows: 'low',
+  shadow_long_shadows: 'off',
+  shadow_particle_shadows: 'off',
+  shadow_alpha_shadow_quality: 'low',
+  shadow_alpha_tinted_shadows: 'off',
+  world_height_shadow_quality: '0',
+  global_illumination_quality: 'low',
+  lighting_quality: 'low',
+  bvh_quality: 'low',
+  rt_directional_shadows: 'low',
+  rt_local_shadows: 'low',
+  rt_lod_light_shadows: 'off',
+  map_msaa: 'off',
+  small_cull_threshold: '2',
+}
+
+export const RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = Object.fromEntries(
+  Object.keys(MESH_EMU_SHADOW_GI_OPT_SETTINGS).map((k) => [k, 'default']),
+)
 export function computeRecommendedPresetPlan(
   hw: Hardware | null,
   lang: Lang,
@@ -769,34 +801,35 @@ export function computeRecommendedPresetPlan(
   if (computeTier === 'entry') {
     const is4Gb = vramGb < 5.5
     const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
-    // Output = 1920x1080 on >=1080p displays (internal 1280x720 via Quality 67%, or 1120x624 Balanced on 4GB legacy).
-    // On <1080p displays (e.g. 1664x936, 1600x900, 1366x768, 1280x720), stay at safe monitor-fitting TITLE_SIZES
-    // while keeping internal render near ~720p and avoiding Series S non-DLSS Native pool-overflow bugs.
     const monitorBelow1080 = dw < 1920 || dh < 1080
-    const resolvedSmall = resolveAutoResolution('default', 'series-s', false, hw)
-    const res = monitorBelow1080
-      ? (resolvedSmall !== 'default' ? resolvedSmall : '1280x720')
-      : '1920x1080'
-    const resMatch = /^(\d+)x(\d+)$/.exec(res)
-    const outW = resMatch ? Number(resMatch[1]) : 1920
+    const safeAutoRes = resolveAutoResolution('default', 'series-s', false, hw)
+    const safeEntryRes =
+      safeAutoRes && safeAutoRes !== 'default' ? safeAutoRes : '1280x720'
+    const res = monitorBelow1080 ? safeEntryRes : '1920x1080'
+    const outW = Number(res.split('x')[0]) || 1920
+    // Keep internal render near ~720p on sub-1080p monitors without triggering
+    // the Series S non-DLSS Native block (FSR/XeSS use Ultra Quality 77%; DLSS uses Native on <= 1366px).
     const entryUpMode =
       outW >= 1920
-        ? (isLegacy4Gb ? 'balanced' : 'quality')
-        : outW >= 1600
+        ? isLegacy4Gb
+          ? 'balanced'
+          : 'quality'
+        : outW >= 1500
           ? 'ultra quality'
           : supportsDlss
             ? 'native'
             : 'ultra quality'
     const entryUpDisp =
-      entryUpMode === 'native'
-        ? 'Native (100%)'
+      entryUpMode === 'balanced'
+        ? 'Balanced (58%)'
         : entryUpMode === 'ultra quality'
           ? 'Ultra Quality (77%)'
-          : entryUpMode === 'balanced'
-            ? 'Balanced (58%)'
+          : entryUpMode === 'native'
+            ? 'Native (100%)'
             : 'Quality (67%)'
     const intHint = estimateInternalResText(res, upscalerDisp, entryUpMode, lang)
-    const resDisp = `${res.replace('x', '×')} (${outW >= 1920 ? '1080p Full HD' : en ? 'Monitor Native' : 'Nativa Monitor'} · ${intHint})`
+    const resLabel = outW >= 1920 ? '1920×1080 (1080p Full HD' : `${res.replace('x', '×')} (${en ? 'Monitor Native' : 'Nativa Monitor'}`
+    const resDisp = `${resLabel} · ${intHint})`
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const texVal = isLegacy4Gb ? '2 levels down' : '1 level down'
     const texDisp = isLegacy4Gb
@@ -809,7 +842,7 @@ export function computeRecommendedPresetPlan(
     const trafficVal = isLegacy4Gb ? '40%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
     const crowdVal = isLegacy4Gb ? '40%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
     const densityDisp = `${drawVal} / ${trafficVal} / ${crowdVal}`
-    const entryCap = isLegacy4Gb ? '30' : '60'
+    const entryFpsCap = isLegacy4Gb ? '30' : '60'
     const entryLowVramFg = is4Gb && includeFg
     const entryPreload = 'drawn'
     const entryReflex = includeFg ? (isNvidia ? 'on' : 'off') : 'off'
@@ -820,21 +853,21 @@ export function computeRecommendedPresetPlan(
     return {
       tier: '4gb',
       tierLabel: isLegacy4Gb
-        ? en ? 'Entry Legacy GPU (4 GB) · 1080p Output / ~624p Balanced' : 'GPU Legada de Entrada (4 GB) · Saída 1080p / ~624p Balanced'
+        ? en ? 'Entry Legacy GPU (4 GB) · 1080p Balanced (~624p Internal)' : 'GPU Legada de Entrada (4 GB) · 1080p Balanced (~624p Interno)'
         : is4Gb
-          ? en ? 'Entry GPU (4 GB Native Mesh) · Crisp 1080p / 720p Quality (-1 Textures)' : 'GPU de Entrada (4 GB Mesh Nativo) · 1080p / 720p Quality Nítido (Texturas -1)'
-          : en ? 'Entry / 6 GB GPU · Crisp 1080p Output / 720p Quality (-1 Textures)' : 'GPU de Entrada / 6 GB · Saída 1080p / 720p Quality Nítido (Texturas -1)',
+          ? en ? 'Entry GPU (4 GB) · Crisp 1080p Quality (~720p Internal)' : 'GPU de Entrada (4 GB) · 1080p Quality Nítido (~720p Interno)'
+          : en ? 'Entry / Mid-Entry GPU (GTX 1660 / 1060 / RX 580) · 1080p Quality (~720p Internal)' : 'GPU de Entrada (GTX 1660 / 1060 / RX 580) · 1080p Quality (~720p Interno)',
       tierNote: isLegacy4Gb
         ? en
-          ? '1080p UI/output (or native <1080p) with Balanced upscaling (~1120×624 internal) keeps sharp edges without sub-500p blur, Textures -2 + medium NPC limits fit 4 GB + Mesh Emulation, Draw 60% / Traffic 40% / Crowd 40% + zero-loss GPU trims cut GPU load, Reflex Off + Frame Latency 2 maximizes native FPS, and Low-VRAM FG headroom activates automatically if you opt into FG 2×.'
-          : 'Saída 1080p (ou nativa <1080p) com upscaling Balanced (~1120×624 interno) mantém nitidez sem borrão sub-500p, Texturas -2 + limite médio em NPCs cabe em 4 GB + Emulação Mesh, Distância 60% / Trânsito 40% / Multidão 40% + cortes sem perda visual aliviam a GPU, Reflex Off + Frame Latency 2 maximiza FPS nativo, e Low-VRAM FG ativa automaticamente se você ligar FG 2×.'
+          ? `${res.replace('x', '×')} output with ${entryUpDisp} keeps internal rendering near 720p with sharp UI, Textures -2 + 16 MiB compact heaps keep VRAM inside 4 GB with Mesh Emulation, Draw/Traffic/Crowd ${densityDisp} + safe Entry GPU optimizations keep zero visual loss, and Reflex Off + Frame Latency 2 maximizes native FPS.`
+          : `Saída ${res.replace('x', '×')} com ${entryUpDisp} mantém a renderização interna perto de 720p com HUD nítido, Texturas -2 + blocos compactos de 16 MiB cabem em 4 GB com Emulação Mesh, densidade ${densityDisp} + otimizações seguras preservam fidelidade visual e Reflex Off + Frame Latency 2 maximizam o FPS nativo.`
         : is4Gb
           ? en
-            ? 'Crisp 1080p output (or safe monitor native <1080p) with 720p internal rendering via Quality (67%), Textures -1 + medium NPC limits + Sharper Textures (16× aniso) for sharp visuals inside 4 GB VRAM (native Mesh Shaders), balanced city density (60% / 50% / 50%), zero-loss volumetrics/water/POM trims, Reflex Off + Frame Latency 2 for max native FPS, and automatic Low-VRAM FG if you opt into FG 2×.'
-            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 720p via Quality (67%), Texturas -1 + limite médio em NPCs + Texturas mais nítidas (16× aniso) mantendo alta fidelidade dentro de 4 GB de VRAM (Mesh Shaders nativos), densidade equilibrada (60% / 50% / 50%), cortes sem perda visual em volumétricos/água/POM, Reflex Off + Frame Latency 2 para máximo FPS nativo e Low-VRAM FG automático ao ligar FG 2×.'
+            ? `${res.replace('x', '×')} output with ${entryUpDisp} (~720p internal) + Sharper Textures & 0.5 sharpening delivers crisp visuals while Textures -1 + 16 MiB compact heaps stay inside 4 GB VRAM, Draw/Traffic/Crowd ${densityDisp} + safe Entry GPU opts save GPU time with zero visual loss, and Reflex Off + Frame Latency 2 maximizes native FPS.`
+            : `Saída ${res.replace('x', '×')} com ${entryUpDisp} (~720p interno) + Sharper Textures e nitidez 0,5 mantém imagem limpa, Texturas -1 + blocos de 16 MiB cabem em 4 GB de VRAM, densidade ${densityDisp} + otimizações seguras reduzem carga de GPU sem perda visual e Reflex Off + Frame Latency 2 maximizam o FPS nativo.`
           : en
-            ? 'Crisp 1080p output (or safe monitor native <1080p) with 1280×720 internal rendering via Quality (67%), Textures -1 + 16× Sharper Textures + medium NPC limits, 2.8 GB streaming pool cap (zero 6 GB PCIe spill), balanced city density (70% / 65% / 65%), zero-loss volumetrics/water/POM/flare trims, and Reflex Off + Frame Latency 2 for maximum native FPS on GTX 1660S / 6 GB entry GPUs.'
-            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 1280×720 via Quality (67%), Texturas -1 + Texturas mais nítidas (16× aniso) + limite médio em NPCs, limite de 2,8 GB no pool de streaming (zero estouro de VRAM de 6 GB via PCIe), cidade viva (70% / 65% / 65%), cortes sem perda visual em volumétricos/água/POM/flares e Reflex Off + Frame Latency 2 para máximo FPS nativo em GTX 1660S e GPUs 6 GB.' ,
+            ? `${res.replace('x', '×')} output with ${entryUpDisp} (~720p internal) + Sharper Textures (0.5 sharpening), Textures -1 with a 2.8 GB streaming pool cap (0 PCIe spill), Draw/Traffic/Crowd ${densityDisp}, Reflex Off + Frame Latency 2 (60 FPS cap), and zero-visual-loss Entry GPU optimizations maximize fluency and crispness on GTX 1660S / 1060 / RX 580 class GPUs.`
+            : `Saída ${res.replace('x', '×')} com ${entryUpDisp} (~720p interno) + Sharper Textures (nitidez 0,5), Texturas -1 com pool de 2,8 GB (0 spill PCIe), densidade ${densityDisp}, Reflex Off + Frame Latency 2 (teto 60 FPS) e otimizações seguras sem perda visual entregam máxima fluidez e nitidez em GPUs classe GTX 1660S / 1060 / RX 580.`,
       launch: {
         console: 'series-s',
         resolution: res,
@@ -861,7 +894,8 @@ export function computeRecommendedPresetPlan(
         crowd_density: crowdVal,
         motion_blur: 'off',
         ...ENTRY_GPU_OPT_SETTINGS,
-        frame_rate: entryCap,
+        ...(!isModern ? MESH_EMU_SHADOW_GI_OPT_SETTINGS : {}),
+        frame_rate: entryFpsCap,
         frame_generation: fgMode,
         frame_generator: fgGen,
         reflex: entryReflex,
@@ -889,7 +923,7 @@ export function computeRecommendedPresetPlan(
           value: densityDisp,
           note: en ? 'Mission-safe' : 'Não afeta missões',
         },
-        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: `${entryCap} FPS` },
+        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: `${entryFpsCap} FPS` },
         { label: 'Frame Generation', value: entryFgRowValue },
         {
           label: en ? 'Reflex / Latency' : 'Reflex / Latência',
@@ -903,8 +937,8 @@ export function computeRecommendedPresetPlan(
         { label: en ? 'Shader Preload (RAM) / ReBAR' : 'Pré-carga na RAM / ReBAR', value: `${formatPreloadLabel(entryPreload, lang)} · ReBAR Auto (Off)` },
       ],
       toastMsg: en
-        ? `Entry GPU Recommended Preset applied (Series S · ${res.replace('x', '×')} · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · ${entryCap} FPS)!`
-        : `Preset Recomendado GPU de Entrada aplicado (Series S · ${res.replace('x', '×')} · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · ${entryCap} FPS)!`,
+        ? `Entry GPU Recommended Preset applied (Series S · ${res.replace('x', '×')} · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · ${entryFpsCap} FPS)!`
+        : `Preset Recomendado GPU de Entrada aplicado (Series S · ${res.replace('x', '×')} · ${upscalerDisp} ${entryUpMode} · FG ${fgMode.toUpperCase()} · ${densityDisp} · ${entryFpsCap} FPS)!`,
     }
   }
 
@@ -913,15 +947,23 @@ export function computeRecommendedPresetPlan(
     const is8Gb = vramGb >= 6.5 && vramGb < 9.5
     const is12GbMid = vramGb >= 11.5 // e.g. RTX 3060 12 GB / RX 7600 XT / Arc A770
     const consoleProf: 'series-s' | 'series-x' = is12GbMid ? 'series-x' : 'series-s'
-    // 8 GB GPUs with Hardware RT (~900 MB BVH) or Non-Mesh Shader emulation (e.g. RX 5700)
-    // benefit from Textures -1 in dense 1080p city scenes to avoid Shared VRAM spill & CPU detile thrash.
-    const compactTextures = is6Gb || (is8Gb && (supportsRt || hw?.supportsMeshShaders === false))
-    // 6-core CPUs with Hardware RT BVH builds (or 8 GB Non-Mesh emulation) benefit from lighter draw/traffic/crowd.
-    const trimCpuDensity = logicalCores <= 12 && (supportsRt || hw?.supportsMeshShaders === false)
-    const drawVal = trimCpuDensity ? (isModern ? '90%' : '80%') : 'default'
-    const trafficVal = trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
-    const crowdVal = trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
-    const densityDisp = trimCpuDensity ? `${drawVal} / ${trafficVal} / ${crowdVal}` : '100% / 100% / 100%'
+    // 8 GB GPUs with Hardware RT (~900 MB BVH) or Mesh Emulation (~256 MB ring + larger AliasPool)
+    // hit VRAM eviction & CPU-detile thrash in dense city driving on Full textures; Textures -1 prevents it.
+    const isMeshEmu = hw?.supportsMeshShaders === false
+    const isMeshEmuMid = isMeshEmu && !is12GbMid
+    const compactTextures = is6Gb || (is8Gb && (supportsRt || isMeshEmu))
+    // 6-core CPUs with Hardware RT BVH builds or Mesh Emulation benefit from lighter draw/traffic/crowd.
+    // On 8 GB Mesh-Emulated GPUs (RX 5700 class), 70% / 50% / 50% + Shadow/GI Low is the calibrated
+    // 31–32+ FPS native sweetspot (preserving full draw fidelity without dropping to 60%).
+    const trimCpuDensity = logicalCores <= 12 && (supportsRt || isMeshEmu)
+    const drawVal = isMeshEmuMid ? '70%' : trimCpuDensity ? (isModern ? '90%' : '80%') : 'default'
+    const trafficVal = isMeshEmuMid ? '50%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const crowdVal = isMeshEmuMid ? '50%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const densityDisp = isMeshEmuMid
+      ? '70% / 50% / 50%'
+      : trimCpuDensity
+        ? `${drawVal} / ${trafficVal} / ${crowdVal}`
+        : '100% / 100% / 100%'
     const res =
       computeTier === 'mid'
         ? dw < 1920 || dh < 1080
@@ -932,7 +974,28 @@ export function computeRecommendedPresetPlan(
           : 'default'
     const resolvedDefault = resolveAutoResolution('default', consoleProf, false, hw)
     const effectiveRes = res === 'default' ? (resolvedDefault !== 'default' ? resolvedDefault : `${dw}x${dh}`) : res
-    const intHint = estimateInternalResText(effectiveRes, upscalerDisp, defaultUpMode, lang)
+    const midOutW = Number(effectiveRes.split('x')[0]) || dw
+    // On sub-1080p monitors (e.g. 1280x800, 1366x768, 1600x900), raise upscaler mode so
+    // internal resolution stays near ~720p instead of dropping to ~480p-540p.
+    // On 8 GB Mesh-Emulated GPUs (RX 5700 / 5700 XT) at 1080p, calibrated VIrage fast-drive
+    // sweetspot is FSR Performance (50%) + 3 GB Stream Pool + safe Entry GPU opts (28+ FPS native / ~52 FPS FG 2x).
+    const midUpMode =
+      midOutW < 1920
+        ? midOutW <= 1366 && supportsDlss
+          ? 'native'
+          : 'ultra quality'
+        : isMeshEmuMid
+          ? 'performance'
+          : defaultUpMode
+    const midUpModeDisp =
+      midUpMode === 'native'
+        ? 'Native (100%)'
+        : midUpMode === 'ultra quality'
+          ? 'Ultra Quality (77%)'
+          : midUpMode === 'performance'
+            ? 'Performance (50%)'
+            : defaultUpModeDisp
+    const intHint = estimateInternalResText(effectiveRes, upscalerDisp, midUpMode, lang)
     const baseResDisp =
       res === 'default'
         ? resolvedDefault !== 'default' && resolvedDefault !== `${dw}x${dh}`
@@ -945,14 +1008,19 @@ export function computeRecommendedPresetPlan(
           : '2560×1440 (1440p)'
     const resDisp = intHint ? `${baseResDisp} · ${intHint}` : baseResDisp
     const preload = vramGb < 9.5 || ramGb <= 16.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
-    const midReflex = !includeFg && (is6Gb || isModern) ? 'off' : isNvidia ? 'on' : 'off'
-    const midLatency = !includeFg && is6Gb ? 2 : 1
+    const midReflex = !includeFg && (is6Gb || isMeshEmuMid || isModern) ? 'off' : isNvidia ? 'on' : 'off'
+    const midLatency = !includeFg && (is6Gb || isMeshEmuMid) ? 2 : 1
+    const midStreamBudget = isMeshEmuMid ? 3072 : null
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const rebarPill = is12GbMid ? 'ReBAR Auto (On)' : 'ReBAR Auto (Off < 12 GB)'
     const tierLabel = is12GbMid
       ? en
         ? 'Mid-Compute (12 GB+) · Series X 1080p Capped'
         : 'GPU Intermediária (12 GB+) · Series X Teto 1080p'
+      : isMeshEmuMid
+        ? en
+          ? 'Mid Mesh-Emulated (8 GB · RX 5700 Class) · Series S 1080p Sweetspot'
+          : 'GPU Intermediária c/ Emulação Mesh (8 GB · Classe RX 5700) · Sweetspot 1080p'
       : is6Gb
         ? en
           ? 'Compact VRAM (6 GB) · Series S 1080p (-1 Textures)'
@@ -968,6 +1036,10 @@ export function computeRecommendedPresetPlan(
       ? en
         ? 'Caps output at 1080p even on 1440p/4K displays to match GPU compute tier while keeping Series X fidelity and full textures.'
         : 'Trava a saída em 1080p mesmo em monitores 1440p/4K para acompanhar o poder da GPU, mantendo fidelidade Series X e texturas no máximo.'
+      : isMeshEmuMid
+        ? en
+          ? 'Calibrated on physical RX 5700 (1080p VIrage fast-drive): FSR Performance (50%) + 0.5 sharpening, Textures -1, 3.0 GB Stream Pool (0 refusals), 70/50/50 density and safe Shadow/GI GPU opts push native FPS to ~31–32+ FPS (~57–58 FPS with FSR FG 2×) and eliminate flickering background buildings.'
+          : 'Calibrado em RX 5700 física (1080p VIrage fast-drive): FSR Performance (50%) + nitidez 0,5, Texturas -1, Pool 3,0 GB (0 recusas), densidade 70/50/50 e otimizações seguras de Sombras/GI elevam o FPS nativo para ~31–32+ FPS (~57–58 FPS com FSR FG 2×) e eliminam prédios piscando ao fundo.'
       : compactTextures && is8Gb
         ? en
           ? 'Series S at 1080p with Textures -1 so Hardware RT + 8 GB VRAM never hits the texture eviction / CPU detile thrash loop.'
@@ -993,7 +1065,7 @@ export function computeRecommendedPresetPlan(
         preloadNoDepth: preload,
         rebarDirectMode: 'auto',
         rt: rtVal,
-        streamBudget: null,
+        streamBudget: midStreamBudget,
         cardBudget: null,
         lazyPipelines: false,
         lowVramFg: false,
@@ -1001,8 +1073,8 @@ export function computeRecommendedPresetPlan(
       },
       settings: {
         upscaler,
-        upscaler_mode: defaultUpMode,
-        upscaler_sharpening: 'default',
+        upscaler_mode: midUpMode,
+        upscaler_sharpening: isMeshEmuMid ? '0.5' : 'default',
         upscaler_sharpener: 'default',
         scaling_mode: 'default',
         taa: 'default',
@@ -1011,8 +1083,9 @@ export function computeRecommendedPresetPlan(
         draw_scale: drawVal,
         traffic_density: trafficVal,
         crowd_density: crowdVal,
-        motion_blur: 'default',
-        ...RESET_ENTRY_GPU_OPT_SETTINGS,
+        motion_blur: isMeshEmuMid ? 'off' : 'default',
+        ...(isMeshEmuMid ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
+        ...(isMeshEmuMid ? MESH_EMU_SHADOW_GI_OPT_SETTINGS : RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS),
         frame_rate: '60',
         frame_generation: fgMode,
         frame_generator: fgGen,
@@ -1026,7 +1099,7 @@ export function computeRecommendedPresetPlan(
         { label: en ? 'Active Engine' : 'Motor Selecionado', value: engineRowValue },
         { label: en ? 'Console Profile' : 'Perfil de Console', value: consoleProf === 'series-x' ? 'Xbox Series X' : 'Xbox Series S' },
         { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
-        { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
+        { label: 'Upscaler', value: `${upscalerDisp} · ${midUpModeDisp}` },
         {
           label: 'Ray Tracing',
           value: supportsRt ? 'Hardware DXR (Console)' : en ? 'Off · SM 6.6 Non-RT' : 'Desligado · SM 6.6 Sem RT',
@@ -1035,7 +1108,9 @@ export function computeRecommendedPresetPlan(
         {
           label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão',
           value: densityDisp,
-          ...(trimCpuDensity ? { note: en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT' } : {}),
+          ...(trimCpuDensity
+            ? { note: isMeshEmu ? (en ? '6-core CPU + Mesh Emu' : 'CPU 6 núcleos + Emulação Mesh') : (en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT') }
+            : {}),
         },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
         { label: 'Frame Generation', value: fgRowValue },
@@ -1046,8 +1121,8 @@ export function computeRecommendedPresetPlan(
         },
       ],
       toastMsg: en
-        ? `Recommended Preset applied (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
-        : `Preset Recomendado aplicado (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
+        ? `Recommended Preset applied (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
+        : `Preset Recomendado aplicado (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
     }
   }
 
@@ -1107,6 +1182,7 @@ export function computeRecommendedPresetPlan(
       crowd_density: 'default',
       motion_blur: 'default',
       ...RESET_ENTRY_GPU_OPT_SETTINGS,
+      ...RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS,
       frame_rate: '60',
       frame_generation: fgMode,
       frame_generator: fgGen,
@@ -1227,7 +1303,7 @@ function collectMissingConfigDeps(s: AppState, lang: 'pt-BR' | 'en'): MissingCon
         : 'Intel XeSS selecionado (ou padrão para Intel Arc), mas o runtime XeSS não está instalado.',
     })
   }
-  if (rr === 'on' && !hasRt('dlss-rr')) {
+  if ((rr === 'on' || rr === 'ultra') && !hasRt('dlss-rr')) {
     deps.push({
       runtimeId: 'dlss-rr',
       area: 'rt',
@@ -1586,8 +1662,9 @@ function detectRtPresetState(s: AppState): RtPresetState {
   const rtm = s.settings['rt_dynamic_shadows'] ?? 'default'
   const rtf = s.settings['rt_lod_light_shadows'] ?? 'default'
   const gi = s.settings['global_illumination_quality'] ?? 'default'
-  const rr = s.settings['ray_reconstruction'] ?? 'default'
-  if (bvh === 'low' && rtd === 'low' && rtl === 'low' && gi === 'low' && rr !== 'on') {
+  const rr = (s.settings['ray_reconstruction'] ?? 'default').toLowerCase()
+  const rrActive = rr === 'on' || rr === 'ultra'
+  if (bvh === 'low' && rtd === 'low' && rtl === 'low' && gi === 'low' && !rrActive) {
     return { activeBtn: 'light', preset: 'light', customized: false }
   }
   const isPs5Pro = effectiveConsoleProfile(s) === 'ps5-pro'
@@ -1599,7 +1676,7 @@ function detectRtPresetState(s: AppState): RtPresetState {
       rtf === PS5_PRO_SETTINGS['rt_lod_light_shadows'] &&
       gi === PS5_PRO_SETTINGS['global_illumination_quality']
     : [bvh, rtd, rtl, rtm, rtf, gi].every((v) => v === 'default')
-  if (rr === 'on') {
+  if (rrActive) {
     return { activeBtn: 'rr', preset: matchesConsole ? 'rr' : 'custom', customized: !matchesConsole }
   }
   return { activeBtn: 'console', preset: matchesConsole ? 'console' : 'custom', customized: !matchesConsole }
@@ -3067,6 +3144,7 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
           }</span>
         </div>
         <div class="inline-actions-row">
+          <button type="button" class="btn sm primary" data-action="open-import-code">${en ? 'Paste Code' : 'Colar código'}</button>
           <button type="button" class="btn sm" data-action="import-profile-json">${en ? 'Import .json' : 'Importar .json'}</button>
           <button type="button" class="btn sm" data-action="open-profiles-dir">${en ? 'profiles\\ Folder' : 'Pasta profiles\\'}</button>
         </div>
@@ -3087,6 +3165,33 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
       `
           : ''
       }
+      ${
+        s.importingCodeOpen
+          ? `
+        <div class="profile-save-inline">
+          <span class="profile-slot-num" title="${
+            s.importingCodeSlot
+              ? en
+                ? `Target Slot ${s.importingCodeSlot}`
+                : `Destino: Slot ${s.importingCodeSlot}`
+              : en
+                ? 'Next free slot'
+                : 'Próximo slot livre'
+          }">${s.importingCodeSlot ?? '+'}</span>
+          <input type="text" id="profile-code-input" value="${esc(s.profileCodeDraft)}" placeholder="${
+            en
+              ? 'Paste REMONO1:... share code here'
+              : 'Cole aqui o código REMONO1:... recebido'
+          }">
+          <button type="button" class="btn sm" data-action="paste-clipboard-code">${en ? 'Paste' : 'Colar'}</button>
+          <button type="button" class="btn sm primary" data-action="commit-import-code">${
+            en ? 'Import' : 'Importar'
+          }</button>
+          <button type="button" class="btn sm" data-action="cancel-import-code">${en ? 'Cancel' : 'Cancelar'}</button>
+        </div>
+      `
+          : ''
+      }
       <div class="profile-slots-grid">
         ${slots
           .map(({ slot, info }) => {
@@ -3103,6 +3208,14 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
                     </span>
                     <span class="profile-slot-cta">+ ${en ? 'Save current' : 'Salvar atual'}</span>
                   </button>
+                  <div class="profile-slot-foot">
+                    <button type="button" class="profile-foot-btn" data-action="open-import-code" data-value="${slot}" title="${
+                      en ? `Paste REMONO1 code into Slot ${slot}` : `Colar código REMONO1 no Slot ${slot}`
+                    }">${en ? 'Paste code' : 'Colar código'}</button>
+                    <button type="button" class="profile-foot-btn" data-action="import-profile-json" data-value="${slot}" title="${
+                      en ? `Import .json file into Slot ${slot}` : `Importar .json direto no Slot ${slot}`
+                    }">.json</button>
+                  </div>
                 </div>
               `
             }
@@ -3120,14 +3233,17 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
                   </span>
                   <span class="profile-slot-spec">${esc(spec)}</span>
                 </button>
-                <div class="profile-slot-actions">
-                  <button type="button" class="profile-mini-btn" data-action="export-profile-json" data-value="${slot}" title="${
-                    en ? 'Export profile as .json' : 'Exportar perfil como .json'
-                  }">&#8681;</button>
-                  <button type="button" class="profile-mini-btn" data-action="open-save-profile" data-value="${slot}" title="${
+                <div class="profile-slot-foot">
+                  <button type="button" class="profile-foot-btn primary" data-action="export-profile-code" data-value="${slot}" title="${
+                    en ? 'Copy shareable REMONO1:... code to clipboard' : 'Copiar código REMONO1:... para compartilhar no chat'
+                  }">${en ? 'Copy code' : 'Código'}</button>
+                  <button type="button" class="profile-foot-btn" data-action="export-profile-json" data-value="${slot}" title="${
+                    en ? 'Export profile as .json file' : 'Exportar perfil como arquivo .json'
+                  }">JSON</button>
+                  <button type="button" class="profile-foot-btn icon" data-action="open-save-profile" data-value="${slot}" title="${
                     en ? 'Overwrite / rename with current config' : 'Sobrescrever / renomear com a config atual'
                   }">&#9998;</button>
-                  <button type="button" class="profile-mini-btn danger" data-action="delete-custom-profile" data-value="${slot}" title="${
+                  <button type="button" class="profile-foot-btn icon danger" data-action="delete-custom-profile" data-value="${slot}" title="${
                     en ? 'Clear slot' : 'Limpar slot'
                   }">&times;</button>
                 </div>
@@ -8052,6 +8168,547 @@ function renderModals(s: AppState): string {
                     }</button>`
               }
             </div>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.pendingProfileImport) {
+    const imp = s.pendingProfileImport
+    const { preview } = imp
+    const en = lang === 'en'
+    const isStep2 = imp.step === 2
+    const cleanName = (imp.nameDraft.trim() || preview.profileName || (en ? 'Imported Profile' : 'Perfil Importado')).slice(0, 32)
+    const targetInfo =
+      imp.mode === 'slot' && imp.targetSlot != null
+        ? s.customProfiles[imp.targetSlot - 1] ?? null
+        : null
+    const willOverwrite = imp.mode === 'slot' && imp.targetSlot != null && targetInfo != null
+    const willApply = imp.mode === 'apply-only' || imp.applyNow
+
+    // Estimate VRAM using the exact unified Auto-Hardware estimator on the imported config
+    const virtualState: AppState = {
+      ...s,
+      config: s.config ? { ...s.config, launch: preview.launch } : s.config,
+      settings: preview.settings,
+    }
+    const vramEst = s.config ? estimateVramUsage(virtualState) : null
+
+    const getVal = (k: string): string => {
+      const v = preview.settings[k]
+      return v && v !== 'default' ? v : ''
+    }
+    const profConsole = preview.info.ps5Pro
+      ? 'PS5 Pro (Series X + Ultra)'
+      : preview.launch.console === 'series-s'
+        ? 'Xbox Series S'
+        : 'Xbox Series X'
+    const resVal =
+      preview.launch.resolution === 'default'
+        ? en
+          ? 'Auto / Monitor'
+          : 'Auto / Monitor'
+        : preview.launch.resolution.replace('x', '×')
+    const rtVal =
+      preview.launch.rt === 'off'
+        ? en
+          ? 'Off (Raster / Non-RT)'
+          : 'Desligado (Sem RT)'
+        : preview.info.rt === 'RT+RR'
+          ? 'Hardware RT + Ray Reconstruction'
+          : 'Hardware Ray Tracing'
+    const upVal = preview.info.upscaler
+    const sharp = getVal('upscaler_sharpening')
+    const fgVal =
+      preview.info.fg === 'FG Off'
+        ? en
+          ? 'Off (Native)'
+          : 'Desligado (Nativo)'
+        : `${preview.info.fg}${getVal('frame_generator') ? ` (${getVal('frame_generator').toUpperCase()})` : ''}`
+    const reflexVal = getVal('reflex')
+    const texVal = getVal('texture_detail') || (en ? 'Default (Full)' : 'Padrão (Máximo)')
+    const drawVal = getVal('draw_scale') || '100%'
+    const trafVal = getVal('traffic_density') || '100%'
+    const crowdVal = getVal('crowd_density') || '100%'
+    const giVal = getVal('global_illumination_quality')
+    const reflVal = getVal('reflection_quality')
+    const shadVal = getVal('shadow_quality') || getVal('directional_shadow_quality')
+    const optOverrides = Object.entries(preview.launch.remonoOptOverrides ?? {})
+
+    const rows: { label: string; value: string; note?: string }[] = [
+      { label: en ? 'Console Profile' : 'Perfil de Console', value: profConsole },
+      { label: en ? 'Resolution' : 'Resolução', value: resVal },
+      { label: 'Ray Tracing', value: rtVal },
+      {
+        label: en ? 'Upscaler' : 'Upscaler',
+        value: upVal,
+        note: sharp ? `${en ? 'Sharp' : 'Nitidez'} ${sharp}` : undefined,
+      },
+      {
+        label: 'Frame Generation',
+        value: fgVal,
+        note: reflexVal ? `Reflex: ${reflexVal.toUpperCase()}` : undefined,
+      },
+      { label: en ? 'FPS Limit' : 'Limite de FPS', value: preview.info.fpsCap },
+      { label: en ? 'Texture Detail' : 'Texturas', value: texVal },
+      {
+        label: en ? 'Draw / Traffic / Crowd' : 'Distância / Tráfego / Multidão',
+        value: `${drawVal} / ${trafVal} / ${crowdVal}`,
+      },
+    ]
+    if (giVal || reflVal || shadVal) {
+      rows.push({
+        label: en ? 'GI / Reflections / Shadows' : 'GI / Reflexos / Sombras',
+        value: `${giVal || 'default'} / ${reflVal || 'default'} / ${shadVal || 'default'}`,
+      })
+    }
+    if (preview.launch.streamBudget != null) {
+      rows.push({
+        label: 'Stream Pool Budget',
+        value: `${preview.launch.streamBudget} MB`,
+      })
+    }
+    rows.push({
+      label: en ? 'Shaders Preload & ReBAR' : 'Pré-carga Shaders & ReBAR',
+      value: `${formatPreloadLabel(preview.launch.preloadNoDepth || 'drawn', lang)} · ReBAR ${preview.launch.rebarDirectMode.toUpperCase()}`,
+    })
+    if (optOverrides.length > 0) {
+      const enabledCount = optOverrides.filter(([, on]) => on).length
+      const disabledCount = optOverrides.length - enabledCount
+      rows.push({
+        label: en ? 'reMono Engine Flags' : 'Flags do Motor reMono',
+        value: `${optOverrides.length} ${en ? 'custom' : 'personalizada(s)'}`,
+        note: `${enabledCount} ON · ${disabledCount} OFF`,
+      })
+    }
+
+    const rawEntries = Object.entries(preview.settings).sort(([a], [b]) => a.localeCompare(b))
+
+    const badgeFor = (kind: string): [string, string] => {
+      switch (kind) {
+        case 'newer_version':
+          return ['warn', en ? 'Newer version' : 'Versão mais nova']
+        case 'unknown':
+          return ['warn', en ? 'Unsupported / Ignored' : 'Não aplicada / Ignorada']
+        case 'reset_default':
+          return ['bad', en ? 'Reset to default' : 'Voltou p/ padrão']
+        case 'hardware_adjusted':
+          return ['info', en ? 'Adjusted for your PC' : 'Ajustada p/ seu PC']
+        default:
+          return ['info', en ? 'Adjusted' : 'Ajustada']
+      }
+    }
+
+    const canProceed = imp.mode === 'apply-only' || (imp.targetSlot != null && imp.targetSlot >= 1 && imp.targetSlot <= 5)
+
+    return `
+      <div class="modal-backdrop" data-action="cancel-profile-import">
+        <div class="modal wide" style="max-width:680px" onclick="event.stopPropagation()">
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">${
+                isStep2
+                  ? en
+                    ? 'Final Confirmation — Import Profile'
+                    : 'Confirmação Final — Importar Perfil'
+                  : en
+                    ? 'Import Profile Preview'
+                    : 'Prévia do Perfil Importado'
+              }</h2>
+              <p class="modal-sub-tight">${
+                isStep2
+                  ? en
+                    ? 'Second check: review destination and confirm below.'
+                    : 'Segunda verificação: confira o destino e confirme abaixo.'
+                  : en
+                    ? 'Review all settings and compatibility adjustments before saving or applying.'
+                    : 'Confira todas as configurações e avisos de compatibilidade antes de salvar ou aplicar.'
+              }</p>
+            </div>
+            <button type="button" class="btn sm" data-action="cancel-profile-import" title="${en ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+          </div>
+
+          <div class="modal-body" style="max-height:70vh;overflow-y:auto">
+            <div class="preset-hw-summary" style="margin-bottom:10px">
+              <span class="pill info">${esc(cleanName)}</span>
+              ${
+                preview.sourceVersion
+                  ? `<span class="pill ${preview.newerVersion ? 'warn' : ''}">${en ? 'From' : 'Origem'} v${esc(preview.sourceVersion)}</span>`
+                  : `<span class="pill">${en ? 'External / Older JSON' : 'JSON externo / antigo'}</span>`
+              }
+              <span class="pill">${rawEntries.length} ${en ? 'graphics keys' : 'chaves gráficas'}</span>
+              ${
+                vramEst
+                  ? `<span class="pill ${vramEst.status === 'ok' ? 'ok' : vramEst.status === 'warn' ? 'warn' : 'bad'}">${
+                      en ? 'Est. VRAM' : 'VRAM Est.'
+                    }: ${vramEst.totalGb.toFixed(1)} GB${vramEst.usableBudgetGb ? ` / ~${vramEst.usableBudgetGb.toFixed(1)} GB DXGI` : ''}</span>`
+                  : ''
+              }
+              ${
+                preview.issues.length === 0
+                  ? `<span class="pill ok">${en ? '100% compatible' : '100% compatível'}</span>`
+                  : `<span class="pill warn">${preview.issues.length} ${en ? 'compat note(s)' : 'aviso(s) compat.'}</span>`
+              }
+            </div>
+
+            ${
+              !isStep2
+                ? `
+              <div class="preset-preview-table" style="margin-bottom:10px">
+                ${rows
+                  .map(
+                    (r) => `
+                  <div class="preset-preview-row">
+                    <span class="preset-preview-k">${esc(r.label)}</span>
+                    <span class="preset-preview-v">${esc(r.value)}${r.note ? ` <em class="preset-preview-note">(${esc(r.note)})</em>` : ''}</span>
+                  </div>
+                `,
+                  )
+                  .join('')}
+              </div>
+
+              ${
+                rawEntries.length > 0
+                  ? `
+                <div style="margin-bottom:10px">
+                  <button type="button" class="btn sm" data-action="toggle-import-all-settings">
+                    ${
+                      imp.showAllSettings
+                        ? en
+                          ? `Hide raw graphics keys (${rawEntries.length})`
+                          : `Ocultar chaves gráficas detalhadas (${rawEntries.length})`
+                        : en
+                          ? `Show all ${rawEntries.length} graphics keys in this profile`
+                          : `Ver todas as ${rawEntries.length} chaves gráficas deste perfil`
+                    }
+                  </button>
+                  ${
+                    imp.showAllSettings
+                      ? `
+                    <div class="preset-preview-table" style="margin-top:8px;max-height:170px;overflow-y:auto">
+                      ${rawEntries
+                        .map(
+                          ([k, v]) => `
+                        <div class="preset-preview-row">
+                          <span class="preset-preview-k"><code>${esc(k)}</code></span>
+                          <span class="preset-preview-v"><code>${esc(v)}</code></span>
+                        </div>
+                      `,
+                        )
+                        .join('')}
+                    </div>
+                  `
+                      : ''
+                  }
+                </div>
+              `
+                  : ''
+              }
+
+              ${
+                preview.issues.length > 0
+                  ? `
+                <div class="banner warn modal-card-flush" style="margin-bottom:10px">
+                  <div style="width:100%">
+                    <h3>${
+                      en
+                        ? `Compatibility Adjustments (${preview.issues.length})`
+                        : `Ajustes de Compatibilidade (${preview.issues.length})`
+                    }</h3>
+                    <p style="margin-bottom:6px">${
+                      en
+                        ? 'Options unsupported by this version or incompatible with your GPU/monitor were safely ignored, adjusted, or reset to default:'
+                        : 'Opções não suportadas nesta versão ou incompatíveis com sua GPU/monitor foram ignoradas, ajustadas ou resetadas para o padrão com segurança:'
+                    }</p>
+                    <div class="compat-issues-list" style="max-height:180px;margin-top:6px">
+                      ${preview.issues
+                        .map((it) => {
+                          const [tone, lbl] = badgeFor(it.kind)
+                          const diff =
+                            it.from != null && it.to != null
+                              ? `<code>${esc(it.from)}</code> &rarr; <code>${esc(it.to)}</code>`
+                              : it.from != null
+                                ? `<code>${esc(it.from)}</code>`
+                                : ''
+                          return `
+                            <div class="compat-issue-row">
+                              <div class="compat-issue-top">
+                                <span class="pill ${tone}">${esc(lbl)}</span>
+                                <strong class="compat-issue-key">${esc(it.key)}</strong>
+                                ${diff ? `<span class="compat-issue-diff">${diff}</span>` : ''}
+                              </div>
+                              <div class="compat-issue-reason">${esc(it.reason)}</div>
+                            </div>
+                          `
+                        })
+                        .join('')}
+                    </div>
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+
+              <div class="import-dest-box">
+                <div class="import-dest-head">
+                  <strong>${en ? 'Where should this profile go?' : 'Onde deseja salvar / aplicar este perfil?'}</strong>
+                  ${
+                    preview.allSlotsFull
+                      ? `<span class="pill warn">${en ? 'All 5 slots full' : 'Todos os 5 slots cheios'}</span>`
+                      : ''
+                  }
+                </div>
+                ${
+                  preview.allSlotsFull
+                    ? `<p class="import-dest-hint">${
+                        en
+                          ? 'All 5 quick-save slots are occupied. Choose a slot below to replace, or choose <strong>Apply directly without saving to a slot</strong> (your current config gets an automatic safety snapshot).'
+                          : 'Todos os 5 slots rápidos estão ocupados. Escolha qual slot substituir abaixo OU selecione <strong>Aplicar direto sem salvar em slot</strong> (sua config atual recebe backup automático de segurança).'
+                      }</p>`
+                    : `<p class="import-dest-hint">${
+                        en
+                          ? 'Pick an empty slot, replace an existing slot, or apply directly without occupying a slot.'
+                          : 'Escolha um slot livre, substitua um slot existente ou aplique direto sem ocupar nenhum slot.'
+                      }</p>`
+                }
+
+                <div class="import-slot-picker">
+                  ${[1, 2, 3, 4, 5]
+                    .map((slotNum) => {
+                      const ex = s.customProfiles[slotNum - 1] ?? null
+                      const selected = imp.mode === 'slot' && imp.targetSlot === slotNum
+                      return `
+                        <button type="button" class="import-slot-chip${selected ? ' active' : ''}${ex ? ' occupied' : ' empty'}" data-action="select-import-slot" data-value="${slotNum}">
+                          <span class="import-slot-chip-num">Slot ${slotNum}</span>
+                          <span class="import-slot-chip-lbl">${
+                            ex
+                              ? esc(ex.name)
+                              : en
+                                ? 'Empty'
+                                : 'Livre'
+                          }</span>
+                          <span class="import-slot-chip-tag">${
+                            ex
+                              ? en
+                                ? 'Replace'
+                                : 'Substituir'
+                              : en
+                                ? 'Free'
+                                : 'Livre'
+                          }</span>
+                        </button>
+                      `
+                    })
+                    .join('')}
+                  <button type="button" class="import-slot-chip apply-only${imp.mode === 'apply-only' ? ' active' : ''}" data-action="select-import-apply-only">
+                    <span class="import-slot-chip-num">${en ? 'No slot' : 'Sem slot'}</span>
+                    <span class="import-slot-chip-lbl">${en ? 'Apply directly only' : 'Aplicar direto sem slot'}</span>
+                    <span class="import-slot-chip-tag">${en ? 'Safe backup' : 'Backup auto'}</span>
+                  </button>
+                </div>
+
+                ${
+                  imp.mode === 'slot'
+                    ? `
+                  <div class="import-dest-extra">
+                    <label class="import-name-field">
+                      <span>${en ? 'Profile name' : 'Nome do perfil'}:</span>
+                      <input type="text" id="import-profile-name-input" maxlength="32" value="${esc(imp.nameDraft)}" placeholder="${esc(preview.profileName)}">
+                    </label>
+                    <button type="button" class="btn sm ${imp.applyNow ? 'primary' : ''}" data-action="toggle-import-apply-now">
+                      ${
+                        imp.applyNow
+                          ? en
+                            ? '✓ Also apply to game now'
+                            : '✓ Também aplicar no jogo agora'
+                          : en
+                            ? 'Save to slot only (apply later)'
+                            : 'Só salvar no slot (aplicar depois)'
+                      }
+                    </button>
+                  </div>
+                `
+                    : ''
+                }
+              </div>
+            `
+                : `
+              <div class="banner ${willOverwrite ? 'danger' : 'warn'} modal-card-flush" style="margin-bottom:10px">
+                <div>
+                  <h3>${
+                    willOverwrite
+                      ? en
+                        ? `Second Check: Overwrite Slot ${imp.targetSlot} ("${targetInfo!.name}")?`
+                        : `Segunda Verificação: Substituir o Slot ${imp.targetSlot} ("${targetInfo!.name}")?`
+                      : imp.mode === 'apply-only'
+                        ? en
+                          ? `Second Check: Apply "${cleanName}" directly without saving to a slot?`
+                          : `Segunda Verificação: Aplicar "${cleanName}" direto sem salvar em slot?`
+                        : en
+                          ? `Second Check: Save "${cleanName}" to Slot ${imp.targetSlot}?`
+                          : `Segunda Verificação: Salvar "${cleanName}" no Slot ${imp.targetSlot}?`
+                  }</h3>
+                  <p>${
+                    willOverwrite
+                      ? en
+                        ? `The previous profile saved in Slot ${imp.targetSlot} ("${targetInfo!.name}") will be replaced by "${cleanName}".`
+                        : `O perfil anterior salvo no Slot ${imp.targetSlot} ("${targetInfo!.name}") será substituído por "${cleanName}".`
+                      : imp.mode === 'apply-only'
+                        ? en
+                          ? 'Your 5 saved slots will remain untouched. Your active game settings will be backed up automatically before applying.'
+                          : 'Seus 5 slots salvos continuam intactos. Suas configurações ativas recebem um backup automático de segurança antes de aplicar.'
+                        : en
+                          ? `Slot ${imp.targetSlot} is currently empty and will store "${cleanName}".`
+                          : `O Slot ${imp.targetSlot} está vazio e passará a guardar "${cleanName}".`
+                  }</p>
+                  ${
+                    willApply && imp.mode === 'slot'
+                      ? `<p style="margin-top:6px"><strong>${
+                          en
+                            ? 'Active config will also be updated immediately (automatic safety snapshot saved first).'
+                            : 'A configuração ativa do jogo também será atualizada agora (backup automático salvo antes).'
+                        }</strong></p>`
+                      : ''
+                  }
+                  ${
+                    preview.issues.length > 0
+                      ? `<p style="margin-top:6px">${
+                          en
+                            ? `${preview.issues.length} compatibility adjustment(s) reviewed on the previous step will be applied safely.`
+                            : `Os ${preview.issues.length} ajuste(s) de compatibilidade revisados no passo anterior serão aplicados com segurança.`
+                        }</p>`
+                      : ''
+                  }
+                </div>
+              </div>
+
+              <div class="preset-preview-table">
+                ${rows
+                  .slice(0, 8)
+                  .map(
+                    (r) => `
+                  <div class="preset-preview-row">
+                    <span class="preset-preview-k">${esc(r.label)}</span>
+                    <span class="preset-preview-v">${esc(r.value)}</span>
+                  </div>
+                `,
+                  )
+                  .join('')}
+              </div>
+            `
+            }
+          </div>
+
+          <div class="modal-footer-split">
+            <span class="modal-check-desc">${
+              isStep2
+                ? en
+                  ? 'Final step — click Confirm to execute.'
+                  : 'Último passo — clique em Confirmar para concluir.'
+                : en
+                  ? 'Nothing is changed until the second confirmation.'
+                  : 'Nada é salvo ou alterado até a segunda confirmação.'
+            }</span>
+            <div class="modal-actions-row">
+              ${
+                isStep2
+                  ? `<button type="button" class="btn" data-action="back-profile-import">${en ? 'Back' : 'Voltar'}</button>
+                     <button type="button" class="btn ${willOverwrite ? 'danger' : 'primary play-cta'}" data-action="confirm-profile-import">${
+                       willOverwrite
+                         ? en
+                           ? `Confirm & Replace Slot ${imp.targetSlot}`
+                           : `Confirmar e Substituir Slot ${imp.targetSlot}`
+                         : imp.mode === 'apply-only'
+                           ? en
+                             ? 'Confirm & Apply Now'
+                             : 'Confirmar e Aplicar Agora'
+                           : willApply
+                             ? en
+                               ? `Confirm Save Slot ${imp.targetSlot} & Apply`
+                               : `Confirmar Slot ${imp.targetSlot} e Aplicar`
+                             : en
+                               ? `Confirm Save to Slot ${imp.targetSlot}`
+                               : `Confirmar e Salvar no Slot ${imp.targetSlot}`
+                     }</button>`
+                  : `<button type="button" class="btn" data-action="cancel-profile-import">${en ? 'Cancel' : 'Cancelar'}</button>
+                     <button type="button" class="btn primary play-cta" data-action="advance-profile-import" ${canProceed ? '' : 'disabled'}>${
+                       canProceed
+                         ? en
+                           ? 'Continue to Confirm'
+                           : 'Continuar para Confirmar'
+                         : en
+                           ? 'Select a Slot or Apply Directly'
+                           : 'Escolha um Slot ou Aplicar Direto'
+                     }</button>`
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.profileCompatReport) {
+    const { context, report } = s.profileCompatReport
+    const en = lang === 'en'
+    const badgeFor = (kind: string): [string, string] => {
+      switch (kind) {
+        case 'newer_version':
+          return ['warn', en ? 'Newer version' : 'Versão mais nova']
+        case 'unknown':
+          return ['warn', en ? 'Unsupported / Ignored' : 'Não aplicada / Ignorada']
+        case 'reset_default':
+          return ['bad', en ? 'Reset to default' : 'Voltou p/ padrão']
+        case 'hardware_adjusted':
+          return ['info', en ? 'Adjusted for your PC' : 'Ajustada p/ seu PC']
+        default:
+          return ['info', en ? 'Adjusted' : 'Ajustada']
+      }
+    }
+    const title =
+      context === 'import'
+        ? en
+          ? `Profile Imported to Slot ${report.slot} — Compatibility Notes`
+          : `Perfil importado no Slot ${report.slot} — Avisos de Compatibilidade`
+        : en
+          ? `Profile Loaded (Slot ${report.slot}) — Compatibility Notes`
+          : `Perfil carregado (Slot ${report.slot}) — Avisos de Compatibilidade`
+    const sub = en
+      ? `"${report.profileName}" applied ${report.appliedSettings} graphics option(s), with ${report.issues.length} compatibility adjustment(s) so nothing breaks on this version or GPU:`
+      : `"${report.profileName}" aplicou ${report.appliedSettings} opção(ões) gráfica(s), com ${report.issues.length} ajuste(s) de compatibilidade para não quebrar nesta versão ou GPU:`
+    return `
+      <div class="modal-backdrop" data-action="close-profile-compat-modal">
+        <div class="modal" style="max-width:620px" onclick="event.stopPropagation()">
+          <div class="modal-head-text">
+            <h2>${esc(title)}</h2>
+            <p style="margin-top:6px;font-size:12.5px;color:var(--fg-muted)">${esc(sub)}</p>
+          </div>
+          <div class="compat-issues-list">
+            ${report.issues
+              .map((it) => {
+                const [tone, lbl] = badgeFor(it.kind)
+                const diff =
+                  it.from != null && it.to != null
+                    ? `<code>${esc(it.from)}</code> &rarr; <code>${esc(it.to)}</code>`
+                    : it.from != null
+                      ? `<code>${esc(it.from)}</code>`
+                      : ''
+                return `
+                  <div class="compat-issue-row">
+                    <div class="compat-issue-top">
+                      <span class="pill ${tone}">${esc(lbl)}</span>
+                      <strong class="compat-issue-key">${esc(it.key)}</strong>
+                      ${diff ? `<span class="compat-issue-diff">${diff}</span>` : ''}
+                    </div>
+                    <div class="compat-issue-reason">${esc(it.reason)}</div>
+                  </div>
+                `
+              })
+              .join('')}
+          </div>
+          <div class="modal-actions" style="margin-top:14px">
+            <button type="button" class="btn primary" data-action="close-profile-compat-modal">${en ? 'Got it' : 'Entendi'}</button>
           </div>
         </div>
       </div>

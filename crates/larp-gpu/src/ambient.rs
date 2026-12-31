@@ -1440,9 +1440,71 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#if defined(BOUND) || defined(CLAMP_SPEC_PACKED) || defined(CLAMP_SPEC_FLOAT)
+#ifdef WET_FIREFLY_CLAMP
+// Non-RT outdoor wet-surface specular firefly despike + optional edge-preserving
+// smoothing (`LARP_REMONO_WET_FIREFLY_CLAMP`, default ON when `!rt::on()`).
+// Suppresses isolated 1-px/2-px white specular spikes on wet car paint during
+// camera motion and smooths half-res stairstepping on wet asphalt without
+// darkening smooth daytime sky reflections or multi-pixel headlights.
+float3 despike_tile(float3 c, float3 n[8], float soft_weight) {
+    float lc = dot(c, LUMA);
+    float l_sum = 0.0;
+    float3 rgb_sum = 0.0;
+    // Track top 4 of 8 neighbors so `top4` is the exact 3x3 median:
+    // catches 1-px, 2-px, AND 3-px wet-clearcoat firefly clusters during
+    // camera motion while leaving genuine >=4-px headlights/reflections intact.
+    float top1 = 0.0;
+    float top2 = 0.0;
+    float top3 = 0.0;
+    float top4 = 0.0;
+    float3 soft_rgb = c;
+    float soft_w = 1.0;
+    [unroll]
+    for (int i = 0; i < 8; i++) {
+        float3 v = n[i];
+        float lv = dot(v, LUMA);
+        l_sum += lv;
+        rgb_sum += v;
+        if (lv > top1) {
+            top4 = top3; top3 = top2; top2 = top1; top1 = lv;
+        } else if (lv > top2) {
+            top4 = top3; top3 = top2; top2 = lv;
+        } else if (lv > top3) {
+            top4 = top3; top3 = lv;
+        } else if (lv > top4) {
+            top4 = lv;
+        }
+        float w = exp(-abs(lv - lc) * 3.0);
+        soft_rgb += v * w;
+        soft_w += w;
+    }
+    float l_avg = l_sum * 0.125;
+    float3 rgb_avg = rgb_sum * 0.125;
+    float ceil_l = max(top4 * 1.45 + 0.06, l_avg * 1.85 + 0.09);
+    float3 out_c = c;
+    if (lc > ceil_l) {
+        if (lc > l_avg * 3.0 + 0.20 && lc > top4 * 2.0 + 0.12) {
+            out_c = rgb_avg;
+        } else {
+            out_c = c * (ceil_l / max(lc, 1e-6));
+        }
+    }
+    if (soft_weight > 0.0) {
+        float3 smooth_c = soft_rgb / max(soft_w, 1e-6);
+        out_c = lerp(out_c, smooth_c, soft_weight);
+    }
+    return out_c;
+}
+#endif
+#endif
+
 #ifdef BOUND
 RWTexture2D<float3> reflected : register(u0);
 groupshared float bound_held;
+#ifdef WET_FIREFLY_CLAMP
+groupshared float3 bound_tile[100];
+#endif
 // The same image where the scene's depth was not among the program's tables
 // (no point, no normal, so no reflected direction): each texel takes the
 // light the points around the surface seen there hold, whatever its
@@ -1450,15 +1512,59 @@ groupshared float bound_held;
 // `level` and `constant` as above.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+void bound_light(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_GroupIndex) {
     if (tid == 0) bound_held = visible_turn_hold();
-    GroupMemoryBarrierWithGroupSync();
     uint w, h;
     reflected.GetDimensions(w, h);
-    if (at.x >= w || at.y >= h) return;
 #ifdef BOUND_SKY
     float outdoor = no_ray != 0 ? outdoor_factor() : 0.0;
+#ifdef WET_FIREFLY_CLAMP
+    // `outdoor` is uniform across the entire frame, so all 64 threads follow
+    // the exact same barrier path (no divergent GroupMemoryBarrierWithGroupSync).
+    if (outdoor > 0.001) {
+        int2 base = int2(gid.xy) * 8 - 1;
+        int2 lim = int2(max(int(w) - 1, 0), max(int(h) - 1, 0));
+        for (uint k = tid; k < 100u; k += 64u) {
+            int2 coord = clamp(base + int2(int(k % 10u), int(k / 10u)), int2(0, 0), lim);
+            float3 v = reflected[coord];
+            bound_tile[k] = finite3(v) ? clamp(v, 0.0, 16.0) : 0.0;
+        }
+    }
+#endif
+#endif
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x >= w || at.y >= h) return;
+#ifdef BOUND_SKY
+#ifdef WET_FIREFLY_CLAMP
+    float3 orig;
+    if (outdoor > 0.001) {
+        uint cx = gtid.x + 1u;
+        uint cy = gtid.y + 1u;
+        float3 c0 = bound_tile[cy * 10u + cx];
+        float3 nb[8] = {
+            bound_tile[(cy - 1u) * 10u + (cx - 1u)],
+            bound_tile[(cy - 1u) * 10u + cx],
+            bound_tile[(cy - 1u) * 10u + (cx + 1u)],
+            bound_tile[cy * 10u + (cx - 1u)],
+            bound_tile[cy * 10u + (cx + 1u)],
+            bound_tile[(cy + 1u) * 10u + (cx - 1u)],
+            bound_tile[(cy + 1u) * 10u + cx],
+            bound_tile[(cy + 1u) * 10u + (cx + 1u)],
+        };
+        orig = despike_tile(c0, nb, 0.35 * outdoor);
+    } else {
+        orig = reflected[at.xy];
+        orig = finite3(orig) ? max(orig, 0.0) : 0.0;
+    }
+    if (outdoor >= 0.999) {
+        reflected[at.xy] = orig;
+        return;
+    }
+#else
     if (outdoor >= 0.999) return;
+    float3 orig = reflected[at.xy];
+    orig = finite3(orig) ? max(orig, 0.0) : 0.0;
+#endif
 #endif
     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
     if (no_ray != 0) {
@@ -1477,8 +1583,6 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     }
 #endif
 #ifdef BOUND_SKY
-    float3 orig = reflected[at.xy];
-    orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     float3 indoor_res = mix_specular(found, orig, constant);
     reflected[at.xy] = lerp(indoor_res, orig, outdoor);
 #else
@@ -1742,6 +1846,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 #ifdef CLAMP_SPEC_PACKED
 RWTexture2D<uint> spec_u : register(u0);
+#ifdef WET_FIREFLY_CLAMP
+groupshared float3 spec_u_tile[100];
+#endif
 float3 unpack_spec(uint v) {
     float scale = asfloat((103u + (v >> 27)) << 23);
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * scale;
@@ -1757,12 +1864,52 @@ uint pack_spec(float3 c) {
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void clamp_spec_packed(uint3 at : SV_DispatchThreadID) {
-    if (at.x >= width || at.y >= height) return;
+void clamp_spec_packed(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_GroupIndex) {
+    uint w, h;
+    spec_u.GetDimensions(w, h);
     float outdoor = outdoor_factor();
+#ifdef WET_FIREFLY_CLAMP
+    if (outdoor > 0.001) {
+        int2 base = int2(gid.xy) * 8 - 1;
+        int2 lim = int2(max(int(w) - 1, 0), max(int(h) - 1, 0));
+        for (uint k = tid; k < 100u; k += 64u) {
+            int2 coord = clamp(base + int2(int(k % 10u), int(k / 10u)), int2(0, 0), lim);
+            float3 v = unpack_spec(spec_u[coord]);
+            spec_u_tile[k] = finite3(v) ? clamp(v, 0.0, 10.0) : 0.0;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x >= w || at.y >= h) return;
+    float3 was;
+    if (outdoor > 0.001) {
+        uint cx = gtid.x + 1u;
+        uint cy = gtid.y + 1u;
+        float3 c0 = spec_u_tile[cy * 10u + cx];
+        float3 nb[8] = {
+            spec_u_tile[(cy - 1u) * 10u + (cx - 1u)],
+            spec_u_tile[(cy - 1u) * 10u + cx],
+            spec_u_tile[(cy - 1u) * 10u + (cx + 1u)],
+            spec_u_tile[cy * 10u + (cx - 1u)],
+            spec_u_tile[cy * 10u + (cx + 1u)],
+            spec_u_tile[(cy + 1u) * 10u + (cx - 1u)],
+            spec_u_tile[(cy + 1u) * 10u + cx],
+            spec_u_tile[(cy + 1u) * 10u + (cx + 1u)],
+        };
+        was = despike_tile(c0, nb, 0.15 * outdoor);
+    } else {
+        was = unpack_spec(spec_u[at.xy]);
+        was = finite3(was) ? max(was, 0.0) : 0.0;
+    }
+    if (outdoor >= 0.999) {
+        spec_u[at.xy] = pack_spec(was);
+        return;
+    }
+#else
+    if (at.x >= w || at.y >= h) return;
     if (outdoor >= 0.999) return;
     float3 was = unpack_spec(spec_u[at.xy]);
     was = finite3(was) ? max(was, 0.0) : 0.0;
+#endif
     float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
     spec_u[at.xy] = pack_spec(lerp(min(was, cap), was, outdoor));
 }
@@ -1770,14 +1917,57 @@ void clamp_spec_packed(uint3 at : SV_DispatchThreadID) {
 
 #ifdef CLAMP_SPEC_FLOAT
 RWTexture2D<float4> spec_f : register(u0);
+#ifdef WET_FIREFLY_CLAMP
+groupshared float3 spec_f_tile[100];
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void clamp_spec_float(uint3 at : SV_DispatchThreadID) {
-    if (at.x >= width || at.y >= height) return;
+void clamp_spec_float(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_GroupIndex) {
+    uint w, h;
+    spec_f.GetDimensions(w, h);
     float outdoor = outdoor_factor();
+#ifdef WET_FIREFLY_CLAMP
+    if (outdoor > 0.001) {
+        int2 base = int2(gid.xy) * 8 - 1;
+        int2 lim = int2(max(int(w) - 1, 0), max(int(h) - 1, 0));
+        for (uint k = tid; k < 100u; k += 64u) {
+            int2 coord = clamp(base + int2(int(k % 10u), int(k / 10u)), int2(0, 0), lim);
+            float3 v = spec_f[coord].rgb;
+            spec_f_tile[k] = finite3(v) ? clamp(v, 0.0, 10.0) : 0.0;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x >= w || at.y >= h) return;
+    float4 orig = spec_f[at.xy];
+    float3 was;
+    if (outdoor > 0.001) {
+        uint cx = gtid.x + 1u;
+        uint cy = gtid.y + 1u;
+        float3 c0 = spec_f_tile[cy * 10u + cx];
+        float3 nb[8] = {
+            spec_f_tile[(cy - 1u) * 10u + (cx - 1u)],
+            spec_f_tile[(cy - 1u) * 10u + cx],
+            spec_f_tile[(cy - 1u) * 10u + (cx + 1u)],
+            spec_f_tile[cy * 10u + (cx - 1u)],
+            spec_f_tile[cy * 10u + (cx + 1u)],
+            spec_f_tile[(cy + 1u) * 10u + (cx - 1u)],
+            spec_f_tile[(cy + 1u) * 10u + cx],
+            spec_f_tile[(cy + 1u) * 10u + (cx + 1u)],
+        };
+        was = despike_tile(c0, nb, 0.15 * outdoor);
+    } else {
+        was = finite3(orig.rgb) ? max(orig.rgb, 0.0) : 0.0;
+    }
+    if (outdoor >= 0.999) {
+        spec_f[at.xy] = float4(was, orig.a);
+        return;
+    }
+#else
+    if (at.x >= w || at.y >= h) return;
     if (outdoor >= 0.999) return;
     float4 orig = spec_f[at.xy];
     float3 was = finite3(orig.rgb) ? max(orig.rgb, 0.0) : 0.0;
+#endif
     float3 cap = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
     spec_f[at.xy] = float4(lerp(min(was, cap), was, outdoor), orig.a);
 }
@@ -1822,6 +2012,18 @@ fn air_room_asked() -> bool {
         Some(v) => v == "1",
         None => !crate::rt::on(),
     }
+}
+
+/// Mitigates non-RT outdoor rain specular fireflies on wet car paint and
+/// blocky half-res wet-asphalt reflections in `bound_light` (`CS_RayMiss`) and
+/// `clamp_spec_*` (`CS_ScreenProbes_TemporalResolve` specular UAVs).
+/// Enabled by default when `!rt::on()`; opt out with `LARP_REMONO_WET_FIREFLY_CLAMP=0`.
+fn wet_firefly_clamp_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::rt::on()
+            && crate::remono_enabled_by_default("LARP_REMONO_WET_FIREFLY_CLAMP", None)
+    })
 }
 
 struct HybridPass {
@@ -1982,14 +2184,20 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             })
         })().inspect_err(|e| tracing::warn!(error=%e, "optimized probe pipelines not available; keeping original grid")).ok()
     } else { None };
+    let wet_clamp_def = if wet_firefly_clamp_on() { "\n#define WET_FIREFLY_CLAMP" } else { "" };
     let world = if world_cache_asked() && !crate::rt::on() {
         (|| -> windows::core::Result<WorldPass> {
+            let world_bound_def = if !crate::rt::on() || specular().is_some_and(|s| s.sky > 0.0) {
+                format!("BOUND\n#define WORLD_BOUND\n#define BOUND_SKY{wet_clamp_def}")
+            } else {
+                "BOUND\n#define WORLD_BOUND".to_owned()
+            };
             Ok(WorldPass {
                 keep: pipeline("KEEP\n#define WORLD_CACHE", s!("keep"))?,
                 place: pipeline(if compact.is_some() { "PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER" } else { "PLACE\n#define WORLD_CACHE" }, s!("place"))?,
                 update: pipeline("WORLD_UPDATE", s!("world_update"))?,
                 reflect: pipeline("WORLD_REFLECT", s!("world_reflect"))?,
-                bound: pipeline(if !crate::rt::on() || specular().is_some_and(|s| s.sky > 0.0) { "BOUND\n#define WORLD_BOUND\n#define BOUND_SKY" } else { "BOUND\n#define WORLD_BOUND" }, s!("bound_light"))?,
+                bound: pipeline(&world_bound_def, s!("bound_light"))?,
             })
         })().inspect_err(|e| tracing::warn!(error = %e, "world lighting cache unavailable; keeping neutral reflection fill")).ok()
     } else { None };
@@ -2009,18 +2217,21 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
     let reflect = if fill_asked() { None } else { pipeline("REFLECT", s!("reflect_light")).ok() };
     let bound = if !crate::rt::on() || specular().is_some_and(|s| s.sky > 0.0) {
-        pipeline("BOUND\n#define BOUND_SKY", s!("bound_light")).or_else(|_| pipeline("BOUND", s!("bound_light")))
+        let bound_def = format!("BOUND\n#define BOUND_SKY{wet_clamp_def}");
+        pipeline(&bound_def, s!("bound_light")).or_else(|_| pipeline("BOUND", s!("bound_light")))
     } else {
         pipeline("BOUND", s!("bound_light"))
     }
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
     let (clamp_spec_packed, clamp_spec_float) = if !crate::rt::on() && resolve_spec_scale() > 0.0 {
+        let packed_def = format!("CLAMP_SPEC_PACKED{wet_clamp_def}");
+        let float_def = format!("CLAMP_SPEC_FLOAT{wet_clamp_def}");
         (
-            pipeline("CLAMP_SPEC_PACKED", s!("clamp_spec_packed"))
+            pipeline(&packed_def, s!("clamp_spec_packed"))
                 .inspect_err(|e| tracing::warn!(error = %e, "non-RT resolve specular clamp (packed) unavailable"))
                 .ok(),
-            pipeline("CLAMP_SPEC_FLOAT", s!("clamp_spec_float"))
+            pipeline(&float_def, s!("clamp_spec_float"))
                 .inspect_err(|e| tracing::warn!(error = %e, "non-RT resolve specular clamp (float) unavailable"))
                 .ok(),
         )
@@ -2818,9 +3029,13 @@ mod tests {
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
             ("BOUND\n#define BOUND_SKY", s!("bound_light")),
+            ("BOUND\n#define BOUND_SKY\n#define WET_FIREFLY_CLAMP", s!("bound_light")),
             ("BOUND\n#define WORLD_BOUND\n#define BOUND_SKY", s!("bound_light")),
+            ("BOUND\n#define WORLD_BOUND\n#define BOUND_SKY\n#define WET_FIREFLY_CLAMP", s!("bound_light")),
             ("CLAMP_SPEC_PACKED", s!("clamp_spec_packed")),
+            ("CLAMP_SPEC_PACKED\n#define WET_FIREFLY_CLAMP", s!("clamp_spec_packed")),
             ("CLAMP_SPEC_FLOAT", s!("clamp_spec_float")),
+            ("CLAMP_SPEC_FLOAT\n#define WET_FIREFLY_CLAMP", s!("clamp_spec_float")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));

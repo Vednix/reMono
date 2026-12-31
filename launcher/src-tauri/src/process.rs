@@ -731,7 +731,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let fg_gen = saved_settings
         .get("frame_generator")
         .map(|s| s.trim().to_ascii_lowercase());
-    let dlss_fg_requested = matches!(fg_setting.as_deref(), Some("2x" | "3x" | "4x"))
+    let dlss_fg_requested = matches!(fg_setting.as_deref(), Some("2x" | "3x" | "4x" | "5x" | "6x"))
         && !matches!(fg_gen.as_deref(), Some("fsr" | "xess"));
     // XeSS FG is driven live from `settings.ini` (`frame_generator = xess` + `frame_generation`)
     // so users can toggle it in F10 without restarting; only attach MFG Unlocker for DLSS FG.
@@ -1779,6 +1779,13 @@ pub fn zip_logs(base: &Path, config: &Config) -> Result<PathBuf> {
         && zip.start_file("hardware.json", opts).is_ok()
     {
         let _ = zip.write_all(&bytes);
+    }
+
+    // Embed the exact version-matched Launcher & AI Tuning manual directly inside
+    // the diagnostic bundle so assistants can read it even without web access.
+    const EMBEDDED_LAUNCHER_GUIDE: &str = include_str!("../../../docs/LAUNCHER-GUIDE.md");
+    if zip.start_file("LAUNCHER-GUIDE.md", opts).is_ok() {
+        let _ = zip.write_all(EMBEDDED_LAUNCHER_GUIDE.as_bytes());
     }
 
     zip.finish()?;

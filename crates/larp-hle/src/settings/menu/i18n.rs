@@ -473,6 +473,7 @@ pub(super) fn setting_label(key: &str, raw_label: &str, lang: Lang) -> String {
             "ray_reconstruction" => Some("DLSS Ray Reconstruction"),
             "neural_rendering" => Some("DLSS 5 Neural Rendering"),
             "neural_rendering_scale" => Some("Escala do DLSS 5"),
+            "neural_rendering_color_tone" => Some("Tom de Cor do DLSS 5"),
             "frame_generation" => Some("Frame Generation"),
             "frame_generator" => Some("Gerador de Quadros"),
             "reflex" => Some("NVIDIA Reflex"),

@@ -33,7 +33,10 @@ impl Fields {
 
     fn host_with_aniso(&self, force_aniso_16x: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let orig_aniso = self.mag >= 2 || self.min >= 2;
+        // A 1-tap anisotropic point sampler (`mag == 2 && min == 2 && anisotropy <= 1`)
+        // must stay point-sampled rather than being promoted to 16x anisotropic.
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let orig_aniso = (self.mag >= 2 || self.min >= 2) && !one_tap;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -47,6 +50,7 @@ impl Fields {
             _ => u32::from(compares),
         };
         let promote_aniso = force_aniso_16x
+            && !one_tap
             && !compares
             && self.mode == 0
             && self.mip != 0
@@ -87,19 +91,28 @@ impl Fields {
 
 static VRAM_KNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static VRAM_ULTRA_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MESH_EMU_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Records the selected adapter's effective VRAM budget before static samplers
-/// are primed, avoiding any `cardmem::look()` <-> `host::host()` lock cycle.
-pub(crate) fn init_vram_budget(vram_bytes: u64) {
+/// Records the selected adapter's effective VRAM budget and mesh-emulation
+/// status before static samplers are primed, avoiding any `cardmem::look()`
+/// <-> `host::host()` lock cycle.
+pub(crate) fn init_vram_budget(vram_bytes: u64, mesh_emulated: bool) {
     let ultra = vram_bytes > 0 && vram_bytes < (5 << 30);
     VRAM_ULTRA_TIGHT.store(ultra, std::sync::atomic::Ordering::Relaxed);
+    MESH_EMU_HOST.store(mesh_emulated, std::sync::atomic::Ordering::Relaxed);
     VRAM_KNOWN.store(true, std::sync::atomic::Ordering::Release);
     let on = aniso_16x_enabled();
-    tracing::info!(on, ultra_tight = ultra, "samplers: 16x anisotropic world filtering floor (LARP_ANISO_16X)");
+    tracing::info!(
+        on,
+        ultra_tight = ultra,
+        mesh_emulated,
+        "samplers: 16x anisotropic world filtering floor (LARP_REMONO_ANISO_16X / LARP_ANISO_16X)"
+    );
 }
 
-/// Resolves `LARP_ANISO_16X` policy (`auto`: enabled on GPUs `>= 5 GiB`, off on
-/// 4 GB-class GPUs to preserve sampling headroom unless explicitly enabled).
+/// Resolves `LARP_ANISO_16X` policy (`auto`: enabled on `>= 5 GiB` hardware-mesh
+/// GPUs, off on 4 GB-class or mesh-emulated GPUs to preserve sampling/bandwidth
+/// headroom unless explicitly enabled).
 #[cfg(test)]
 fn parse_aniso_16x_policy(raw: Option<&str>, ultra_tight: bool) -> bool {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
@@ -125,12 +138,13 @@ fn aniso_16x_env_override() -> Option<bool> {
     })
 }
 
-fn aniso_16x_enabled() -> bool {
+pub(crate) fn aniso_16x_enabled() -> bool {
     if let Some(v) = aniso_16x_env_override() {
         return v;
     }
     if VRAM_KNOWN.load(std::sync::atomic::Ordering::Acquire) {
-        return !VRAM_ULTRA_TIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        return !VRAM_ULTRA_TIGHT.load(std::sync::atomic::Ordering::Relaxed)
+            && !MESH_EMU_HOST.load(std::sync::atomic::Ordering::Relaxed);
     }
     let asked = crate::cardmem::asked_budget();
     !(asked > 0 && asked < (5 << 30))
@@ -260,6 +274,10 @@ mod tests {
         assert_eq!(single_mip.MaxAnisotropy, 1);
         let flat_lod = Fields { min_lod: 3.0, max_lod: 3.0, ..base }.host_with_aniso(true);
         assert_eq!(flat_lod.MaxAnisotropy, 1);
+        // 1-tap anisotropic point sampler must remain point-sampled, not 16x.
+        let one_tap = Fields { mag: 2, min: 2, anisotropy: 1, ..base }.host_with_aniso(true);
+        assert_eq!(one_tap.MaxAnisotropy, 1);
+        assert_ne!(one_tap.Filter.0, 0x55);
 
         // Auto policy: off on 4 GB-class GPUs, on for >= 5 GiB, explicit overrides win.
         assert!(!parse_aniso_16x_policy(None, true));

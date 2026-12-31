@@ -1109,6 +1109,38 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         pcss_blend = pen_mask;
                     }
 
+#ifdef LARP_REMONO_SOFT_SUN_SHADOWS
+                    // reMono LARP_REMONO_SOFT_SUN_SHADOWS (opt-in =1): keep retail PCSS thresholds/pen_r
+                    // intact (never widen Cascade 0 blocker search past depth bias `b_lo`, which caused
+                    // temporal dark self-shadowing on curved characters/geometry) and upgrade only the
+                    // asymmetric 3-tap PCF fallback to a symmetric 5-tap rotated cross PCF.
+                    bool skip_pcss = is_c3 || (2.0f > pen_r);
+                    float col_sm_d = tex(e_0_420).SampleLevel(samp_2, float2(sm_u, sm_v), 0.0f).x;
+                    if (has_coarse_sm && !skip_pcss)
+                    {
+                        float2 coarse_d = tex(e_0_520).SampleLevel(samp_2, float2(sm_u, sm_v), 0.0f).xy;
+                        float dz_c = mul_legacy(fsub(sm_z, coarse_d.x), pcss_z_mul);
+                        float hi_c = fmad(0.5f, cas_z_scale, coarse_d.y);
+                        if ((!(2.0f < dz_c)) || (sm_z > hi_c))
+                            skip_pcss = true;
+                    }
+
+                    // ---- 5-tap rotated Poisson/cross hardware PCF compare (replaces jagged 3-tap fallback) ----
+                    float pcf_r = is_c3 ? 1.50f : 1.00f;
+                    float ru = mul_legacy(p336_2, pcf_r);
+                    float rv = mul_legacy(p336_3, pcf_r);
+                    float cmp0 = tex(e_0_360).SampleCmpLevelZero(samp_3,
+                        float2(fmad(ru, j_cos, sm_u), fmad(rv, j_sin, sm_v)), sm_z);
+                    float cmp1 = tex(e_0_360).SampleCmpLevelZero(samp_3,
+                        float2(fmad(ru, fneg(j_cos), sm_u), fmad(rv, fneg(j_sin), sm_v)), sm_z);
+                    float cmp2 = tex(e_0_360).SampleCmpLevelZero(samp_3,
+                        float2(fmad(ru, fneg(j_sin), sm_u), fmad(rv, j_cos, sm_v)), sm_z);
+                    float cmp3 = tex(e_0_360).SampleCmpLevelZero(samp_3,
+                        float2(fmad(ru, j_sin, sm_u), fmad(rv, fneg(j_cos), sm_v)), sm_z);
+                    float cmp4 = tex(e_0_360).SampleCmpLevelZero(samp_3, float2(sm_u, sm_v), sm_z);
+                    float sm_vis = fmul(0.20f, fadd(fadd(fadd(cmp0, cmp1), fadd(cmp2, cmp3)), cmp4));
+                    float cmp_sum = fmul(3.0f, sm_vis);
+#else
                     bool skip_pcss = is_c3 || (2.0f > pen_r);
                     float col_sm_d = tex(e_0_420).SampleLevel(samp_2, float2(sm_u, sm_v), 0.0f).x;
                     if (has_coarse_sm && !skip_pcss)
@@ -1129,6 +1161,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         float2(fmad(p336_2, fmul(0.5f, j_sin), sm_u), fmad(p336_3, fmul(-0.125f, j_cos), sm_v)), sm_z);
                     float cmp_sum = fadd(fadd(cmp0, cmp1), cmp2);
                     float sm_vis = fmul(0.333333343f, cmp_sum);
+#endif
 
                     // ---- 12-tap PCSS blocker search + penumbra rings (0x1d64..0x2564) ----
                     if (!skip_pcss)

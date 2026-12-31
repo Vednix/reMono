@@ -62,6 +62,100 @@ pub(super) const TITLE: [Words; 27] = [
     [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+/// Appended 16x anisotropic static samplers primed at places `27..30` so
+/// promoted world & water foam/ripple pipelines keep stable cache places
+/// across restarts without shifting any existing `TITLE[0..27]` index.
+const TITLE_ANISO16: [Words; 3] = [
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000], // wrap 16x
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000], // border 16x
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000], // clamp 16x
+];
+
+/// Index of the cracked car-window glass sampler (`-1.5` bias, `2x` aniso)
+/// that must NEVER be promoted to 16x anisotropic filtering.
+const CRACKED_GLASS_INDEX: usize = 18;
+
+/// Pixel shaders whose trilinear wrap sampler (`TITLE[1]`) renders ocean foam
+/// and water ripples and benefits from 16x anisotropic promotion.
+const WATER_ANISO_SHADERS: [&str; 1] = ["87e1b24c2ba5f304"];
+
+fn primed_word(index: usize) -> Option<&'static Words> {
+    if let Some(w) = TITLE.get(index) {
+        Some(w)
+    } else {
+        TITLE_ANISO16.get(index - TITLE.len())
+    }
+}
+
+fn static_aniso_16x_env() -> Option<bool> {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        match std::env::var("LARP_REMONO_STATIC_ANISO_16X")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "no") => Some(false),
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            _ => None,
+        }
+    })
+}
+
+/// Whether static anisotropic promotion (including 16x water foam/ripples on
+/// `87e1b24c2ba5f304` while skipping cracked car-window glass `TITLE[18]`) is
+/// enabled. Follows `crate::sampler::aniso_16x_enabled()` (auto ON on `>= 5 GiB`,
+/// auto OFF on 4 GB-class GPUs); opt out with `LARP_REMONO_STATIC_ANISO_16X=0`.
+pub(crate) fn static_aniso_16x_enabled() -> bool {
+    static_aniso_16x_env().unwrap_or_else(crate::sampler::aniso_16x_enabled)
+}
+
+/// Returns the static samplers for `shader_hash`, promoting non-compute world
+/// anisotropic static samplers and water foam/ripple trilinear wrap samplers
+/// (`87e1b24c2ba5f304`) to 16x while preserving `TITLE[18]` (cracked car glass).
+pub(crate) fn given(shader_hash: &str, compute: bool, samplers: &[StaticSampler]) -> Vec<StaticSampler> {
+    given_with(shader_hash, compute, samplers, static_aniso_16x_enabled())
+}
+
+fn given_with(shader_hash: &str, compute: bool, samplers: &[StaticSampler], enable: bool) -> Vec<StaticSampler> {
+    if !enable || compute || samplers.is_empty() {
+        return samplers.to_vec();
+    }
+    let is_water = WATER_ANISO_SHADERS.contains(&shader_hash);
+    samplers
+        .iter()
+        .map(|s| {
+            let mut out = s.clone();
+            let w = words(&out);
+            // Never touch the cracked car-window glass sampler (`-1.5` bias).
+            if w == TITLE[CRACKED_GLASS_INDEX] {
+                return out;
+            }
+            // Existing world anisotropic static samplers (`TITLE[10, 14, 16, 17]`) -> 16x.
+            if out.filter == 0x55
+                && out.mip_lod_bias == 0.0
+                && out.comparison == 1
+                && out.border == 0
+                && out.min_lod == 0.0
+                && out.max_lod == 12.0
+                && out.max_anisotropy < 16
+                && matches!(out.address, [1, 1, 1] | [3, 3, 3] | [4, 4, 4])
+            {
+                out.max_anisotropy = 16;
+                return out;
+            }
+            // Water surface foam/ripples (`PS_ResolveWaterSurface`, trilinear wrap) -> 16x.
+            if is_water && w == TITLE[1] {
+                out.filter = 0x55;
+                out.max_anisotropy = 16;
+            }
+            out
+        })
+        .collect()
+}
+
 /// Part of the name of every blob with static samplers ([`places`]). Bumped
 /// when a release must pass over earlier blobs with static samplers on native
 /// Windows NVIDIA without touching serialized root signatures or the driver's
@@ -87,10 +181,15 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let total = TITLE.len() + TITLE_ANISO16.len();
+    let mut roots = Vec::with_capacity(total);
+    let mut primed = Vec::with_capacity(total);
+    for w in TITLE.iter().chain(TITLE_ANISO16.iter()) {
         match root_with(device, w) {
-            Ok(root) => roots.push(root),
+            Ok(root) => {
+                roots.push(root);
+                primed.push(*w);
+            }
             Err(e) => {
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
                 let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
@@ -98,8 +197,12 @@ pub(crate) fn prime(device: &ID3D12Device) {
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    tracing::info!(
+        samplers = roots.len(),
+        static_aniso_16x = static_aniso_16x_enabled(),
+        "static samplers: made first, in a fixed order (NVIDIA, LARP_REMONO_STATIC_ANISO_16X)"
+    );
+    let _ = MADE.set(Mutex::new(Made { samplers: primed, _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -148,10 +251,12 @@ fn with_order(mut name: Vec<u8>, order: super::sampler_order::Order) -> (Vec<u8>
 
 /// Marker bytes folded into the warm pipeline manifest (`super::manifest`).
 pub(super) fn markers(device: &ID3D12Device) -> Vec<u8> {
+    let mut base = identity().to_vec();
+    base.extend_from_slice(if static_aniso_16x_enabled() { b":aniso16" } else { b":aniso0" });
     if MADE.get().is_none() {
-        return identity().to_vec();
+        return base;
     }
-    with_order(identity().to_vec(), super::sampler_order::order(device)).0
+    with_order(base, super::sampler_order::order(device)).0
 }
 
 thread_local! {
@@ -198,7 +303,7 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(|| run())));
+        places.push((place as u32, (primed_word(place) != Some(&w)).then(|| run())));
     }
     encode(&places)
 }
@@ -371,5 +476,44 @@ mod tests {
         assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
         assert!(places_in(&mut made, &[], run, |_| unreachable!()).is_empty());
         assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
+    #[test]
+    fn static_aniso_16x_promotes_water_and_world_while_skipping_cracked_glass_and_compute() {
+        let water_s = sampler(&TITLE[1]);
+        let glass_s = sampler(&TITLE[CRACKED_GLASS_INDEX]);
+        let world_aniso4 = sampler(&TITLE[10]);
+
+        // Water shader promotes TITLE[1] -> TITLE_ANISO16[0] (16x aniso), skips glass.
+        let water_out = given_with("87e1b24c2ba5f304", false, &[water_s.clone(), glass_s.clone(), world_aniso4.clone()], true);
+        assert_eq!(words(&water_out[0]), TITLE_ANISO16[0]);
+        assert_eq!(words(&water_out[1]), TITLE[CRACKED_GLASS_INDEX]);
+        assert_eq!(words(&water_out[2]), TITLE_ANISO16[0]);
+
+        // Non-water pixel shader leaves TITLE[1] trilinear untouched, promotes aniso4 -> 16x, skips glass.
+        let other_out = given_with("deadbeef00000000", false, &[water_s.clone(), glass_s.clone(), world_aniso4.clone()], true);
+        assert_eq!(words(&other_out[0]), TITLE[1]);
+        assert_eq!(words(&other_out[1]), TITLE[CRACKED_GLASS_INDEX]);
+        assert_eq!(words(&other_out[2]), TITLE_ANISO16[0]);
+
+        // Compute stage and opt-out both leave all samplers untouched.
+        let cs_out = given_with("87e1b24c2ba5f304", true, &[water_s.clone(), world_aniso4.clone()], true);
+        assert_eq!(words(&cs_out[0]), TITLE[1]);
+        assert_eq!(words(&cs_out[1]), TITLE[10]);
+        let off_out = given_with("87e1b24c2ba5f304", false, &[water_s, world_aniso4], false);
+        assert_eq!(words(&off_out[0]), TITLE[1]);
+        assert_eq!(words(&off_out[1]), TITLE[10]);
+
+        // Primed list includes TITLE_ANISO16 at indices 27..30 with zero run-own fallback.
+        let mut primed: Vec<Words> = TITLE.iter().chain(TITLE_ANISO16.iter()).copied().collect();
+        let mut ran = 0;
+        for (idx, w) in TITLE_ANISO16.iter().enumerate() {
+            let p = places_in(&mut primed, &[sampler(w)], || { ran += 1; 99 }, |_| unreachable!());
+            let mut expect = b"sampler places".to_vec();
+            expect.extend(GENERATION.to_le_bytes());
+            expect.extend(((TITLE.len() + idx) as u32).to_le_bytes());
+            assert_eq!(p, expect);
+        }
+        assert_eq!(ran, 0);
     }
 }

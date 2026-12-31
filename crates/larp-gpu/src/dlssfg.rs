@@ -98,8 +98,22 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate, DLSS 4.5 MFG).
+const MOST_GENERATED: u32 = 5;
+
+/// Latest measured FG generation dispatch duration in microseconds (0 = unmeasured / external).
+static LAST_FG_DISPATCH_US: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the latest measured FG GPU/host dispatch time in milliseconds, or a
+/// conservative `1.2 ms` fallback for external swapchain generators (DLSS-G / XeFG).
+pub(crate) fn last_dispatch_ms() -> f32 {
+    let us = LAST_FG_DISPATCH_US.load(Relaxed);
+    if us > 0 {
+        (us as f32 / 1000.0).clamp(0.1, 25.0)
+    } else {
+        1.2
+    }
+}
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1857,7 +1871,12 @@ pub(crate) fn present(
                     right,
                     forward,
                 };
+                let fg_t0 = Instant::now();
                 failure = feature.context.generate(list, &frame).err();
+                let fg_us = fg_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                if failure.is_none() && fg_us > 0 {
+                    LAST_FG_DISPATCH_US.store(fg_us, Relaxed);
+                }
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()

@@ -725,18 +725,31 @@ fn mips_budget() -> usize {
 }
 
 fn slice_budget(ops: &mut Vec<Op>, budget: usize) -> Vec<Op> {
+    slice_budget_with(ops, budget, seal_drain_budget())
+}
+
+fn burst_limits(len: usize, budget: usize, sealed: bool) -> (usize, usize) {
+    let max_mult = if sealed { 2 } else { 4 };
+    let tail_scan = if sealed { 32 } else { 64 };
+    let effective = if len > budget.saturating_mul(4) {
+        (len / 4).clamp(budget, budget.saturating_mul(max_mult))
+    } else {
+        budget
+    };
+    (effective, (effective + tail_scan).min(len))
+}
+
+fn slice_budget_with(ops: &mut Vec<Op>, budget: usize, sealed: bool) -> Vec<Op> {
     if budget == 0 || ops.len() <= budget {
         return std::mem::take(ops);
     }
     // Scale smoothly when a massive city-arrival burst backlogs >4x budget
     // (>256 ops queued) so streaming textures do not trail behind for seconds,
     // while keeping normal frames and moderate bursts paced at `budget`.
-    let effective = if ops.len() > budget.saturating_mul(4) {
-        (ops.len() / 4).clamp(budget, budget.saturating_mul(4))
-    } else {
-        budget
-    };
-    let hard_cap = (effective + 64).min(ops.len());
+    // When `LARP_REMONO_SEAL_DRAIN_BUDGET` is active, cap burst escalation at
+    // 2x budget (128 ops) so a single submission never pulls 256-320 unmade
+    // textures into WDDM CreateHeap simultaneously.
+    let (effective, hard_cap) = burst_limits(ops.len(), budget, sealed);
     let mut cut = effective;
     while cut < hard_cap {
         if matches!(ops[cut - 1], Op::Shows { .. }) {
@@ -749,6 +762,21 @@ fn slice_budget(ops: &mut Vec<Op>, budget: usize) -> Vec<Op> {
     } else {
         ops.drain(..cut).collect()
     }
+}
+
+/// Number of mip operations currently queued in `OPS`.
+pub(crate) fn pending_ops() -> usize {
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// `LARP_REMONO_SEAL_DRAIN_BUDGET` (default ON; `=0` opts out): seals the
+/// `LARP_MIPS_DRAIN_MS` scene-cut hitch ceiling by starting the drain timer
+/// before `mips::submission()`, deferring compaction during active bursts
+/// (`> 32` queued ops), capping burst pre-make fan-out to 24 textures inside
+/// the front window, and stopping before any unmade texture past `1x` budget.
+pub(crate) fn seal_drain_budget() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_SEAL_DRAIN_BUDGET", None))
 }
 
 /// What waits for the submission about to start, in order.
@@ -1479,21 +1507,28 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
     if ops.len() < min_batch {
         return;
     }
+    let sealed = seal_drain_budget();
+    let window = if sealed { &ops[..ops.len().min(48)] } else { ops };
+    let max_premake = if sealed { 24 } else { usize::MAX };
     let mut seen = crate::host::FastSet::default();
     let mut pending = Vec::new();
-    let mut note = |h: &Arc<Hosted>| {
+    let mut note = |h: &Arc<Hosted>| -> bool {
+        if pending.len() >= max_premake {
+            return true;
+        }
         if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
             pending.push(h.clone());
         }
+        pending.len() >= max_premake
     };
-    for op in ops.iter().rev() {
-        match op {
-            Op::Copy { from, into, .. } => {
-                note(into);
-                note(from);
-            }
+    for op in window.iter().rev() {
+        let full = match op {
+            Op::Copy { from, into, .. } => note(into) || note(from),
             Op::GpuUpload { into, .. } | Op::Upload { into, .. } => note(into),
             Op::Shows { hosted, .. } => note(hosted),
+        };
+        if full {
+            break;
         }
     }
     prepare_burst_hosted(pending);
@@ -2582,7 +2617,7 @@ pub(crate) fn submission() {
             m.store.trim();
         }
     }
-    if compact_enabled() {
+    if compact_enabled() && !(seal_drain_budget() && pending_ops() > 32) {
         check_compaction();
     }
 }
@@ -4480,5 +4515,16 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+
+    #[test]
+    fn sealed_slice_budget_caps_burst_escalation_at_two_times_budget() {
+        assert_eq!(super::burst_limits(100, 64, true), (64, 96));
+        assert_eq!(super::burst_limits(100, 64, false), (64, 100));
+        assert_eq!(super::burst_limits(1200, 64, true), (128, 160));
+        assert_eq!(super::burst_limits(1200, 64, false), (256, 320));
+        let mut empty = Vec::new();
+        assert!(super::slice_budget_with(&mut empty, 64, true).is_empty());
+        assert!(super::slice_budget_with(&mut empty, 64, false).is_empty());
     }
 }

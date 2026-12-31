@@ -93,16 +93,31 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_RT_ABSENT_SCENE",
     "LARP_REMONO_CAR_DETAIL",
     "LARP_REMONO_PAUSE_MENU",
-    // v1.3.6+ / v2.0 Modern & Legado shared flags
+    // v1.3.6–v2.0 Modern & Legado shared flags
     "LARP_REMONO_CPU_OPTS",
     "LARP_REMONO_JOB_LOOK",
     "LARP_REMONO_VEHICLE_AUTO_CENTER",
+    "LARP_REMONO_RECORD_PRIORITY",
+    "LARP_REMONO_MEMORY_GOVERNOR",
+    "LARP_REMONO_NATIVE_SHADERS",
+    "LARP_REMONO_NON_RT_DESPIKE",
+    "LARP_REMONO_RT_STEADY_OBJECTS",
+    "LARP_REMONO_BVH_LARGE_POOL",
+    "LARP_REMONO_CSM_NO_HALFRES",
+    "LARP_REMONO_TREE_REACH",
+    "LARP_REMONO_TREE_CHANGE",
+    "LARP_REMONO_TREE_FADE",
     "LARP_REMONO_RR_ULTRA",
     "LARP_REMONO_RR_HIT_COPY",
     "LARP_REMONO_RR_SPARK_REACTIVE",
     "LARP_REMONO_RR_TOKSVIG_WET",
     "LARP_REMONO_SEAL_DRAIN_BUDGET",
     "LARP_REMONO_STATIC_ANISO_16X",
+    "LARP_REMONO_MESH_VS",
+    "LARP_REMONO_WET_FIREFLY_CLAMP",
+    "LARP_REMONO_MESH_NO_OVERFLOW",
+    "LARP_REMONO_MESH_WAVE_512",
+    "LARP_REMONO_SOFT_SUN_SHADOWS",
     // Legacy v1.3.4 keys kept recognized for existing saved configs
     "LARP_FOLIAGE_PBR_REPLACE",
     "LARP_VRS_DISTANT_WINDOWS",
@@ -1261,9 +1276,57 @@ pub struct CustomProfile {
     pub slot: u8,
     pub name: String,
     pub saved_at: u64,
+    #[serde(default)]
+    pub app_version: Option<String>,
     pub launch: LaunchOptions,
     pub settings: BTreeMap<String, String>,
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileCompatIssue {
+    pub key: String,
+    /// `"newer_version" | "unknown" | "reset_default" | "adjusted" | "hardware_adjusted"`
+    pub kind: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileImportReport {
+    pub slot: u8,
+    pub profile_name: String,
+    pub source_version: Option<String>,
+    pub newer_version: bool,
+    pub applied_settings: usize,
+    pub issues: Vec<ProfileCompatIssue>,
+}
+
+/// Read-only preview returned BEFORE writing or applying an imported profile
+/// (share code or `.json`), so the user can review all settings, compatibility
+/// notices, VRAM estimate, and full-slot choices with double confirmation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileImportPreview {
+    pub profile_name: String,
+    pub source_version: Option<String>,
+    pub newer_version: bool,
+    /// `Some(1..=5)` when a specific slot was targeted or an empty slot exists;
+    /// `None` when all 5 slots are full and no slot was explicitly targeted
+    /// (prevents silently overwriting Slot 1).
+    pub suggested_slot: Option<u8>,
+    pub all_slots_full: bool,
+    pub info: CustomProfileInfo,
+    pub launch: LaunchOptions,
+    pub settings: BTreeMap<String, String>,
+    pub issues: Vec<ProfileCompatIssue>,
+}
+
+pub const SHARE_CODE_PREFIX: &str = "REMONO1:";
+const MAX_SHARE_CODE_BYTES: usize = 32 * 1024;
+const MAX_SHARE_JSON_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1330,7 +1393,7 @@ impl CustomProfile {
         let rr_on = self
             .settings
             .get("ray_reconstruction")
-            .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+            .is_some_and(|v| v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("ultra"));
         let rt = if self.launch.rt == "off" {
             "RT Off".to_owned()
         } else if rr_on {
@@ -1468,6 +1531,7 @@ pub fn save_custom_profile(
         slot,
         name: final_name,
         saved_at,
+        app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         launch: clean_launch,
         settings: settings_map.clone(),
     };
@@ -1507,52 +1571,818 @@ pub fn delete_custom_profile(base: &Path, slot: u8) -> Result<Vec<Option<CustomP
         .collect())
 }
 
+fn encode_base64url(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_base64url(input: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    ensure!(clean.len() % 4 != 1, "Invalid share code length");
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    for chunk in clean.chunks(4) {
+        let a = val(chunk[0]).context("Invalid character in share code")?;
+        let b = val(chunk[1]).context("Invalid character in share code")?;
+        out.push((a << 2) | (b >> 4));
+        if chunk.len() > 2 {
+            let c = val(chunk[2]).context("Invalid character in share code")?;
+            out.push((b << 4) | (c >> 2));
+            if chunk.len() > 3 {
+                let d = val(chunk[3]).context("Invalid character in share code")?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_semver_tuple(v: &str) -> Option<(u32, u32, u32)> {
+    let core = v.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next().unwrap_or(core);
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse().ok()?;
+    let min = parts.next().unwrap_or("0").parse().ok()?;
+    let pat = parts.next().unwrap_or("0").parse().ok()?;
+    Some((maj, min, pat))
+}
+
+fn gpu_is_nvidia(gpu: Option<&str>) -> bool {
+    gpu.is_some_and(|g| {
+        let l = g.to_ascii_lowercase();
+        l.contains("nvidia") || l.contains("geforce") || l.contains("quadro") || l.contains("rtx")
+    })
+}
+
+fn gpu_is_rtx50(gpu: Option<&str>) -> bool {
+    gpu.is_some_and(|g| {
+        let l = g.to_ascii_lowercase();
+        l.contains("rtx 50") || l.contains("blackwell")
+    })
+}
+
+fn sanitize_launch_options(
+    raw_launch: Option<&serde_json::Value>,
+    hw: Option<&crate::hardware::Hardware>,
+    issues: &mut Vec<ProfileCompatIssue>,
+) -> LaunchOptions {
+    let def = LaunchOptions::default();
+    let mut opts = LaunchOptions::default();
+
+    if let Some(obj) = raw_launch.and_then(|v| v.as_object()) {
+        // Dynamically derive the exact serialized keys of `LaunchOptions` so this
+        // sanitizer never drifts when fields are added in future releases.
+        let def_val = serde_json::to_value(&def).unwrap_or(serde_json::Value::Object(Default::default()));
+        let known_keys: std::collections::HashSet<&str> = def_val
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        // Deserialize known valid fields one-by-one via serde with graceful fallback if a single field has a wrong type.
+        if let Ok(parsed) = serde_json::from_value::<LaunchOptions>(serde_json::Value::Object(obj.clone())) {
+            opts = parsed;
+        } else {
+            // Merge valid individual fields so one corrupted field never wipes the rest of `launch`.
+            let mut base_val = def_val.clone();
+            if let Some(base_map) = base_val.as_object_mut() {
+                for (k, v) in obj {
+                    if !known_keys.contains(k.as_str()) {
+                        continue;
+                    }
+                    let mut probe = base_map.clone();
+                    probe.insert(k.clone(), v.clone());
+                    if serde_json::from_value::<LaunchOptions>(serde_json::Value::Object(probe)).is_ok() {
+                        base_map.insert(k.clone(), v.clone());
+                    } else {
+                        issues.push(ProfileCompatIssue {
+                            key: format!("launch.{k}"),
+                            kind: "reset_default".into(),
+                            from: Some(v.to_string()),
+                            to: Some("default".into()),
+                            reason: "Invalid type for this option; reset to default".into(),
+                        });
+                    }
+                }
+            }
+            opts = serde_json::from_value(base_val).unwrap_or_default();
+        }
+        for k in obj.keys() {
+            if !known_keys.contains(k.as_str()) {
+                issues.push(ProfileCompatIssue {
+                    key: format!("launch.{k}"),
+                    kind: "unknown".into(),
+                    from: obj.get(k).map(|v| v.to_string()),
+                    to: None,
+                    reason: "Option not supported in this reMono version (ignored)".into(),
+                });
+            }
+        }
+    }
+
+    // Normalize aliases first.
+    if normalize_perf_overlay_mode(&mut opts.perf_overlay_mode) {
+        issues.push(ProfileCompatIssue {
+            key: "launch.perfOverlayMode".into(),
+            kind: "adjusted".into(),
+            from: Some("detailed".into()),
+            to: Some("full".into()),
+            reason: "Normalized alias to canonical HUD mode".into(),
+        });
+    }
+
+    // Validate every enum/bound in LaunchOptions — reset ONLY invalid fields to default!
+    macro_rules! check_str {
+        ($field:ident, $name:literal, $valid:expr, $reason:literal) => {
+            if !($valid) {
+                let prev = opts.$field.clone();
+                opts.$field = def.$field.clone();
+                issues.push(ProfileCompatIssue {
+                    key: format!("launch.{}", $name),
+                    kind: "reset_default".into(),
+                    from: Some(prev),
+                    to: Some(opts.$field.clone()),
+                    reason: $reason.into(),
+                });
+            }
+        };
+    }
+
+    check_str!(
+        console,
+        "console",
+        matches!(opts.console.as_str(), "series-x" | "series-s"),
+        "Unsupported console profile; reset to default"
+    );
+    let res_ok = opts.resolution == DEFAULT
+        || SETTINGS.iter().any(|d| {
+            d.key == "resolution" && d.choices.iter().any(|c| c.text == opts.resolution)
+        });
+    if !res_ok {
+        let prev = opts.resolution.clone();
+        opts.resolution = DEFAULT.to_owned();
+        issues.push(ProfileCompatIssue {
+            key: "launch.resolution".into(),
+            kind: "reset_default".into(),
+            from: Some(prev),
+            to: Some(DEFAULT.to_owned()),
+            reason: "Unsupported resolution; reset to Auto/Monitor".into(),
+        });
+    }
+    check_str!(
+        dlss_preset,
+        "dlssPreset",
+        matches!(opts.dlss_preset.as_str(), "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"),
+        "Unsupported DLSS preset; reset to default"
+    );
+    check_str!(
+        dlss_int8,
+        "dlssInt8",
+        matches!(
+            opts.dlss_int8.as_str(),
+            "off" | "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf"
+        ),
+        "Unsupported DLSS INT8 mode; reset to default"
+    );
+    check_str!(rt, "rt", matches!(opts.rt.as_str(), "hardware" | "off"), "Unsupported Ray Tracing mode; reset to default");
+    check_str!(
+        preload_no_depth,
+        "preloadNoDepth",
+        matches!(opts.preload_no_depth.as_str(), "off" | "drawn" | "auto" | "all" | "force"),
+        "Unsupported shader preload mode; reset to default"
+    );
+    check_str!(
+        shader_warm_profile,
+        "shaderWarmProfile",
+        matches!(opts.shader_warm_profile.as_str(), "auto" | "conservative" | "balanced" | "aggressive" | "max"),
+        "Unsupported shader warm profile; reset to default"
+    );
+    check_str!(
+        process_priority,
+        "processPriority",
+        matches!(opts.process_priority.as_str(), "normal" | "above-normal" | "high"),
+        "Unsupported process priority; reset to default"
+    );
+    check_str!(
+        ps_driver_mode,
+        "psDriverMode",
+        matches!(opts.ps_driver_mode.as_str(), "hid" | "sdl" | "off"),
+        "Unsupported PlayStation driver mode; reset to default"
+    );
+    check_str!(
+        ds_triggers_mode,
+        "dsTriggersMode",
+        matches!(opts.ds_triggers_mode.as_str(), "auto" | "on" | "off" | "test" | "demo"),
+        "Unsupported DualSense trigger mode; reset to default"
+    );
+    check_str!(
+        ds_trigger_rumble,
+        "dsTriggerRumble",
+        matches!(opts.ds_trigger_rumble.as_str(), "default" | "wall"),
+        "Unsupported trigger rumble mode; reset to default"
+    );
+    check_str!(
+        ds_haptics_mode,
+        "dsHapticsMode",
+        matches!(opts.ds_haptics_mode.as_str(), "auto" | "on" | "off"),
+        "Unsupported DualSense haptics mode; reset to default"
+    );
+    check_str!(
+        ds_touchpad,
+        "dsTouchpad",
+        matches!(opts.ds_touchpad.as_str(), "auto" | "split" | "map" | "off"),
+        "Unsupported touchpad mode; reset to default"
+    );
+    check_str!(
+        perf_overlay_mode,
+        "perfOverlayMode",
+        matches!(
+            opts.perf_overlay_mode.as_str(),
+            "off" | "mini" | "mini-larp" | "mini-remono" | "mini-reMono" | "summary" | "full" | "advanced"
+        ),
+        "Unsupported F9 HUD mode; reset to default"
+    );
+    check_str!(
+        perf_overlay_corner,
+        "perfOverlayCorner",
+        matches!(opts.perf_overlay_corner.as_str(), "right" | "left"),
+        "Unsupported F9 HUD corner; reset to default"
+    );
+    check_str!(
+        perf_mem_unit,
+        "perfMemUnit",
+        matches!(opts.perf_mem_unit.as_str(), "gb" | "mb"),
+        "Unsupported F9 memory unit; reset to default"
+    );
+    check_str!(
+        perf_graph_style,
+        "perfGraphStyle",
+        matches!(opts.perf_graph_style.as_str(), "equalizer" | "sparkline"),
+        "Unsupported F9 graph style; reset to default"
+    );
+    check_str!(
+        rebar_direct_mode,
+        "rebarDirectMode",
+        matches!(opts.rebar_direct_mode.as_str(), "auto" | "on" | "off"),
+        "Unsupported ReBAR Direct mode; reset to default"
+    );
+    check_str!(
+        overlay_theme,
+        "overlayTheme",
+        matches!(opts.overlay_theme.as_str(), "remono" | "larp" | "ember" | "obsidian" | "paper" | "zinc" | "chalk" | "ink"),
+        "Unsupported overlay theme; reset to default"
+    );
+
+    if !opts.haptics_gain_db.is_none_or(|db| (-24..=24).contains(&db)) {
+        let prev = opts.haptics_gain_db.map(|v| v.to_string());
+        opts.haptics_gain_db = def.haptics_gain_db;
+        issues.push(ProfileCompatIssue {
+            key: "launch.hapticsGainDb".into(),
+            kind: "reset_default".into(),
+            from: prev,
+            to: Some("default".into()),
+            reason: "Out of range (-24..+24 dB); reset to default".into(),
+        });
+    }
+    if opts.auto_save_backup_count > 100 {
+        let prev = opts.auto_save_backup_count.to_string();
+        opts.auto_save_backup_count = def.auto_save_backup_count;
+        issues.push(ProfileCompatIssue {
+            key: "launch.autoSaveBackupCount".into(),
+            kind: "reset_default".into(),
+            from: Some(prev),
+            to: Some(opts.auto_save_backup_count.to_string()),
+            reason: "Out of range (0..100); reset to default".into(),
+        });
+    }
+    if !opts.mip_bias.is_none_or(f32::is_finite) {
+        opts.mip_bias = None;
+        issues.push(ProfileCompatIssue {
+            key: "launch.mipBias".into(),
+            kind: "reset_default".into(),
+            from: Some("NaN".into()),
+            to: Some("default".into()),
+            reason: "Non-finite mip bias; reset to default".into(),
+        });
+    }
+    if opts.subrender_workers != 0 && !(5..=8).contains(&opts.subrender_workers) {
+        let prev = opts.subrender_workers.to_string();
+        opts.subrender_workers = 0;
+        issues.push(ProfileCompatIssue {
+            key: "launch.subrenderWorkers".into(),
+            kind: "reset_default".into(),
+            from: Some(prev),
+            to: Some("0 (Auto)".into()),
+            reason: "Must be 0 (Auto) or 5..8; reset to Auto".into(),
+        });
+    }
+    if !matches!(opts.frame_latency, 1 | 2) {
+        let prev = opts.frame_latency.to_string();
+        opts.frame_latency = 1;
+        issues.push(ProfileCompatIssue {
+            key: "launch.frameLatency".into(),
+            kind: "reset_default".into(),
+            from: Some(prev),
+            to: Some("1".into()),
+            reason: "Must be 1 or 2; reset to 1".into(),
+        });
+    }
+    let bad_opt_keys: Vec<String> = opts
+        .remono_opt_overrides
+        .keys()
+        .filter(|k| !REMONO_OPT_KEYS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    for k in bad_opt_keys {
+        let prev = opts.remono_opt_overrides.remove(&k);
+        issues.push(ProfileCompatIssue {
+            key: format!("opt.{k}"),
+            kind: "unknown".into(),
+            from: prev.map(|b| if b { "1" } else { "0" }.into()),
+            to: None,
+            reason: "Optimization flag not recognized in this reMono version (ignored)".into(),
+        });
+    }
+
+    // Hardware compatibility adjustments on `launch`.
+    if let Some(hw) = hw {
+        if opts.rt == "hardware" && !hw.supports_rt {
+            opts.rt = "off".into();
+            issues.push(ProfileCompatIssue {
+                key: "launch.rt".into(),
+                kind: "hardware_adjusted".into(),
+                from: Some("hardware".into()),
+                to: Some("off".into()),
+                reason: "Your GPU does not support hardware DXR Ray Tracing".into(),
+            });
+        }
+        if opts.rebar_direct_mode == "on" && !hw.supports_rebar {
+            opts.rebar_direct_mode = "auto".into();
+            issues.push(ProfileCompatIssue {
+                key: "launch.rebarDirectMode".into(),
+                kind: "hardware_adjusted".into(),
+                from: Some("on".into()),
+                to: Some("auto".into()),
+                reason: "Your GPU does not support Resizable BAR / SAM".into(),
+            });
+        }
+    }
+    opts
+}
+
+fn sanitize_settings_map(
+    raw_settings: &BTreeMap<String, String>,
+    hw: Option<&crate::hardware::Hardware>,
+    issues: &mut Vec<ProfileCompatIssue>,
+) -> BTreeMap<String, String> {
+    let mut clean = BTreeMap::new();
+    for (k, raw_v) in raw_settings {
+        match settings::check_setting_value(k, raw_v) {
+            settings::SettingCheck::Default => {}
+            settings::SettingCheck::Exact(canonical) => {
+                clean.insert(k.clone(), canonical.to_owned());
+            }
+            settings::SettingCheck::Adjusted(canonical) => {
+                clean.insert(k.clone(), canonical.to_owned());
+                issues.push(ProfileCompatIssue {
+                    key: k.clone(),
+                    kind: "adjusted".into(),
+                    from: Some(raw_v.clone()),
+                    to: Some(canonical.to_owned()),
+                    reason: "Adjusted to nearest valid supported value".into(),
+                });
+            }
+            settings::SettingCheck::Unknown => {
+                issues.push(ProfileCompatIssue {
+                    key: k.clone(),
+                    kind: "unknown".into(),
+                    from: Some(raw_v.clone()),
+                    to: None,
+                    reason: "Setting not recognized in this reMono version (ignored)".into(),
+                });
+            }
+            settings::SettingCheck::LaunchOnly => {
+                issues.push(ProfileCompatIssue {
+                    key: k.clone(),
+                    kind: "unknown".into(),
+                    from: Some(raw_v.clone()),
+                    to: None,
+                    reason: "Launch-only option cannot be stored in settings.ini (ignored)".into(),
+                });
+            }
+            settings::SettingCheck::Invalid => {
+                issues.push(ProfileCompatIssue {
+                    key: k.clone(),
+                    kind: "reset_default".into(),
+                    from: Some(raw_v.clone()),
+                    to: Some("default".into()),
+                    reason: "Value unsupported in this version; reset to default".into(),
+                });
+            }
+        }
+    }
+
+    if let Some(hw) = hw {
+        let is_nvidia = gpu_is_nvidia(hw.gpu.as_deref());
+        let is_rtx50 = gpu_is_rtx50(hw.gpu.as_deref());
+        if !hw.supports_dlss {
+            if clean.get("upscaler").is_some_and(|v| v == "dlss") {
+                clean.insert("upscaler".into(), "fsr".into());
+                issues.push(ProfileCompatIssue {
+                    key: "upscaler".into(),
+                    kind: "hardware_adjusted".into(),
+                    from: Some("dlss".into()),
+                    to: Some("fsr".into()),
+                    reason: "DLSS requires an NVIDIA RTX GPU; switched to FSR".into(),
+                });
+            }
+            if clean.get("frame_generator").is_some_and(|v| v == "dlss") {
+                clean.insert("frame_generator".into(), "fsr".into());
+                issues.push(ProfileCompatIssue {
+                    key: "frame_generator".into(),
+                    kind: "hardware_adjusted".into(),
+                    from: Some("dlss".into()),
+                    to: Some("fsr".into()),
+                    reason: "DLSS Frame Generation requires an NVIDIA RTX GPU; switched to FSR".into(),
+                });
+            }
+            if let Some(prev) = clean.get("neural_rendering").cloned().filter(|v| v != "off") {
+                clean.insert("neural_rendering".into(), "off".into());
+                issues.push(ProfileCompatIssue {
+                    key: "neural_rendering".into(),
+                    kind: "hardware_adjusted".into(),
+                    from: Some(prev),
+                    to: Some("off".into()),
+                    reason: "DLSS 5 Neural Rendering requires an NVIDIA RTX GPU".into(),
+                });
+            }
+        }
+        if (!hw.supports_dlss || !hw.supports_rt)
+            && let Some(prev) = clean.get("ray_reconstruction").cloned().filter(|v| v != "off")
+        {
+            clean.insert("ray_reconstruction".into(), "off".into());
+            issues.push(ProfileCompatIssue {
+                key: "ray_reconstruction".into(),
+                kind: "hardware_adjusted".into(),
+                from: Some(prev),
+                to: Some("off".into()),
+                reason: "Ray Reconstruction requires an NVIDIA RTX GPU with DXR".into(),
+            });
+        }
+        if !is_nvidia
+            && let Some(prev) = clean.get("reflex").cloned().filter(|v| v != "off")
+        {
+            clean.insert("reflex".into(), "off".into());
+            issues.push(ProfileCompatIssue {
+                key: "reflex".into(),
+                kind: "hardware_adjusted".into(),
+                from: Some(prev),
+                to: Some("off".into()),
+                reason: "NVIDIA Reflex is NVIDIA-only; switched to off".into(),
+            });
+        }
+        if let Some(fg_val) = clean.get("frame_generation").cloned() {
+            let requested = fg_val
+                .trim_end_matches(['x', 'X'])
+                .parse::<u32>()
+                .unwrap_or(0);
+            if requested >= 2 {
+                let fg_gen = clean
+                    .get("frame_generator")
+                    .map(String::as_str)
+                    .unwrap_or(if hw.supports_dlss { "dlss" } else { "fsr" });
+                let max_mult = match fg_gen {
+                    "dlss" if hw.supports_dlss && is_rtx50 => 6,
+                    "dlss" if hw.supports_dlss => 2,
+                    "xess" if hw.is_intel_arc => 4,
+                    _ => 2,
+                };
+                if requested > max_mult {
+                    let clamped = format!("{max_mult}x");
+                    clean.insert("frame_generation".into(), clamped.clone());
+                    issues.push(ProfileCompatIssue {
+                        key: "frame_generation".into(),
+                        kind: "hardware_adjusted".into(),
+                        from: Some(fg_val),
+                        to: Some(clamped),
+                        reason: format!("Active generator/GPU caps Frame Generation at {max_mult}x"),
+                    });
+                }
+            }
+        }
+    }
+
+    clean
+}
+
+/// Sanitizes an already-stored `CustomProfile` against the current engine table
+/// and detected hardware before applying it (`load_custom_profile`), ensuring a
+/// manually dropped or older/newer `slot-N.json` never aborts loading.
+pub fn sanitize_loaded_profile(
+    prof: &CustomProfile,
+    hw: Option<&crate::hardware::Hardware>,
+) -> (CustomProfile, ProfileImportReport) {
+    let mut issues = Vec::new();
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let newer_version = prof
+        .app_version
+        .as_deref()
+        .and_then(parse_semver_tuple)
+        .zip(parse_semver_tuple(cur_ver))
+        .is_some_and(|(src, cur)| src > cur);
+    if newer_version {
+        issues.push(ProfileCompatIssue {
+            key: "version".into(),
+            kind: "newer_version".into(),
+            from: prof.app_version.clone(),
+            to: Some(cur_ver.to_owned()),
+            reason: "Profile was exported from a newer reMono version; unsupported fields were ignored or reset".into(),
+        });
+    }
+    let launch_val = serde_json::to_value(&prof.launch).ok();
+    let launch = sanitize_launch_options(launch_val.as_ref(), hw, &mut issues);
+    let settings = sanitize_settings_map(&prof.settings, hw, &mut issues);
+    let clean = CustomProfile {
+        slot: prof.slot,
+        name: prof.name.clone(),
+        saved_at: prof.saved_at,
+        app_version: prof.app_version.clone(),
+        launch,
+        settings: settings.clone(),
+    };
+    let report = ProfileImportReport {
+        slot: clean.slot,
+        profile_name: clean.name.clone(),
+        source_version: prof.app_version.clone(),
+        newer_version,
+        applied_settings: settings.len(),
+        issues,
+    };
+    (clean, report)
+}
+
+fn decode_share_code_to_json(raw_code: &str) -> Result<String> {
+    use std::io::Read;
+    let trimmed = raw_code
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '<' | '>'))
+        .trim();
+    ensure!(!trimmed.is_empty(), "Paste a REMONO1:... profile code");
+    ensure!(
+        trimmed.len() <= MAX_SHARE_CODE_BYTES,
+        "Share code is too large (max 32 KiB)"
+    );
+    let payload = trimmed
+        .strip_prefix(SHARE_CODE_PREFIX)
+        .or_else(|| {
+            let up = trimmed.get(..SHARE_CODE_PREFIX.len())?;
+            up.eq_ignore_ascii_case(SHARE_CODE_PREFIX)
+                .then(|| &trimmed[SHARE_CODE_PREFIX.len()..])
+        })
+        .context("Invalid profile code (must start with REMONO1:)")?;
+    let gz = decode_base64url(payload)?;
+    let dec = flate2::read::GzDecoder::new(gz.as_slice());
+    let mut json_bytes = Vec::new();
+    dec.take((MAX_SHARE_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut json_bytes)
+        .context("Corrupted or invalid compressed profile code")?;
+    ensure!(
+        json_bytes.len() <= MAX_SHARE_JSON_BYTES,
+        "Decompressed profile exceeds safety limit (128 KiB)"
+    );
+    String::from_utf8(json_bytes).context("Profile code is not valid UTF-8 JSON")
+}
+
+fn preview_profile_from_json_str(
+    base: &Path,
+    raw: &str,
+    fallback_name: &str,
+    target_slot: Option<u8>,
+    hw: Option<&crate::hardware::Hardware>,
+) -> Result<ProfileImportPreview> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).context("Parsing profile JSON")?;
+    let obj = val
+        .as_object()
+        .context("Profile JSON must be a JSON object")?;
+
+    let mut issues = Vec::new();
+    let source_version = obj
+        .get("appVersion")
+        .or_else(|| obj.get("app_version"))
+        .or_else(|| obj.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let newer_version = source_version
+        .as_deref()
+        .and_then(parse_semver_tuple)
+        .zip(parse_semver_tuple(cur_ver))
+        .is_some_and(|(src, cur)| src > cur);
+    if newer_version {
+        issues.push(ProfileCompatIssue {
+            key: "version".into(),
+            kind: "newer_version".into(),
+            from: source_version.clone(),
+            to: Some(cur_ver.to_owned()),
+            reason: "Profile was exported from a newer reMono version; newer options may be ignored or reset to default".into(),
+        });
+    }
+
+    let raw_launch = obj.get("launch");
+    let launch = sanitize_launch_options(raw_launch, hw, &mut issues);
+
+    let mut raw_settings = BTreeMap::new();
+    if let Some(s_obj) = obj.get("settings").and_then(|v| v.as_object()) {
+        for (k, v) in s_obj {
+            let s = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Bool(b) => if *b { "on" } else { "off" }.to_owned(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => {
+                    issues.push(ProfileCompatIssue {
+                        key: k.clone(),
+                        kind: "reset_default".into(),
+                        from: Some(v.to_string()),
+                        to: Some("default".into()),
+                        reason: "Non-scalar setting value; reset to default".into(),
+                    });
+                    continue;
+                }
+            };
+            raw_settings.insert(k.clone(), s);
+        }
+    }
+    let clean_settings = sanitize_settings_map(&raw_settings, hw, &mut issues);
+
+    let existing = list_custom_profiles(base);
+    let first_empty = (1..=CUSTOM_PROFILE_SLOTS)
+        .find(|&s| existing.get((s - 1) as usize).is_some_and(Option::is_none));
+    let all_slots_full = first_empty.is_none();
+    let suggested_slot = target_slot
+        .filter(|s| (1..=CUSTOM_PROFILE_SLOTS).contains(s))
+        .or(first_empty);
+
+    let raw_name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let name: String = raw_name.chars().take(32).collect();
+
+    let preview_prof = CustomProfile {
+        slot: suggested_slot.unwrap_or(1),
+        name: name.clone(),
+        saved_at: 0,
+        app_version: source_version.clone(),
+        launch: launch.clone(),
+        settings: clean_settings.clone(),
+    };
+    let info = preview_prof.info();
+
+    Ok(ProfileImportPreview {
+        profile_name: name,
+        source_version,
+        newer_version,
+        suggested_slot,
+        all_slots_full,
+        info,
+        launch,
+        settings: clean_settings,
+        issues,
+    })
+}
+
+pub fn preview_custom_profile_code(
+    base: &Path,
+    raw_code: &str,
+    target_slot: Option<u8>,
+    hw: Option<&crate::hardware::Hardware>,
+) -> Result<ProfileImportPreview> {
+    let json_str = decode_share_code_to_json(raw_code)?;
+    preview_profile_from_json_str(base, &json_str, "Shared Profile", target_slot, hw)
+}
+
+pub fn preview_custom_profile_json(
+    base: &Path,
+    src_path: &Path,
+    target_slot: Option<u8>,
+    hw: Option<&crate::hardware::Hardware>,
+) -> Result<ProfileImportPreview> {
+    let raw = fs::read_to_string(src_path)
+        .with_context(|| format!("Reading profile JSON {}", src_path.display()))?;
+    ensure!(
+        raw.len() <= MAX_SHARE_JSON_BYTES,
+        "Profile JSON file exceeds safety limit (128 KiB)"
+    );
+    let fallback_name = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported Profile");
+    preview_profile_from_json_str(base, &raw, fallback_name, target_slot, hw)
+}
+
+fn import_profile_from_json_str(
+    base: &Path,
+    raw: &str,
+    fallback_name: &str,
+    target_slot: Option<u8>,
+    hw: Option<&crate::hardware::Hardware>,
+) -> Result<(ProfileImportReport, Vec<Option<CustomProfileInfo>>)> {
+    let preview = preview_profile_from_json_str(base, raw, fallback_name, target_slot, hw)?;
+    let slot = preview
+        .suggested_slot
+        .unwrap_or(1)
+        .clamp(1, CUSTOM_PROFILE_SLOTS);
+    let list = save_custom_profile(base, slot, &preview.profile_name, &preview.launch, &preview.settings)?;
+    let report = ProfileImportReport {
+        slot,
+        profile_name: preview.profile_name,
+        source_version: preview.source_version,
+        newer_version: preview.newer_version,
+        applied_settings: preview.settings.len(),
+        issues: preview.issues,
+    };
+    Ok((report, list))
+}
+
 pub fn export_custom_profile_json(base: &Path, slot: u8, dst_path: &Path) -> Result<PathBuf> {
-    let profile = load_custom_profile(base, slot)?;
+    let mut profile = load_custom_profile(base, slot)?;
+    if profile.app_version.is_none() {
+        profile.app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    }
     let mut bytes = serde_json::to_vec_pretty(&profile)?;
     bytes.push(b'\n');
     settings::atomic_write(dst_path, &bytes)?;
     Ok(dst_path.to_owned())
 }
 
+pub fn export_custom_profile_code(base: &Path, slot: u8) -> Result<String> {
+    use std::io::Write;
+    let mut profile = load_custom_profile(base, slot)?;
+    if profile.app_version.is_none() {
+        profile.app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    }
+    let json = serde_json::to_vec(&profile)?;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&json)?;
+    let gz = enc.finish()?;
+    Ok(format!("{SHARE_CODE_PREFIX}{}", encode_base64url(&gz)))
+}
+
+pub fn import_custom_profile_code(
+    base: &Path,
+    raw_code: &str,
+    target_slot: Option<u8>,
+    hw: Option<&crate::hardware::Hardware>,
+) -> Result<(ProfileImportReport, Vec<Option<CustomProfileInfo>>)> {
+    let json_str = decode_share_code_to_json(raw_code)?;
+    import_profile_from_json_str(base, &json_str, "Shared Profile", target_slot, hw)
+}
+
 pub fn import_custom_profile_json(
     base: &Path,
     src_path: &Path,
     target_slot: Option<u8>,
-) -> Result<(u8, Vec<Option<CustomProfileInfo>>)> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct FlexibleProfile {
-        #[serde(default)]
-        slot: Option<u8>,
-        #[serde(default)]
-        name: Option<String>,
-        launch: LaunchOptions,
-        #[serde(default)]
-        settings: BTreeMap<String, String>,
-    }
+    hw: Option<&crate::hardware::Hardware>,
+) -> Result<(ProfileImportReport, Vec<Option<CustomProfileInfo>>)> {
     let raw = fs::read_to_string(src_path)
         .with_context(|| format!("Reading profile JSON {}", src_path.display()))?;
-    let mut parsed: FlexibleProfile =
-        serde_json::from_str(&raw).context("Parsing profile JSON")?;
-    let slot = target_slot
-        .or(parsed.slot)
-        .unwrap_or(1)
-        .clamp(1, CUSTOM_PROFILE_SLOTS);
-    normalize_perf_overlay_mode(&mut parsed.launch.perf_overlay_mode);
-    let mut probe = Config::initial(base);
-    probe.launch = parsed.launch.clone();
-    probe.validate()?;
+    ensure!(
+        raw.len() <= MAX_SHARE_JSON_BYTES,
+        "Profile JSON file exceeds safety limit (128 KiB)"
+    );
     let fallback_name = src_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Imported Profile");
-    let name = parsed
-        .name
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| fallback_name.to_owned());
-    let list = save_custom_profile(base, slot, &name, &parsed.launch, &parsed.settings)?;
-    Ok((slot, list))
+    import_profile_from_json_str(base, &raw, fallback_name, target_slot, hw)
 }
 
 /// Builds clean factory-default `LaunchOptions` tailored to detected hardware,
@@ -1785,5 +2615,180 @@ mod tests {
         let after = delete_custom_profile(tmp.path(), 2).unwrap();
         assert!(after[1].is_none());
         assert!(load_custom_profile(tmp.path(), 2).is_err());
+    }
+
+    #[test]
+    fn share_code_round_trip_handles_discord_formatting_and_rejects_gzip_bombs() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut launch = LaunchOptions::default();
+        launch.console = "series-s".into();
+        launch.resolution = "1920x1080".into();
+        launch.rt = "off".into();
+        launch.stream_budget = Some(3072);
+        let settings_map = BTreeMap::from([
+            ("upscaler".to_owned(), "fsr".to_owned()),
+            ("upscaler_mode".to_owned(), "performance".to_owned()),
+            ("draw_scale".to_owned(), "70%".to_owned()),
+        ]);
+        save_custom_profile(tmp.path(), 1, "RX 5700 Sweetspot", &launch, &settings_map).unwrap();
+
+        let code = export_custom_profile_code(tmp.path(), 1).unwrap();
+        assert!(code.starts_with(SHARE_CODE_PREFIX));
+        assert!(code.len() < 1500, "share code should be compact: {} chars", code.len());
+
+        // Simulate user pasting from Discord with backticks, lowercase prefix, and wrapped lines.
+        let messy = format!("  `remono1:{}\n`  ", &code[SHARE_CODE_PREFIX.len()..]);
+        let (report, list) = import_custom_profile_code(tmp.path(), &messy, Some(3), None).unwrap();
+        assert_eq!(report.slot, 3);
+        assert_eq!(report.profile_name, "RX 5700 Sweetspot");
+        assert!(report.issues.is_empty(), "expected 0 issues, got {:?}", report.issues);
+        assert_eq!(list[2].as_ref().unwrap().name, "RX 5700 Sweetspot");
+        let loaded = load_custom_profile(tmp.path(), 3).unwrap();
+        assert_eq!(loaded.launch.stream_budget, Some(3072));
+        assert_eq!(loaded.settings.get("draw_scale").map(String::as_str), Some("70%"));
+
+        // Gzip bomb (> 128 KiB decompressed) must be rejected cleanly.
+        let big = vec![b'A'; 200 * 1024];
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(&big).unwrap();
+        let bomb_code = format!("{SHARE_CODE_PREFIX}{}", encode_base64url(&enc.finish().unwrap()));
+        let err = import_custom_profile_code(tmp.path(), &bomb_code, Some(4), None).unwrap_err();
+        assert!(err.to_string().contains("128 KiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cross_version_and_cross_gpu_profile_import_reports_all_incompatible_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hw_rx5700 = crate::hardware::Hardware {
+            gpu: Some("AMD Radeon RX 5700".into()),
+            vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            cpu_name: Some("AMD Ryzen 5 5500".into()),
+            logical_cores: 12,
+            total_ram_bytes: Some(32 * 1024 * 1024 * 1024),
+            avail_ram_bytes: Some(20 * 1024 * 1024 * 1024),
+            os: "Windows 11".into(),
+            os_build: 26100,
+            recommended_preload: "drawn".into(),
+            rebar_recommended: false,
+            rebar_bios_enabled: Some(false),
+            rebar_bar_bytes: None,
+            supports_rt: false,
+            supports_dlss: false,
+            supports_mesh_shaders: false,
+            supports_barycentrics: Some(false),
+            supports_rebar: false,
+            is_intel_arc: false,
+            desktop_width: Some(1920),
+            desktop_height: Some(1080),
+        };
+
+        // Newer version + unknown launch & settings keys + invalid enum + intermediate % + RTX 50 features
+        let foreign_json = r#"{
+            "name": "RTX 5090 Ultra Share",
+            "appVersion": "2.5.0",
+            "launch": {
+                "console": "series-x",
+                "resolution": "9999x9999",
+                "rt": "hardware",
+                "rebarDirectMode": "on",
+                "perfOverlayMode": "detailed",
+                "futureModernField": "enabled",
+                "remonoOptOverrides": {
+                    "LARP_REMONO_FUTURE_OPT": true
+                }
+            },
+            "settings": {
+                "upscaler": "dlss",
+                "frame_generator": "dlss",
+                "frame_generation": "6x",
+                "ray_reconstruction": "ultra",
+                "neural_rendering": "on",
+                "reflex": "boost",
+                "draw_scale": "75%",
+                "traffic_density": "60%",
+                "water_quality": "hyper_mega_future",
+                "future_setting_2099": "on",
+                "motion_blur": "off"
+            }
+        }"#;
+        let json_path = tmp.path().join("rtx5090.json");
+        fs::write(&json_path, foreign_json).unwrap();
+
+        let (report, _list) =
+            import_custom_profile_json(tmp.path(), &json_path, None, Some(&hw_rx5700)).unwrap();
+        assert_eq!(report.slot, 1, "first empty slot should be picked");
+        assert!(report.newer_version);
+        assert_eq!(report.source_version.as_deref(), Some("2.5.0"));
+
+        let loaded = load_custom_profile(tmp.path(), 1).unwrap();
+        // Invalid/incompatible launch fields sanitized cleanly
+        assert_eq!(loaded.launch.resolution, "default");
+        assert_eq!(loaded.launch.rt, "off");
+        assert_eq!(loaded.launch.rebar_direct_mode, "auto");
+        assert_eq!(loaded.launch.perf_overlay_mode, "full");
+        assert!(loaded.launch.remono_opt_overrides.is_empty());
+
+        // Settings sanitized & hardware-adapted cleanly without aborting
+        assert_eq!(loaded.settings.get("upscaler").map(String::as_str), Some("fsr"));
+        assert_eq!(loaded.settings.get("frame_generator").map(String::as_str), Some("fsr"));
+        assert_eq!(loaded.settings.get("frame_generation").map(String::as_str), Some("2x"));
+        assert_eq!(loaded.settings.get("ray_reconstruction").map(String::as_str), Some("off"));
+        assert_eq!(loaded.settings.get("neural_rendering").map(String::as_str), Some("off"));
+        assert_eq!(loaded.settings.get("reflex").map(String::as_str), Some("off"));
+        assert_eq!(loaded.settings.get("draw_scale").map(String::as_str), Some("70%"));
+        assert_eq!(loaded.settings.get("traffic_density").map(String::as_str), Some("50%"));
+        assert_eq!(loaded.settings.get("motion_blur").map(String::as_str), Some("off"));
+        assert!(!loaded.settings.contains_key("water_quality"));
+        assert!(!loaded.settings.contains_key("future_setting_2099"));
+
+        // Every single skipped/adjusted/reset field MUST be reported to the user!
+        let has_issue = |key: &str, kind: &str| {
+            report.issues.iter().any(|i| i.key == key && i.kind == kind)
+        };
+        assert!(has_issue("version", "newer_version"));
+        assert!(has_issue("launch.futureModernField", "unknown"));
+        assert!(has_issue("opt.LARP_REMONO_FUTURE_OPT", "unknown"));
+        assert!(has_issue("launch.resolution", "reset_default"));
+        assert!(has_issue("launch.rt", "hardware_adjusted"));
+        assert!(has_issue("launch.rebarDirectMode", "hardware_adjusted"));
+        assert!(has_issue("upscaler", "hardware_adjusted"));
+        assert!(has_issue("frame_generation", "hardware_adjusted"));
+        assert!(has_issue("ray_reconstruction", "hardware_adjusted"));
+        assert!(has_issue("draw_scale", "adjusted"));
+        assert!(has_issue("traffic_density", "adjusted"));
+        assert!(has_issue("water_quality", "reset_default"));
+        assert!(has_issue("future_setting_2099", "unknown"));
+
+        // Must pass strict Config::validate() after sanitization!
+        let mut cfg = Config::initial(tmp.path());
+        cfg.launch = loaded.launch;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn preview_is_read_only_and_detects_all_slots_full_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = LaunchOptions::default();
+        let mut settings = BTreeMap::new();
+        settings.insert("upscaler".into(), "fsr".into());
+        for s in 1..=CUSTOM_PROFILE_SLOTS {
+            save_custom_profile(tmp.path(), s, &format!("Slot {s} Saved"), &launch, &settings)
+                .unwrap();
+        }
+        let code = export_custom_profile_code(tmp.path(), 2).unwrap();
+
+        // Preview when all 5 slots are full must NOT pick slot 1 silently and must NOT touch disk.
+        let prev = preview_custom_profile_code(tmp.path(), &code, None, None).unwrap();
+        assert!(prev.all_slots_full);
+        assert_eq!(prev.suggested_slot, None);
+        assert_eq!(prev.profile_name, "Slot 2 Saved");
+        assert_eq!(load_custom_profile(tmp.path(), 1).unwrap().name, "Slot 1 Saved");
+
+        // Explicit target_slot is honored in preview without modifying slot 3 on disk.
+        let prev_explicit = preview_custom_profile_code(tmp.path(), &code, Some(3), None).unwrap();
+        assert!(prev_explicit.all_slots_full);
+        assert_eq!(prev_explicit.suggested_slot, Some(3));
+        assert_eq!(load_custom_profile(tmp.path(), 3).unwrap().name, "Slot 3 Saved");
     }
 }

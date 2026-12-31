@@ -5,12 +5,62 @@ use super::container::SigElement;
 use super::shader::Shader;
 use super::{Container, FourCC, HostShader, ShaderError};
 use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const SLOT: u8 = 240;
 pub const CORNERS: u32 = 384;
 /// Byte size of one mesh group's contiguous `R32_UINT` triangle index buffer
 /// (`128` primitives * `3` vertices * `4` bytes = `1536`, an exact multiple of 256).
 pub const IDX_GROUP_BYTES: u32 = CORNERS * 4;
+/// Per-group metadata slot size in Mesh-as-Vertex-Shader mode (`16` bytes:
+/// `[original_group_id, scratch, 0, 0]`, divides 256 cleanly and keeps
+/// `vtx_id_base = (vtx_base / 16) * 128` far below `i32::MAX` up to 256 MiB slabs).
+pub const MESH_VS_GROUP_STRIDE: u32 = 16;
+pub const MESH_VS_GROUP_BYTES: u32 = IDX_GROUP_BYTES + MESH_VS_GROUP_STRIDE;
+
+static HOST_MIN_WAVE: AtomicU32 = AtomicU32::new(32);
+static MESH_VS_LOWERED: AtomicU64 = AtomicU64::new(0);
+static MESH_VS_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// Records the host GPU's minimum native wave width (`D3D12_OPTIONS1::WaveLaneCountMin`).
+/// Wave64-only GPUs (AMD Polaris RX 470/480/570/580/590, Vega) report `64` and must not
+/// receive `WaveSize(32)` on emulated mesh compute shaders.
+pub fn set_host_min_wave(min_wave: u32) {
+    if min_wave > 0 {
+        HOST_MIN_WAVE.store(min_wave, Ordering::Relaxed);
+    }
+}
+
+pub fn host_min_wave() -> u32 {
+    HOST_MIN_WAVE.load(Ordering::Relaxed)
+}
+
+/// Whether Mesh-as-Vertex-Shader lowering is enabled (`LARP_REMONO_MESH_VS`:
+/// `1`/`on`/`true` forces ON, `0`/`off`/`false` forces OFF, default `auto`
+/// enables automatically on Wave64-only GPUs — AMD Polaris RX 400/500 & Vega,
+/// where `WaveLaneCountMin >= 64` — and keeps Classic on RDNA 1 / Pascal to
+/// avoid dual-stage CPU descriptor bind overhead and cold VS PSO warmup).
+pub fn mesh_vs_enabled() -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("LARP_REMONO_MESH_VS").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    });
+    ov.unwrap_or_else(|| host_min_wave() >= 64)
+}
+
+/// `(vs_mesh_lowered, classic_fallback)` telemetry counters.
+pub fn mesh_vs_counts() -> (u64, u64) {
+    (
+        MESH_VS_LOWERED.load(Ordering::Relaxed),
+        MESH_VS_FALLBACK.load(Ordering::Relaxed),
+    )
+}
 
 /// Byte offset from the start of a mesh-emulation window to its Structure-of-Arrays
 /// vertex buffer region for `group_limit` live groups plus 1 trailing trash group.
@@ -45,8 +95,19 @@ pub const fn window_vtx_offset(group_limit: u32) -> u32 {
 pub struct Programs {
     pub compute: HostShader,
     pub vertex: Vec<u8>,
+    /// When `Some`, `vertex` is the mesh shader itself lowered to `vs_6_6`
+    /// (`LARP_REMONO_MESH_VS`), requiring the graphics root signature to bind
+    /// the vertex stage's title descriptors/user-data (`VERTEX` visibility).
+    pub vs_host: Option<HostShader>,
     pub group_bytes: u32,
     pub layout_key: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ComputeClassic,
+    ComputeMeshVs,
+    VertexMeshVs,
 }
 
 #[derive(Clone)]
@@ -62,12 +123,78 @@ struct Output {
     slots: Vec<[Option<u32>; 4]>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct VertexOutput {
+    lane: V,
+    original: V,
+    /// Maps original mesh output element index -> compacted VS output index (`None` if pruned).
+    id_map: Vec<Option<u32>>,
+}
+
 struct Translation {
+    mode: Mode,
     depth_only: bool,
     output: Option<Output>,
+    vertex: Option<VertexOutput>,
     signature: Vec<SigElement>,
     unsupported: Option<&'static str>,
+    meets: bool,
+    own_op: bool,
+}
+
+impl Default for Translation {
+    fn default() -> Self {
+        Self {
+            mode: Mode::ComputeClassic,
+            depth_only: false,
+            output: None,
+            vertex: None,
+            signature: Vec::new(),
+            unsupported: None,
+            meets: false,
+            own_op: false,
+        }
+    }
+}
+
+pub(super) fn note_meets() {
+    ACTIVE.with_borrow_mut(|a| {
+        if let Some(t) = a.as_mut() {
+            t.meets = true;
+        }
+    });
+}
+
+pub(super) fn note_op(name: &str, opcode: u32) {
+    ACTIVE.with_borrow_mut(|a| {
+        let Some(t) = a.as_mut() else { return };
+        if t.own_op || t.meets {
+            return;
+        }
+        // Any cross-lane communication, barrier, atomic, or memory/UAV store disqualifies
+        // Mesh-as-Vertex-Shader lowering so the shader safely uses classic CS + passthrough VS.
+        // Note: `waveReadLaneFirst` (opcode 118) is emitted by GFX10 VGPR->SGPR scalarization of
+        // group-uniform values; in `Mode::VertexMeshVs` each vertex reads its own value (`a[0]`).
+        if opcode == 118 {
+            return;
+        }
+        let disqualifies = matches!(opcode, 67 | 69 | 70 | 78 | 79 | 80 | 140)
+            || name.starts_with("wave")
+            || name.starts_with("quad")
+            || name.starts_with("barrier")
+            || name.starts_with("atomic")
+            || name.starts_with("bufferStore")
+            || name.starts_with("rawBufferStore")
+            || name.starts_with("textureStore")
+            || name.starts_with("bufferUpdateCounter");
+        if disqualifies {
+            #[cfg(test)]
+            if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+                eprintln!("  [mesh_vs] meets=true op={name} ({opcode}) mode={:?}", t.mode as u8);
+            }
+            t.meets = true;
+        }
+    });
 }
 
 thread_local! {
@@ -151,7 +278,24 @@ fn translate_inner(container: &[u8], native: &[u8], depth_only: bool) -> Result<
     if ACTIVE.with_borrow(Option::is_some) {
         return Err(unsupported("nested mesh translation"));
     }
-    ACTIVE.replace(Some(Translation { depth_only, ..Translation::default() }));
+
+    // Fast path (`LARP_REMONO_MESH_VS`, default ON): lower eligible mesh shaders
+    // (no LDS, barrier, wave/quad op, atomic, or memory store) into a minimal
+    // index-only Compute pass (16 B group-ID slot, zero vertex writes) + a direct
+    // `vs_6_6` Vertex Shader that shades only surviving indexed vertices.
+    if mesh_vs_enabled() {
+        if let Some(progs) = try_translate_mesh_vs(container, &ms, depth_only)? {
+            MESH_VS_LOWERED.fetch_add(1, Ordering::Relaxed);
+            return Ok(progs);
+        }
+        MESH_VS_FALLBACK.fetch_add(1, Ordering::Relaxed);
+    }
+
+    ACTIVE.replace(Some(Translation {
+        mode: Mode::ComputeClassic,
+        depth_only,
+        ..Translation::default()
+    }));
     let _reset = Reset;
     let mut compute = super::translate(container)?;
     let state = ACTIVE.take().unwrap();
@@ -221,9 +365,127 @@ fn translate_inner(container: &[u8], native: &[u8], depth_only: bool) -> Result<
     Ok(Programs {
         compute,
         vertex,
+        vs_host: None,
         group_bytes: IDX_GROUP_BYTES + out.stride * 128,
         layout_key,
     })
+}
+
+fn try_translate_mesh_vs(
+    container: &[u8],
+    ms: &Container<'_>,
+    depth_only: bool,
+) -> Result<Option<Programs>, ShaderError> {
+    // Pass 1: index-only Compute pass (drops vertex attribute stores, writes 16 B group-ID slot).
+    ACTIVE.replace(Some(Translation {
+        mode: Mode::ComputeMeshVs,
+        depth_only,
+        ..Translation::default()
+    }));
+    let mut compute = {
+        let _reset = Reset;
+        let c = super::translate(container)?;
+        let st = ACTIVE.take().unwrap();
+        if st.unsupported.is_some() || st.meets || st.output.is_none() {
+            #[cfg(test)]
+            if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+                eprintln!("  [mesh_vs] pass1 reject: unsup={:?} meets={} out={}", st.unsupported, st.meets, st.output.is_some());
+            }
+            return Ok(None);
+        }
+        if !st.signature.iter().any(|s| s.kind == 3) {
+            #[cfg(test)]
+            if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+                eprintln!("  [mesh_vs] pass1 reject: no SV_Position");
+            }
+            return Ok(None);
+        }
+        c
+    };
+    let Some(uav_pos) = compute.root_uavs.iter().position(|&s| s == SLOT) else {
+        return Ok(None);
+    };
+    let Some(cbv_pos) = compute.root_cbvs.iter().position(|&s| s == SLOT) else {
+        return Ok(None);
+    };
+    compute.root_uavs.remove(uav_pos);
+    compute.root_cbvs.remove(cbv_pos);
+    if compute.root_uavs.contains(&SLOT)
+        || compute.root_cbvs.contains(&SLOT)
+        || compute.root_srvs.contains(&SLOT)
+    {
+        return Ok(None);
+    }
+    compute.stage = crate::HwStage::Cs;
+
+    // Pass 2: direct `vs_6_6` Vertex Shader pass (reads original group ID from `t240`).
+    ACTIVE.replace(Some(Translation {
+        mode: Mode::VertexMeshVs,
+        depth_only,
+        ..Translation::default()
+    }));
+    let mut vs_host = {
+        let _reset = Reset;
+        let v = match super::translate(container) {
+            Ok(v) => v,
+            Err(_e) => {
+                #[cfg(test)]
+                if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+                    eprintln!("  [mesh_vs] pass2 translate err: {_e}");
+                }
+                return Ok(None);
+            }
+        };
+        let st = ACTIVE.take().unwrap();
+        if st.unsupported.is_some() || st.meets || st.vertex.is_none() {
+            #[cfg(test)]
+            if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+                eprintln!("  [mesh_vs] pass2 reject: unsup={:?} meets={} vtx={}", st.unsupported, st.meets, st.vertex.is_some());
+            }
+            return Ok(None);
+        }
+        v
+    };
+    let Some(srv_pos) = vs_host.root_srvs.iter().position(|&s| s == SLOT) else {
+        #[cfg(test)]
+        if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+            eprintln!("  [mesh_vs] pass2 reject: missing SLOT srv");
+        }
+        return Ok(None);
+    };
+    vs_host.root_srvs.remove(srv_pos);
+    // Reject if the vertex shader has UAVs (not universally legal in VS across older tiers) or SLOT collision.
+    if !vs_host.root_uavs.is_empty()
+        || vs_host.root_srvs.contains(&SLOT)
+        || vs_host.root_cbvs.contains(&SLOT)
+    {
+        #[cfg(test)]
+        if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+            eprintln!("  [mesh_vs] pass2 reject: uavs={:?} srvs={:?}", vs_host.root_uavs, vs_host.root_srvs);
+        }
+        return Ok(None);
+    }
+    let Ok(vs_parsed) = Container::parse(&vs_host.dxil) else {
+        return Ok(None);
+    };
+    let ms_osg1 = ms.part(FourCC::OSG1).map(|p| p.data);
+    let vs_osg1 = vs_parsed.part(FourCC::OSG1).map(|p| p.data);
+    if !depth_only && vs_osg1 != ms_osg1 {
+        #[cfg(test)]
+        if std::env::var_os("LARP_MESH_VS_TRACE").is_some() {
+            eprintln!("  [mesh_vs] pass2 reject: OSG1 mismatch (ms={} vs={})", ms_osg1.map_or(0, |d| d.len()), vs_osg1.map_or(0, |d| d.len()));
+        }
+        return Ok(None);
+    }
+    vs_host.stage = crate::HwStage::Vs;
+    let vertex = vs_host.dxil.clone();
+    Ok(Some(Programs {
+        compute,
+        vertex,
+        vs_host: Some(vs_host),
+        group_bytes: MESH_VS_GROUP_BYTES,
+        layout_key: 0,
+    }))
 }
 
 fn scale(s: &mut Shader, b: usize, value: V, factor: u32) -> V {
@@ -236,20 +498,35 @@ fn plus(s: &mut Shader, b: usize, value: V, offset: u32) -> V {
     s.m.bin(b, Bin::Add, value, n)
 }
 
+fn with_own_op<R>(f: impl FnOnce() -> R) -> R {
+    ACTIVE.with_borrow_mut(|a| {
+        if let Some(t) = a.as_mut() {
+            t.own_op = true;
+        }
+    });
+    let r = f();
+    ACTIVE.with_borrow_mut(|a| {
+        if let Some(t) = a.as_mut() {
+            t.own_op = false;
+        }
+    });
+    r
+}
+
 fn store(s: &mut Shader, b: usize, h: V, address: V, value: V) -> V {
     let u = s.m.undef(s.t.i32);
     let args = [h, address, u, value, u, u, u, s.m.i8(1), s.m.i32(4)];
-    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &args)
+    with_own_op(|| s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &args))
 }
 
 fn store3(s: &mut Shader, b: usize, h: V, address: V, v0: V, v1: V, v2: V) -> V {
     let u = s.m.undef(s.t.i32);
     let args = [h, address, u, v0, v1, v2, u, s.m.i8(7), s.m.i32(4)];
-    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &args)
+    with_own_op(|| s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &args))
 }
 
 pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
-    let Some(depth_only) = ACTIVE.with_borrow(|a| a.as_ref().map(|t| t.depth_only)) else {
+    let Some((mode, depth_only)) = ACTIVE.with_borrow(|a| a.as_ref().map(|t| (t.mode, t.depth_only))) else {
         return Ok(());
     };
     let mesh = s.mesh.ok_or("not a mesh shader")?;
@@ -262,6 +539,54 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
     {
         return Err("unsupported mesh layout");
     }
+
+    if mode == Mode::VertexMeshVs {
+        let mut id_map = Vec::with_capacity(s.outputs.len());
+        let mut next_id = 0u32;
+        for e in &s.outputs {
+            if !depth_only || is_depth_only_output(e) {
+                id_map.push(Some(next_id));
+                next_id += 1;
+            } else {
+                id_map.push(None);
+            }
+        }
+        s.inputs.push(SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        let b = s.entry;
+        let h = s.root_srv_handle(SLOT);
+        let zero = s.m.i32(0);
+        let vid = with_own_op(|| {
+            let args = [zero, zero, s.m.i8(0), s.m.undef(s.t.i32)];
+            s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args)
+        });
+        let seven = s.m.i32(7);
+        let four = s.m.i32(4);
+        let mask127 = s.m.i32(127);
+        let slot = s.m.bin(b, Bin::LShr, vid, seven);
+        let lane = s.m.bin(b, Bin::And, vid, mask127);
+        let slot_off = s.m.bin(b, Bin::Shl, slot, four);
+        let original = with_own_op(|| load(s, b, h, slot_off));
+        ACTIVE.with_borrow_mut(|a| {
+            a.as_mut().unwrap().vertex = Some(VertexOutput {
+                lane,
+                original,
+                id_map,
+            });
+        });
+        return Ok(());
+    }
+
     let (slots, stride) = pack_output_slots(&s.outputs, depth_only);
     if !(16..=512).contains(&stride) {
         return Err("unsupported mesh stride");
@@ -270,7 +595,9 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
     let handle = s.root_uav_handle(SLOT);
     let cb = s.root_cbv_handle(SLOT);
     let zero = s.m.i32(0);
-    let constants = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb, zero]);
+    let constants = with_own_op(|| {
+        s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb, zero])
+    });
     let first = s.m.extract(b, constants, 0);
     let limit_cb = s.m.extract(b, constants, 1);
     let vtx_base_cb = s.m.extract(b, constants, 2);
@@ -279,7 +606,7 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
     // - `!= 0`: 1-arg GPU-packed mode (`u240` points at slab base, `u240[meta_off]` holds `{win_off, limit, vtx_base}`).
     let meta_off = s.m.extract(b, constants, 3);
     let is_packed = s.m.cmp(b, pred::NE, meta_off, zero);
-    let meta = load_vec(s, b, handle, meta_off, 4);
+    let meta = with_own_op(|| load_vec(s, b, handle, meta_off, 4));
     let p_win_off = s.m.extract(b, meta, 0);
     let p_limit = s.m.extract(b, meta, 1);
     let p_vtx_base = s.m.extract(b, meta, 2);
@@ -296,14 +623,19 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
             t.output = None;
         }
     });
-    let id = s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[zero]);
+    let id = with_own_op(|| s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[zero]));
     // Defense-in-depth bounds clamp: any out-of-range group ID is redirected into
     // the trailing trash group at index `limit`, preventing VRAM corruption or TDR.
     let in_bounds = s.m.cmp(b, pred::IULT, id, limit);
     let safe_id = s.m.select(b, in_bounds, id, limit);
     let idx_group_rel = scale(s, b, safe_id, IDX_GROUP_BYTES);
     let idx_group = s.m.bin(b, Bin::Add, win_off, idx_group_rel);
-    let vtx_group_rel = scale(s, b, safe_id, stride * 128);
+    let vtx_group_rel = if mode == Mode::ComputeMeshVs {
+        let four = s.m.i32(4);
+        s.m.bin(b, Bin::Shl, safe_id, four)
+    } else {
+        scale(s, b, safe_id, stride * 128)
+    };
     let vtx_group = s.m.bin(b, Bin::Add, vtx_base, vtx_group_rel);
     let seven = s.m.i32(7);
     let local_vtx_base = s.m.bin(b, Bin::Shl, safe_id, seven);
@@ -312,13 +644,24 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
     // `BaseVertexLocation` on `DrawIndexedInstanced`.
     let group_vtx_base = s.m.bin(b, Bin::Add, vtx_id_base, local_vtx_base);
     let original = s.m.bin(b, Bin::Add, id, first);
-    let lane = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+    let lane = with_own_op(|| {
+        s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[])
+    });
     let idx_off = scale(s, b, lane, 12);
     let idx_at = s.m.bin(b, Bin::Add, idx_group, idx_off);
     // Every lane owns exactly one primitive. Pre-clear its 3 R32_UINT indices to
     // `(0, 0, 0)` (degenerate sentinel discarded by IA with zero VS work), even
     // for groups that exit early before reaching `setMeshOutputCounts`.
     store3(s, b, handle, idx_at, zero, zero, zero);
+    if mode == Mode::ComputeMeshVs {
+        // Store this group's original group ID at `vtx_group + 0` (lane 0);
+        // other lanes write harmlessly to the unused `+4` scratch dword inside the 16 B slot.
+        let four = s.m.i32(4);
+        let is_lane0 = s.m.cmp(b, pred::EQ, lane, zero);
+        let scratch_off = s.m.select(b, is_lane0, zero, four);
+        let id_at = s.m.bin(b, Bin::Add, vtx_group, scratch_off);
+        store(s, b, handle, id_at, original);
+    }
     ACTIVE.with_borrow_mut(|a| {
         a.as_mut().unwrap().output = Some(Output {
             idx_group,
@@ -334,6 +677,65 @@ pub(super) fn begin(s: &mut Shader) -> Result<(), &'static str> {
 }
 
 pub(super) fn export(s: &mut Shader, b: usize, op: u32, a: &[V]) -> Option<V> {
+    let mode = ACTIVE.with_borrow(|st| st.as_ref().map(|t| t.mode))?;
+    let zero = s.m.i32(0);
+
+    if mode == Mode::VertexMeshVs {
+        let (lane, original) = ACTIVE.with_borrow(|st| {
+            let v = st.as_ref()?.vertex.as_ref()?;
+            Some((v.lane, v.original))
+        })?;
+        return match op {
+            94 => match s.m.int_value(a[0]) {
+                Some(0) => Some(original),
+                Some(1 | 2) => Some(zero),
+                _ => None,
+            },
+            95 => match s.m.int_value(a[0]) {
+                Some(0) => Some(lane),
+                Some(1 | 2) => Some(zero),
+                _ => None,
+            },
+            96 => Some(lane),
+            // In Mesh-as-VS, a host VS wave mixes vertices from different mesh groups;
+            // GFX10 `v_readfirstlane_b32` (opcode 118) scalarizes group-uniform values,
+            // so each vertex reads its own value directly.
+            118 => Some(a[0]),
+            93 => match s.m.int_value(a[0]) {
+                Some(0) => {
+                    let seven = s.m.i32(7);
+                    let base = s.m.bin(b, Bin::Shl, original, seven);
+                    Some(s.m.bin(b, Bin::Or, base, lane))
+                }
+                Some(1 | 2) => Some(zero),
+                _ => None,
+            },
+            168 | 169 => Some(zero),
+            171 => {
+                let id = s.m.int_value(a[0])? as usize;
+                let mapped = ACTIVE.with_borrow(|st| {
+                    st.as_ref()?.vertex.as_ref()?.id_map.get(id).copied().flatten()
+                });
+                let Some(new_id) = mapped else {
+                    return Some(zero);
+                };
+                let is_f32 = s.m.type_of(a[3]) == s.t.f32;
+                let name = if is_f32 { "storeOutput.f32" } else { "storeOutput.i32" };
+                let args = [s.m.i32(new_id), a[1], a[2], a[3]];
+                Some(with_own_op(|| s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args)))
+            }
+            172 => {
+                ACTIVE.with_borrow_mut(|st| {
+                    if let Some(t) = st.as_mut() {
+                        t.unsupported = Some("per-primitive mesh outputs (storePrimitiveOutput)");
+                    }
+                });
+                Some(zero)
+            }
+            _ => None,
+        };
+    }
+
     let (idx_group, vtx_group, group_vtx_base, original, handle) = ACTIVE.with_borrow(|st| {
         let out = st.as_ref()?.output.as_ref()?;
         Some((
@@ -344,7 +746,6 @@ pub(super) fn export(s: &mut Shader, b: usize, op: u32, a: &[V]) -> Option<V> {
             out.handle,
         ))
     })?;
-    let zero = s.m.i32(0);
     match op {
         94 if s.m.int_value(a[0]) == Some(0) => Some(original),
         // The original lowerer already bounds stores and checks indices
@@ -379,6 +780,11 @@ pub(super) fn export(s: &mut Shader, b: usize, op: u32, a: &[V]) -> Option<V> {
             Some(store3(s, b, handle, at, i0, i1, i2))
         }
         171 => {
+            if mode == Mode::ComputeMeshVs {
+                // Index-only CS pass: drop vertex attribute writes so LLVM DCE strips
+                // vertex shading from CS; the direct `vs_6_6` pass computes them on demand.
+                return Some(zero);
+            }
             let id = s.m.int_value(a[0])? as usize;
             let col = s.m.int_value(a[2])? as usize;
             let slot = ACTIVE.with_borrow(|st| {
@@ -423,18 +829,53 @@ pub(super) fn export(s: &mut Shader, b: usize, op: u32, a: &[V]) -> Option<V> {
 /// The wave size the emulated compute shader requires when it uses no wave
 /// operations (so its result cannot depend on the width): `LARP_MESH_EMU_WAVE`
 /// (`32`, `64`, or `default` for the driver's choice). A 128-thread group
-/// fills whole waves of either width.
+/// fills whole waves of either width. On Wave64-only GPUs (AMD Polaris / Vega,
+/// `WaveLaneCountMin >= 64`), defaults to `64` so D3D12 never refuses the PSO.
 pub(super) fn compute_wave_size() -> Option<u32> {
     match std::env::var("LARP_MESH_EMU_WAVE").ok().as_deref().map(str::trim) {
         Some("64") => Some(64),
+        Some("32") => Some(32),
         Some("default" | "0" | "off") => None,
-        _ => Some(32),
+        _ => {
+            if host_min_wave() >= 64 {
+                Some(64)
+            } else {
+                Some(32)
+            }
+        }
     }
 }
 
 pub(super) fn finish(s: &mut Shader) -> bool {
     ACTIVE.with_borrow_mut(|a| {
         let Some(state) = a else { return false };
+        if state.mode == Mode::VertexMeshVs {
+            if state.depth_only {
+                let mut kept: Vec<SigElement> = s
+                    .outputs
+                    .drain(..)
+                    .filter(is_depth_only_output)
+                    .collect();
+                let mut row_map: Vec<(u32, u32)> = Vec::new();
+                for e in &mut kept {
+                    if let Some(old_row) = e.row {
+                        let new_row = if let Some(&(_, mapped)) = row_map.iter().find(|&&(r, _)| r == old_row) {
+                            mapped
+                        } else {
+                            let next = row_map.len() as u32;
+                            row_map.push((old_row, next));
+                            next
+                        };
+                        e.row = Some(new_row);
+                    }
+                }
+                s.outputs = kept;
+            }
+            s.mesh = None;
+            s.threads = None;
+            s.wave_size = None;
+            return true;
+        }
         state.signature = std::mem::take(&mut s.outputs);
         s.mesh = None;
         true
@@ -611,6 +1052,22 @@ mod tests {
         {
             v.validate(&mut vs).expect("passthrough VS DXIL validation failed");
         }
+    }
+
+    #[test]
+    fn wave64_only_host_selects_wave64_for_emulated_compute() {
+        let prev = host_min_wave();
+        set_host_min_wave(64);
+        assert_eq!(compute_wave_size(), Some(64));
+        if std::env::var_os("LARP_REMONO_MESH_VS").is_none() {
+            assert!(mesh_vs_enabled(), "auto mode should enable Mesh-as-VS on Wave64-only Polaris/Vega hosts");
+        }
+        set_host_min_wave(32);
+        assert_eq!(compute_wave_size(), Some(32));
+        if std::env::var_os("LARP_REMONO_MESH_VS").is_none() {
+            assert!(!mesh_vs_enabled(), "auto mode should keep Classic on Wave32 RDNA1/Pascal hosts");
+        }
+        set_host_min_wave(prev);
     }
 
     #[test]

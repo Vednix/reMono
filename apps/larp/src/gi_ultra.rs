@@ -40,6 +40,11 @@ const CELLS_HAS: u32 = 32;
 const CELLS_GETS: u32 = 16;
 
 const UPSCALE_FLAG_RVA: usize = 0x06B4_DF58;
+const SCREEN_TRUST_RVA: usize = 0x06B4_E004;
+const BLUR_COUNT_RVA: usize = 0x06B4_E030;
+const HISTORY_CUT_RVA: usize = 0x06B4_E038;
+const HALF_GRID_ROWS: usize = 3; // Low, Medium, High (Ultra row 3 is already 0)
+const HALF_GRID_WORDS: usize = 3;
 
 const PROBE_LIMIT_READ_RVA: usize = 0x01EE_803F;
 const PROBE_LIMIT_HAS: [u8; 7] = [0x44, 0x8B, 0x3D, 0x42, 0x5C, 0xC6, 0x04];
@@ -62,10 +67,20 @@ type TileSlots = [AtomicUsize; TILE_KINDS];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALE_WATCH: AtomicBool = AtomicBool::new(false);
 static SAVED_UPSCALE: AtomicU8 = AtomicU8::new(0);
+static RR_ULTRA_READY: AtomicBool = AtomicBool::new(false);
+static RR_ULTRA_APPLIED: AtomicBool = AtomicBool::new(false);
+static RR_ULTRA_SAVED: OnceLock<SavedRrUltra> = OnceLock::new();
 static PROBE_SETUP_ORIG: AtomicUsize = AtomicUsize::new(0);
 static TILES_SETUP_ORIG: AtomicUsize = AtomicUsize::new(0);
 static TILE_ADDRS: OnceLock<[(usize, usize); 2]> = OnceLock::new();
 static TILE_OWN: [TileSlots; 2] = [const { [const { AtomicUsize::new(0) }; TILE_KINDS] }; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedRrUltra {
+    blur_count: u32,
+    screen_trust_bits: u32,
+    half_grid: [[u32; HALF_GRID_WORDS]; HALF_GRID_ROWS],
+}
 
 fn enabled() -> bool {
     !std::env::var("LARP_REMONO_GI_ULTRA_FIX").is_ok_and(|v| {
@@ -118,20 +133,82 @@ fn sync_upscale_byte(upscale: &AtomicU8, saved: &AtomicU8, half_grid_on: bool) {
     }
 }
 
+/// Applies or restores the RR Ultra (raw unblurred full-res reflections)
+/// globals cleanly across live F10 toggles.
+fn sync_rr_ultra_words(
+    blur_count: &AtomicU32,
+    history_cut: &AtomicU8,
+    screen_trust: &AtomicU32,
+    half_grid: &[[&AtomicU32; HALF_GRID_WORDS]; HALF_GRID_ROWS],
+    saved: &SavedRrUltra,
+    applied: &AtomicBool,
+    want_on: bool,
+) {
+    if want_on {
+        blur_count.store(0, Relaxed);
+        // Re-asserted every frame because the title clears the per-frame history-cut flag.
+        history_cut.store(1, Relaxed);
+        screen_trust.store((-1.0f32).to_bits(), Relaxed);
+        for row in half_grid {
+            for word in row {
+                word.store(0, Relaxed);
+            }
+        }
+        if !applied.swap(true, Relaxed) {
+            tracing::info!(
+                orig_blur = saved.blur_count,
+                orig_trust = f32::from_bits(saved.screen_trust_bits),
+                "gi_ultra: RR Ultra (raw unblurred full-res reflections) active (LARP_REMONO_RR_ULTRA)"
+            );
+        }
+    } else if applied.swap(false, Relaxed) {
+        blur_count.store(saved.blur_count, Relaxed);
+        history_cut.store(0, Relaxed);
+        screen_trust.store(saved.screen_trust_bits, Relaxed);
+        for (row, orig_row) in half_grid.iter().zip(saved.half_grid.iter()) {
+            for (word, &orig) in row.iter().zip(orig_row.iter()) {
+                word.store(orig, Relaxed);
+            }
+        }
+        tracing::info!("gi_ultra: restored title reflection blur/history globals after RR Ultra off");
+    }
+}
+
 /// Called once per render frame before the title posts its frame token.
 pub fn frame_begins() {
-    if !UPSCALE_WATCH.load(Relaxed) {
-        return;
-    }
     let base = BASE.load(Relaxed);
     if base == 0 {
         return;
     }
-    let half_grid_on = !larp_hle::settings::gi_ultra_active();
-    // SAFETY: `UPSCALE_FLAG_RVA` was verified on retail 1.0.2.1 inside writable `.data`.
-    unsafe {
-        let upscale = AtomicU8::from_ptr((base + UPSCALE_FLAG_RVA) as *mut u8);
-        sync_upscale_byte(upscale, &SAVED_UPSCALE, half_grid_on);
+    let rr_ultra_on = RR_ULTRA_READY.load(Relaxed) && larp_gpu::rr::ultra_active();
+    if UPSCALE_WATCH.load(Relaxed) {
+        let half_grid_on = !(larp_hle::settings::gi_ultra_active() || rr_ultra_on);
+        // SAFETY: `UPSCALE_FLAG_RVA` was verified on retail 1.0.2.1 inside writable `.data`.
+        unsafe {
+            let upscale = AtomicU8::from_ptr((base + UPSCALE_FLAG_RVA) as *mut u8);
+            sync_upscale_byte(upscale, &SAVED_UPSCALE, half_grid_on);
+        }
+    }
+    if let Some(saved) = RR_ULTRA_SAVED.get() {
+        // SAFETY: all RVAs verified on retail 1.0.2.1 inside writable `.data`.
+        unsafe {
+            let blur_count = AtomicU32::from_ptr((base + BLUR_COUNT_RVA) as *mut u32);
+            let history_cut = AtomicU8::from_ptr((base + HISTORY_CUT_RVA) as *mut u8);
+            let screen_trust = AtomicU32::from_ptr((base + SCREEN_TRUST_RVA) as *mut u32);
+            let half_grid: [[&AtomicU32; HALF_GRID_WORDS]; HALF_GRID_ROWS] = std::array::from_fn(|r| {
+                let row_base = base + REFL_TABLE + r * QUALITY_STRIDE + HALF_GRID_OFF;
+                std::array::from_fn(|w| AtomicU32::from_ptr((row_base + w * 4) as *mut u32))
+            });
+            sync_rr_ultra_words(
+                blur_count,
+                history_cut,
+                screen_trust,
+                &half_grid,
+                saved,
+                &RR_ULTRA_APPLIED,
+                rr_ultra_on,
+            );
+        }
     }
 }
 
@@ -271,7 +348,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     unsafe {
         if bytes_match(base, PROBE_LIMIT_READ_RVA, &PROBE_LIMIT_HAS)
             && larp_loader::patch(base + PROBE_LIMIT_READ_RVA, &PROBE_LIMIT_HAS, &PROBE_LIMIT_GETS).is_ok()
-            && bytes_match(base, PROBE_HOW_FAR_RVA, &unsafe { std::mem::transmute::<[u32; 2], [u8; 8]>(PROBE_OWN) })
+            && bytes_match(base, PROBE_HOW_FAR_RVA, &std::mem::transmute::<[u32; 2], [u8; 8]>(PROBE_OWN))
             && bytes_match(base, PROBE_SETUP_RVA, &PROBE_SETUP_ENTRY)
         {
             probes_ok = larp_loader::detour(
@@ -301,12 +378,49 @@ pub fn install(blake3_hex: &str, base: usize) {
         }
     }
 
+    // 6. Byte-verified RR Ultra raw-reflection globals (only active when
+    //    `ray_reconstruction = ultra` / `LARP_REMONO_RR_ULTRA=1` and NGX RR is ready).
+    let rr_ultra_ok = unsafe {
+        let blur = ((base + BLUR_COUNT_RVA) as *const u32).read_unaligned();
+        let cut = *((base + HISTORY_CUT_RVA) as *const u8);
+        let trust_bits = ((base + SCREEN_TRUST_RVA) as *const u32).read_unaligned();
+        let trust = f32::from_bits(trust_bits);
+        let mut half_grid = [[0u32; HALF_GRID_WORDS]; HALF_GRID_ROWS];
+        let mut half_words_ok = true;
+        for (r, row) in half_grid.iter_mut().enumerate() {
+            let row_base = base + REFL_TABLE + r * QUALITY_STRIDE + HALF_GRID_OFF;
+            for (w, dst) in row.iter_mut().enumerate() {
+                let val = ((row_base + w * 4) as *const u32).read_unaligned();
+                if val > 1 {
+                    half_words_ok = false;
+                }
+                *dst = val;
+            }
+        }
+        let ok = half_ok
+            && (1..=8).contains(&blur)
+            && cut <= 1
+            && trust.is_finite()
+            && (0.0..=16.0).contains(&trust)
+            && half_words_ok;
+        if ok {
+            let _ = RR_ULTRA_SAVED.set(SavedRrUltra {
+                blur_count: blur,
+                screen_trust_bits: trust_bits,
+                half_grid,
+            });
+            RR_ULTRA_READY.store(true, Release);
+        }
+        ok
+    };
+
     tracing::info!(
         half_ok,
         ranges_ok,
         cells_ok,
         probes_ok,
         tiles_ok,
+        rr_ultra_ok,
         "gi_ultra: installed GI=Ultra ocean/water specular & reflection fixes (LARP_REMONO_GI_ULTRA_FIX)"
     );
 }
@@ -368,5 +482,42 @@ mod tests {
         let target = f32x4_bytes(RANGE_GETS);
         assert_ne!(good, target);
         assert_eq!(target.len(), 16);
+    }
+
+    #[test]
+    fn rr_ultra_globals_apply_and_restore_cleanly() {
+        let blur = AtomicU32::new(2);
+        let cut = AtomicU8::new(0);
+        let trust = AtomicU32::new(0.5f32.to_bits());
+        let rows_storage: [[AtomicU32; HALF_GRID_WORDS]; HALF_GRID_ROWS] =
+            std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(1)));
+        let rows_ref: [[&AtomicU32; HALF_GRID_WORDS]; HALF_GRID_ROWS] =
+            std::array::from_fn(|r| std::array::from_fn(|w| &rows_storage[r][w]));
+        let saved = SavedRrUltra {
+            blur_count: 2,
+            screen_trust_bits: 0.5f32.to_bits(),
+            half_grid: [[1; HALF_GRID_WORDS]; HALF_GRID_ROWS],
+        };
+        let applied = AtomicBool::new(false);
+
+        sync_rr_ultra_words(&blur, &cut, &trust, &rows_ref, &saved, &applied, true);
+        assert!(applied.load(Relaxed));
+        assert_eq!(blur.load(Relaxed), 0);
+        assert_eq!(cut.load(Relaxed), 1);
+        assert_eq!(f32::from_bits(trust.load(Relaxed)), -1.0);
+        assert!(rows_storage.iter().flatten().all(|w| w.load(Relaxed) == 0));
+
+        // Title resets history cut on next frame -> re-asserted.
+        cut.store(0, Relaxed);
+        sync_rr_ultra_words(&blur, &cut, &trust, &rows_ref, &saved, &applied, true);
+        assert_eq!(cut.load(Relaxed), 1);
+
+        // Turn RR Ultra off -> original values restored.
+        sync_rr_ultra_words(&blur, &cut, &trust, &rows_ref, &saved, &applied, false);
+        assert!(!applied.load(Relaxed));
+        assert_eq!(blur.load(Relaxed), 2);
+        assert_eq!(cut.load(Relaxed), 0);
+        assert_eq!(f32::from_bits(trust.load(Relaxed)), 0.5);
+        assert!(rows_storage.iter().flatten().all(|w| w.load(Relaxed) == 1));
     }
 }

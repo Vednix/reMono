@@ -62,26 +62,38 @@ const MAX_RING_MB: u64 = 512;
 /// ever reports a larger indirect group count or an overflow.
 static ADAPTIVE_MIN_GROUPS: AtomicU32 = AtomicU32::new(1_023);
 static LAST_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
-/// Caps the global GPU-pack overflow multiplier at `2x` while per-program EWMA
-/// sizing is active (`4x` only in non-EWMA fallback) to prevent one spiky shader
-/// from quadrupling estimates across every wave in the frame.
+/// Eliminates flickering background buildings caused by `gpu_overflows` clipping
+/// indirect meshlet waves inside 64 MiB packed slabs (`LARP_REMONO_MESH_NO_OVERFLOW=0` opts out).
+#[inline]
+pub(crate) fn mesh_no_overflow_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_MESH_NO_OVERFLOW", None))
+}
+
+/// Caps the global GPU-pack overflow multiplier: `4x` when `LARP_REMONO_MESH_NO_OVERFLOW`
+/// is active (or non-EWMA fallback) so high-variance building waves can step past `2x`
+/// and stop dropping geometry, `2x` only when opted out with EWMA active.
 #[inline]
 pub(crate) fn pack_overflow_mult_cap(ewma_on: bool) -> u32 {
-    if ewma_on { 2 } else { 4 }
+    if mesh_no_overflow_enabled() || !ewma_on { 4 } else { 2 }
 }
 
 /// Adaptive backoff multiplier for `est_packed_indirect_bytes` (starts at 1;
-/// raises up to 2 on genuine multi-draw wave packing overflows with EWMA active,
-/// and decays back to 1 after 10 s of zero overflows so a transient spike never
-/// collapses batch sizes).
+/// raises up to `pack_overflow_mult_cap` on genuine multi-draw wave packing overflows,
+/// decays only after 45 s of zero overflows, and holds a sticky floor of 2x after
+/// the first burst so dense driving routes stop oscillating 1->2->1 and blinking buildings).
 static PACK_OVERFLOW_MULT: AtomicU32 = AtomicU32::new(1);
+static PACK_OVERFLOW_BURSTS: AtomicU32 = AtomicU32::new(0);
 static LAST_OVERFLOW_MS: AtomicU64 = AtomicU64::new(0);
+/// Tracks the last multiplier escalation separately from `LAST_OVERFLOW_MS` so
+/// continuous per-frame overflows cannot starve the 1 s bump debounce.
+static LAST_MULT_BUMP_MS: AtomicU64 = AtomicU64::new(0);
 
 fn parse_ring_budget_mb(raw: Option<&str>, effective_vram: Option<u64>) -> u64 {
     parse_ring_budget_mb_for(raw, effective_vram, crate::dlssfg::requested() || crate::dlssfg::generated_each() > 0)
 }
 
-fn parse_ring_budget_mb_for(raw: Option<&str>, effective_vram: Option<u64>, fg_active: bool) -> u64 {
+fn parse_ring_budget_mb_for(raw: Option<&str>, effective_vram: Option<u64>, _fg_active: bool) -> u64 {
     if let Some(mb) = raw
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&mb| mb > 0)
@@ -89,13 +101,13 @@ fn parse_ring_budget_mb_for(raw: Option<&str>, effective_vram: Option<u64>, fg_a
         return mb.clamp(MIN_RING_MB, MAX_RING_MB);
     }
     // The budget a card reports is below its size (an 8 GiB card: about 7).
-    // On 8 GiB non-RT cards (e.g. RX 5700) without Frame Generation, 4 x 64 MiB
-    // slabs (256 MiB) cut RingFull flushes sharply while leaving ample VRAM headroom;
-    // with FG active keep 192 MiB (3 x 64 MiB) to protect FG swapchain/optical-flow room.
+    // On 8 GiB non-RT cards (e.g. RX 5700), keep 4 x 64 MiB slabs (256 MiB)
+    // even when Frame Generation is active: real 1080p FG 2x telemetry showed
+    // 192 MiB (3 slabs) hitting 793 ring flushes and 1,667 indirect overflows
+    // during city driving. Automatic halving fallback still protects allocation.
     match effective_vram {
         Some(b) if b >= (12 << 30) => HIGH_VRAM_RING_MB,
-        Some(b) if b >= (13 << 29) && !fg_active => EIGHT_GB_RING_MB,
-        Some(b) if b >= (13 << 29) => DEFAULT_RING_MB,
+        Some(b) if b >= (13 << 29) => EIGHT_GB_RING_MB,
         Some(b) if b >= (9 << 29) => SIX_GB_RING_MB,
         Some(_) => LOW_VRAM_RING_MB,
         None => DEFAULT_RING_MB,
@@ -174,13 +186,39 @@ pub(crate) fn gpu_pack_enabled() -> bool {
 }
 
 /// Maximum indirect single-record draws packed into a single GPU-packed wave
-/// (256 fits in a single `[numthreads(256,1,1)]` groupshared prefix-sum dispatch).
-pub(crate) const MAX_PACKED_INDIRECT_WAVE: usize = 256;
+/// (512 fits in a single `[numthreads(512,1,1)]` groupshared prefix-sum dispatch).
+pub(crate) const MAX_PACKED_INDIRECT_WAVE: usize = 512;
 
 /// Trailing bytes reserved at the end of each ring slab for 1-arg GPU-packed
-/// per-draw metadata (`{ win_off, eff_x, vtx_base, vtx_id_base }` x up to 256
-/// draws = 4096 B, followed by the multi-run atomic cursor at `+4096`).
-pub(crate) const PACKED_META_TAIL_BYTES: u64 = 8192;
+/// per-draw metadata (`{ win_off, eff_x, vtx_base, vtx_id_base }` x up to 512
+/// draws = 8192 B, followed by the multi-run atomic cursor at `+8192`).
+pub(crate) const PACKED_META_TAIL_BYTES: u64 = 16_384;
+
+/// Doubles mesh-emulation wave capacity from `256` to `512` draws per wave
+/// (`LARP_REMONO_MESH_WAVE_512`, default ON, `=0` opts out to `256`), cutting
+/// forced `MaxDraws` wave flushes, helper dispatches, and GPU pipeline barriers.
+#[inline]
+pub(crate) fn wave_draw_limit() -> usize {
+    static LIM: OnceLock<usize> = OnceLock::new();
+    *LIM.get_or_init(|| {
+        let on = crate::remono_enabled_by_default("LARP_REMONO_MESH_WAVE_512", None);
+        let lim = if on { MAX_WAVE_DRAWS } else { 256 };
+        tracing::info!(
+            enabled = on,
+            max_wave_draws = lim,
+            "reMono (LARP_REMONO_MESH_WAVE_512): mesh-emulation wave draw limit"
+        );
+        lim
+    })
+}
+
+/// Rotates the starting ring slab across consecutive command lists so adjacent
+/// lists do not repeatedly open on Slab 0 and collide with the prior list's reads.
+#[inline]
+pub(crate) fn next_list_slab() -> u64 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    u64::from(NEXT.fetch_add(1, Ordering::Relaxed) & 0x1F)
+}
 
 /// Usable arena payload capacity of a slab after reserving [`PACKED_META_TAIL_BYTES`].
 #[inline]
@@ -253,7 +291,7 @@ pub(crate) fn indirect_splits_for(window_groups: u32) -> u32 {
 }
 
 /// Most draws one wave holds (`State::flush_mesh_wave`).
-pub(crate) const MAX_WAVE_DRAWS: usize = 256;
+pub(crate) const MAX_WAVE_DRAWS: usize = 512;
 
 /// Byte alignment of a window placed inside a slab (root descriptor
 /// addresses).
@@ -489,19 +527,45 @@ fn est_packed_indirect_bytes_inner(
     mult: u64,
     use_ewma: bool,
 ) -> u64 {
+    est_packed_indirect_bytes_mode(seen, avg_enc, group_bytes, arena_cap, mult, use_ewma, false)
+}
+
+fn est_packed_indirect_bytes_mode(
+    seen: u32,
+    avg_enc: u32,
+    group_bytes: u32,
+    arena_cap: u64,
+    mult: u64,
+    use_ewma: bool,
+    no_overflow: bool,
+) -> u64 {
     let gb = u64::from(group_bytes.max(256));
     let mult = mult.clamp(1, 4);
     if use_ewma && avg_enc != 0 {
         let avg_x16 = u64::from(avg_enc - 1);
         if avg_x16 == 0 {
+            // If a previously-culled building/landmark shader (`seen > 33`) re-enters
+            // the frustum during high-speed driving, reserving only 16 KiB lets 200+
+            // draws share one 64 MiB slab and overflow/flicker on entry. Keep a modest
+            // peak-proportional wake-up cushion while leaving tiny shaders at 16 KiB.
+            if no_overflow && seen > 33 {
+                let most = u64::from(seen - 1);
+                let wake_groups = (most / 16).clamp(2, 32);
+                let wake = (wake_groups.saturating_mul(gb).saturating_mul(mult)).next_multiple_of(PLACE_ALIGN);
+                return wake.clamp(32 << 10, (arena_cap / 32).max(32 << 10));
+            }
             // Live calls in the current scene are 100% culled (0 groups): pack up to 256/wave.
             return ((16 << 10) * mult).min((arena_cap / 256).max(PLACE_ALIGN));
         }
-        // 1.5x live mean + 1 group cushion (tightened from 2x + 2 to cut RingFull
-        // flushes on 6-8 GB cards; PACK_OVERFLOW_MULT auto-guards any transient spike),
-        // bounded by historical peak (if known) and 1/3 slab.
-        let raw_est = (((avg_x16.saturating_mul(3).saturating_add(32)).saturating_mul(gb).saturating_mul(mult)) >> 5)
-            .next_multiple_of(PLACE_ALIGN);
+        // Under `LARP_REMONO_MESH_NO_OVERFLOW` (default ON), use 1.75x live mean + 2 groups
+        // (vs 1.5x + 1 legacy) so high-variance building waves stop clipping the 64 MiB slab.
+        let raw_est = if no_overflow {
+            (((avg_x16.saturating_mul(7).saturating_add(128)).saturating_mul(gb).saturating_mul(mult)) >> 6)
+                .next_multiple_of(PLACE_ALIGN)
+        } else {
+            (((avg_x16.saturating_mul(3).saturating_add(32)).saturating_mul(gb).saturating_mul(mult)) >> 5)
+                .next_multiple_of(PLACE_ALIGN)
+        };
         let peak_cap = if seen > 1 {
             (u64::from(seen - 1).saturating_add(2).saturating_mul(gb)).next_multiple_of(PLACE_ALIGN)
         } else {
@@ -551,7 +615,7 @@ pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: 
     let seen = seen_groups(slot).max(rooms().kept[idx].load(Ordering::Relaxed));
     let avg_enc = PROGRAM_AVG_X16[idx].load(Ordering::Relaxed);
     let mult = u64::from(PACK_OVERFLOW_MULT.load(Ordering::Relaxed).clamp(1, 4));
-    est_packed_indirect_bytes_inner(seen, avg_enc, group_bytes, arena_cap, mult, ewma_enabled())
+    est_packed_indirect_bytes_mode(seen, avg_enc, group_bytes, arena_cap, mult, ewma_enabled(), mesh_no_overflow_enabled())
 }
 
 /// Whether `slot`'s largest observed indirect group count fits in one GPU-packed
@@ -799,14 +863,14 @@ RWStructuredBuffer<uint> gpu_stats : register(u2);
 // Zero denotes an unseen program; counts are stored plus one.
 RWStructuredBuffer<uint> pipe_max : register(u3);
 
-groupshared uint gs_scan[256];
+groupshared uint gs_scan[512];
 
-[numthreads(256, 1, 1)]
+[numthreads(512, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
-    // Mode 3: reset per-slab multi-batch GPU-pack cursor at `arena_meta[arena_cap + 4096] = direct_cursor`.
+    // Mode 3: reset per-slab multi-batch GPU-pack cursor at `arena_meta[arena_cap + 8192] = direct_cursor`.
     if (mode == 3u) {
         if (tid.x == 0u) {
-            arena_meta.Store(args_offset + 4096u, has_count);
+            arena_meta.Store(args_offset + 8192u, has_count);
         }
         return;
     }
@@ -814,7 +878,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     // Params reuse:
     //   stride = unused, records = unused, args_offset = pack_cap,
     //   has_count = direct_cursor, count_offset = use_shared (1 = 1-group prefix sum, 0 = atomic cursor),
-    //   input_records = batch count (1..=256 when use_shared=1).
+    //   input_records = batch count (1..=512 when use_shared=1).
     if (mode == 4u) {
         uint i = tid.x;
         uint arena_cap = args_offset;
@@ -880,7 +944,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint lane = gtid.x;
             gs_scan[lane] = min(need, sat_cap);
             GroupMemoryBarrierWithGroupSync();
-            [unroll] for (uint s = 1u; s < 256u; s <<= 1u) {
+            [unroll] for (uint s = 1u; s < 512u; s <<= 1u) {
                 uint addv = (lane >= s) ? gs_scan[lane - s] : 0u;
                 GroupMemoryBarrierWithGroupSync();
                 uint cur = gs_scan[lane];
@@ -892,7 +956,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint sum = direct_cursor + excl;
             off = (sum < direct_cursor || sum > sat_cap) ? sat_cap : sum;
         } else if (i < input_records && need > 0u) {
-            arena_meta.InterlockedAdd(arena_cap + 4096u, need, off);
+            arena_meta.InterlockedAdd(arena_cap + 8192u, need, off);
         }
 
         if (i >= input_records) return;
@@ -1290,12 +1354,15 @@ fn maybe_adapt_indirect_splits() {
     let cur = ADAPTIVE_MIN_GROUPS.load(Ordering::Relaxed);
     let prev_ovf = LAST_OVERFLOWS.load(Ordering::Relaxed);
     let now_ms = crate::host::now_ms();
+    let no_ovf = mesh_no_overflow_enabled();
     if gpu_overflows <= prev_ovf && gpu_pack_enabled() {
         let cur_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
-        if cur_m > 1 {
+        let floor_m = if no_ovf && PACK_OVERFLOW_BURSTS.load(Ordering::Relaxed) >= 1 { 2 } else { 1 };
+        let cooldown_ms = if no_ovf { 45_000 } else { 10_000 };
+        if cur_m > floor_m {
             let last_ms = LAST_OVERFLOW_MS.load(Ordering::Relaxed);
-            if now_ms >= last_ms.saturating_add(10_000) {
-                let next_m = (cur_m / 2).max(1);
+            if now_ms >= last_ms.saturating_add(cooldown_ms) {
+                let next_m = (cur_m / 2).max(floor_m);
                 if PACK_OVERFLOW_MULT
                     .compare_exchange(cur_m, next_m, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
@@ -1304,7 +1371,8 @@ fn maybe_adapt_indirect_splits() {
                     tracing::info!(
                         prev_mult = cur_m,
                         new_mult = next_m,
-                        "mesh emulation: stepped down GPU-pack safety multiplier after 10s without overflows"
+                        floor_mult = floor_m,
+                        "mesh emulation: stepped down GPU-pack safety multiplier after quiet window"
                     );
                 }
             }
@@ -1315,21 +1383,18 @@ fn maybe_adapt_indirect_splits() {
         return;
     }
     let next = if gpu_overflows > prev_ovf {
-        let prev_bump_ms = LAST_OVERFLOW_MS.load(Ordering::Relaxed);
+        let prev_bump_ms = LAST_MULT_BUMP_MS.load(Ordering::Relaxed);
         LAST_OVERFLOWS.store(gpu_overflows, Ordering::Relaxed);
-        // Debounce rapid double-escalation (1 -> 2 -> 4) from the same in-flight wave burst,
-        // and cap the global multiplier at 2x when per-program EWMA is active so one spiky
-        // shader never forces a ring-flush storm across the entire frame.
+        LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
         let max_mult = pack_overflow_mult_cap(ewma_enabled());
         if gpu_pack_enabled() && now_ms >= prev_bump_ms.saturating_add(1_000) {
-            LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
+            LAST_MULT_BUMP_MS.store(now_ms, Ordering::Relaxed);
+            let bursts = PACK_OVERFLOW_BURSTS.fetch_add(1, Ordering::Relaxed) + 1;
             let prev_m = PACK_OVERFLOW_MULT.load(Ordering::Relaxed);
             let next_m = (prev_m * 2).min(max_mult);
             if next_m > prev_m && PACK_OVERFLOW_MULT.compare_exchange(prev_m, next_m, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                tracing::info!(prev_mult = prev_m, new_mult = next_m, max_mult, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
+                tracing::info!(prev_mult = prev_m, new_mult = next_m, max_mult, bursts, gpu_overflows, "mesh emulation: raised GPU-pack safety multiplier");
             }
-        } else {
-            LAST_OVERFLOW_MS.store(now_ms, Ordering::Relaxed);
         }
         // Sized by program, a program that asked for more has its own room
         // raised from its count; the target only covers programs not seen yet.
@@ -1492,7 +1557,7 @@ pub(crate) fn run_indirect_single_batch<'a>(
                 l.SetComputeRootUnorderedAccessView(3, job.dst_va);
                 l.SetComputeRootShaderResourceView(6, va);
                 dispatches += 1;
-                l.Dispatch((n as u32).div_ceil(256), 1, 1);
+                l.Dispatch((n as u32).div_ceil(512), 1, 1);
             } else {
                 l.SetComputeRootShaderResourceView(6, job.src_va);
                 for item in &batch[..n] {
@@ -1633,7 +1698,7 @@ pub(crate) fn run_indirect_packed_batch<'a>(
     }
 
     // Count distinct `(src_va, count_va, dst_va)` runs. When all draws in the
-    // wave share one resource triplet (<= 256 draws), a single `[numthreads(256,1,1)]`
+    // wave share one resource triplet (<= 512 draws), a single `[numthreads(512,1,1)]`
     // dispatch computes an exact groupshared prefix sum with zero cursor reset.
     let mut runs = 1usize;
     for idx in 1..total {
@@ -1643,7 +1708,7 @@ pub(crate) fn run_indirect_packed_batch<'a>(
             runs += 1;
         }
     }
-    let use_shared = u32::from(runs == 1 && total <= 256);
+    let use_shared = u32::from(runs == 1 && total <= MAX_PACKED_INDIRECT_WAVE);
     let mut dispatches = 0u64;
     let mut unique_len = 0usize;
 
@@ -1685,13 +1750,13 @@ pub(crate) fn run_indirect_packed_batch<'a>(
         let mut pos = 0usize;
         while pos < total {
             // Note: all `mode=4` runs allocate atomically via `InterlockedAdd` on
-            // `arena_meta[arena_cap + 4096]` and write strictly disjoint `meta_off`
+            // `arena_meta[arena_cap + 8192]` and write strictly disjoint `meta_off`
             // and `output_args` slots; no inter-run UAV barrier is required between
             // `mode=4` dispatches (only the post-reset barrier above and the single
             // wave-end `mesh_emu_wave_begin` barrier emitted by the caller).
             let head = all[pos].unwrap();
             let mut end = pos + 1;
-            while end < total && end - pos < 256 {
+            while end < total && end - pos < MAX_PACKED_INDIRECT_WAVE {
                 let next = all[end].unwrap();
                 if (next.src_va, next.count_va, next.dst_va) != (head.src_va, head.count_va, head.dst_va) {
                     break;
@@ -2010,9 +2075,16 @@ fn maybe_log_stats() {
     let f_cls = FLUSH_REASONS[FlushReason::CloseOrOther as usize].swap(0, Ordering::Relaxed);
     let vs_syncs = WAVE_VS_SYNCS.swap(0, Ordering::Relaxed);
     let vs_skipped = WAVE_VS_SKIPPED.swap(0, Ordering::Relaxed);
+    let (mvs_lowered, mvs_fallback) = larp_shader::emit::mesh_emu::mesh_vs_counts();
     tracing::info!(
         ring_mb = cap_mb,
         slabs,
+        mesh_vs = format_args!(
+            "{}({}/{})",
+            if larp_shader::emit::mesh_emu::mesh_vs_enabled() { "on" } else { "off" },
+            mvs_lowered,
+            mvs_fallback
+        ),
         waves,
         avg_wave = format_args!("{avg_wave:.2}"),
         vs_syncs,
@@ -2132,9 +2204,10 @@ mod tests {
     fn ring_budget_defaults_and_clamps_safely() {
         assert_eq!(parse_ring_budget_mb(None, None), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(16 << 30)), 256);
-        // An 8 GiB card reports about 7 GiB (4 x 64 MiB = 256 MiB when FG is off, 3 x 64 MiB = 192 MiB with FG),
+        // An 8 GiB card reports about 7 GiB (4 x 64 MiB = 256 MiB both with FG off and FG on),
         // a 6 GiB one about 5.2 (3 x 64 MiB = 192 MiB).
         assert_eq!(parse_ring_budget_mb(None, Some(7152 << 20)), 256);
+        assert_eq!(parse_ring_budget_mb_for(None, Some(7152 << 20), true), 256);
         assert_eq!(parse_ring_budget_mb(None, Some(5098 << 20)), 192);
         assert_eq!(parse_ring_budget_mb(None, Some(3400 << 20)), 32);
         assert_eq!(parse_ring_budget_mb(Some(""), Some(16 << 30)), 256);
@@ -2322,8 +2395,16 @@ mod tests {
 
         // Opt-out (`use_ewma = false`) ignores `avg_enc` and falls back to historical peak bounds.
         assert_eq!(est_packed_indirect_bytes_inner(2521, 1 + 80, gb, cap64, 1, false), peak_only);
-        assert_eq!(pack_overflow_mult_cap(true), 2);
+        assert_eq!(pack_overflow_mult_cap(true), 4);
         assert_eq!(pack_overflow_mult_cap(false), 4);
+
+        // `LARP_REMONO_MESH_NO_OVERFLOW` wake-up cushion: culled landmark shaders (`seen > 33`,
+        // `avg_enc = 1`) reserve a proportional slice instead of 16 KiB so buildings entering view
+        // at high speed do not overflow the 64 MiB packed slab and flicker.
+        let wake_landmark = est_packed_indirect_bytes_mode(2521, 1, gb, cap64, 1, true, true);
+        let wake_tiny = est_packed_indirect_bytes_mode(10, 1, gb, cap64, 1, true, true);
+        assert!(wake_landmark >= 256 << 10 && wake_landmark <= cap64 / 32, "got {wake_landmark}");
+        assert_eq!(wake_tiny, 16 << 10);
     }
 
     #[test]
@@ -2344,9 +2425,11 @@ mod tests {
             .expect("1-arg DISPATCH command signature must create cleanly");
         let _draw_sig = create_simple_sig(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)
             .expect("1-arg DRAW_INDEXED command signature must create cleanly");
-        // Verify BaseVertexLocation & alignment invariants for every legal mesh stride (16..=512).
-        for stride in (16u32..=512).step_by(4) {
-            let g_vtx = stride * 128;
+        // Verify BaseVertexLocation & alignment invariants for every legal mesh stride (16..=512)
+        // plus Mesh-as-Vertex-Shader (`g_vtx = 16`, `group_bytes = 1552`).
+        for g_vtx in std::iter::once(larp_shader::emit::mesh_emu::MESH_VS_GROUP_STRIDE)
+            .chain((16u32..=512).step_by(4).map(|s| s * 128))
+        {
             let gb = 1536 + g_vtx;
             for (off, eff_x) in [(0u32, 1u32), (256, 7), (128_000, 63), (60_000_000, 12)] {
                 let need = (((eff_x + 1) * gb) + g_vtx + 255) & !255;
@@ -2358,9 +2441,14 @@ mod tests {
                 assert!(vtx_base + (eff_x + 1) * g_vtx <= off + need);
                 let base_vertex = (vtx_base / g_vtx) * 128;
                 assert!(base_vertex < i32::MAX as u32);
-                // Check SV_VertexID decode matches exact vtx_base + local_group * g_vtx + vtx * 4
+                // Check SV_VertexID decode matches exact slot/vertex address in both classic and Mesh-as-VS modes
                 let sv_vid = base_vertex + (eff_x - 1) * 128 + 127;
-                assert_eq!((sv_vid >> 7) * g_vtx + (sv_vid & 127) * 4, vtx_base + (eff_x - 1) * g_vtx + 127 * 4);
+                if g_vtx == larp_shader::emit::mesh_emu::MESH_VS_GROUP_STRIDE {
+                    assert_eq!((sv_vid >> 7) * g_vtx, vtx_base + (eff_x - 1) * g_vtx);
+                    assert_eq!(sv_vid & 127, 127);
+                } else {
+                    assert_eq!((sv_vid >> 7) * g_vtx + (sv_vid & 127) * 4, vtx_base + (eff_x - 1) * g_vtx + 127 * 4);
+                }
             }
         }
     }
