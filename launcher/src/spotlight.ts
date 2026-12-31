@@ -101,6 +101,17 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
       targetKey: 'tree_quality',
     },
     {
+      id: 'set-discord-rpc',
+      title: en ? 'Discord Rich Presence (Built-in)' : 'Discord Rich Presence (Integrado)',
+      subtitle: en ? 'Optional native Discord IPC status showing version, profile, resolution and GPU' : 'Status opcional nativo no Discord exibindo versão, perfil, resolução e GPU',
+      category: en ? 'Settings · Main' : 'Configurações · Principais',
+      keywords: 'discord rich presence rpc status integracao app id',
+      tags: ['Discord', 'IPC'],
+      tab: 'settings',
+      settingsSub: 'principais',
+      targetKey: 'discord_rpc',
+    },
+    {
       id: 'nav-mods',
       title: en ? 'Mod Manager (VISE, ViceHook, Kerosene, VarIableWeather, Co-op)' : 'Gerenciador de Mods (VISE, ViceHook, Kerosene, VarIableWeather, Co-op)',
       subtitle: en ? 'Install, update, toggle, and configure community mods directly from GitHub' : 'Instalar, atualizar, ativar e configurar mods da comunidade direto do GitHub',

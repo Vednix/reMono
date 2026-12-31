@@ -565,9 +565,15 @@ fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>
             // clean machine-readable progress lines straight into the reMono Launcher Shaders tab.
             let mut st = lock(&last_emit);
             let pct = if far.work > 0 { ((u64::from(far.done) * 100) / u64::from(far.work)).min(100) as u32 } else { 0 };
-            if far.missing > 0 && (pct != st.1 || far.made >= st.2 + 64 || st.0.elapsed() >= Duration::from_secs(1)) {
+            if far.missing > 0
+                && (pct != st.1
+                    || far.made >= st.2 + 32
+                    || far.made >= far.missing
+                    || st.0.elapsed() >= Duration::from_millis(200))
+            {
                 *st = (Instant::now(), pct, far.made);
                 println!("PIPE_PROGRESS done={} total={} pct={}", far.made, far.missing, pct);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
             }
             true
         }

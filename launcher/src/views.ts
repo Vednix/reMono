@@ -744,7 +744,7 @@ export const MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = {
   shadow_alpha_shadow_quality: 'low',
   shadow_alpha_tinted_shadows: 'off',
   world_height_shadow_quality: '0',
-  global_illumination_quality: 'low',
+  global_illumination_quality: 'medium',
   lighting_quality: 'low',
   bvh_quality: 'low',
   rt_directional_shadows: 'low',
@@ -4268,7 +4268,7 @@ function renderShadersTab(s: AppState): string {
                     : 'reMono Launcher'
               const busy = s.installingComponent === c.id
               return `
-            <div class="setting-row" style="padding:8px 4px;border-bottom:1px solid var(--border)">
+            <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-label">
                   ${esc(label)}
@@ -4320,98 +4320,85 @@ function renderShadersTab(s: AppState): string {
             : ''
         }
       </div>
-      <div class="setting-row" style="margin-top:10px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
-        <div class="setting-info">
-          <div class="setting-label">
-            ${lang === 'en' ? 'Include Beta Updates (Pre-releases)' : 'Receber Atualizações Beta (Pre-releases)'}
-            <span class="pill ${s.config?.launch.includePrereleases ? 'warn' : ''}">${
-              s.config?.launch.includePrereleases
-                ? lang === 'en'
-                  ? 'Beta Channel'
-                  : 'Canal Beta'
-                : lang === 'en'
-                  ? 'Stable Only (Default)'
-                  : 'Somente Estáveis (Padrão)'
-            }</span>
+      <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:2px">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Include Beta Updates (Pre-releases)' : 'Receber Atualizações Beta (Pre-releases)'}
+              <span class="pill ${s.config?.launch.includePrereleases ? 'warn' : ''}">${
+                s.config?.launch.includePrereleases
+                  ? lang === 'en'
+                    ? 'Beta Channel'
+                    : 'Canal Beta'
+                  : lang === 'en'
+                    ? 'Stable Only (Default)'
+                    : 'Somente Estáveis (Padrão)'
+              }</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'By default, reMono only notifies about stable releases. Enable this option to test beta pre-release builds early.'
+                : 'Por padrão, o launcher busca apenas versões estáveis. Ative esta opção se quiser receber versões beta (pre-releases) antecipadamente.'
+            }</div>
           </div>
-          <div class="setting-desc">${
-            lang === 'en'
-              ? 'By default, reMono only notifies about stable releases. Enable this option to test beta pre-release builds early.'
-              : 'Por padrão, o launcher busca apenas versões estáveis. Ative esta opção se quiser receber versões beta (pre-releases) antecipadamente.'
-          }</div>
+          <div class="setting-ctrl">${toggleBtn('toggle-prereleases', Boolean(s.config?.launch.includePrereleases), 'includePrereleases')}</div>
         </div>
-        <div class="setting-ctrl">${toggleBtn('toggle-prereleases', Boolean(s.config?.launch.includePrereleases), 'includePrereleases')}</div>
-      </div>
-      <div class="setting-row" style="margin-top:8px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
-        <div class="setting-info">
-          <div class="setting-label">
-            ${lang === 'en' ? 'Discord Rich Presence (Clean-Room)' : 'Discord Rich Presence (Integrado)'}
-            <span class="pill ${s.config?.launch.discordRpc ? 'ok' : ''}">${s.config?.launch.discordRpc ? (lang === 'en' ? 'On' : 'Ativo') : (lang === 'en' ? 'Off' : 'Desligado')}</span>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Switch / Rollback Version' : 'Trocar / Voltar Versão (Downgrade)'}
+              <span class="pill info">SHA-256</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Install or roll back to any compatible GitHub release in 1 click (keeps saves, settings, and shader cache; cleans incompatible shader subfolders automatically).'
+                : 'Instale ou volte para qualquer versão compatível do GitHub em 1 clique (preserva saves, configs e cache de shaders; limpa arquivos extras incompatíveis automaticamente).'
+            }</div>
           </div>
-          <div class="setting-desc">${
-            lang === 'en'
-              ? 'Optional native IPC status showing only generic reMono runtime info (version, profile, resolution, GPU). Paste your own free Discord Application ID below.'
-              : 'Status opcional nativo exibindo apenas dados genéricos do reMono (versão, perfil, resolução e GPU). Cole abaixo seu próprio Discord Application ID gratuito.'
-          }</div>
-          <input type="text" class="input" style="margin-top:6px;max-width:280px;font-family:var(--font-mono);font-size:12px" placeholder="${lang === 'en' ? 'Discord Application ID (digits)' : 'Discord Application ID (dígitos)'}" value="${esc(s.config?.launch.discordRpcAppId ?? '')}" data-input="discord-rpc-app-id" />
-        </div>
-        <div class="setting-ctrl">${toggleBtn('toggle-discord-rpc', Boolean(s.config?.launch.discordRpc), 'discordRpc')}</div>
-      </div>
-      <div class="setting-row" style="margin-top:8px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
-        <div class="setting-info">
-          <div class="setting-label">
-            ${lang === 'en' ? 'Switch / Rollback Version' : 'Trocar / Voltar Versão (Downgrade)'}
-            <span class="pill info">SHA-256</span>
+          <div class="setting-ctrl" style="gap:6px;flex-wrap:wrap">
+            ${
+              s.releasesList == null
+                ? `<button type="button" class="btn sm" data-action="load-releases" ${s.loadingReleases ? 'disabled' : ''}>${
+                    s.loadingReleases
+                      ? lang === 'en'
+                        ? 'Loading...'
+                        : 'Carregando...'
+                      : lang === 'en'
+                        ? 'Load Available Versions'
+                        : 'Carregar Versões'
+                  }</button>`
+                : s.releasesList.filter((r) => r.installable).length === 0
+                  ? `<span class="pill">${lang === 'en' ? 'No installable releases' : 'Nenhuma versão instalável'}</span>`
+                  : `
+                  <select data-action="select-release-tag" style="max-width:240px">
+                    ${s.releasesList
+                      .filter((r) => r.installable)
+                      .map(
+                        (r) =>
+                          `<option value="${esc(r.tag)}" ${s.selectedReleaseTag === r.tag ? 'selected' : ''}>${esc(r.tag)}${
+                            r.isCurrent ? (lang === 'en' ? ' (Installed)' : ' (Instalada)') : ''
+                          }${r.prerelease ? ' · Beta' : ''}${r.assetSize ? ` · ${fmtBytes(r.assetSize)}` : ''}</option>`,
+                      )
+                      .join('')}
+                  </select>
+                  <button type="button" class="btn sm warn" data-action="install-release-tag" ${
+                    !s.selectedReleaseTag ||
+                    Boolean(s.installingReleaseTag) ||
+                    Boolean(up && up.stage !== 'error' && up.stage !== 'done')
+                      ? 'disabled'
+                      : ''
+                  }>${
+                    s.installingReleaseTag
+                      ? lang === 'en'
+                        ? 'Installing...'
+                        : 'Instalando...'
+                      : lang === 'en'
+                        ? 'Install Version'
+                        : 'Instalar Versão'
+                  }</button>
+                `
+            }
           </div>
-          <div class="setting-desc">${
-            lang === 'en'
-              ? 'Install or roll back to any compatible GitHub release in 1 click (keeps saves, settings, and shader cache; cleans incompatible shader subfolders automatically).'
-              : 'Instale ou volte para qualquer versão compatível do GitHub em 1 clique (preserva saves, configs e cache de shaders; limpa arquivos extras incompatíveis automaticamente).'
-          }</div>
-        </div>
-        <div class="setting-ctrl" style="gap:6px;flex-wrap:wrap">
-          ${
-            s.releasesList == null
-              ? `<button type="button" class="btn sm" data-action="load-releases" ${s.loadingReleases ? 'disabled' : ''}>${
-                  s.loadingReleases
-                    ? lang === 'en'
-                      ? 'Loading...'
-                      : 'Carregando...'
-                    : lang === 'en'
-                      ? 'Load Available Versions'
-                      : 'Carregar Versões'
-                }</button>`
-              : s.releasesList.filter((r) => r.installable).length === 0
-                ? `<span class="pill">${lang === 'en' ? 'No installable releases' : 'Nenhuma versão instalável'}</span>`
-                : `
-                <select data-action="select-release-tag" style="max-width:240px">
-                  ${s.releasesList
-                    .filter((r) => r.installable)
-                    .map(
-                      (r) =>
-                        `<option value="${esc(r.tag)}" ${s.selectedReleaseTag === r.tag ? 'selected' : ''}>${esc(r.tag)}${
-                          r.isCurrent ? (lang === 'en' ? ' (Installed)' : ' (Instalada)') : ''
-                        }${r.prerelease ? ' · Beta' : ''}${r.assetSize ? ` · ${fmtBytes(r.assetSize)}` : ''}</option>`,
-                    )
-                    .join('')}
-                </select>
-                <button type="button" class="btn sm warn" data-action="install-release-tag" ${
-                  !s.selectedReleaseTag ||
-                  Boolean(s.installingReleaseTag) ||
-                  Boolean(up && up.stage !== 'error' && up.stage !== 'done')
-                    ? 'disabled'
-                    : ''
-                }>${
-                  s.installingReleaseTag
-                    ? lang === 'en'
-                      ? 'Installing...'
-                      : 'Instalando...'
-                    : lang === 'en'
-                      ? 'Install Version'
-                      : 'Instalar Versão'
-                }</button>
-              `
-          }
         </div>
       </div>
       ${u?.notes ? `<div class="release-notes-md">${renderReleaseNotesHtml(u.notes)}</div>` : ''}
@@ -5907,8 +5894,27 @@ function renderSettingsTab(s: AppState): string {
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Efeitos de Câmera &amp; Pós-Processamento</span></div>
+        <div class="card-title"><span>${lang === 'en' ? 'Camera Effects & Post-Processing' : 'Efeitos de Câmera & Pós-Processamento'}</span></div>
         ${renderDefList(postDefs)}
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>${lang === 'en' ? 'Integrations' : 'Integrações'}</span></div>
+        <div class="setting-row${hitCls('discord_rpc')}" data-setting-key="discord_rpc">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Discord Rich Presence (Built-in)' : 'Discord Rich Presence (Integrado)'}
+              <span class="pill ${cfg.launch.discordRpc ? 'ok' : ''}">${cfg.launch.discordRpc ? (lang === 'en' ? 'On' : 'Ativo') : (lang === 'en' ? 'Off' : 'Desligado')}</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Optional native IPC status showing only generic reMono runtime info (version, profile, resolution, GPU). Paste your own free Discord Application ID below.'
+                : 'Status opcional nativo exibindo apenas dados genéricos do reMono (versão, perfil, resolução e GPU). Cole abaixo seu próprio Discord Application ID gratuito.'
+            }</div>
+            <input type="text" class="input" style="margin-top:8px;max-width:280px;font-family:var(--font-mono);font-size:12px" placeholder="${lang === 'en' ? 'Discord Application ID (digits)' : 'Discord Application ID (dígitos)'}" value="${esc(cfg.launch.discordRpcAppId ?? '')}" data-input="discord-rpc-app-id" />
+          </div>
+          <div class="setting-ctrl">${toggleBtn('toggle-discord-rpc', Boolean(cfg.launch.discordRpc), 'discordRpc')}</div>
+        </div>
       </div>
     `
   } else if (s.settingsSub === 'upscaling') {
