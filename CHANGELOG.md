@@ -2,6 +2,33 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.11
+
+**Proactive WDDM 3.1 VRAM Governor, Dedicated 6 GB & 8 GB VRAM Tiers, `LARP_REMONO_KEPT_FLOOR` Anti-Detile Guard, Pure Non-RT Despike, Auto-Hardware GI/GTX 1060 Calibration, Fluid Shader Progress & Fresh PGO Profile** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.10`, MSVC `x86-64-v3` Fat-LTO+PGO with freshly collected multi-scenario PGO profile, `0` MinGW DLLs).
+
+### Engine Memory Management, Visual Stability & Fluid Shader Progress (`reMono.exe`)
+- **Proactive WDDM 3.1 Local-VRAM Governor (`crates/larp-gpu/src/cardmem/governor.rs` · `LARP_REMONO_MEMORY_GOVERNOR`, default ON, `=0` opts out):**
+  - Queries live kernel `D3DKMTQueryStatistics` local residency (`Requested`, `Demoted` PCIe spill, and cross-process VRAM usage) at 20 Hz on discrete Windows GPUs so selective `L0` spillover engages *before* WDDM demotions stall frametimes (`wddm=...` telemetry included in `card memory summary`).
+- **Dedicated 6 GB (`5–6.25 GiB`) & 8 GB (`6.25–10 GiB`) Local-VRAM Caps (`crates/larp-gpu/src/{cardmem,heaps,texheap,ownedslab}.rs`):**
+  - Bounds `Pool::Geometry` (`448/384 MiB` on 6 GB, `768/640 MiB` on 8 GB, override via `LARP_REMONO_GEOM_L1_CAP_MB`), `Pool::Copies` (`384/320 MiB` on 6 GB, `512/448 MiB` on 8 GB), and overflow `Pool::Streamed` (`768/640 MiB` @ `≥84%` on 6 GB, `1152/1024 MiB` @ `≥86%` on 8 GB) with selective `L0` spillover while reusing existing `L1` heaps first.
+  - Verified live on physical **RX 5700 8 GB**: dedicated VRAM dropped `6.72 GB → 5.8–5.9 GB` (`Geometry` held at `628–636 MB` instead of `1,060 MB`), eliminating late-session VRAM overflow and FPS collapse; on **GTX 1060 6 GB** logs, cuts `~1.08 GB` of excess `Geometry/Streamed/Copies` pressure (`level=4` + `10,929` refusals).
+- **Kept-Mip Cache Floor (`crates/larp-gpu/src/mips.rs` · `LARP_REMONO_KEPT_FLOOR`, default ON, `=0` opts out):**
+  - Preserves a minimum hot mip cache (`64 MiB` on `≥5 GB` GPUs, `32 MiB` on `4 GB` GPUs) while under hard DXGI budget and without urgent WDDM demotion, preventing `kept_mb = 0` eviction/CPU-detile spirals (`reused` jumped `0 → 2,517` live on RX 5700).
+- **Pure Non-RT Firefly Despike (`crates/larp-gpu/src/ambient.rs`):**
+  - Refines `LARP_REMONO_WET_FIREFLY_CLAMP` to pure 3×3 median despiking (`soft_weight = 0.0`) and skips writing untouched dry/shadow pixels back into temporal resolve UAVs, eliminating spatial blur and `R9G9B9E5` repacking noise outside actual specular spikes.
+- **Fluid Shader & Pipeline Progress (`apps/larp/src/translate/prepare.rs`, `crates/larp-gpu/src/pipeline/make.rs`):**
+  - Adds a `200 ms` time-based fallback + `stdout` flush alongside the 64-item cadence for `PROGRESS` and `WARM_PROGRESS`, keeping the Launcher progress bar smoothly updated (~5×/s) even on heavy RT/Mesh PSOs or entry CPUs.
+- **Fresh Multi-Scenario MSVC PGO Profile:**
+  - Re-collected fresh PGO-GEN data covering Series X RT, Series X Non-RT, PS5 Pro 4K RR Ultra + FG, and `LARP_MESH_EMU=1` (`Classic` + `MESH_VS=1`) hot paths so `mesh_emu.rs`, `rr/`, `ambient.rs`, and `cardmem/governor.rs` receive full Fat-LTO profile optimization.
+
+### Launcher Auto-Hardware Calibration & UI Polish (`reMono-Launcher.exe`)
+- **Mesh-Emulation GI & Legacy 6 GB Auto-Hardware Fix (`launcher/src/views.ts`):**
+  - Restores `global_illumination_quality: 'medium'` in `MESH_EMU_SHADOW_GI_OPT_SETTINGS` (eliminating oscillating light/dark probe blotches observed in `low` on skin, buildings, and vehicles in both sun and shadow).
+  - Differentiates legacy mesh-emulated 6 GB GPUs (`GTX 1060 6 GB` / `RX 580`) from Turing hardware-mesh 6 GB GPUs (`GTX 1660 Super`): selects `1080p` + `FSR Performance (50%)`, `60% / 50% / 50%` density, and `2.4 GB` stream pool on `≤16 GB` RAM PCs to prevent `10–12 FPS` / `3 FPS 1% Low` stalls.
+- **UI Alignment & Discord Rich Presence Placement (`launcher/src/{views,spotlight}.ts`):**
+  - Fixes `.setting-row` hover-bar left alignment inside the Updates card (`Shaders & Updates` tab).
+  - Moves **Discord Rich Presence** into a dedicated **Integrations** card at the bottom of **Settings → Main** (plus `Ctrl+K` Spotlight shortcut).
+
 ## 1.3.10
 
 **Launcher Hotfix — Ultra-Compact `REMONO:<VER>:` Share Codes, 6 GB VRAM PC Setup Alignment, Mesh-Emu Shadow Preset Fix & Opt-In Shader Cache Stability** (`reMono.exe` unchanged from `v1.3.9`, `translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation**).

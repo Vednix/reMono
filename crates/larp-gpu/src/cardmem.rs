@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod governor;
 pub(crate) mod placeline;
 pub(crate) mod trim;
 
@@ -525,6 +526,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     trim::start();
     let card = figures();
+    governor::frame(Instant::now(), card);
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -626,6 +628,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let shared_mb = crate::host::host()
         .and_then(|h| h.video_memory())
         .map_or(0, |v| mb(v[3]));
+    let wddm = governor::line().unwrap_or_default();
     tracing::info!(
         pools = %pools,
         ram_mb,
@@ -653,6 +656,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pool_budget_mb = mb(pool_budget),
         refused,
         level,
+        wddm = %wddm,
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
@@ -897,6 +901,12 @@ const ULTRA_TIGHT_COPIES_CARD_CAP_FG: u64 = 384 << 20;
 /// Preventive `Pool::Copies` local VRAM cap for 6–8 GB-class discrete GPUs
 /// (`5 GiB <= budget < 10 GiB`): stops `Copies` from crowding out streamed
 /// textures (`Full`) or FSR/XeSS Frame Generation swapchain headroom.
+/// Upper effective-budget boundary for 6 GB-class discrete GPUs (DXGI budget
+/// typically `5.0–5.5 GiB`, e.g. GTX 1060 / 1660 / 1660S / RTX 2060 6 GB).
+const SIX_GB_UNDER: u64 = (6 << 30) + (256 << 20);
+
+const SIX_GB_COPIES_CARD_CAP_NO_FG: u64 = 384 << 20;
+const SIX_GB_COPIES_CARD_CAP_FG: u64 = 320 << 20;
 const MID_VRAM_COPIES_CARD_CAP_NO_FG: u64 = 512 << 20;
 const MID_VRAM_COPIES_CARD_CAP_FG: u64 = 448 << 20;
 
@@ -945,7 +955,14 @@ pub(crate) fn effective_copies_cap_for(
             ULTRA_TIGHT_COPIES_CARD_CAP_NO_FG
         };
     }
-    if budget_bytes >= (5 << 30) && budget_bytes < (10 << 30) {
+    if budget_bytes >= (5 << 30) && budget_bytes < SIX_GB_UNDER {
+        return if fg_active {
+            SIX_GB_COPIES_CARD_CAP_FG
+        } else {
+            SIX_GB_COPIES_CARD_CAP_NO_FG
+        };
+    }
+    if budget_bytes >= SIX_GB_UNDER && budget_bytes < (10 << 30) {
         return if fg_active {
             MID_VRAM_COPIES_CARD_CAP_FG
         } else {
@@ -961,6 +978,14 @@ pub(crate) fn effective_copies_cap_for(
 /// `224 MiB` with FG on to preserve +300+ MiB free headroom for FSR/XeSS Frame Generation.
 const ULTRA_TIGHT_STREAMED_CARD_CAP_NO_FG: u64 = 416 << 20;
 const ULTRA_TIGHT_STREAMED_CARD_CAP_FG: u64 = 224 << 20;
+/// Preventive local VRAM (`L1`) cap for streamed-texture heaps on 6–8 GB discrete GPUs
+/// (`5 GiB <= budget < 10 GiB`) once card usage reaches 86% of budget: existing L1 heaps
+/// continue to be reused first (`NEVER_ALLOCATE` in `d3d12ma/shim.cpp`), while overflow
+/// spills cleanly to `L0` before `card_mb` crosses `target()` into `level=2` thrash.
+const SIX_GB_STREAMED_CARD_CAP_NO_FG: u64 = 768 << 20;
+const SIX_GB_STREAMED_CARD_CAP_FG: u64 = 640 << 20;
+const MID_VRAM_STREAMED_CARD_CAP_NO_FG: u64 = 1152 << 20;
+const MID_VRAM_STREAMED_CARD_CAP_FG: u64 = 1024 << 20;
 
 /// Maximum local VRAM (`L1`) held by streamed geometry tile heaps (`Pool::Geometry`)
 /// on 4 GB-class discrete GPUs: keeps hot active meshes in fast local VRAM (`224 MiB`
@@ -969,6 +994,32 @@ const ULTRA_TIGHT_STREAMED_CARD_CAP_FG: u64 = 224 << 20;
 /// of a physical 4 GB card.
 const ULTRA_TIGHT_GEOMETRY_CARD_CAP_NO_FG: u64 = 224 << 20;
 const ULTRA_TIGHT_GEOMETRY_CARD_CAP_FG: u64 = 192 << 20;
+/// Preventive local VRAM (`L1`) cap for `Pool::Geometry` on 6 GB (`5..6.25 GiB`) and
+/// 8 GB (`6.25..10 GiB`) discrete GPUs (override via `LARP_REMONO_GEOM_L1_CAP_MB`, `0`
+/// disables): stops unbounded `Geometry` growth (`~1.06–1.12 GiB` on RX 5700 / GTX 1060)
+/// from pushing total VRAM over `target_mb` and triggering `level=2..4` + `kept_mb=0` thrash.
+const SIX_GB_GEOMETRY_CARD_CAP_NO_FG: u64 = 448 << 20;
+const SIX_GB_GEOMETRY_CARD_CAP_FG: u64 = 384 << 20;
+const MID_VRAM_GEOMETRY_CARD_CAP_NO_FG: u64 = 768 << 20;
+const MID_VRAM_GEOMETRY_CARD_CAP_FG: u64 = 640 << 20;
+
+fn geom_cap_override_bytes() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("LARP_REMONO_GEOM_L1_CAP_MB").ok()?;
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() || s == "auto" {
+            return None;
+        }
+        if matches!(s.as_str(), "0" | "off" | "false" | "no" | "none") {
+            tracing::info!("reMono (LARP_REMONO_GEOM_L1_CAP_MB): Pool::Geometry L1 cap disabled");
+            return Some(0);
+        }
+        let mb = s.parse::<u64>().ok()?;
+        tracing::info!(cap_mb = mb, "reMono (LARP_REMONO_GEOM_L1_CAP_MB): explicit Pool::Geometry L1 cap");
+        Some(mb.saturating_mul(1 << 20))
+    })
+}
 
 /// Pure threshold check for spilling streamed textures into PC RAM (`L0`).
 ///
@@ -978,6 +1029,8 @@ const ULTRA_TIGHT_GEOMETRY_CARD_CAP_FG: u64 = 192 << 20;
 /// 4 GB GPUs stay under dynamic ~3.25 GiB DXGI budgets with zero VRAM warnings.
 /// When Frame Generation is active or requested (`fg_active`), tighter `192 MiB` / `75%`
 /// caps reserve ~600+ MiB for FSR/XeSS swapchain & optical-flow resources.
+/// On 6–8 GB GPUs (`5..10 GiB`), also spills overflow once WDDM governor reports tight
+/// pressure or once `streamed_card_heaps` hits `1024/1152 MiB` at `>= 86%` budget.
 #[cfg(test)]
 pub(crate) fn streamed_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
     streamed_l0_spill_needed_with_pool(f, 0, ultra_tight, fg_active)
@@ -989,29 +1042,56 @@ pub(crate) fn streamed_l0_spill_needed_with_pool(
     ultra_tight: bool,
     fg_active: bool,
 ) -> bool {
+    streamed_l0_spill_needed_with_governor(f, streamed_card_heaps, ultra_tight, fg_active, false)
+}
+
+pub(crate) fn streamed_l0_spill_needed_with_governor(
+    f: Figures,
+    streamed_card_heaps: u64,
+    ultra_tight: bool,
+    fg_active: bool,
+    wddm_tight: bool,
+) -> bool {
     if f.budget == 0 {
         return false;
     }
+    // Never empty hot L1 pools purely on a WDDM governor flag while >= 25% of DXGI budget is free.
+    let wddm_spill = wddm_tight && u128::from(f.used) * 100 >= u128::from(f.budget) * 75;
     if ultra_tight {
         if fg_active {
             return f.used >= f.target()
+                || wddm_spill
                 || streamed_card_heaps >= ULTRA_TIGHT_STREAMED_CARD_CAP_FG
                 || u128::from(f.used) * 100 >= u128::from(f.budget) * 75;
         }
         return f.used >= f.target()
+            || wddm_spill
             || streamed_card_heaps >= ULTRA_TIGHT_STREAMED_CARD_CAP_NO_FG
             || u128::from(f.used) * 100 >= u128::from(f.budget) * 90;
     }
-    f.used >= f.target()
+    if f.budget >= (5 << 30) && f.budget < SIX_GB_UNDER {
+        let cap = if fg_active {
+            SIX_GB_STREAMED_CARD_CAP_FG
+        } else {
+            SIX_GB_STREAMED_CARD_CAP_NO_FG
+        };
+        let high_pct = u128::from(f.used) * 100 >= u128::from(f.budget) * 84;
+        return f.used >= f.target() || wddm_spill || (high_pct && streamed_card_heaps >= cap);
+    }
+    if f.budget >= SIX_GB_UNDER && f.budget < SHARE_UNDER {
+        let cap = if fg_active {
+            MID_VRAM_STREAMED_CARD_CAP_FG
+        } else {
+            MID_VRAM_STREAMED_CARD_CAP_NO_FG
+        };
+        let high_pct = u128::from(f.used) * 100 >= u128::from(f.budget) * 86;
+        return f.used >= f.target() || wddm_spill || (high_pct && streamed_card_heaps >= cap);
+    }
+    f.used >= f.target() || wddm_spill
 }
 
 /// Pure threshold check for spilling active geometry tile heaps (`CardGeometryTiles`)
-/// into PC RAM (`L0`) on 4 GB-class discrete GPUs.
-///
-/// Keeps up to `320 MiB` (`192 MiB` with FG on) of hot active meshes in fast local
-/// VRAM while spilling distant overflow geometry heaps to `L0` once the cap or
-/// `target()` is reached, preventing 700–850 MiB geometry bursts from overflowing
-/// a physical 4 GB card's DXGI budget.
+/// into PC RAM (`L0`) on 4–8 GB-class discrete GPUs.
 #[cfg(test)]
 pub(crate) fn geometry_l0_spill_needed(f: Figures, ultra_tight: bool, fg_active: bool) -> bool {
     geometry_l0_spill_needed_with_pool(f, 0, ultra_tight, fg_active)
@@ -1023,15 +1103,55 @@ pub(crate) fn geometry_l0_spill_needed_with_pool(
     ultra_tight: bool,
     fg_active: bool,
 ) -> bool {
-    if f.budget == 0 || !ultra_tight {
+    geometry_l0_spill_needed_with_governor(f, geometry_card_bytes, ultra_tight, fg_active, false, None)
+}
+
+pub(crate) fn geometry_l0_spill_needed_with_governor(
+    f: Figures,
+    geometry_card_bytes: u64,
+    ultra_tight: bool,
+    fg_active: bool,
+    wddm_tight: bool,
+    cap_override: Option<u64>,
+) -> bool {
+    if f.budget == 0 {
         return false;
     }
-    if fg_active {
-        return f.used >= f.target()
-            || geometry_card_bytes >= ULTRA_TIGHT_GEOMETRY_CARD_CAP_FG
-            || u128::from(f.used) * 100 >= u128::from(f.budget) * 88;
+    let wddm_spill = wddm_tight && u128::from(f.used) * 100 >= u128::from(f.budget) * 75;
+    if ultra_tight {
+        let cap = cap_override.unwrap_or(if fg_active {
+            ULTRA_TIGHT_GEOMETRY_CARD_CAP_FG
+        } else {
+            ULTRA_TIGHT_GEOMETRY_CARD_CAP_NO_FG
+        });
+        let over_cap = cap > 0 && geometry_card_bytes >= cap;
+        if fg_active {
+            return f.used >= f.target()
+                || wddm_spill
+                || over_cap
+                || u128::from(f.used) * 100 >= u128::from(f.budget) * 88;
+        }
+        return f.used >= f.target() || wddm_spill || over_cap;
     }
-    f.used >= f.target() || geometry_card_bytes >= ULTRA_TIGHT_GEOMETRY_CARD_CAP_NO_FG
+    if f.budget >= (5 << 30) && f.budget < SIX_GB_UNDER {
+        let cap = cap_override.unwrap_or(if fg_active {
+            SIX_GB_GEOMETRY_CARD_CAP_FG
+        } else {
+            SIX_GB_GEOMETRY_CARD_CAP_NO_FG
+        });
+        let over_cap = cap > 0 && geometry_card_bytes >= cap;
+        return f.used >= f.target() || wddm_spill || over_cap;
+    }
+    if f.budget >= SIX_GB_UNDER && f.budget < SHARE_UNDER {
+        let cap = cap_override.unwrap_or(if fg_active {
+            MID_VRAM_GEOMETRY_CARD_CAP_FG
+        } else {
+            MID_VRAM_GEOMETRY_CARD_CAP_NO_FG
+        });
+        let over_cap = cap > 0 && geometry_card_bytes >= cap;
+        return f.used >= f.target() || wddm_spill || over_cap;
+    }
+    false
 }
 
 /// Pure threshold check for spilling read-only texture objects into PC RAM (`L0`)
@@ -1127,12 +1247,16 @@ pub(crate) fn should_spill_streamed_l0() -> bool {
         return f.budget != 0 && f.used >= f.target();
     }
     let fg = fg_pressure_for(f.budget);
-    let streamed_heaps = if ultra { crate::texheap::bytes().map_or(0, |[heaps, _]| heaps) } else { 0 };
-    streamed_l0_spill_needed_with_pool(f, streamed_heaps, ultra, fg)
+    let streamed_heaps = if ultra || f.budget < SHARE_UNDER {
+        crate::texheap::bytes().map_or(0, |[heaps, _]| heaps)
+    } else {
+        0
+    };
+    streamed_l0_spill_needed_with_governor(f, streamed_heaps, ultra, fg, governor::tight())
 }
 
-/// Whether active geometry tile heaps on a 4 GB-class discrete GPU should spill
-/// to PC RAM (`L0`) because local VRAM or the per-pool geometry cap is at ceiling.
+/// Whether active geometry tile heaps on a 4–8 GB-class discrete GPU should spill
+/// to PC RAM (`L0`) because local VRAM, WDDM pressure, or the per-pool geometry cap is at ceiling.
 pub(crate) fn should_spill_geometry_l0() -> bool {
     if crate::host::is_uma() {
         return false;
@@ -1140,7 +1264,14 @@ pub(crate) fn should_spill_geometry_l0() -> bool {
     let Some(f) = live_figures() else { return false };
     let ultra = f.budget > 0 && f.budget < (5 << 30);
     let geom_card = crate::hostmem::card_pool_bytes(crate::hostmem::Pool::Geometry);
-    geometry_l0_spill_needed_with_pool(f, geom_card, ultra, fg_pressure_for(f.budget))
+    geometry_l0_spill_needed_with_governor(
+        f,
+        geom_card,
+        ultra,
+        fg_pressure_for(f.budget),
+        governor::tight(),
+        geom_cap_override_bytes(),
+    )
 }
 
 /// Whether read-only texture objects on a 4 GB-class discrete GPU should spill
@@ -1693,11 +1824,38 @@ mod tests {
         assert!(copies_l0_spill_needed(at89, 16 << 20, true, true));
         assert!(!copies_l0_spill_needed_with_pool(at50, 16 << 20, 256 << 20, true, true));
         assert!(copies_l0_spill_needed_with_pool(at50, 16 << 20, 384 << 20, true, true));
-        // 8 GB cards (5–10 GiB) spill Pool::Copies at 512 MiB (FG off) / 448 MiB (FG on)
-        // while keeping Streamed/Geometry spilling at `target()`.
+        // 6 GB cards (5–6.25 GiB, e.g. GTX 1060 6 GB budget ~5176 MiB) use tighter
+        // L1 caps (Copies 384/320, Geometry 448/384, Streamed 768/640 @ >=84%) to keep
+        // ~1 GiB headroom under target_mb and prevent level=2..4 / kept=0 thrash.
+        let b6 = 5176 << 20;
+        let g6_low = Figures { budget: b6, system: b6, used: 3800 << 20 };
+        let g6_85 = Figures { budget: b6, system: b6, used: 4400 << 20 };
+        assert!(!copies_l0_spill_needed_with_pool(g6_low, 16 << 20, 352 << 20, false, false));
+        assert!(copies_l0_spill_needed_with_pool(g6_low, 16 << 20, 384 << 20, false, false));
+        assert!(copies_l0_spill_needed_with_pool(g6_low, 16 << 20, 320 << 20, false, true));
+        assert!(!geometry_l0_spill_needed_with_pool(g6_low, 400 << 20, false, false));
+        assert!(geometry_l0_spill_needed_with_pool(g6_low, 448 << 20, false, false));
+        assert!(geometry_l0_spill_needed_with_pool(g6_low, 384 << 20, false, true));
+        assert!(!streamed_l0_spill_needed_with_pool(g6_low, 768 << 20, false, false));
+        assert!(streamed_l0_spill_needed_with_pool(g6_85, 768 << 20, false, false));
+        assert!(streamed_l0_spill_needed_with_pool(g6_85, 640 << 20, false, true));
+
+        // 8 GB cards (6.25–10 GiB) spill Pool::Copies at 512/448 MiB, Pool::Geometry at
+        // 768/640 MiB (or WDDM tight), and overflow Pool::Streamed at 1152/1024 MiB (>=86% budget)
+        // or WDDM tight — preventing Geometry/Streamed bloat from triggering level=2/kept=0 thrash.
         assert!(!streamed_l0_spill_needed_with_pool(low, 600 << 20, false, false));
+        // Below 75% DXGI budget (`low` = 73.5%), WDDM tight alone must not empty L1; at 85% (`at85`) it does.
+        assert!(!streamed_l0_spill_needed_with_governor(low, 600 << 20, false, false, true));
+        assert!(streamed_l0_spill_needed_with_governor(at85, 600 << 20, false, false, true));
+        assert!(streamed_l0_spill_needed_with_pool(at88, 1152 << 20, false, false));
+        assert!(streamed_l0_spill_needed_with_pool(at88, 1024 << 20, false, true));
         assert!(streamed_l0_spill_needed(Figures { used: low.target(), ..low }, false, false));
         assert!(!geometry_l0_spill_needed_with_pool(low, 600 << 20, false, false));
+        assert!(geometry_l0_spill_needed_with_pool(low, 768 << 20, false, false));
+        assert!(geometry_l0_spill_needed_with_pool(low, 640 << 20, false, true));
+        assert!(!geometry_l0_spill_needed_with_governor(low, 400 << 20, false, false, true, None));
+        assert!(geometry_l0_spill_needed_with_governor(at85, 400 << 20, false, false, true, None));
+        assert!(!geometry_l0_spill_needed_with_governor(low, 900 << 20, false, false, false, Some(0)));
         assert!(!copies_l0_spill_needed_with_pool(low, 16 << 20, 480 << 20, false, false));
         assert!(copies_l0_spill_needed_with_pool(low, 16 << 20, 512 << 20, false, false));
         assert!(!copies_l0_spill_needed_with_pool(low, 16 << 20, 400 << 20, false, true));

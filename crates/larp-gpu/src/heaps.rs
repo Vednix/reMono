@@ -437,7 +437,6 @@ fn take_or_grow<T>(
 fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let size = heap_size_of(kind);
     let spill_geom_l0 = kind == Kind::CardGeometryTiles
-        && crate::cardmem::ultra_tight_budget()
         && !crate::host::is_uma()
         && crate::cardmem::should_spill_geometry_l0();
     let mut place = if spill_geom_l0 { crate::hostmem::Place::Pc } else { kind.place() };

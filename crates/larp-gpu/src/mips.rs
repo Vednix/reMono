@@ -2419,7 +2419,11 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let mut free = heaps.saturating_sub(taken) + going;
+        let kept_floor = kept_floor_for(f, crate::cardmem::governor::urgent());
         while free < asked {
+            if kept_floor > 0 && self.kept_bytes <= kept_floor {
+                break;
+            }
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2574,6 +2578,28 @@ pub(crate) fn trim_all_kept() {
     });
 }
 
+/// `LARP_REMONO_KEPT_FLOOR` (default ON, `=0` opts out): preserves a minimum
+/// hot `kept` mip-cache floor (`64 MiB` on `>= 5 GiB` GPUs, `32 MiB` on `< 5 GiB`
+/// GPUs) while VRAM stays under the hard DXGI budget and WDDM is not urgently
+/// demoting heaps over PCIe. Prevents `Store::trim` / `cardmem::trim` from
+/// wiping `kept_mb` to `0 MB` on 6–8 GB GPUs (which destroyed `reused` and
+/// triggered `~100 MB/s` evictions + `~79 MB/s` CPU detiling stalls).
+fn kept_floor_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_KEPT_FLOOR", None))
+}
+
+fn kept_floor_for(f: crate::cardmem::Figures, wddm_urgent: bool) -> u64 {
+    if !kept_floor_enabled() || f.budget == 0 || f.over_budget() || wddm_urgent {
+        return 0;
+    }
+    if f.budget < (5 << 30) {
+        32 << 20
+    } else {
+        64 << 20
+    }
+}
+
 /// Non-blocking proactive kept-mip eviction for `cardmem::trim`: tries the
 /// `MIPS` lock and drops up to `goal` bytes / `most` oldest kept mip textures
 /// that have sat unused for at least `(min_ms, min_frames)`.
@@ -2581,12 +2607,17 @@ pub(crate) fn trim_kept_goal(min_ms: u64, min_frames: u64, goal: u64, most: usiz
     if goal == 0 || most == 0 {
         return (0, 0);
     }
+    let floor = crate::cardmem::cached_figures()
+        .map_or(0, |f| kept_floor_for(f, crate::cardmem::governor::urgent()));
     let Ok(mut guard) = MIPS.try_lock() else { return (0, 0) };
     let Some(m) = guard.as_mut() else { return (0, 0) };
     let frame = crate::frame::current();
     let now_ms = crate::host::now_ms();
     let (mut objs, mut bytes) = (0u64, 0u64);
     while (objs as usize) < most && bytes < goal {
+        if floor > 0 && m.store.kept_bytes <= floor {
+            break;
+        }
         let Some(dropped) = m.store.drop_oldest_if_idle(frame, now_ms, min_ms, min_frames) else { break };
         objs += 1;
         bytes = bytes.saturating_add(dropped);

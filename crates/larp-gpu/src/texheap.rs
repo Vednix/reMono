@@ -213,7 +213,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow: i32 = if crate::cardmem::ultra_tight_budget() && crate::cardmem::should_spill_streamed_l0() {
+    let grow: i32 = if crate::cardmem::tight_budget() && crate::cardmem::should_spill_streamed_l0() {
         2
     } else if crate::cardmem::may_grow(allocator.block) {
         1

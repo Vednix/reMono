@@ -723,7 +723,9 @@ export const MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = {
   shadow_alpha_shadow_quality: 'low',
   shadow_alpha_tinted_shadows: 'off',
   world_height_shadow_quality: '0',
-  global_illumination_quality: 'low',
+  // Keep GI at `medium` (console default): `low` drops CS_ScreenProbes density
+  // and creates oscillating dark/light blotches on skin, buildings, and cars.
+  global_illumination_quality: 'medium',
   lighting_quality: 'low',
   bvh_quality: 'low',
   rt_directional_shadows: 'low',
@@ -770,47 +772,55 @@ export function computeRecommendedPresetPlan(
   if (computeTier === 'entry') {
     const is4Gb = vramGb < 5.5
     const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
+    const isLegacyEntry = !is4Gb && hw?.supportsMeshShaders === false
     const monitorBelow1080 = dw < 1920 || dh < 1080
     const safeAutoRes = resolveAutoResolution('default', 'series-s', false, hw)
     const safeEntryRes =
       safeAutoRes && safeAutoRes !== 'default' ? safeAutoRes : '1280x720'
     const res = monitorBelow1080 ? safeEntryRes : '1920x1080'
     const outW = Number(res.split('x')[0]) || 1920
-    // Keep internal render near ~720p on sub-1080p monitors without triggering
-    // the Series S non-DLSS Native block (FSR/XeSS use Ultra Quality 77%; DLSS uses Native on <= 1366px).
+    // Keep internal render near ~720p on hardware-mesh entry GPUs (GTX 1650/1660S),
+    // and use FSR Performance (50% = 960x544) on legacy mesh-emulated entry GPUs
+    // (GTX 1060 6 GB / RX 580) at 1080p so native FPS stays playable without 1% Low collapse.
     const entryUpMode =
       outW >= 1920
-        ? isLegacy4Gb
-          ? 'balanced'
+        ? isLegacy4Gb || isLegacyEntry
+          ? 'performance'
           : 'quality'
         : outW >= 1500
-          ? 'ultra quality'
+          ? isLegacyEntry
+            ? 'balanced'
+            : 'ultra quality'
           : supportsDlss
             ? 'native'
             : 'ultra quality'
     const entryUpDisp =
-      entryUpMode === 'balanced'
-        ? 'Balanced (58%)'
-        : entryUpMode === 'ultra quality'
-          ? 'Ultra Quality (77%)'
-          : entryUpMode === 'native'
-            ? 'Native (100%)'
-            : 'Quality (67%)'
+      entryUpMode === 'performance'
+        ? 'Performance (50%)'
+        : entryUpMode === 'balanced'
+          ? 'Balanced (58%)'
+          : entryUpMode === 'ultra quality'
+            ? 'Ultra Quality (77%)'
+            : entryUpMode === 'native'
+              ? 'Native (100%)'
+              : 'Quality (67%)'
     const intHint = estimateInternalResText(res, upscalerDisp, entryUpMode, lang)
     const resLabel = outW >= 1920 ? '1920×1080 (1080p Full HD' : `${res.replace('x', '×')} (HD`
     const resDisp = `${resLabel} · ${intHint})`
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const texVal = isLegacy4Gb ? '2 levels down' : '1 level down'
+    const entryStreamBudget = is4Gb ? null : isLegacyEntry && ramGb <= 18 ? 2400 : 2800
+    const entryStreamGbLbl = entryStreamBudget === 2400 ? '2.4' : '2.8'
+    const entryStreamGbLblPt = entryStreamBudget === 2400 ? '2,4' : '2,8'
     const texDisp = isLegacy4Gb
       ? en ? '2 levels down (-2) · Fits 4 GB + Mesh Emu' : '2 níveis abaixo (-2) · Cabe em 4 GB + Mesh Emu'
       : is4Gb
         ? en ? '1 level down (-1) · Crisp + 16 MiB Heaps' : '1 nível abaixo (-1) · Nítido + Blocos 16 MiB'
-        : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
-    const entryStreamBudget = is4Gb ? null : 2800
-    const drawVal = isLegacy4Gb ? '60%' : is4Gb ? '60%' : '70%'
-    const trafficVal = isLegacy4Gb ? '40%' : is4Gb ? '50%' : '65%'
-    const crowdVal = isLegacy4Gb ? '40%' : is4Gb ? '50%' : '65%'
-    const densityDisp = isLegacy4Gb ? '60% / 40% / 40%' : is4Gb ? '60% / 50% / 50%' : '70% / 65% / 65%'
+        : en ? `1 level down (-1) · ${entryStreamGbLbl} GB Pool (0 Spill)` : `1 nível abaixo (-1) · Pool ${entryStreamGbLblPt} GB (0 Spill)`
+    const drawVal = isLegacy4Gb ? '60%' : is4Gb ? '60%' : isLegacyEntry ? '60%' : '70%'
+    const trafficVal = isLegacy4Gb ? '40%' : is4Gb ? '50%' : isLegacyEntry ? '50%' : '65%'
+    const crowdVal = isLegacy4Gb ? '40%' : is4Gb ? '50%' : isLegacyEntry ? '50%' : '65%'
+    const densityDisp = isLegacy4Gb ? '60% / 40% / 40%' : is4Gb || isLegacyEntry ? '60% / 50% / 50%' : '70% / 65% / 65%'
     const entryFpsCap = isLegacy4Gb ? '30' : '60'
     const entryLowVramFg = is4Gb && includeFg
     const entryPreload = 'drawn'
@@ -4072,98 +4082,85 @@ function renderShadersTab(s: AppState): string {
             : ''
         }
       </div>
-      <div class="setting-row" style="margin-top:10px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
-        <div class="setting-info">
-          <div class="setting-label">
-            ${lang === 'en' ? 'Include Beta Updates (Pre-releases)' : 'Receber Atualizações Beta (Pre-releases)'}
-            <span class="pill ${s.config?.launch.includePrereleases ? 'warn' : ''}">${
-              s.config?.launch.includePrereleases
-                ? lang === 'en'
-                  ? 'Beta Channel'
-                  : 'Canal Beta'
-                : lang === 'en'
-                  ? 'Stable Only (Default)'
-                  : 'Somente Estáveis (Padrão)'
-            }</span>
+      <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:2px">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Include Beta Updates (Pre-releases)' : 'Receber Atualizações Beta (Pre-releases)'}
+              <span class="pill ${s.config?.launch.includePrereleases ? 'warn' : ''}">${
+                s.config?.launch.includePrereleases
+                  ? lang === 'en'
+                    ? 'Beta Channel'
+                    : 'Canal Beta'
+                  : lang === 'en'
+                    ? 'Stable Only (Default)'
+                    : 'Somente Estáveis (Padrão)'
+              }</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'By default, reMono only notifies about stable releases. Enable this option to test beta pre-release builds early.'
+                : 'Por padrão, o launcher busca apenas versões estáveis. Ative esta opção se quiser receber versões beta (pre-releases) antecipadamente.'
+            }</div>
           </div>
-          <div class="setting-desc">${
-            lang === 'en'
-              ? 'By default, reMono only notifies about stable releases. Enable this option to test beta pre-release builds early.'
-              : 'Por padrão, o launcher busca apenas versões estáveis. Ative esta opção se quiser receber versões beta (pre-releases) antecipadamente.'
-          }</div>
+          <div class="setting-ctrl">${toggleBtn('toggle-prereleases', Boolean(s.config?.launch.includePrereleases), 'includePrereleases')}</div>
         </div>
-        <div class="setting-ctrl">${toggleBtn('toggle-prereleases', Boolean(s.config?.launch.includePrereleases), 'includePrereleases')}</div>
-      </div>
-      <div class="setting-row" style="margin-top:8px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
-        <div class="setting-info">
-          <div class="setting-label">
-            ${lang === 'en' ? 'Discord Rich Presence (Clean-Room)' : 'Discord Rich Presence (Integrado)'}
-            <span class="pill ${s.config?.launch.discordRpc ? 'ok' : ''}">${s.config?.launch.discordRpc ? (lang === 'en' ? 'On' : 'Ativo') : (lang === 'en' ? 'Off' : 'Desligado')}</span>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Switch / Rollback Version' : 'Trocar / Voltar Versão (Downgrade)'}
+              <span class="pill info">SHA-256</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Install or roll back to any compatible GitHub release in 1 click (keeps saves, settings, and shader cache; cleans incompatible shader subfolders automatically).'
+                : 'Instale ou volte para qualquer versão compatível do GitHub em 1 clique (preserva saves, configs e cache de shaders; limpa arquivos extras incompatíveis automaticamente).'
+            }</div>
           </div>
-          <div class="setting-desc">${
-            lang === 'en'
-              ? 'Optional native IPC status showing only generic reMono runtime info (version, profile, resolution, GPU). Paste your own free Discord Application ID below.'
-              : 'Status opcional nativo exibindo apenas dados genéricos do reMono (versão, perfil, resolução e GPU). Cole abaixo seu próprio Discord Application ID gratuito.'
-          }</div>
-          <input type="text" class="input" style="margin-top:6px;max-width:280px;font-family:var(--font-mono);font-size:12px" placeholder="${lang === 'en' ? 'Discord Application ID (digits)' : 'Discord Application ID (dígitos)'}" value="${esc(s.config?.launch.discordRpcAppId ?? '')}" data-input="discord-rpc-app-id" />
-        </div>
-        <div class="setting-ctrl">${toggleBtn('toggle-discord-rpc', Boolean(s.config?.launch.discordRpc), 'discordRpc')}</div>
-      </div>
-      <div class="setting-row" style="margin-top:8px;padding:10px 0 2px;border-top:1px solid var(--border);border-bottom:none">
-        <div class="setting-info">
-          <div class="setting-label">
-            ${lang === 'en' ? 'Switch / Rollback Version' : 'Trocar / Voltar Versão (Downgrade)'}
-            <span class="pill info">SHA-256</span>
+          <div class="setting-ctrl" style="gap:6px;flex-wrap:wrap">
+            ${
+              s.releasesList == null
+                ? `<button type="button" class="btn sm" data-action="load-releases" ${s.loadingReleases ? 'disabled' : ''}>${
+                    s.loadingReleases
+                      ? lang === 'en'
+                        ? 'Loading...'
+                        : 'Carregando...'
+                      : lang === 'en'
+                        ? 'Load Available Versions'
+                        : 'Carregar Versões'
+                  }</button>`
+                : s.releasesList.filter((r) => r.installable).length === 0
+                  ? `<span class="pill">${lang === 'en' ? 'No installable releases' : 'Nenhuma versão instalável'}</span>`
+                  : `
+                  <select data-action="select-release-tag" style="max-width:240px">
+                    ${s.releasesList
+                      .filter((r) => r.installable)
+                      .map(
+                        (r) =>
+                          `<option value="${esc(r.tag)}" ${s.selectedReleaseTag === r.tag ? 'selected' : ''}>${esc(r.tag)}${
+                            r.isCurrent ? (lang === 'en' ? ' (Installed)' : ' (Instalada)') : ''
+                          }${r.prerelease ? ' · Beta' : ''}${r.assetSize ? ` · ${fmtBytes(r.assetSize)}` : ''}</option>`,
+                      )
+                      .join('')}
+                  </select>
+                  <button type="button" class="btn sm warn" data-action="install-release-tag" ${
+                    !s.selectedReleaseTag ||
+                    Boolean(s.installingReleaseTag) ||
+                    Boolean(up && up.stage !== 'error' && up.stage !== 'done')
+                      ? 'disabled'
+                      : ''
+                  }>${
+                    s.installingReleaseTag
+                      ? lang === 'en'
+                        ? 'Installing...'
+                        : 'Instalando...'
+                      : lang === 'en'
+                        ? 'Install Version'
+                        : 'Instalar Versão'
+                  }</button>
+                `
+            }
           </div>
-          <div class="setting-desc">${
-            lang === 'en'
-              ? 'Install or roll back to any compatible GitHub release in 1 click (keeps saves, settings, and shader cache; cleans incompatible shader subfolders automatically).'
-              : 'Instale ou volte para qualquer versão compatível do GitHub em 1 clique (preserva saves, configs e cache de shaders; limpa arquivos extras incompatíveis automaticamente).'
-          }</div>
-        </div>
-        <div class="setting-ctrl" style="gap:6px;flex-wrap:wrap">
-          ${
-            s.releasesList == null
-              ? `<button type="button" class="btn sm" data-action="load-releases" ${s.loadingReleases ? 'disabled' : ''}>${
-                  s.loadingReleases
-                    ? lang === 'en'
-                      ? 'Loading...'
-                      : 'Carregando...'
-                    : lang === 'en'
-                      ? 'Load Available Versions'
-                      : 'Carregar Versões'
-                }</button>`
-              : s.releasesList.filter((r) => r.installable).length === 0
-                ? `<span class="pill">${lang === 'en' ? 'No installable releases' : 'Nenhuma versão instalável'}</span>`
-                : `
-                <select data-action="select-release-tag" style="max-width:240px">
-                  ${s.releasesList
-                    .filter((r) => r.installable)
-                    .map(
-                      (r) =>
-                        `<option value="${esc(r.tag)}" ${s.selectedReleaseTag === r.tag ? 'selected' : ''}>${esc(r.tag)}${
-                          r.isCurrent ? (lang === 'en' ? ' (Installed)' : ' (Instalada)') : ''
-                        }${r.prerelease ? ' · Beta' : ''}${r.assetSize ? ` · ${fmtBytes(r.assetSize)}` : ''}</option>`,
-                    )
-                    .join('')}
-                </select>
-                <button type="button" class="btn sm warn" data-action="install-release-tag" ${
-                  !s.selectedReleaseTag ||
-                  Boolean(s.installingReleaseTag) ||
-                  Boolean(up && up.stage !== 'error' && up.stage !== 'done')
-                    ? 'disabled'
-                    : ''
-                }>${
-                  s.installingReleaseTag
-                    ? lang === 'en'
-                      ? 'Installing...'
-                      : 'Instalando...'
-                    : lang === 'en'
-                      ? 'Install Version'
-                      : 'Instalar Versão'
-                }</button>
-              `
-          }
         </div>
       </div>
       ${u?.notes ? `<div class="release-notes-md">${renderReleaseNotesHtml(u.notes)}</div>` : ''}
@@ -5614,8 +5611,27 @@ function renderSettingsTab(s: AppState): string {
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Efeitos de Câmera &amp; Pós-Processamento</span></div>
+        <div class="card-title"><span>${lang === 'en' ? 'Camera Effects &amp; Post-Processing' : 'Efeitos de Câmera &amp; Pós-Processamento'}</span></div>
         ${renderDefList(postDefs)}
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>${lang === 'en' ? 'Integrations' : 'Integrações'}</span></div>
+        <div class="setting-row${hitCls('discord_rpc')}" data-setting-key="discord_rpc">
+          <div class="setting-info">
+            <div class="setting-label">
+              ${lang === 'en' ? 'Discord Rich Presence (Built-in)' : 'Discord Rich Presence (Integrado)'}
+              <span class="pill ${cfg.launch.discordRpc ? 'ok' : ''}">${cfg.launch.discordRpc ? (lang === 'en' ? 'On' : 'Ativo') : (lang === 'en' ? 'Off' : 'Desligado')}</span>
+            </div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Optional native IPC status showing only generic reMono runtime info (version, profile, resolution, GPU). Paste your own free Discord Application ID below.'
+                : 'Status opcional nativo exibindo apenas dados genéricos do reMono (versão, perfil, resolução e GPU). Cole abaixo seu próprio Discord Application ID gratuito.'
+            }</div>
+            <input type="text" class="input" style="margin-top:8px;max-width:280px;font-family:var(--font-mono);font-size:12px" placeholder="${lang === 'en' ? 'Discord Application ID (digits)' : 'Discord Application ID (dígitos)'}" value="${esc(cfg.launch.discordRpcAppId ?? '')}" data-input="discord-rpc-app-id" />
+          </div>
+          <div class="setting-ctrl">${toggleBtn('toggle-discord-rpc', Boolean(cfg.launch.discordRpc), 'discordRpc')}</div>
+        </div>
       </div>
     `
   } else if (s.settingsSub === 'upscaling') {
