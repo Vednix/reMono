@@ -684,13 +684,18 @@ impl Snapshot {
 
         if let Some([one, tenth, longest]) = self.numbers.slow.filter(|_| self.minute.len() >= 100) {
             if detailed && let Some((lo_fps, hi_fps)) = window_min_max_fps(&self.minute) {
+                let fmt_ms = |ms: f32| if ms >= 1000.0 { format!("{ms:.0}") } else { format!("{ms:.1}") };
                 let (lo_ms, hi_ms) = (1000.0 / lo_fps, 1000.0 / hi_fps);
-                rows.push(prow("Min / Max (60s)", format!("{lo_fps:.0} / {hi_fps:.0} FPS ({lo_ms:.1} / {hi_ms:.1} ms)"), PerfTone::Normal));
+                rows.push(prow(
+                    "Min / Max (60s)",
+                    format!("{lo_fps:.0} / {hi_fps:.0} FPS ({} / {} ms)", fmt_ms(lo_ms), fmt_ms(hi_ms)),
+                    PerfTone::Normal,
+                ));
                 if fg_mult > 1 {
                     let (fg_lo, fg_hi) = (lo_fps * fg_mult as f32, hi_fps * fg_mult as f32);
                     rows.push(prow(
                         "Min / Max FG (60s)",
-                        format!("{fg_lo:.0} / {fg_hi:.0} FPS ({:.1} / {:.1} ms)", 1000.0 / fg_lo, 1000.0 / fg_hi),
+                        format!("{fg_lo:.0} / {fg_hi:.0} FPS ({} / {} ms)", fmt_ms(1000.0 / fg_lo), fmt_ms(1000.0 / fg_hi)),
                         PerfTone::Ok,
                     ));
                 }

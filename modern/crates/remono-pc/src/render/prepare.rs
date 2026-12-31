@@ -639,12 +639,28 @@ fn all(
         listed = alone(pack);
         tracing::info!("PC renderer: no list of the engine's pipelines is there yet: the {} of compute programs are compiled, which need none", listed.len());
     }
-    let mut wanted = in_order(listed, drawn);
+    // Always prioritize observed gameplay pipelines: this PC's `drawn.bin` FIRST, then
+    // embedded `usual.bin` (Jason's House, Leonida Keys, Vice City, Series S/X & PS5 Pro RT/RR),
+    // PLUS all compute shaders (`alone`), before applying `tier_limit()` so Ultra-Fast (~10k)
+    // pre-compiles every heavy gameplay pipeline inside the Launcher with zero boot stutters.
+    let mut priority = drawn;
+    let usual = super::usual::wanted(lists, &priority);
+    let usual_count = usual.len();
+    priority.extend(usual);
+    if has_list {
+        let mut seen_compute: HashSet<u64> = priority.iter().filter_map(|(p, _)| p.compute).collect();
+        for p in alone(pack) {
+            if p.compute.is_some_and(|h| seen_compute.insert(h)) {
+                priority.push((p, false));
+            }
+        }
+    }
+    let mut wanted = in_order(listed, priority);
     if let Some(limit) = tier_limit()
         && wanted.len() > limit
     {
         tracing::info!(
-            "PC renderer: pipeline tier budget active ({TIER_ENV}): compiling top {limit} priority pipelines out of {}",
+            "PC renderer: pipeline tier budget active ({TIER_ENV}): compiling top {limit} priority pipelines out of {} (embedded gameplay seed: {usual_count})",
             wanted.len()
         );
         wanted.truncate(limit);

@@ -82,10 +82,16 @@ impl Rule {
         } else {
             256 * MIB
         };
-        if look.free < look.reserve || look.local.demoted >= 8 * MIB {
+        let near_full = look.free < look.reserve.saturating_add(hyst);
+        // AMD drivers with FSR FG 2x keep ~24-32 MiB of small persistent demoted allocations
+        // even with 2-3+ GiB of free local VRAM. Only trigger tight/urgent on modest demotions
+        // when headroom is actually near the reserve ceiling, or on large real spills (>=192/256 MiB).
+        let demoted_tight = (near_full && look.local.demoted >= 48 * MIB) || look.local.demoted >= 192 * MIB;
+        let demoted_urgent = (near_full && look.local.demoted >= 64 * MIB) || look.local.demoted >= 256 * MIB;
+        if look.free < look.reserve || demoted_tight {
             self.tight = true;
             self.calm = None;
-        } else if look.free < look.reserve + hyst {
+        } else if near_full {
             self.calm = None;
         } else if self.tight && now.saturating_duration_since(*self.calm.get_or_insert(now)) >= CALM {
             self.tight = false;
@@ -99,7 +105,7 @@ impl Rule {
         } else {
             400
         };
-        self.urgent = look.local.demoted >= 32 * MIB || look.free < least * MIB;
+        self.urgent = demoted_urgent || look.free < least * MIB;
     }
 }
 
@@ -275,8 +281,14 @@ mod tests {
         assert_eq!(step(1000, 1216, 0), (true, false));
         assert_eq!(step(1749, 1216, 0), (true, false));
         assert_eq!(step(1750, 1216, 0), (false, false));
-        assert_eq!(step(1800, 2000, 8), (true, false));
-        assert_eq!(step(1850, 2000, 353), (true, true));
+        // Small AMD/FSR FG persistent demotions (~27 MiB) with ample free VRAM must NOT false-trigger.
+        assert_eq!(step(1780, 2000, 27), (false, false));
+        // Real demotion while near reserve ceiling triggers tight/urgent cleanly.
+        assert_eq!(step(1800, 1050, 48), (true, false));
+        assert_eq!(step(1820, 1050, 64), (true, true));
+        // Large real spill triggers even with nominal free headroom.
+        assert_eq!(step(1850, 2000, 192), (true, false));
+        assert_eq!(step(1880, 2000, 353), (true, true));
     }
 
     #[test]

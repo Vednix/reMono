@@ -46,12 +46,20 @@ fn forwarder() {
 
 fn usual() {
     println!("cargo:rerun-if-env-changed=LARP_REMONO_USUAL");
+    println!("cargo:rerun-if-changed=src/render/usual_seed.bin");
     let names = match std::env::var_os("LARP_REMONO_USUAL").filter(|file| !file.is_empty()) {
         Some(file) => {
             println!("cargo:rerun-if-changed={}", Path::new(&file).display());
             std::fs::read(&file).unwrap_or_else(|e| panic!("LARP_REMONO_USUAL: {}: {e}", Path::new(&file).display()))
         }
-        None => Vec::new(),
+        None => {
+            let seed = Path::new("src/render/usual_seed.bin");
+            if seed.is_file() {
+                std::fs::read(seed).unwrap_or_else(|e| panic!("{}: {e}", seed.display()))
+            } else {
+                Vec::new()
+            }
+        }
     };
     assert!(names.len().is_multiple_of(16), "LARP_REMONO_USUAL is no list of names");
     std::fs::write(Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("usual.bin"), names).expect("writing usual.bin");
