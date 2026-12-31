@@ -2100,12 +2100,40 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
             let start = path.then(Instant::now);
             let claimed = {
+                static BATCH_IDX: OnceLock<bool> = OnceLock::new();
+                let use_single_pass = *BATCH_IDX.get_or_init(|| {
+                    crate::remono_enabled_by_default("LARP_REMONO_THIN_BATCH_INDEX", None)
+                });
                 let mut ready = held(&READY);
                 let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                if use_single_pass && pending.len() >= 4 && ready.queue.len() >= 8 {
+                    // Single pass over READY picking the matching item with lowest
+                    // original index in `pending`, preserving exact priority order
+                    // while avoiding O(pending * ready) rescans under the mutex.
+                    let mut best_pending = usize::MAX;
+                    let mut best_pos = None;
+                    for (pos, q) in ready.queue.iter().enumerate() {
+                        let qptr = Arc::as_ptr(q);
+                        if let Some(pidx) = pending[..best_pending.min(pending.len())]
+                            .iter()
+                            .position(|r| Arc::as_ptr(r) == qptr)
+                        {
+                            best_pending = pidx;
+                            best_pos = Some(pos);
+                            if best_pending == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(pos) = best_pos {
                         found = ready.queue.remove(pos);
-                        break;
+                    }
+                } else {
+                    for rec in &pending {
+                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                            found = ready.queue.remove(pos);
+                            break;
+                        }
                     }
                 }
                 found

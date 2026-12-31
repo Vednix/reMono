@@ -371,22 +371,54 @@ fn retire_uploads(heaps: Vec<Heap>) {
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Only misses serialize, and only within the same kind.
+/// Whether `Kind::CardGeometryTiles` prefers reusing local `Place::Card` heaps
+/// (and growing local VRAM while headroom allows) instead of sticking to earlier
+/// `Place::Pc` (L0) overflow heaps (`LARP_REMONO_GEOMETRY_LOCAL_REUSE`, default ON).
+#[inline]
+fn geometry_local_reuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_GEOMETRY_LOCAL_REUSE", None))
+}
+
+fn find_best_heap(
+    heaps: &[Option<Heap>],
+    len: u64,
+    only_place: Option<crate::hostmem::Place>,
+) -> Option<(u64, usize, u64, u64)> {
+    heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            if let Some(p) = only_place
+                && h.place != p
+            {
+                return None;
+            }
+            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+            Some((h.free_bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free)
+}
+
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let one = crate::perf_flags::heap_grow_one();
+    let prefer_local_geom = kind == Kind::CardGeometryTiles
+        && geometry_local_reuse_enabled()
+        && !crate::host::is_uma()
+        && !crate::cardmem::should_spill_geometry_l0();
     // Some(None) is a refusal, not a request for more space.
     let available = || {
         let mut pool = pool(kind);
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
+        let fullest = if prefer_local_geom {
+            // Only reuse local L1 heaps when local VRAM headroom allows; if none fits,
+            // fall through to `grow()` so a fresh local L1 heap is created instead of
+            // sticking new Geometry inside older L0 overflow heaps.
+            find_best_heap(&pool.heaps, len, Some(crate::hostmem::Place::Card))
+        } else {
+            find_best_heap(&pool.heaps, len, None)
+        };
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
@@ -399,6 +431,20 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             let result = (h.heap.clone(), i, at);
             let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(&pool);
             return Some(Some((result, ahead)));
+        }
+        if prefer_local_geom && pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms()) {
+            // Growth is temporarily cooling down; fall back to any existing L0 heap rather than refusing.
+            if let Some((_, i, at, n)) = find_best_heap(&pool.heaps, len, None)
+                && let Some(h) = pool.heaps[i].as_mut()
+            {
+                h.free.remove(&at);
+                if n > len {
+                    h.free.insert(at + len, n - len);
+                }
+                h.free_bytes -= len;
+                h.empty_since = None;
+                return Some(Some(((h.heap.clone(), i, at), false)));
+            }
         }
         (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
     };

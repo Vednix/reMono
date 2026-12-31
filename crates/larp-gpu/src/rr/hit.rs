@@ -82,17 +82,27 @@ struct Slot {
 
 struct Latest {
     texture: ID3D12Resource,
+    token: Arc<()>,
     filled: [u32; 2],
     frame: u64,
     signed_scene: bool,
 }
 
+/// Interior-mutable pinned buffer for async GPU->CPU readback of dimensions.
+/// Access is serialized by `Arc::strong_count == 1` + Acquire fence once the
+/// in-flight `HostList` retires.
+struct AsyncWords(std::cell::UnsafeCell<[u32; 24]>);
+// SAFETY: concurrent access is prevented by `Arc::strong_count == 1` checks
+// paired with Acquire/Release synchronization on `HostList` retirement.
+unsafe impl Sync for AsyncWords {}
+
 struct AsyncDims {
     buffer: ID3D12Resource,
     /// Pinned heap buffer also held by the in-flight `HostList` via `list.hold`
     /// so `read_backs` always sees live memory even if `release()` runs mid-flight.
-    words: Arc<Box<[u32; 24]>>,
+    words: Arc<AsyncWords>,
     last_frame: u64,
+    epoch: u64,
 }
 
 #[derive(Default)]
@@ -102,6 +112,7 @@ struct Channel {
     latest: Option<Latest>,
     last_dims: Option<[u32; 2]>,
     async_dims: Option<AsyncDims>,
+    epoch: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded; guarded by `STATE` mutex.
@@ -120,6 +131,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         latest: None,
         last_dims: None,
         async_dims: None,
+        epoch: 0,
     },
     water: Channel {
         slots: Vec::new(),
@@ -127,6 +139,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         latest: None,
         last_dims: None,
         async_dims: None,
+        epoch: 0,
     },
 });
 
@@ -283,8 +296,13 @@ fn resolve_filled(
             if let Some(a) = ch.async_dims.as_mut() {
                 if Arc::strong_count(&a.words) == 1 {
                     std::sync::atomic::fence(Ordering::Acquire);
-                    if let Some(d) = parse_dims(&a.words, kind, tex_size) {
-                        ch.last_dims = Some(d);
+                    if a.epoch == ch.epoch {
+                        // SAFETY: `strong_count == 1` + Acquire fence guarantees the
+                        // in-flight readback has retired and no other alias exists.
+                        let words = unsafe { &*a.words.0.get() };
+                        if let Some(d) = parse_dims(words, kind, tex_size) {
+                            ch.last_dims = Some(d);
+                        }
                     }
                     can_schedule = ch.last_dims.is_none() || frame.saturating_sub(a.last_frame) >= ASYNC_DIMS_INTERVAL;
                 }
@@ -298,13 +316,15 @@ fn resolve_filled(
                 // SAFETY: live D3D12 buffer resource.
                 let shadow_width = unsafe { shadow.buffer.GetDesc() }.Width;
                 if off.saturating_add(DIMS_BYTES) <= shadow_width {
+                    let cur_epoch = ch.epoch;
                     let async_entry = match ch.async_dims.as_mut() {
                         Some(a) => Some(a),
                         None => host.read_back_buffer(Pool::RayReconstruction, 256).map(|buffer| {
                             ch.async_dims.insert(AsyncDims {
                                 buffer,
-                                words: Arc::new(Box::new([0u32; 24])),
+                                words: Arc::new(AsyncWords(std::cell::UnsafeCell::new([0u32; 24]))),
                                 last_frame: 0,
+                                epoch: cur_epoch,
                             })
                         }),
                     };
@@ -312,7 +332,8 @@ fn resolve_filled(
                         && Arc::strong_count(&a.words) == 1
                     {
                         a.last_frame = frame;
-                        let dst_ptr = a.words.as_ptr() as *mut u8;
+                        a.epoch = cur_epoch;
+                        let dst_ptr = a.words.0.get().cast::<u8>();
                         barriers::wait(list, Wait::CopyBefore);
                         // SAFETY: open command list, live buffers, verified offset/length,
                         // `a.words` held alive by `list.hold` until after `read_backs`.
@@ -431,7 +452,7 @@ pub(crate) fn keep(list: &HostList, kind: Kind, resource: usize, dims_buffer: Op
 
     list.keep(&src_copy.texture);
     list.keep(&dst);
-    list.hold(Box::new(token));
+    list.hold(Box::new(token.clone()));
     list.note_gpu_work();
 
     {
@@ -439,6 +460,7 @@ pub(crate) fn keep(list: &HostList, kind: Kind, resource: usize, dims_buffer: Op
         let ch = if kind.is_water() { &mut state.water } else { &mut state.scene };
         ch.latest = Some(Latest {
             texture: dst,
+            token,
             filled,
             frame,
             signed_scene: !kind.is_water(),
@@ -482,6 +504,7 @@ pub(crate) fn latest(list: &HostList, fresh: &std::ops::RangeInclusive<u64>) -> 
             return None;
         }
         list.keep(&l.texture);
+        list.hold(Box::new(l.token.clone()));
         Some(Capture {
             texture: l.texture.clone(),
             filled: l.filled,
@@ -501,6 +524,7 @@ pub(crate) fn reset(keep_frame: Option<u64>) {
         let _ = ch.latest.take_if(|l| Some(l.frame) != keep_frame);
         if keep_frame.is_none() {
             ch.last_dims = None;
+            ch.epoch = ch.epoch.wrapping_add(1);
         }
     }
 }

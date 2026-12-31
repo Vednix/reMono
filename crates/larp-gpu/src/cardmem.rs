@@ -629,6 +629,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .and_then(|h| h.video_memory())
         .map_or(0, |v| mb(v[3]));
     let wddm = governor::line().unwrap_or_default();
+    let geometry_l1_mb = mb(crate::hostmem::card_pool_bytes(Pool::Geometry));
+    let geometry_l0_mb = mb(crate::hostmem::pc_pool_bytes(Pool::Geometry));
+    let copies_l1_mb = mb(crate::hostmem::card_pool_bytes(Pool::Copies));
+    let copies_l0_mb = mb(crate::hostmem::pc_pool_bytes(Pool::Copies));
+    let streamed_l0_mb = mb(crate::texheap::l0_bytes());
+    let physical_tier = physical_vram_tier_for(f.budget).label();
+    let fg_requested = crate::dlssfg::requested();
+    let fg_active = fg_pressure_for(f.budget);
     tracing::info!(
         pools = %pools,
         ram_mb,
@@ -640,6 +648,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         shared_mb,
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
+        physical_tier,
+        fg_requested,
+        fg_active,
+        geometry_l1_mb,
+        geometry_l0_mb,
+        copies_l1_mb,
+        copies_l0_mb,
+        streamed_l0_mb,
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
         at_budget_samples = interval.at_budget,
@@ -743,7 +759,7 @@ fn upscaler_on_for(budget: u64) -> bool {
 /// Start checking for stranded texture memory once sampled use passes the
 /// copy placement cap, or sooner if the card is within 256 MiB of its target.
 /// A copy can still spill earlier because [`may_place`] also counts the
-/// request and placements since the sample. Adapted from Arkenoz's reMono #1008.
+/// request and placements since the sample.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
     compaction_threshold_for(f, upscaler_on_for(f.budget))
 }
@@ -845,32 +861,131 @@ pub fn low_vram_fg_reserved() -> bool {
     })
 }
 
-/// Pure budget-aware check (never calls `figures()` / `LAST.lock()`, safe inside
-/// `Figures::target()` while `LAST` is held): true when Frame Generation is active,
-/// or on a 4 GB-class (`< 5 GiB`) budget whenever `frame_generation != off` was
-/// requested in settings or `LARP_LOW_VRAM_FG=1` is enabled prospectively.
-#[inline]
-pub(crate) fn fg_pressure_for(budget: u64) -> bool {
-    crate::dlssfg::generated_each() > 0
-        || (budget > 0 && budget < SHARE_UNDER && crate::dlssfg::requested())
-        || (budget > 0 && budget < (5 << 30) && low_vram_fg_reserved())
+/// Physical dedicated VRAM capacity class, kept distinct from live DXGI budget
+/// fluctuations so a 6 GB card (6,029 MiB) does not flip into the 4 GB `ultra_tight`
+/// branch when Windows temporarily reports a 4.7–5.0 GiB DXGI budget mid-gameplay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VramTier {
+    Gb4,
+    Gb6,
+    Gb8,
+    Gb10Plus,
 }
 
-/// True when FG VRAM reservation policies should apply: either Frame Generation
-/// is actively running, or on a 4 GB card whenever `frame_generation != off` was
-/// requested or the user opted into `LARP_LOW_VRAM_FG=1`.
+impl VramTier {
+    pub(crate) fn from_bytes(bytes: u64) -> Self {
+        if bytes > 0 && bytes < (5 << 30) {
+            Self::Gb4
+        } else if bytes >= (5 << 30) && bytes < SIX_GB_UNDER {
+            Self::Gb6
+        } else if bytes >= SIX_GB_UNDER && bytes < SHARE_UNDER {
+            Self::Gb8
+        } else {
+            Self::Gb10Plus
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Gb4 => "4gb",
+            Self::Gb6 => "6gb",
+            Self::Gb8 => "8gb",
+            Self::Gb10Plus => "10gb+",
+        }
+    }
+}
+
+/// Whether `fg_pressure_for` uses actual active Frame Generation state instead
+/// of the raw INI `frame_generation` request on >= 6 GB cards
+/// (`LARP_REMONO_FG_ACTIVE_PRESSURE`, default ON, `=0` restores legacy behavior).
+#[inline]
+pub(crate) fn fg_active_pressure_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_FG_ACTIVE_PRESSURE", None))
+}
+
+/// Whether VRAM tier classification uses physical dedicated VRAM (respecting
+/// explicit `--card-budget`) rather than dynamic DXGI budget dips
+/// (`LARP_REMONO_PHYSICAL_VRAM_TIER`, default ON, `=0` restores live DXGI tiering).
+#[inline]
+pub(crate) fn physical_vram_tier_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_PHYSICAL_VRAM_TIER", None))
+}
+
+/// Whether 6 GB cards may conditionally expand `Pool::Geometry` L1 from 448/384 MiB
+/// up to 768/512 MiB when live VRAM and WDDM headroom allow
+/// (`LARP_REMONO_GEOMETRY_HEADROOM`, default ON, `=0` restores v1.3.11 caps).
+#[inline]
+pub(crate) fn geometry_headroom_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_GEOMETRY_HEADROOM", None))
+}
+
+/// Physical dedicated VRAM clamped by explicit `--card-budget` (for simulation).
+pub(crate) fn physical_vram_bytes() -> u64 {
+    let phys = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let asked = ASKED.load(Relaxed);
+    match (phys, asked) {
+        (0, a) => a,
+        (p, 0) => p,
+        (p, a) => p.min(a),
+    }
+}
+
+/// Resolves the VRAM tier for `live_budget`. When `LARP_REMONO_PHYSICAL_VRAM_TIER`
+/// is enabled and physical adapter VRAM is known, classifies by physical VRAM
+/// (respecting `--card-budget`) rather than transient DXGI budget dips.
+#[inline]
+pub(crate) fn physical_vram_tier_for(live_budget: u64) -> VramTier {
+    if physical_vram_tier_enabled() {
+        let phys = physical_vram_bytes();
+        if phys > 0 {
+            return VramTier::from_bytes(phys);
+        }
+    }
+    VramTier::from_bytes(live_budget)
+}
+
+/// Pure budget-aware check (never calls `figures()` / `LAST.lock()`, safe inside
+/// `Figures::target()` while `LAST` is held): true when Frame Generation is
+/// actively generating frames, or on a physical 4 GB-class (`< 5 GiB`) card when
+/// `frame_generation != off` was requested or `LARP_LOW_VRAM_FG=1` is set.
+#[inline]
+pub(crate) fn fg_pressure_for(budget: u64) -> bool {
+    if !fg_active_pressure_enabled() {
+        return crate::dlssfg::generated_each() > 0
+            || (budget > 0 && budget < SHARE_UNDER && crate::dlssfg::requested())
+            || (budget > 0 && budget < (5 << 30) && low_vram_fg_reserved());
+    }
+    let active = (crate::dlssfg::running().is_some() && crate::dlssfg::generated_each() > 0)
+        || (crate::xefg::presents() && crate::xefg::shown_each() > 1);
+    if active {
+        return true;
+    }
+    if budget > 0 && physical_vram_tier_for(budget) == VramTier::Gb4 {
+        return low_vram_fg_reserved() || crate::dlssfg::requested();
+    }
+    false
+}
+
+/// True when FG VRAM reservation policies should apply.
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn fg_pressure_active() -> bool {
-    crate::dlssfg::generated_each() > 0
-        || (ultra_tight_budget() && (low_vram_fg_reserved() || crate::dlssfg::requested()))
+    let budget = effective_budget().unwrap_or(0);
+    fg_pressure_for(budget)
 }
 
-/// True on 4 GB-class GPUs (effective DXGI or `--card-budget` under 5 GiB).
-/// Enables aggressive VRAM conservation (16 MiB texture blocks, 8 MiB geometry
-/// heaps, early copy placement in PC RAM, lower streaming category cap) to stay
-/// near/under the ~3.0 GB usable VRAM ceiling without touching 6+ GB GPUs.
+/// True on 4 GB-class GPUs (physical dedicated VRAM or explicit `--card-budget`
+/// under 5 GiB when `LARP_REMONO_PHYSICAL_VRAM_TIER` is active, else live DXGI budget).
 pub fn ultra_tight_budget() -> bool {
+    if physical_vram_tier_enabled() {
+        let phys = physical_vram_bytes();
+        if phys > 0 {
+            return phys < (5 << 30);
+        }
+    }
     effective_budget().is_some_and(|b| b < (5 << 30))
 }
 
@@ -996,10 +1111,15 @@ const ULTRA_TIGHT_GEOMETRY_CARD_CAP_NO_FG: u64 = 224 << 20;
 const ULTRA_TIGHT_GEOMETRY_CARD_CAP_FG: u64 = 192 << 20;
 /// Preventive local VRAM (`L1`) cap for `Pool::Geometry` on 6 GB (`5..6.25 GiB`) and
 /// 8 GB (`6.25..10 GiB`) discrete GPUs (override via `LARP_REMONO_GEOM_L1_CAP_MB`, `0`
-/// disables): stops unbounded `Geometry` growth (`~1.06–1.12 GiB` on RX 5700 / GTX 1060)
-/// from pushing total VRAM over `target_mb` and triggering `level=2..4` + `kept_mb=0` thrash.
+/// disables): stops unbounded `Geometry` growth from pushing total VRAM over `target_mb`.
+/// When `LARP_REMONO_GEOMETRY_HEADROOM=1` (default), 6 GB cards may expand conditionally
+/// from the conservative `448 / 384 MiB` base up to `768 / 512 MiB` while local VRAM
+/// maintains >= 128 MiB operational margin below `target()` and WDDM governor is clean.
 const SIX_GB_GEOMETRY_CARD_CAP_NO_FG: u64 = 448 << 20;
 const SIX_GB_GEOMETRY_CARD_CAP_FG: u64 = 384 << 20;
+const SIX_GB_GEOMETRY_HEADROOM_CAP_NO_FG: u64 = 768 << 20;
+const SIX_GB_GEOMETRY_HEADROOM_CAP_FG: u64 = 512 << 20;
+const GEOMETRY_HEADROOM_MARGIN: u64 = 128 << 20;
 const MID_VRAM_GEOMETRY_CARD_CAP_NO_FG: u64 = 768 << 20;
 const MID_VRAM_GEOMETRY_CARD_CAP_FG: u64 = 640 << 20;
 
@@ -1133,11 +1253,25 @@ pub(crate) fn geometry_l0_spill_needed_with_governor(
         }
         return f.used >= f.target() || wddm_spill || over_cap;
     }
-    if f.budget >= (5 << 30) && f.budget < SIX_GB_UNDER {
-        let cap = cap_override.unwrap_or(if fg_active {
+    if !ultra_tight && (f.budget < SIX_GB_UNDER || physical_vram_tier_for(f.budget) == VramTier::Gb6) {
+        let base_cap = if fg_active {
             SIX_GB_GEOMETRY_CARD_CAP_FG
         } else {
             SIX_GB_GEOMETRY_CARD_CAP_NO_FG
+        };
+        let cap = cap_override.unwrap_or_else(|| {
+            if geometry_headroom_enabled()
+                && !wddm_tight
+                && f.used.saturating_add(GEOMETRY_HEADROOM_MARGIN) <= f.target()
+            {
+                if fg_active {
+                    SIX_GB_GEOMETRY_HEADROOM_CAP_FG
+                } else {
+                    SIX_GB_GEOMETRY_HEADROOM_CAP_NO_FG
+                }
+            } else {
+                base_cap
+            }
         });
         let over_cap = cap > 0 && geometry_card_bytes >= cap;
         return f.used >= f.target() || wddm_spill || over_cap;
@@ -1242,12 +1376,13 @@ pub(crate) fn should_spill_streamed_l0() -> bool {
         return false;
     }
     let Some(f) = live_figures() else { return false };
-    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    let tier = physical_vram_tier_for(f.budget);
+    let ultra = tier == VramTier::Gb4;
     if mode == Some(true) {
         return f.budget != 0 && f.used >= f.target();
     }
     let fg = fg_pressure_for(f.budget);
-    let streamed_heaps = if ultra || f.budget < SHARE_UNDER {
+    let streamed_heaps = if ultra || f.budget < SHARE_UNDER || tier != VramTier::Gb10Plus {
         crate::texheap::bytes().map_or(0, |[heaps, _]| heaps)
     } else {
         0
@@ -1262,7 +1397,7 @@ pub(crate) fn should_spill_geometry_l0() -> bool {
         return false;
     }
     let Some(f) = live_figures() else { return false };
-    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    let ultra = physical_vram_tier_for(f.budget) == VramTier::Gb4;
     let geom_card = crate::hostmem::card_pool_bytes(crate::hostmem::Pool::Geometry);
     geometry_l0_spill_needed_with_governor(
         f,
@@ -1281,7 +1416,7 @@ pub(crate) fn should_spill_texture_object_l0() -> bool {
         return false;
     }
     let Some(f) = live_figures() else { return false };
-    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    let ultra = physical_vram_tier_for(f.budget) == VramTier::Gb4;
     texture_object_l0_spill_needed(f, ultra, fg_pressure_for(f.budget))
 }
 
@@ -1292,9 +1427,16 @@ pub(crate) fn should_spill_copies_l0(size: u64) -> bool {
         return false;
     }
     let Some(f) = live_figures() else { return false };
-    let ultra = f.budget > 0 && f.budget < (5 << 30);
+    let tier = physical_vram_tier_for(f.budget);
+    let ultra = tier == VramTier::Gb4;
     let fg = fg_pressure_for(f.budget);
-    let cap = effective_copies_cap_for(f.budget, ultra, fg, copies_cap_override_bytes());
+    let tier_budget = match tier {
+        VramTier::Gb4 => f.budget.min((4 << 30) + (512 << 20)),
+        VramTier::Gb6 => f.budget.max(5 << 30).min(SIX_GB_UNDER - 1),
+        VramTier::Gb8 => f.budget.max(SIX_GB_UNDER).min(SHARE_UNDER - 1),
+        VramTier::Gb10Plus => f.budget.max(SHARE_UNDER),
+    };
+    let cap = effective_copies_cap_for(tier_budget, ultra, fg, copies_cap_override_bytes());
     if cap > 0 {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -1833,9 +1975,21 @@ mod tests {
         assert!(!copies_l0_spill_needed_with_pool(g6_low, 16 << 20, 352 << 20, false, false));
         assert!(copies_l0_spill_needed_with_pool(g6_low, 16 << 20, 384 << 20, false, false));
         assert!(copies_l0_spill_needed_with_pool(g6_low, 16 << 20, 320 << 20, false, true));
-        assert!(!geometry_l0_spill_needed_with_pool(g6_low, 400 << 20, false, false));
-        assert!(geometry_l0_spill_needed_with_pool(g6_low, 448 << 20, false, false));
-        assert!(geometry_l0_spill_needed_with_pool(g6_low, 384 << 20, false, true));
+        // With `LARP_REMONO_GEOMETRY_HEADROOM` (default ON), 6 GB cards with >= 128 MiB
+        // margin below `target()` (`g6_low`) expand Geometry L1 up to 768 MiB (FG OFF)
+        // and 512 MiB (FG ON), falling back to 448 / 384 MiB once close to `target()`.
+        assert!(!geometry_l0_spill_needed_with_pool(g6_low, 448 << 20, false, false));
+        assert!(!geometry_l0_spill_needed_with_pool(g6_low, 700 << 20, false, false));
+        assert!(geometry_l0_spill_needed_with_pool(g6_low, 768 << 20, false, false));
+        assert!(!geometry_l0_spill_needed_with_pool(g6_low, 384 << 20, false, true));
+        assert!(geometry_l0_spill_needed_with_pool(g6_low, 512 << 20, false, true));
+        let g6_near_target = Figures { used: g6_low.target().saturating_sub(64 << 20), ..g6_low };
+        assert!(geometry_l0_spill_needed_with_pool(g6_near_target, 448 << 20, false, false));
+        assert!(geometry_l0_spill_needed_with_pool(g6_near_target, 384 << 20, false, true));
+        assert_eq!(VramTier::from_bytes(4 << 30), VramTier::Gb4);
+        assert_eq!(VramTier::from_bytes(6029 << 20), VramTier::Gb6);
+        assert_eq!(VramTier::from_bytes(8192 << 20), VramTier::Gb8);
+        assert_eq!(VramTier::from_bytes(16 << 30), VramTier::Gb10Plus);
         assert!(!streamed_l0_spill_needed_with_pool(g6_low, 768 << 20, false, false));
         assert!(streamed_l0_spill_needed_with_pool(g6_85, 768 << 20, false, false));
         assert!(streamed_l0_spill_needed_with_pool(g6_85, 640 << 20, false, true));

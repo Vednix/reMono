@@ -1164,6 +1164,10 @@ fn fg_extra_input_lag_scales_with_multiplier_and_frametime() {
             if let Some(power) = s.power_w {
                 let near_limit = s.limit_w.is_some_and(|limit| limit > 0.0 && power >= limit * 0.98);
                 let value = match s.limit_w {
+                    Some(limit) if limit > 0.0 => {
+                        let pct = (power / limit * 100.0).clamp(0.0, 999.0);
+                        format!("{power:.0} / {limit:.0} W ({pct:.0}%)")
+                    }
                     Some(limit) => format!("{power:.0} / {limit:.0} W"),
                     None => format!("{power:.0} W"),
                 };

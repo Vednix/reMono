@@ -1324,8 +1324,46 @@ pub(crate) fn mesh_emu_before_cs(list: &HostList, ring: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
+/// Batched enhanced buffer barrier transitioning ring slabs selected by
+/// `sync_mask` from prior Index/Vertex/Compute use back to Compute UAV write.
+pub(crate) fn mesh_emu_before_cs_mask(
+    list: &HostList,
+    slabs: &[crate::mesh_emu::RingSlab],
+    sync_mask: u32,
+) {
+    if sync_mask == 0 {
+        return;
+    }
+    crate::mesh_emu::note_ring_barrier();
+    let mut batch = [Buffer {
+        sync: [SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 32];
+    let mut count = 0usize;
+    let mut mask = sync_mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(slab) = slabs.get(idx) {
+            batch[count].resource = slab.resource.as_raw();
+            count += 1;
+            if count == batch.len() {
+                record_buffers(list, &batch[..count]);
+                count = 0;
+            }
+        }
+    }
+    if count > 0 {
+        record_buffers(list, &batch[..count]);
+    }
+}
+
 /// Batched enhanced buffer barrier transitioning up to 32 distinct ring slabs
 /// from prior Index/Vertex/Compute use back to Compute UAV write in a single call.
+#[allow(dead_code)]
 pub(crate) fn mesh_emu_before_cs_batch(list: &HostList, slabs: &[crate::mesh_emu::RingSlab]) {
     crate::mesh_emu::note_ring_barrier();
     let mut batch = [Buffer {
@@ -1432,6 +1470,58 @@ pub(crate) fn mesh_emu_cs_to_vs_batch(list: &HostList, slabs: &[crate::mesh_emu:
 /// indirect fetches (`clamp_after_batch`), and the wave's slabs from the last
 /// wave's reads (and writes) to this wave's compute writes
 /// (`mesh_emu_before_cs_batch`).
+/// Single combined wave-begin barrier for slabs selected by `sync_mask`.
+pub(crate) fn mesh_emu_wave_begin_mask(
+    list: &HostList,
+    helper: &[*mut std::ffi::c_void],
+    slabs: &[crate::mesh_emu::RingSlab],
+    sync_mask: u32,
+) {
+    if sync_mask == 0 {
+        if !helper.is_empty() {
+            clamp_after_batch(list, helper);
+        }
+        return;
+    }
+    crate::mesh_emu::note_ring_barrier();
+    const MOST: usize = 16 + crate::mesh_emu::MAX_SLABS;
+    let none = Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX };
+    let mut batch = [none; MOST];
+    let mut count = 0usize;
+    for &res in helper.iter().take(16) {
+        batch[count] = Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource: res,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if helper.len() > 16 {
+        clamp_after_batch(list, &helper[16..]);
+    }
+    let mut mask = sync_mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(slab) = slabs.get(idx) {
+            batch[count] = Buffer {
+                sync: [SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                resource: slab.resource.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            };
+            count += 1;
+        }
+    }
+    if count > 0 {
+        record_buffers(list, &batch[..count]);
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn mesh_emu_wave_begin(
     list: &HostList,
     helper: &[*mut std::ffi::c_void],

@@ -35,6 +35,8 @@ pub(crate) enum Kind {
     Shaders,
     /// GPU saturated while hitting power / TDP limit.
     GpuPower,
+    /// GPU engine reports >= 90% busy while drawing well below TDP (memory/PCIe/barrier stall).
+    GpuStall,
     Gpu,
     /// Another background app is stealing >= 20% PC CPU while CPU-bound.
     BgCpu,
@@ -108,6 +110,15 @@ const SHARED_VRAM_HEAVY_SPILL: u64 = 2048 << 20;
 const RAM_LOW_BYTES: u64 = 1_200 << 20;
 const COMMIT_HIGH_PCT: f32 = 92.0;
 const BG_CPU_DELTA: f32 = 20.0;
+
+const GPU_STALL_MAX_TDP_RATIO: f32 = 0.68;
+const GPU_STALL_MIN_LIMIT_W: f32 = 40.0;
+
+#[inline]
+fn gpu_stall_detect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_GPU_STALL_DETECT", None))
+}
 
 /// One reading, from the figures of this moment alone.
 pub(crate) fn classify(r: &Readings) -> Kind {
@@ -188,7 +199,18 @@ pub(crate) fn classify(r: &Readings) -> Kind {
         }
     }
     if gpu >= GPU_BOUND {
-        return if r.gpu_power_throttle { Kind::GpuPower } else { Kind::Gpu };
+        if r.gpu_power_throttle {
+            return Kind::GpuPower;
+        }
+        if gpu_stall_detect_enabled()
+            && let (Some(w), Some(lim)) = (r.gpu_power_w, r.gpu_limit_w)
+            && lim >= GPU_STALL_MIN_LIMIT_W
+            && w > 5.0
+            && (w / lim) < GPU_STALL_MAX_TDP_RATIO
+        {
+            return Kind::GpuStall;
+        }
+        return Kind::Gpu;
     }
     if let (Some(own), Some(pc)) = (r.own_cpu, r.pc)
         && pc >= 65.0
@@ -342,6 +364,20 @@ pub(super) fn describe(kind: Kind, r: &Readings, pt: bool) -> (String, PerfTone,
                 val,
                 PerfTone::Warn,
                 tr("GPU hitting power/TDP limit.", "GPU no limite de energia/TDP."),
+            )
+        }
+        Kind::GpuStall => {
+            let val = match (r.gpu_power_w, r.gpu_limit_w) {
+                (Some(w), Some(lim)) if lim > 0.0 => format!("GPU STALL ({:.0}% TDP)", (w / lim * 100.0).clamp(0.0, 100.0)),
+                _ => "GPU STALL".into(),
+            };
+            (
+                val,
+                PerfTone::Warn,
+                tr(
+                    "GPU waiting on PCIe/barriers (below TDP).",
+                    "GPU em espera (PCIe/barreiras, abaixo do TDP).",
+                ),
             )
         }
         Kind::BgCpu => {
@@ -611,6 +647,7 @@ mod tests {
             Kind::VramSpill,
             Kind::Vram,
             Kind::GpuPower,
+            Kind::GpuStall,
             Kind::Gpu,
             Kind::BgCpu,
             Kind::Cpu,
@@ -623,5 +660,22 @@ mod tests {
             assert!(tip.is_some_and(|t| t.len() <= 48), "{kind:?}: {tip:?}");
             assert_ne!(tip, describe(kind, &r, true).2);
         }
+    }
+
+    #[test]
+    fn gpu_stall_detected_when_busy_but_far_below_tdp() {
+        let mut r = base();
+        r.gpu = Some(99.0);
+        r.gpu_power_w = Some(64.0);
+        r.gpu_limit_w = Some(120.0);
+        assert_eq!(classify(&r), Kind::GpuStall);
+        let (val, _, _) = describe(Kind::GpuStall, &r, true);
+        assert!(val.contains("53% TDP"), "unexpected label: {val}");
+
+        // Near full TDP reports normal GPU bound (or GpuPower if power-throttled).
+        r.gpu_power_w = Some(112.0);
+        assert_eq!(classify(&r), Kind::Gpu);
+        r.gpu_power_throttle = true;
+        assert_eq!(classify(&r), Kind::GpuPower);
     }
 }

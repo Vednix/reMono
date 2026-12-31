@@ -2,6 +2,24 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## Legacy 1.4.0 (included in 2.0.8)
+
+**Legacy Engine Performance, 6 GB VRAM Residency, F9 GPU Stall Diagnostics, F10 Mouse-Close Fix & Fresh Multi-Scenario PGO** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation**, MSVC `x86-64-v3` Fat-LTO+PGO with freshly collected `1.58T`-count multi-scenario profile, `0` MinGW DLLs).
+
+### Legacy D3D12.X Engine (`engines/legacy/reMono.exe` — `v1.4.0`)
+- **VRAM Residency & 6 GB Stability Refinements (`LARP_REMONO_PHYSICAL_VRAM_TIER`, `LARP_REMONO_FG_ACTIVE_PRESSURE`, `LARP_REMONO_GEOMETRY_HEADROOM`, `LARP_REMONO_GEOMETRY_LOCAL_REUSE`):**
+  - Separates physical dedicated VRAM tiering from transient DXGI budget fluctuations, avoids applying Frame Generation memory caps when Frame Generation is not actively running on `≥6 GB` cards, expands conditional local Geometry residency up to `768 MiB` (FG OFF) / `512 MiB` (FG ON) while WDDM headroom allows, and prioritizes local VRAM heap reuse before falling back to shared memory.
+  - Adds per-pool L1/L0 residency fields to periodic memory summaries and fixes the 5-second telemetry frame-window divisor.
+- **CPU Scheduling, Command Pool & Mesh Emulation Refinements (`LARP_REMONO_AUX_LIST_POOL`, `LARP_REMONO_THIN_BATCH_INDEX`, `LARP_REMONO_MESH_SKIP_EMPTY_FLUSH`, `LARP_REMONO_MESH_DIRTY_SLABS`):**
+  - Improves auxiliary command-list recycling, reduces batch-scan lock hold time, avoids redundant wave flushes on masked draws, hardens indirect arena bounds and atomic allocation safety, and adds opt-in selective dirty-slab synchronization (`=1`).
+- **Ray Reconstruction & Frame Generation Stability:**
+  - Hardens hit-distance readback lifetime/generation handling, adds token-tracked descriptor retirement for specular motion vectors, fixes `dlssg_rearm()` reset signaling, and supports opt-in non-NVIDIA Streamline hosting (`LARP_STREAMLINE_ANY_VENDOR=1`) for universal ANR/OptiScaler compatibility.
+- **Overlay & UX Parity (`F9`, `F10`, Boot Curtain):**
+  - Adds **`GPU STALL (% TDP)`** detection (`LARP_REMONO_GPU_STALL_DETECT`) and live `% TDP` readout to the F9 Advanced overlay to distinguish memory/PCIe stalls from true compute saturation.
+  - Adds the embedded 32×32 official reMono emblem to the F9 `Mini` capsule (matching Modern `v2.0.x`).
+  - Fixes mouse-capture retention when closing the F10 menu via the `X` button, outside click, or right-click.
+  - Auto-dismisses the `sunset.rgb` boot curtain once 3D world rendering is active.
+
 ## 2.0.1
 
 **First-Boot Auto-Hardware & CPU-Aware FPS Cap, Faster Ultra-Fast Shader Prep (~6k + Prologue Seed) with Smoothed ETA, Official Logo on F9 Mini Overlay (Default ON), and Legacy-Style Lateral F10 Simple Sidebar.**

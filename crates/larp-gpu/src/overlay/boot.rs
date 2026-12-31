@@ -349,6 +349,25 @@ fn finish_now() {
     super::take_away(Place::Start);
     super::copy::release_boot();
 }
+
+/// Auto-dismisses the `sunset.rgb` boot curtain once the 3D world is actively
+/// rendering (`> 500` draws/frame for 3 consecutive frames), preventing the
+/// splash from ever staying stuck on top of VIrage or skip-intro launches.
+pub(crate) fn note_world_draws(draws: u64) {
+    if DONE.load(Acquire) {
+        return;
+    }
+    static STREAK: AtomicU64 = AtomicU64::new(0);
+    if draws > 500 {
+        if STREAK.fetch_add(1, Relaxed) + 1 >= 3 {
+            tracing::info!(draws, "boot: 3D world active; auto-dismissing boot curtain");
+            MENU.store(true, Release);
+            finish_now();
+        }
+    } else {
+        STREAK.store(0, Relaxed);
+    }
+}
 pub(crate) fn progress(made: u64, total: u64, drained: bool) {
     let [fresh, loaded, _, _] = crate::pipeline::host_counts();
     CACHED.store(loaded > fresh, Relaxed);

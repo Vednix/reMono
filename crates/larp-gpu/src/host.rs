@@ -2505,12 +2505,15 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             amd_strict_fp = larp_shader::emit::amd_strict_fp(),
             "host device: selected hardware adapter"
         );
-        if nvidia {
+        let streamline_any_vendor = crate::streamline::any_vendor_enabled();
+        if nvidia || streamline_any_vendor {
             if usage.needs_streamline(crate::xefg::forced()) {
                 crate::streamline::init(&device);
             }
             #[cfg(feature = "aftermath")]
-            crate::aftermath::initialize(&device);
+            if nvidia {
+                crate::aftermath::initialize(&device);
+            }
         }
         // Optional D3D12 background shader re-optimization control (`LARP_D3D_BG_WORK`).
         // By default, D3D12 Background Threads can burn 2+ CPU cores in `nvgpucomp64.dll`
@@ -8777,19 +8780,33 @@ impl Host {
         self.small_list_for(false)
     }
 
+    fn aux_list_pool_outside_lock() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_AUX_LIST_POOL", None))
+    }
+
     fn small_list_for(&self, compute: bool) -> Option<Small> {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut retired = Vec::new();
         let kept = {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let defer_drop = Self::aux_list_pool_outside_lock();
             // Those whose submission has finished give their allocators back.
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if defer_drop {
+                    if let Some(l) = lease.take() {
+                        retired.push(l);
+                    }
+                } else {
+                    *lease = None;
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(retired);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(kind)?,
@@ -9248,14 +9265,23 @@ impl Host {
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut retired = Vec::new();
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let defer_drop = Self::aux_list_pool_outside_lock();
             // Those whose submission has finished give their allocators back.
             for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if defer_drop {
+                    if let Some(l) = lease.take() {
+                        retired.push(l);
+                    }
+                } else {
+                    *lease = None;
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(retired);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
@@ -16743,6 +16769,8 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// Total frames presented since the last 5-second `logged` report window.
+    report_frames: u64,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -16773,6 +16801,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            report_frames: 0,
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
@@ -16832,6 +16861,7 @@ impl Meter {
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         crate::overlay::perf::note_world_draws(frame_draws);
+        crate::overlay::boot::note_world_draws(frame_draws);
         let thresh = hitch_threshold_us();
         let [copies, back] = if thresh != 0 {
             [
@@ -16907,6 +16937,7 @@ impl Meter {
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        self.report_frames = self.report_frames.saturating_add(u64::from(self.frames));
         if crate::overlay::perf::job_profile() {
             crate::framewaits::job_report(self.frames, elapsed);
         }
@@ -17103,8 +17134,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let report_frames = std::mem::take(&mut self.report_frames).max(1) as f64;
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(report_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -17117,9 +17149,9 @@ impl Meter {
             );
             {
                 use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 let merge: [f64; 4] =
-                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                      PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -17153,11 +17185,11 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
+            crate::made::log(report_frames);
+            crate::allocators::log(report_frames);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {

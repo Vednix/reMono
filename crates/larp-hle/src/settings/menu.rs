@@ -749,7 +749,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     if dirty && s.menu.open {
         show(s);
     }
-    true
+    s.menu.open || s.menu.swallow
 }
 
 fn switch_page(s: &mut State, new_page: usize) {
@@ -1186,6 +1186,7 @@ fn process_mouse_events(s: &mut State) -> bool {
                     dirty = true;
                 } else {
                     close(s);
+                    s.menu.swallow = false;
                     return false;
                 }
             }
@@ -1250,6 +1251,7 @@ fn process_mouse_events(s: &mut State) -> bool {
                 match hit {
                     MenuHit::Close | MenuHit::Outside => {
                         close(s);
+                        s.menu.swallow = false;
                         return false;
                     }
                     MenuHit::ModeSimple => {

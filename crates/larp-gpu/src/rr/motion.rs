@@ -10,7 +10,7 @@
 //! Default ON when Ray Reconstruction is active; opt out with
 //! `LARP_REMONO_RR_SPEC_MV=0`.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -37,6 +37,7 @@ struct Target {
 
 struct Ring {
     heap: ID3D12DescriptorHeap,
+    tokens: [Arc<()>; RING_SLOTS],
     next: usize,
 }
 
@@ -139,7 +140,7 @@ fn ensure_target(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource
     Ok(tex)
 }
 
-fn next_heap_slot(device: &ID3D12Device) -> Result<(ID3D12DescriptorHeap, usize), String> {
+fn next_heap_slot(device: &ID3D12Device) -> Result<(ID3D12DescriptorHeap, usize, Arc<()>), String> {
     let mut guard = RING.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -151,12 +152,20 @@ fn next_heap_slot(device: &ID3D12Device) -> Result<(ID3D12DescriptorHeap, usize)
         // SAFETY: plain shader-visible descriptor heap creation.
         let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }
             .map_err(|e| format!("RR spec-mv heap failed: {e}"))?;
-        *guard = Some(Ring { heap, next: 0 });
+        let tokens = std::array::from_fn(|_| Arc::new(()));
+        *guard = Some(Ring { heap, tokens, next: 0 });
     }
     let ring = guard.as_mut().unwrap();
-    let slot = ring.next % RING_SLOTS;
-    ring.next = ring.next.wrapping_add(1);
-    Ok((ring.heap.clone(), slot))
+    // Prefer the first ring slot whose prior GPU submission has retired (`strong_count == 1`).
+    for i in 0..RING_SLOTS {
+        let idx = (ring.next + i) % RING_SLOTS;
+        if Arc::strong_count(&ring.tokens[idx]) == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            ring.next = (idx + 1) % RING_SLOTS;
+            return Ok((ring.heap.clone(), idx, ring.tokens[idx].clone()));
+        }
+    }
+    Err("RR spec-mv descriptor ring saturated (all 16 slots in flight)".to_owned())
 }
 
 fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -293,7 +302,7 @@ pub(super) fn record(
     let host = crate::host::host()?;
     let pipe = pipeline(&host.device).ok()?;
     let out = ensure_target(&host.device, size).ok()?;
-    let (heap, slot) = next_heap_slot(&host.device).ok()?;
+    let (heap, slot, slot_token) = next_heap_slot(&host.device).ok()?;
 
     let aspect = (size[0] as f32 / size[1].max(1) as f32).max(0.1);
     let cur_lens = view.and_then(|v| {
@@ -358,6 +367,7 @@ pub(super) fn record(
     list.keep(hit);
     list.keep(&out);
     list.keep(&heap);
+    list.hold(Box::new(slot_token));
     list.note_gpu_work();
 
     // `out` rests in NON_PIXEL_SHADER_RESOURCE; transition to UAV -> dispatch -> NON_PIXEL_SHADER_RESOURCE.

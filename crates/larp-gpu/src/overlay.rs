@@ -919,10 +919,15 @@ fn mini_strip(panel: &Panel, k: f32) -> Option<FloatingPicture> {
     }
 
     // Modern reMono Mini LARP top bar pill: sleek translucent neon-glass capsule
-    // (`108 FPS (54 Native) | 18.5 ms | 1% 34`), anchored cleanly at top-right/top-left.
+    // (`[logo] 108 FPS (54 Native) | 18.5 ms | 1% 34`), anchored cleanly at top-right/top-left.
+    const MINI_ICON_RGBA: &[u8] = include_bytes!("overlay/remono_mini_icon.rgba");
+    const MINI_ICON_DIM: usize = 32;
     let spans = &panel.rows.first()?.spans;
-    let pad_x: f32 = 12.0;
-    let mut measure_x = pad_x;
+    let show_logo = spans.iter().any(|s| s.text == "FPS");
+    let pad_x: f32 = if show_logo { 10.0 } else { 12.0 };
+    let icon_v: f32 = 20.0;
+    let icon_gap: f32 = 8.0;
+    let mut measure_x = pad_x + if show_logo { icon_v + icon_gap } else { 0.0 };
     for (idx, span) in spans.iter().enumerate() {
         if idx > 0 {
             measure_x += if span.text == "|" || spans[idx - 1].text == "|" { 7.5 } else { 4.5 };
@@ -960,7 +965,64 @@ fn mini_strip(panel: &Panel, k: f32) -> Option<FloatingPicture> {
     pill.fill_gradient_h(6.0 * k, 0.5 * k, (width as f32 - 12.0 * k).max(1.0), 1.8 * k, CYAN, PINK, 0.92);
     pill.stroke_rounded_rect(0.0, 0.0, width as f32, height as f32, r, 1.0 * k, BORDER, BORDER, 0.22);
 
-    let mut x = pad_x;
+    if show_logo && MINI_ICON_RGBA.len() == MINI_ICON_DIM * MINI_ICON_DIM * 4 {
+        let size_px = icon_v * k;
+        let dst_x = pad_x * k;
+        let dst_y = ((height as f32 - size_px) * 0.5).max(1.0);
+        let x0 = dst_x.floor().max(0.0) as u32;
+        let y0 = dst_y.floor().max(0.0) as u32;
+        let x1 = (dst_x + size_px).ceil().min(pill.w as f32) as u32;
+        let y1 = (dst_y + size_px).ceil().min(pill.h as f32) as u32;
+        let inv = (MINI_ICON_DIM as f32 - 1.0) / (size_px - 1.0).max(1.0);
+        let sample = |sx: usize, sy: usize, ch: usize| -> f32 {
+            MINI_ICON_RGBA[(sy * MINI_ICON_DIM + sx) * 4 + ch] as f32
+        };
+        for py in y0..y1 {
+            let fy = ((py as f32 - dst_y) * inv).clamp(0.0, (MINI_ICON_DIM - 1) as f32);
+            let sy0 = fy.floor() as usize;
+            let sy1 = (sy0 + 1).min(MINI_ICON_DIM - 1);
+            let ty = fy - sy0 as f32;
+            for px in x0..x1 {
+                let fx = ((px as f32 - dst_x) * inv).clamp(0.0, (MINI_ICON_DIM - 1) as f32);
+                let sx0 = fx.floor() as usize;
+                let sx1 = (sx0 + 1).min(MINI_ICON_DIM - 1);
+                let tx = fx - sx0 as f32;
+                let w00 = (1.0 - tx) * (1.0 - ty);
+                let w10 = tx * (1.0 - ty);
+                let w01 = (1.0 - tx) * ty;
+                let w11 = tx * ty;
+                let a = (sample(sx0, sy0, 3) * w00
+                    + sample(sx1, sy0, 3) * w10
+                    + sample(sx0, sy1, 3) * w01
+                    + sample(sx1, sy1, 3) * w11)
+                    / 255.0;
+                if a <= 0.01 {
+                    continue;
+                }
+                let r = (sample(sx0, sy0, 0) * w00
+                    + sample(sx1, sy0, 0) * w10
+                    + sample(sx0, sy1, 0) * w01
+                    + sample(sx1, sy1, 0) * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = (sample(sx0, sy0, 1) * w00
+                    + sample(sx1, sy0, 1) * w10
+                    + sample(sx0, sy1, 1) * w01
+                    + sample(sx1, sy1, 1) * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (sample(sx0, sy0, 2) * w00
+                    + sample(sx1, sy0, 2) * w10
+                    + sample(sx0, sy1, 2) * w01
+                    + sample(sx1, sy1, 2) * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                pill.fill_rect(px as f32, py as f32, 1.0, 1.0, [r, g, b], a);
+            }
+        }
+    }
+
+    let mut x = pad_x + if show_logo { icon_v + icon_gap } else { 0.0 };
     for (idx, span) in spans.iter().enumerate() {
         if idx > 0 {
             x += if span.text == "|" || spans[idx - 1].text == "|" { 7.5 } else { 4.5 };

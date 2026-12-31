@@ -618,10 +618,26 @@ pub(crate) fn est_packed_indirect_bytes(slot: u32, group_bytes: u32, arena_cap: 
     est_packed_indirect_bytes_mode(seen, avg_enc, group_bytes, arena_cap, mult, ewma_enabled(), mesh_no_overflow_enabled())
 }
 
+/// Maximum groups admitted by the Mode 4 GPU-packed arena helper for `arena_cap`
+/// and `group_bytes`, matching the exact HLSL vertex-header subtraction (`g_vtx`).
+#[inline]
+pub(crate) fn packed_max_groups_for(arena_cap: u64, group_bytes: u32) -> u32 {
+    let gb = u64::from(group_bytes);
+    if gb <= 1536 {
+        return 0;
+    }
+    let g_vtx = gb - 1536;
+    if arena_cap <= g_vtx {
+        return 0;
+    }
+    let raw = (arena_cap - g_vtx) / gb;
+    raw.saturating_sub(1).min(u64::from(MAX_DISPATCH_GROUPS)) as u32
+}
+
 /// Whether `slot`'s largest observed indirect group count fits in one GPU-packed
 /// arena window of `arena_cap` bytes.
 pub(crate) fn fits_single_packed_arena(slot: u32, group_bytes: u32, arena_cap: u64) -> bool {
-    let max_g = max_groups_for(arena_cap, group_bytes);
+    let max_g = packed_max_groups_for(arena_cap, group_bytes);
     if max_g == 0 {
         return false;
     }
@@ -653,15 +669,37 @@ pub(crate) fn indirect_windows(capacity: u64, group_bytes: u32, slot: u32) -> (u
 /// - `next_slab`: cyclic start slab for the following wave on this list.
 /// - `next_clean_mask`: clean bitmask after this wave completes (all slabs synced if
 ///   `needs_vs_sync`, minus `used_mask` which this wave's VS will read).
-pub(crate) fn wave_slab_plan(
+/// Whether pre-CS ring barriers synchronize only the dirty slabs touched by
+/// this wave (`used_mask & !clean_mask`) instead of all slabs in the ring
+/// (`LARP_REMONO_MESH_DIRTY_SLABS=1`, default OFF pending A/B validation).
+#[inline]
+pub(crate) fn dirty_slabs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_REMONO_MESH_DIRTY_SLABS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("reMono (LARP_REMONO_MESH_DIRTY_SLABS): selective dirty-slab pre-CS barriers enabled");
+        }
+        on
+    })
+}
+
+/// Extended wave slab plan returning `(used_mask, sync_mask, next_slab, next_clean_mask)`.
+/// When `dirty_only` is true, `sync_mask` contains only `used_mask & !clean_mask` and
+/// only those slabs become clean before removing `used_mask`; otherwise all slabs are
+/// synchronized when any used slab is dirty.
+pub(crate) fn wave_slab_plan_ex(
     start_slab: usize,
     used_count: usize,
     slabs_len: usize,
     clean_mask: u32,
-) -> (u32, bool, usize, u32) {
+    dirty_only: bool,
+) -> (u32, u32, usize, u32) {
     let n = slabs_len.min(MAX_SLABS);
     if n == 0 || used_count == 0 {
-        return (0, false, 0, clean_mask);
+        return (0, 0, 0, clean_mask);
     }
     let start = start_slab % n;
     let count = used_count.min(n);
@@ -670,11 +708,28 @@ pub(crate) fn wave_slab_plan(
         used_mask |= 1u32 << ((start + k) % n);
     }
     let all_mask = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-    let needs_vs_sync = (used_mask & !clean_mask) != 0;
-    let base_clean = if needs_vs_sync { all_mask } else { clean_mask & all_mask };
-    let next_clean_mask = base_clean & !used_mask;
+    let dirty_used = used_mask & !clean_mask;
+    let (sync_mask, next_clean_mask) = if dirty_only {
+        (dirty_used, ((clean_mask & all_mask) | dirty_used) & !used_mask)
+    } else if dirty_used != 0 {
+        (all_mask, all_mask & !used_mask)
+    } else {
+        (0, (clean_mask & all_mask) & !used_mask)
+    };
     let next_slab = (start + count) % n;
-    (used_mask, needs_vs_sync, next_slab, next_clean_mask)
+    (used_mask, sync_mask, next_slab, next_clean_mask)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn wave_slab_plan(
+    start_slab: usize,
+    used_count: usize,
+    slabs_len: usize,
+    clean_mask: u32,
+) -> (u32, bool, usize, u32) {
+    let (used_mask, sync_mask, next_slab, next_clean_mask) =
+        wave_slab_plan_ex(start_slab, used_count, slabs_len, clean_mask, false);
+    (used_mask, sync_mask != 0, next_slab, next_clean_mask)
 }
 
 /// Places `count` windows of `bytes` each after `cursor` (slab, byte offset)
@@ -956,7 +1011,23 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint sum = direct_cursor + excl;
             off = (sum < direct_cursor || sum > sat_cap) ? sat_cap : sum;
         } else if (i < input_records && need > 0u) {
-            arena_meta.InterlockedAdd(arena_cap + 8192u, need, off);
+            // Saturating CAS allocation prevents 32-bit cursor wrap under repeated oversized draws.
+            uint sat_cap = arena_cap + 256u;
+            uint cur = arena_meta.Load(arena_cap + 8192u);
+            [allow_uav_condition] for (;;) {
+                if (cur > arena_cap || need > (arena_cap - cur)) {
+                    off = sat_cap;
+                    break;
+                }
+                uint next_cur = cur + need;
+                uint prev = 0u;
+                arena_meta.InterlockedCompareExchange(arena_cap + 8192u, cur, next_cur, prev);
+                if (prev == cur) {
+                    off = cur;
+                    break;
+                }
+                cur = prev;
+            }
         }
 
         if (i >= input_records) return;

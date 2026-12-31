@@ -185,6 +185,12 @@ pub(crate) fn card_pool_bytes(pool: Pool) -> u64 {
     BYTES[pool as usize][Place::Card as usize].load(Ordering::Relaxed)
 }
 
+/// Lock-free instantaneous bytes held in PC/shared memory (`Place::Pc`) for `pool`.
+#[inline]
+pub(crate) fn pc_pool_bytes(pool: Pool) -> u64 {
+    BYTES[pool as usize][Place::Pc as usize].load(Ordering::Relaxed)
+}
+
 /// Lock-free instantaneous bytes held in local card memory (`Place::Card`) across
 /// all tracked non-streamed layer pools plus free space inside `crate::heaps`.
 /// Used by `cardmem` to detect large world-load bursts between DXGI samples.

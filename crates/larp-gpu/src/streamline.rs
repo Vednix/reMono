@@ -354,6 +354,19 @@ fn api() -> Option<&'static Api> {
     API.get()?.as_ref().ok()
 }
 
+/// Opt-in (`LARP_STREAMLINE_ANY_VENDOR=1`) allowing Streamline & NGX/DLSS
+/// hooks on non-NVIDIA adapters (e.g. ANR + OptiScaler with `Dxgi=false` and
+/// `StreamlineSpoofing=true`) without spoofing DXGI or breaking AMD/Intel
+/// hardware workarounds and shader caches.
+pub(crate) fn any_vendor_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_STREAMLINE_ANY_VENDOR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// For the settings menu and the log: why Streamline is not set up, if it
 /// is not.
 pub fn status() -> Option<String> {
@@ -1019,16 +1032,16 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
 pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
-    dlssg_with_retain(on, count, true)
+    dlssg_with_retain(on, count, true, false)
 }
 
 /// Switches DLSS-G off AND releases its VRAM resources (~300 MB at 1440p)
 /// when the player turns frame generation off or selects another generator.
 pub(crate) fn dlssg_off_release() -> Option<u32> {
-    dlssg_with_retain(false, 1, false)
+    dlssg_with_retain(false, 1, false, false)
 }
 
-fn dlssg_with_retain(on: bool, count: u32, retain_when_off: bool) -> Option<u32> {
+fn dlssg_with_retain(on: bool, count: u32, retain_when_off: bool, force: bool) -> Option<u32> {
     let api = api()?;
     let requested = count.max(1);
     let effective = if on {
@@ -1038,13 +1051,13 @@ fn dlssg_with_retain(on: bool, count: u32, retain_when_off: bool) -> Option<u32>
         requested
     };
     let prev = GIVEN.load(Relaxed);
-    if !on && prev == 0 {
+    if !force && !on && prev == 0 {
         // DLSS-G has never been enabled in this session: do not wake up
         // Streamline's DLSS-G flip-metering hook when frame generation is Off.
         return Some(effective);
     }
     let key = 1 + u32::from(on) * 8 + u32::from(!on && !retain_when_off) * 32 + effective;
-    if prev == key {
+    if !force && prev == key {
         return Some(effective);
     }
     let viewport = viewport();
@@ -1112,10 +1125,12 @@ fn dlssg_with_retain(on: bool, count: u32, retain_when_off: bool) -> Option<u32>
 /// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
 /// request, or `None` if Streamline is unavailable or refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
-    // A failed off call must also invalidate the cached on state so the
-    // next present retries instead of reporting a cache hit.
-    GIVEN.store(0, Relaxed);
-    dlssg(false, 1)?;
+    // Force an actual `slDLSSGSetOptions(Off)` call even if `GIVEN` was stale,
+    // and invalidate cached state on failure so the next present retries cleanly.
+    if dlssg_with_retain(false, 1, true, true).is_none() {
+        GIVEN.store(0, Relaxed);
+        return None;
+    }
     let requested = count.clamp(1, 5);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     Some(if cap > 0 { requested.min(cap) } else { requested })

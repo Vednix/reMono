@@ -8605,8 +8605,14 @@ impl State {
         };
         let start_slab = self.pending_mesh_start_slab;
         let (_, clean_mask) = list.mesh_emu_wave_state();
-        let (used_mask, needs_vs_sync, next_slab, next_clean_mask) =
-            crate::mesh_emu::wave_slab_plan(start_slab, used_count, ring.slabs.len(), clean_mask);
+        let (used_mask, sync_mask, next_slab, next_clean_mask) = crate::mesh_emu::wave_slab_plan_ex(
+            start_slab,
+            used_count,
+            ring.slabs.len(),
+            clean_mask,
+            crate::mesh_emu::dirty_slabs_enabled(),
+        );
+        let needs_vs_sync = sync_mask != 0;
         if list.pass_state_left() {
             self.mark_replay_needed(true);
         }
@@ -8680,7 +8686,7 @@ impl State {
             if needs_vs_sync {
                 // Previous wave's VS/IA may still be reading `ring.slabs`; finish those reads
                 // BEFORE Phase A writes `arena_meta` into `packed_slab.resource`.
-                crate::barriers::mesh_emu_before_cs_batch(list, &ring.slabs);
+                crate::barriers::mesh_emu_before_cs_mask(list, &ring.slabs, sync_mask);
             }
             crate::cardzones::own(list, crate::mesh_emu::ZONE_HELPER);
             helper_len = crate::mesh_emu::run_indirect_packed_batch(
@@ -8724,7 +8730,7 @@ impl State {
                 &packed_slab.resource,
             );
         } else if needs_vs_sync {
-            crate::barriers::mesh_emu_wave_begin(list, &helper_bufs[..helper_len], &ring.slabs);
+            crate::barriers::mesh_emu_wave_begin_mask(list, &helper_bufs[..helper_len], &ring.slabs, sync_mask);
         } else if helper_len > 0 {
             crate::barriers::clamp_after_batch(list, &helper_bufs[..helper_len]);
         }
@@ -11461,6 +11467,12 @@ impl State {
         out
     }
 
+    #[inline]
+    fn mesh_skip_empty_flush_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::remono_enabled_by_default("LARP_REMONO_MESH_SKIP_EMPTY_FLUSH", None))
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -11469,6 +11481,13 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if Self::mesh_skip_empty_flush_enabled()
+            && !self.pending_replay
+            && !list.queries().open()
+            && self.masked_out()
+        {
+            return;
+        }
         if !self.pending_mesh.is_empty() {
             crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::NonMeshDraw);
             self.flush_mesh_wave(list);
@@ -11656,6 +11675,13 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if Self::mesh_skip_empty_flush_enabled()
+            && !self.pending_replay
+            && !list.queries().open()
+            && self.masked_out()
+        {
+            return;
+        }
         if !self.pending_mesh.is_empty() {
             crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::NonMeshDraw);
             self.flush_mesh_wave(list);
