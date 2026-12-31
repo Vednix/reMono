@@ -2587,8 +2587,13 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             let asked = crate::cardmem::asked_budget();
             if asked > 0 && phys > 0 { phys.min(asked) } else { phys }
         };
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mesh_emu_hw = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_err()
+            || o7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
         crate::vrs::init(&device, vrs_vram);
-        crate::sampler::init_vram_budget(vrs_vram);
+        crate::sampler::init_vram_budget(vrs_vram, mesh_emu_hw);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4739,10 +4744,11 @@ fn parse_heap_scatter_policy(raw: Option<&str>, ultra_tight: bool) -> bool {
     }
 }
 
-/// Default ON in reMono on `>= 5 GiB` GPUs (replaces thousands of CPU `CopyBufferRegion`
-/// calls/frame with a single GPU compute scatter dispatch); auto-off on `< 5 GiB` GPUs
-/// (`LARP_HEAP_SCATTER=1` overrides, `=0` disables everywhere).
-fn heap_scatter_on() -> bool {
+/// Default ON in reMono on `>= 5 GiB` hardware-mesh GPUs (replaces thousands of CPU
+/// `CopyBufferRegion` calls/frame with a single GPU compute scatter dispatch); auto-off
+/// on `< 5 GiB` GPUs and mesh-emulated GPUs (RDNA 1 / Pascal / Polaris) where cross-queue
+/// graphics<->copy scatter fences add GPU stalls (`LARP_REMONO_HEAP_SCATTER=1` overrides).
+fn heap_scatter_on(mesh_emulated: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let raw = crate::remono_env("LARP_REMONO_HEAP_SCATTER", Some("LARP_HEAP_SCATTER"));
@@ -4756,9 +4762,14 @@ fn heap_scatter_on() -> bool {
             _ => {}
         }
         let ultra = crate::cardmem::ultra_tight_budget();
-        let on = parse_heap_scatter_policy(raw.as_deref(), ultra);
-        if !on && ultra && raw.is_none() {
-            tracing::info!("perf: heap scatter auto-disabled on <5 GiB GPU to save GPU ms/f (LARP_REMONO_HEAP_SCATTER=1 overrides)");
+        let auto_off = ultra || mesh_emulated;
+        let on = parse_heap_scatter_policy(raw.as_deref(), auto_off);
+        if !on && auto_off && raw.is_none() {
+            tracing::info!(
+                ultra_tight = ultra,
+                mesh_emulated,
+                "perf: heap scatter auto-disabled on <5 GiB or mesh-emulated GPU to avoid cross-queue stalls (LARP_REMONO_HEAP_SCATTER=1 overrides)"
+            );
         }
         on
     })
@@ -8698,7 +8709,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 mesh_emu_cursor: std::sync::atomic::AtomicU64::new(u64::MAX),
-                mesh_emu_wave_state: std::sync::atomic::AtomicU64::new(0),
+                mesh_emu_wave_state: std::sync::atomic::AtomicU64::new(crate::mesh_emu::next_list_slab()),
                 mesh_emu_pending: std::sync::atomic::AtomicBool::new(false),
                 ambient_used: std::sync::atomic::AtomicBool::new(false),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
@@ -9093,7 +9104,7 @@ impl Host {
         copies: &[CopyUp<&ID3D12Resource>],
         prelude: Option<&mut PreludeSends>,
     ) -> bool {
-        if copies.len() < 64 || !heap_scatter_on() {
+        if copies.len() < 64 || !heap_scatter_on(self.mesh_emulated()) {
             return false;
         }
         let dst = copies[0].to;
@@ -13821,7 +13832,7 @@ impl HostList {
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
         self.mesh_emu_cursor.store(u64::MAX, Ordering::Relaxed);
-        self.mesh_emu_wave_state.store(0, Ordering::Relaxed);
+        self.mesh_emu_wave_state.store(crate::mesh_emu::next_list_slab(), Ordering::Relaxed);
         self.mesh_emu_pending.store(false, Ordering::Relaxed);
         self.ambient_used.store(false, Ordering::Relaxed);
         {

@@ -101,6 +101,46 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
         .or_else(|| floor_percent_choice(def, value))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingCheck {
+    Default,
+    Exact(&'static str),
+    Adjusted(&'static str),
+    Unknown,
+    LaunchOnly,
+    Invalid,
+}
+
+/// Validates a single `(key, raw_value)` pair from an imported/shared profile
+/// without aborting the entire batch, distinguishing exact matches, normalized/
+/// floored adjustments, unknown keys, launch-only keys, and invalid values.
+pub fn check_setting_value(key: &str, raw_value: &str) -> SettingCheck {
+    let Some(def) = SETTINGS.iter().find(|d| d.key == key) else {
+        return SettingCheck::Unknown;
+    };
+    if def.at_launch() {
+        return SettingCheck::LaunchOnly;
+    }
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT) {
+        return SettingCheck::Default;
+    }
+    if let Some(exact) = def
+        .choices
+        .iter()
+        .find(|choice| choice.text.eq_ignore_ascii_case(trimmed))
+    {
+        return SettingCheck::Exact(exact.text);
+    }
+    if let Some(normalized) = parse_value(def, trimmed) {
+        if normalized == DEFAULT {
+            return SettingCheck::Default;
+        }
+        return SettingCheck::Adjusted(normalized);
+    }
+    SettingCheck::Invalid
+}
+
 fn parse(text: &str) -> Values {
     let mut values = Values::new();
     for (key, value) in text
@@ -418,7 +458,11 @@ mod tests {
     #[test]
     fn views_ts_preset_tables_and_auto_hardware_keys_are_all_valid() {
         let views_src = include_str!("../../src/views.ts");
-        for table_name in ["PS5_PRO_SETTINGS", "ENTRY_GPU_OPT_SETTINGS"] {
+        for table_name in [
+            "PS5_PRO_SETTINGS",
+            "ENTRY_GPU_OPT_SETTINGS",
+            "MESH_EMU_SHADOW_GI_OPT_SETTINGS",
+        ] {
             let start = views_src
                 .find(&format!("export const {table_name}"))
                 .unwrap_or_else(|| panic!("missing {table_name} in views.ts"));

@@ -839,6 +839,41 @@ mod sampler {
         out
     }
 
+/// Computes estimated extra input latency (ms) introduced by Frame Generation
+/// pacing hold-back (`(M - 1) / M * native_ft_ms`) plus FG dispatch overhead.
+/// Returns `None` when FG is off (`fg_mult <= 1`) or frametime is non-positive.
+pub(crate) fn fg_extra_input_lag_ms(native_ft_ms: f32, fg_mult: u32, dispatch_ms: f32) -> Option<f32> {
+    if fg_mult <= 1 || !native_ft_ms.is_finite() || native_ft_ms <= 0.0 {
+        return None;
+    }
+    let k = (fg_mult - 1) as f32;
+    let m = fg_mult as f32;
+    let disp = if dispatch_ms.is_finite() && dispatch_ms >= 0.0 { dispatch_ms } else { 0.0 };
+    Some((k / m) * native_ft_ms + disp)
+}
+
+fn fg_latency_tone(lag_ms: f32) -> PerfTone {
+    if lag_ms < 25.0 {
+        PerfTone::Ok
+    } else if lag_ms < 45.0 {
+        PerfTone::Warn
+    } else {
+        PerfTone::Alert
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fg_extra_input_lag_scales_with_multiplier_and_frametime() {
+    assert_eq!(fg_extra_input_lag_ms(33.3, 1, 1.2), None);
+    let lag2 = fg_extra_input_lag_ms(33.3, 2, 1.2).unwrap();
+    assert!((lag2 - (16.65 + 1.2)).abs() < 0.05, "got {lag2}");
+    let lag4 = fg_extra_input_lag_ms(33.3, 4, 1.2).unwrap();
+    assert!((lag4 - (24.975 + 1.2)).abs() < 0.05, "got {lag4}");
+    let lag6 = fg_extra_input_lag_ms(20.0, 6, 1.2).unwrap();
+    assert!((lag6 - (16.666 + 1.2)).abs() < 0.05, "got {lag6}");
+}
+
     impl Sampler {
         fn new(toggles: u32, now: Instant) -> Self {
             Self {
@@ -2097,6 +2132,16 @@ mod sampler {
                 if fg_mult > 1.0 {
                     let fg_avg = if each > 0 { output } else { native * fg_mult };
                     rows.push(prow("FPS AVG (With FG)", format!("{fg_avg:.1} FPS"), PerfTone::Ok));
+                    let native_ft_ms = if native > 0.0 { (1000.0 / native) as f32 } else { 0.0 };
+                    let disp_ms = crate::dlssfg::last_dispatch_ms();
+                    if let Some(lag_ms) = fg_extra_input_lag_ms(native_ft_ms, fg_mult.round() as u32, disp_ms) {
+                        let pt = limiter::portuguese();
+                        rows.push(prow(
+                            if pt { "Latência FG" } else { "FG Latency" },
+                            format!("+{lag_ms:.1} ms"),
+                            fg_latency_tone(lag_ms),
+                        ));
+                    }
                 }
             } else {
                 rows.push(prow("FPS Native AVG", "-".to_owned(), PerfTone::Muted));
@@ -2337,6 +2382,16 @@ mod sampler {
                     }
                     advanced.push(prow(if pt { "Quadros > 50 ms" } else { "Frames > 50 ms" }, hitches.to_string(), if hitches > 0 { PerfTone::Warn } else { PerfTone::Ok }));
                     advanced.push(prow(if pt { "Meta 30 / 60 FPS" } else { "Held 30 / 60 FPS" }, format!("{:.0}% / {:.0}%", held(30.0), held(60.0)), PerfTone::Accent));
+                    if fg_mult > 1 {
+                        let disp_ms = crate::dlssfg::last_dispatch_ms();
+                        if let Some(lag_ms) = fg_extra_input_lag_ms(median, fg_mult, disp_ms) {
+                            advanced.push(prow(
+                                if pt { "Latência FG" } else { "FG Latency" },
+                                format!("+{lag_ms:.1} ms (disp {disp_ms:.1})"),
+                                fg_latency_tone(lag_ms),
+                            ));
+                        }
+                    }
                 }
             }
 

@@ -940,6 +940,7 @@ struct LoadedCustomProfile {
     config: Config,
     settings: Values,
     profile: config::CustomProfileInfo,
+    report: config::ProfileImportReport,
 }
 
 #[tauri::command]
@@ -973,7 +974,9 @@ fn load_custom_profile(
 ) -> Reply<LoadedCustomProfile> {
     let _lock = state.settings_io.lock().unwrap();
     reply((|| {
-        let prof = config::load_custom_profile(&state.base, slot)?;
+        let raw_prof = config::load_custom_profile(&state.base, slot)?;
+        let hw = hardware::detect();
+        let (prof, report) = config::sanitize_loaded_profile(&raw_prof, Some(&hw));
         let info = prof.info();
         let keep_first_boot = config.launch.first_boot_done;
         let keep_ui_mode = config.launch.ui_mode.clone();
@@ -999,6 +1002,7 @@ fn load_custom_profile(
             config,
             settings: merged,
             profile: info,
+            report,
         })
     })())
 }
@@ -1169,12 +1173,161 @@ fn export_custom_profile_json(
 }
 
 #[tauri::command]
+fn export_custom_profile_code(state: State<'_, Launcher>, slot: u8) -> Reply<String> {
+    reply(config::export_custom_profile_code(&state.base, slot))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommittedImportProfile {
+    saved_slot: Option<u8>,
+    custom_profiles: Vec<Option<config::CustomProfileInfo>>,
+    applied: bool,
+    config: Option<Config>,
+    settings: Option<std::collections::BTreeMap<String, String>>,
+    snapshot: Option<config::ConfigSnapshotInfo>,
+}
+
+#[tauri::command]
+fn preview_custom_profile_json(
+    state: State<'_, Launcher>,
+    src_path: PathBuf,
+    target_slot: Option<u8>,
+) -> Reply<config::ProfileImportPreview> {
+    let hw = hardware::detect();
+    reply(config::preview_custom_profile_json(
+        &state.base,
+        &src_path,
+        target_slot,
+        Some(&hw),
+    ))
+}
+
+#[tauri::command]
+fn preview_custom_profile_code(
+    state: State<'_, Launcher>,
+    code: String,
+    target_slot: Option<u8>,
+) -> Reply<config::ProfileImportPreview> {
+    let hw = hardware::detect();
+    reply(config::preview_custom_profile_code(
+        &state.base,
+        &code,
+        target_slot,
+        Some(&hw),
+    ))
+}
+
+#[tauri::command]
+fn commit_imported_profile(
+    state: State<'_, Launcher>,
+    name: String,
+    launch: config::LaunchOptions,
+    settings_map: std::collections::BTreeMap<String, String>,
+    target_slot: Option<u8>,
+    apply_now: bool,
+    mut config: Config,
+) -> Reply<CommittedImportProfile> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        let hw = hardware::detect();
+        let raw_prof = config::CustomProfile {
+            slot: target_slot.unwrap_or(1),
+            name: name.clone(),
+            saved_at: 0,
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            launch,
+            settings: settings_map,
+        };
+        let (clean, _) = config::sanitize_loaded_profile(&raw_prof, Some(&hw));
+
+        let custom_profiles = if let Some(slot) = target_slot {
+            config::save_custom_profile(&state.base, slot, &clean.name, &clean.launch, &clean.settings)?
+        } else {
+            config::list_custom_profiles(&state.base)
+        };
+
+        let should_apply = apply_now || target_slot.is_none();
+        if !should_apply {
+            return Ok(CommittedImportProfile {
+                saved_slot: target_slot,
+                custom_profiles,
+                applied: false,
+                config: None,
+                settings: None,
+                snapshot: config::snapshot_info(&state.base),
+            });
+        }
+
+        // Save automatic safety snapshot of the user's previous active config before applying!
+        let dir = config::data_dir(&config.paths.data_dir)?;
+        let prev_settings = settings::load(&dir).unwrap_or_default();
+        let snap_reason = format!("Before importing \"{}\"", clean.name);
+        let _ = config::save_snapshot(
+            &state.base,
+            &config.launch,
+            &prev_settings,
+            &snap_reason,
+        );
+
+        let keep_first_boot = config.launch.first_boot_done;
+        let keep_ui_mode = config.launch.ui_mode.clone();
+        let keep_lang = config.launch.language.clone();
+        let keep_logs = config.launch.keep_gameplay_logs;
+        config.launch = clean.launch;
+        config.launch.first_boot_done = keep_first_boot;
+        config.launch.keep_gameplay_logs = keep_logs;
+        if config.launch.ui_mode.is_empty() {
+            config.launch.ui_mode = keep_ui_mode;
+        }
+        if config.launch.language.is_empty() {
+            config.launch.language = keep_lang;
+        }
+        config.save(&state.base)?;
+        let reset = settings::reset_to_defaults(&dir)?;
+        let mut merged = reset;
+        if !clean.settings.is_empty() {
+            merged = settings::save(&dir, &clean.settings)?;
+        }
+        Ok(CommittedImportProfile {
+            saved_slot: target_slot,
+            custom_profiles,
+            applied: true,
+            config: Some(config),
+            settings: Some(merged),
+            snapshot: config::snapshot_info(&state.base),
+        })
+    })())
+}
+
+#[tauri::command]
 fn import_custom_profile_json(
     state: State<'_, Launcher>,
     src_path: PathBuf,
     target_slot: Option<u8>,
-) -> Reply<(u8, Vec<Option<config::CustomProfileInfo>>)> {
-    reply(config::import_custom_profile_json(&state.base, &src_path, target_slot))
+) -> Reply<(config::ProfileImportReport, Vec<Option<config::CustomProfileInfo>>)> {
+    let hw = hardware::detect();
+    reply(config::import_custom_profile_json(
+        &state.base,
+        &src_path,
+        target_slot,
+        Some(&hw),
+    ))
+}
+
+#[tauri::command]
+fn import_custom_profile_code(
+    state: State<'_, Launcher>,
+    code: String,
+    target_slot: Option<u8>,
+) -> Reply<(config::ProfileImportReport, Vec<Option<config::CustomProfileInfo>>)> {
+    let hw = hardware::detect();
+    reply(config::import_custom_profile_code(
+        &state.base,
+        &code,
+        target_slot,
+        Some(&hw),
+    ))
 }
 
 #[tauri::command]
@@ -1431,7 +1584,12 @@ fn main() {
             delete_custom_profile,
             open_profiles_dir,
             export_custom_profile_json,
+            export_custom_profile_code,
+            preview_custom_profile_json,
+            preview_custom_profile_code,
+            commit_imported_profile,
             import_custom_profile_json,
+            import_custom_profile_code,
             pc_checks,
             pc_fix,
             find_saves,

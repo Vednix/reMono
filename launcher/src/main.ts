@@ -11,6 +11,7 @@ import type {
   Bootstrap,
   CacheRepairReport,
   CacheVerifyReport,
+  CommittedImportProfile,
   Config,
   ConfigSnapshotInfo,
   CustomProfileInfo,
@@ -27,6 +28,8 @@ import type {
   ModsPayload,
   PhaseInfo,
   ProcessStatus,
+  ProfileImportPreview,
+  ProfileImportReport,
   QuickSaveReply,
   RestoreSlotReply,
   RuntimePackage,
@@ -520,9 +523,11 @@ async function saveSettingsBatch(changes: Values): Promise<boolean> {
     state.lastSettingsMtime = await invoke<number>('settings_mtime', {
       dataDir: state.config.paths.dataDir,
     }).catch(() => state.lastSettingsMtime)
+    render()
     return true
   } catch (err) {
     showToast(`Erro ao gravar settings.ini: ${err}`, true)
+    render()
     return false
   }
 }
@@ -1409,6 +1414,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.lastSettingsMtime = await invoke<number>('settings_mtime', {
           dataDir: state.config.paths.dataDir,
         }).catch(() => state.lastSettingsMtime)
+        if (res.report && res.report.issues.length > 0) {
+          state.profileCompatReport = { context: 'load', report: res.report }
+        }
         showToast(
           lang === 'en'
             ? `Loaded "${res.profile.name}" (Slot ${slot})!`
@@ -1424,22 +1432,229 @@ async function handleClick(el: HTMLElement): Promise<void> {
       await invoke('open_profiles_dir').catch((e) => showToast(String(e), true))
       return
     }
-    case 'import-profile-json': {
+    case 'open-import-code': {
+      const slotNum = value ? Number(value) : NaN
+      state.savingProfileSlot = null
+      state.importingCodeOpen = true
+      state.importingCodeSlot =
+        Number.isInteger(slotNum) && slotNum >= 1 && slotNum <= 5 ? slotNum : null
+      state.profileCodeDraft = ''
+      render()
+      requestAnimationFrame(() => {
+        const inp = document.getElementById('profile-code-input') as HTMLInputElement | null
+        inp?.focus()
+      })
+      return
+    }
+    case 'cancel-import-code': {
+      state.importingCodeOpen = false
+      state.importingCodeSlot = null
+      state.profileCodeDraft = ''
+      render()
+      return
+    }
+    case 'paste-clipboard-code': {
       const lang = getLang(state)
+      try {
+        const clip = await navigator.clipboard.readText()
+        if (clip && clip.trim()) {
+          state.profileCodeDraft = clip.trim()
+          render()
+        } else {
+          showToast(
+            lang === 'en' ? 'Clipboard is empty — paste manually with Ctrl+V.' : 'Área de transferência vazia — cole com Ctrl+V.',
+            true,
+          )
+        }
+      } catch {
+        showToast(
+          lang === 'en' ? 'Click the box and press Ctrl+V to paste.' : 'Clique na caixa e pressione Ctrl+V para colar.',
+          true,
+        )
+      }
+      return
+    }
+    case 'commit-import-code': {
+      const lang = getLang(state)
+      const code = state.profileCodeDraft.trim()
+      if (!code) {
+        showToast(
+          lang === 'en' ? 'Paste a REMONO1:... code first.' : 'Cole um código REMONO1:... primeiro.',
+          true,
+        )
+        return
+      }
+      try {
+        const preview = await invoke<ProfileImportPreview>('preview_custom_profile_code', {
+          code,
+          targetSlot: state.importingCodeSlot,
+        })
+        state.importingCodeOpen = false
+        state.importingCodeSlot = null
+        state.profileCodeDraft = ''
+        state.pendingProfileImport = {
+          preview,
+          targetSlot: preview.suggestedSlot,
+          mode: preview.suggestedSlot != null ? 'slot' : 'apply-only',
+          applyNow: false,
+          nameDraft: preview.profileName,
+          step: 1,
+          showAllSettings: false,
+        }
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'export-profile-code': {
+      const slot = Number(value)
+      if (!Number.isInteger(slot) || slot < 1 || slot > 5) return
+      const lang = getLang(state)
+      try {
+        const code = await invoke<string>('export_custom_profile_code', { slot })
+        try {
+          await navigator.clipboard.writeText(code)
+        } catch {
+          const ta = document.createElement('textarea')
+          ta.value = code
+          ta.style.position = 'fixed'
+          ta.style.opacity = '0'
+          document.body.appendChild(ta)
+          ta.select()
+          document.execCommand('copy')
+          document.body.removeChild(ta)
+        }
+        showToast(
+          lang === 'en'
+            ? `Slot ${slot} share code copied! Paste in Discord/chat to share.`
+            : `Código do Slot ${slot} copiado! Cole no Discord/chat para compartilhar.`,
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      return
+    }
+    case 'import-profile-json': {
+      const slotNum = value ? Number(value) : NaN
+      const targetSlot =
+        Number.isInteger(slotNum) && slotNum >= 1 && slotNum <= 5 ? slotNum : null
       const picked = await openDialog({
         filters: [{ name: 'reMono Profile JSON', extensions: ['json'] }],
       })
       if (typeof picked !== 'string') return
       try {
-        const [slot, list] = await invoke<[number, (CustomProfileInfo | null)[]]>('import_custom_profile_json', {
+        const preview = await invoke<ProfileImportPreview>('preview_custom_profile_json', {
           srcPath: picked,
-          targetSlot: null,
+          targetSlot,
         })
-        state.customProfiles = list
-        showToast(lang === 'en' ? `Profile imported into Slot ${slot}.` : `Perfil importado no Slot ${slot}.`)
+        state.pendingProfileImport = {
+          preview,
+          targetSlot: preview.suggestedSlot,
+          mode: preview.suggestedSlot != null ? 'slot' : 'apply-only',
+          applyNow: false,
+          nameDraft: preview.profileName,
+          step: 1,
+          showAllSettings: false,
+        }
       } catch (err) {
         showToast(String(err), true)
       }
+      render()
+      return
+    }
+    case 'select-import-slot': {
+      const slotNum = Number(value)
+      if (!state.pendingProfileImport || !Number.isInteger(slotNum) || slotNum < 1 || slotNum > 5) return
+      state.pendingProfileImport.mode = 'slot'
+      state.pendingProfileImport.targetSlot = slotNum
+      state.pendingProfileImport.step = 1
+      render()
+      return
+    }
+    case 'select-import-apply-only': {
+      if (!state.pendingProfileImport) return
+      state.pendingProfileImport.mode = 'apply-only'
+      state.pendingProfileImport.targetSlot = null
+      state.pendingProfileImport.step = 1
+      render()
+      return
+    }
+    case 'toggle-import-apply-now': {
+      if (!state.pendingProfileImport) return
+      state.pendingProfileImport.applyNow = !state.pendingProfileImport.applyNow
+      render()
+      return
+    }
+    case 'toggle-import-all-settings': {
+      if (!state.pendingProfileImport) return
+      state.pendingProfileImport.showAllSettings = !state.pendingProfileImport.showAllSettings
+      render()
+      return
+    }
+    case 'advance-profile-import': {
+      if (!state.pendingProfileImport) return
+      if (state.pendingProfileImport.mode === 'slot' && state.pendingProfileImport.targetSlot == null) return
+      state.pendingProfileImport.step = 2
+      render()
+      return
+    }
+    case 'back-profile-import': {
+      if (!state.pendingProfileImport) return
+      state.pendingProfileImport.step = 1
+      render()
+      return
+    }
+    case 'cancel-profile-import': {
+      state.pendingProfileImport = null
+      render()
+      return
+    }
+    case 'confirm-profile-import': {
+      const imp = state.pendingProfileImport
+      if (!imp || !state.config) return
+      const lang = getLang(state)
+      const finalName = (imp.nameDraft.trim() || imp.preview.profileName || 'Imported Profile').slice(0, 32)
+      const targetSlot = imp.mode === 'slot' ? imp.targetSlot : null
+      const applyNow = imp.mode === 'apply-only' || imp.applyNow
+      try {
+        const res = await invoke<CommittedImportProfile>('commit_imported_profile', {
+          name: finalName,
+          launch: imp.preview.launch,
+          settingsMap: imp.preview.settings,
+          targetSlot,
+          applyNow,
+          config: state.config,
+        })
+        state.customProfiles = res.customProfiles
+        if (res.snapshot) state.configSnapshot = res.snapshot
+        if (res.applied && res.config && res.settings) {
+          state.config = res.config
+          state.settings = res.settings
+          state.activeCustomProfileSlot = res.savedSlot
+        }
+        state.pendingProfileImport = null
+        showToast(
+          res.savedSlot != null
+            ? res.applied
+              ? lang === 'en'
+                ? `Imported "${finalName}" into Slot ${res.savedSlot} and applied!`
+                : `Perfil "${finalName}" importado no Slot ${res.savedSlot} e aplicado!`
+              : lang === 'en'
+                ? `Imported "${finalName}" into Slot ${res.savedSlot}.`
+                : `Perfil "${finalName}" importado no Slot ${res.savedSlot}.`
+            : lang === 'en'
+              ? `Applied "${finalName}" directly (your previous config was backed up).`
+              : `Perfil "${finalName}" aplicado direto (backup automático da config anterior salvo).`,
+        )
+      } catch (err) {
+        showToast(String(err), true)
+      }
+      render()
+      return
+    }
+    case 'close-profile-compat-modal': {
+      state.profileCompatReport = null
       render()
       return
     }
@@ -1916,12 +2131,14 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'setting-frame_generation': {
       const lang = getLang(state)
       const cap = fgCapInfo(state, lang)
-      if (cap.max2x && (value === '3x' || value === '4x')) {
-        await saveSetting('frame_generation', '2x')
+      const valNum = parseInt(value, 10) || 0
+      if (valNum > cap.maxMult) {
+        const clamped = `${cap.maxMult}x`
+        await saveSetting('frame_generation', clamped)
         showToast(
           lang === 'en'
-            ? `${cap.reason ?? 'Active generator maxes at 2×'} — clamped Frame Generation to 2×.`
-            : `${cap.reason ?? 'O gerador ativo limita a 2×'} — Frame Generation ajustado para 2×.`,
+            ? `${cap.reason ?? `Active generator maxes at ${cap.maxMult}×`} — clamped Frame Generation to ${cap.maxMult}×.`
+            : `${cap.reason ?? `O gerador ativo limita a ${cap.maxMult}×`} — Frame Generation ajustado para ${cap.maxMult}×.`,
         )
         return
       }
@@ -1936,12 +2153,14 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       const cap = fgCapInfo(previewState, lang)
       const curFg = (state.settings['frame_generation'] ?? 'default').toLowerCase()
-      if (cap.max2x && (curFg === '3x' || curFg === '4x')) {
-        await saveSettingsBatch({ frame_generator: value, frame_generation: '2x' })
+      const curNum = parseInt(curFg, 10) || 0
+      if (curNum > cap.maxMult) {
+        const clamped = `${cap.maxMult}x`
+        await saveSettingsBatch({ frame_generator: value, frame_generation: clamped })
         showToast(
           lang === 'en'
-            ? `${cap.reason ?? 'Max 2×'} — Frame Generation clamped to 2×.`
-            : `${cap.reason ?? 'Máx. 2×'} — Frame Generation ajustado para 2×.`,
+            ? `${cap.reason ?? `Max ${cap.maxMult}×`} — Frame Generation clamped to ${cap.maxMult}×.`
+            : `${cap.reason ?? `Máx. ${cap.maxMult}×`} — Frame Generation ajustado para ${cap.maxMult}×.`,
         )
         return
       }
@@ -3686,6 +3905,10 @@ root.addEventListener('input', (ev) => {
     state.renameDraft = target.value
   } else if (target.id === 'profile-name-input') {
     state.profileNameDraft = target.value
+  } else if (target.id === 'profile-code-input') {
+    state.profileCodeDraft = target.value
+  } else if (target.id === 'import-profile-name-input') {
+    if (state.pendingProfileImport) state.pendingProfileImport.nameDraft = target.value
   } else if (target.id === 'spotlight-search-input') {
     state.spotlightQuery = target.value
     state.spotlightIndex = 0

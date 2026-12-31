@@ -189,10 +189,21 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, includes: &[PathBuf]) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    opt: &str,
+    includes: &[PathBuf],
+    defines: &[&str],
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut cmd = Command::new(dxc);
     cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"]);
+    for def in defines {
+        cmd.arg("-D").arg(def);
+    }
     for inc in includes {
         cmd.arg("-I").arg(inc);
     }
@@ -481,6 +492,10 @@ fn stage_replacements(out: &Path, built: &[PathBuf], no_rt_built: &[PathBuf], nv
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        let soft_sun = out.join("soft-sun").join("191ecaed66eea3b1.compute.dxil");
+        if soft_sun.is_file() {
+            stage(&dir.join("soft-sun"), &[soft_sun]);
+        }
         if !no_rt_built.is_empty() {
             stage(&dir.join("no-rt"), no_rt_built);
         }
@@ -493,7 +508,10 @@ fn stage_replacements(out: &Path, built: &[PathBuf], no_rt_built: &[PathBuf], nv
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(PathBuf, PathBuf, &str, &str, Vec<PathBuf>)>, failed: &mut Vec<String>) {
+fn compile_pending(
+    jobs: Vec<(PathBuf, PathBuf, &str, &str, Vec<PathBuf>, Vec<&'static str>)>,
+    failed: &mut Vec<String>,
+) {
     if jobs.is_empty() {
         return;
     }
@@ -507,7 +525,9 @@ fn compile_pending(jobs: Vec<(PathBuf, PathBuf, &str, &str, Vec<PathBuf>)>, fail
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt, includes)| compile(&compiler, &from, &to, profile, opt, &includes).err())
+            .filter_map(|(from, to, profile, opt, includes, defines)| {
+                compile(&compiler, &from, &to, profile, opt, &includes, &defines).err()
+            })
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -590,7 +610,7 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.clone(), to, profile, "-O3", Vec::new()));
+            jobs.push((path.clone(), to, profile, "-O3", Vec::new(), Vec::new()));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -598,7 +618,21 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.clone(), od, profile, "-Od", Vec::new()));
+                jobs.push((path.clone(), od, profile, "-Od", Vec::new(), Vec::new()));
+            }
+            let soft_dir = out.join("soft-sun");
+            std::fs::create_dir_all(&soft_dir).unwrap_or_else(|e| panic!("{}: {e}", soft_dir.display()));
+            println!("cargo:rerun-if-changed={}", soft_dir.display());
+            let soft = soft_dir.join(format!("{name}.dxil"));
+            if !fresh(&soft) {
+                jobs.push((
+                    path.clone(),
+                    soft,
+                    profile,
+                    "-O3",
+                    Vec::new(),
+                    vec!["LARP_REMONO_SOFT_SUN_SHADOWS=1"],
+                ));
             }
         }
         // Non-RT miss-stub sidecar for every shader that declares RT structure views,
@@ -623,6 +657,7 @@ fn replacements() {
                                 profile,
                                 "-O3",
                                 vec![shaders.clone(), sources.clone()],
+                                Vec::new(),
                             ));
                         }
                     }
@@ -654,6 +689,7 @@ fn replacements() {
                                         profile,
                                         "-O3",
                                         vec![shaders.clone(), sources.clone()],
+                                        Vec::new(),
                                     ));
                                 }
                             }

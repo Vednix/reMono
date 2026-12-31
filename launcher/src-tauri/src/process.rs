@@ -489,7 +489,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let fg_gen = saved_settings
         .get("frame_generator")
         .map(|s| s.trim().to_ascii_lowercase());
-    let dlss_fg_requested = matches!(fg_setting.as_deref(), Some("2x" | "3x" | "4x"))
+    let dlss_fg_requested = matches!(fg_setting.as_deref(), Some("2x" | "3x" | "4x" | "5x" | "6x"))
         && !matches!(fg_gen.as_deref(), Some("fsr" | "xess"));
     // XeSS FG is driven live from `settings.ini` (`frame_generator = xess` + `frame_generation`)
     // so users can toggle it in F10 without restarting; only attach MFG Unlocker for DLSS FG.

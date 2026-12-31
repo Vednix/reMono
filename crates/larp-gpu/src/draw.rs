@@ -8355,14 +8355,15 @@ impl State {
             }
             PendingMeshKind::IndirectSingle { .. } => return false,
         };
+        let wave_lim = crate::mesh_emu::wave_draw_limit();
         if !self.pending_mesh.is_empty() {
             let reason = if !self.pending_mesh_packed
                 || list.pass_state_left()
                 || self.host_heaps != self.heaps
             {
                 Some(crate::mesh_emu::FlushReason::CloseOrOther)
-            } else if self.pending_mesh.len() >= crate::mesh_emu::MAX_WAVE_DRAWS
-                || (is_indirect && self.pending_mesh_indirect_count >= crate::mesh_emu::MAX_PACKED_INDIRECT_WAVE)
+            } else if self.pending_mesh.len() >= wave_lim
+                || (is_indirect && self.pending_mesh_indirect_count >= wave_lim)
             {
                 Some(crate::mesh_emu::FlushReason::MaxDraws)
             } else if self.pending_mesh_direct_off.saturating_add(direct_bytes) > cap
@@ -8439,7 +8440,7 @@ impl State {
             cursor: (0, self.pending_mesh_direct_off),
         });
         list.set_mesh_emu_pending(true);
-        if self.pending_mesh.len() >= crate::mesh_emu::MAX_WAVE_DRAWS {
+        if self.pending_mesh.len() >= wave_lim {
             crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::MaxDraws);
             self.flush_mesh_wave(list);
         }
@@ -8471,10 +8472,11 @@ impl State {
         if place((0, 0), &mut places).is_none() {
             return false;
         }
+        let wave_lim = crate::mesh_emu::wave_draw_limit();
         if !self.pending_mesh.is_empty() {
             let reason = if self.pending_mesh_packed || list.pass_state_left() || self.host_heaps != self.heaps {
                 Some(crate::mesh_emu::FlushReason::CloseOrOther)
-            } else if self.pending_mesh.len() >= crate::mesh_emu::MAX_WAVE_DRAWS {
+            } else if self.pending_mesh.len() >= wave_lim {
                 Some(crate::mesh_emu::FlushReason::MaxDraws)
             } else if place(self.pending_mesh.last().map_or((0, 0), |d| d.cursor), &mut places).is_none() {
                 Some(crate::mesh_emu::FlushReason::RingFull)
@@ -8543,7 +8545,7 @@ impl State {
             cursor,
         });
         list.set_mesh_emu_pending(true);
-        if self.pending_mesh.len() >= crate::mesh_emu::MAX_WAVE_DRAWS {
+        if self.pending_mesh.len() >= wave_lim {
             crate::mesh_emu::note_flush_reason(crate::mesh_emu::FlushReason::MaxDraws);
             self.flush_mesh_wave(list);
         }

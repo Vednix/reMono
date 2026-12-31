@@ -263,7 +263,7 @@ if (Test-Path -LiteralPath $release) {
                 if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
                 }
-                if ($file.PSIsContainer -and $item.Name -eq 'shader-replace' -and $file.Name -in @('no-rt', 'nvidia-od', 'nvapi')) {
+                if ($file.PSIsContainer -and $item.Name -eq 'shader-replace' -and $file.Name -in @('no-rt', 'nvidia-od', 'nvapi', 'soft-sun')) {
                     foreach ($sub in Get-ChildItem -LiteralPath $file.FullName -Force) {
                         if ($sub.PSIsContainer -or ($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                             $sub.Name -notmatch '^[0-9a-f]{16}\.compute\.dxil$') {
@@ -296,7 +296,7 @@ try {
         Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
     }
     $sidecarEntries = @()
-    foreach ($sidecarName in @('no-rt', 'nvidia-od', 'nvapi')) {
+    foreach ($sidecarName in @('no-rt', 'nvidia-od', 'nvapi', 'soft-sun')) {
         $sidecarSrc = Join-Path $shaderOutput $sidecarName
         if (Test-Path -LiteralPath $sidecarSrc) {
             $sidecarFiles = @(Get-ChildItem -LiteralPath $sidecarSrc -File -Filter '*.dxil' | Sort-Object Name)

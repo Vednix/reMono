@@ -2,6 +2,34 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.9
+
+**Mesh-Emulation Wave & Overflow Overhaul (`+33.1%` on RX 5700 at `1080p`), Physical Soft Sun Cascade Shadows (`LARP_REMONO_SOFT_SUN_SHADOWS`), Upgraded Non-RT Rain Despike, Live F9 FG Latency, DLSS 4.5 MFG `5×/6×` & Smart Profile Sharing (`REMONO1:` + Import Preview Modal)** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.8`, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs).
+
+### Engine Rendering, Mesh-Emulation & Frame-Gen Upgrades (`reMono.exe`)
+- **Mesh-Emulation Wave-512, Cross-List Slab Rotation & Anti-Overflow Stability (`crates/larp-gpu/src/{mesh_emu,draw,host,sampler}.rs`):**
+  - `LARP_REMONO_MESH_WAVE_512` (default ON, `=0` opts out to `256`): doubles GPU-packed wave capacity to 512 draws per wave with cross-list ring slab rotation.
+  - `LARP_REMONO_MESH_NO_OVERFLOW` (default ON, `=0` opts out): eliminates flickering background buildings on dense open-world routes by widening adaptive safety scaling (`up to 4×`, sticky floor `2×`, decoupled bump debounce) and reserving wake-up headroom for re-entering landmark shaders (`gpu_overflows`: `25,332 → 0` with `MESH_VS=1` and `-96.6%` in Classic mode on physical RX 5700).
+  - Auto-disables `LARP_REMONO_HEAP_SCATTER` and `LARP_REMONO_ANISO_16X` (`LARP_ANISO_16X`) on mesh-emulated GPUs (`RDNA 1 / Pascal / Polaris`, with explicit `=1` override) while keeping hardware-mesh GPUs (`RTX / RDNA 2+`) untouched — hardware-verified **`+1.20 FPS` (`+4.0%`)** on physical RX 5700.
+  - Combined with the calibrated `1080p` `70% / 50% / 50%` sweetspot on physical AMD RX 5700 (`VIrage fast-drive 150 + 220 km/h`), native performance jumped from **`24.16 FPS` → `31.07 FPS` (`+28.6%`, Classic) / `32.16 FPS` (`+33.1%`, `220 km/h: 32.63 FPS`, `0` overflows with `MESH_VS=1`)** and **FSR FG `2×`** climbed to **`28.78` native → `~57.6 FPS` displayed** (`+20.64 ms` extra input lag).
+- **Opt-In 5-Tap Rotated PCF Sun Shadow Sidecar (`shaders/replace/191ecaed66eea3b1.compute.hlsl`, `crates/larp-gpu/src/shader_replace.rs` · `LARP_REMONO_SOFT_SUN_SHADOWS=1`, default OFF):**
+  - Ships a compiled opt-in sidecar (`shader-replace/soft-sun/191ecaed66eea3b1.compute.dxil`) upgrading only the 3-tap PCF fallback to symmetric 5-tap rotated PCF while preserving retail PCSS thresholds/penumbra so default runs keep 100% artifact-free shadows and zero pipeline manifest rebuilds.
+- **Upgraded Non-RT Rain Wet-Surface Despike (`crates/larp-gpu/src/ambient.rs`):**
+  - Replaces the single-neighbor clamp in `WET_FIREFLY_CLAMP` with an exact 3×3 `top4` median filter to better suppress multi-pixel white specular rain speckles on wet vehicle clearcoat during camera motion.
+- **Live F9 Frame-Generation Latency & DLSS 4.5 MFG `5× / 6×` (`crates/larp-gpu/src/{dlssfg,streamline,overlay/{canvas,perf,perf_ui}}.rs`, `crates/larp-game/src/settings.rs`, `crates/larp-hle/src/settings{,/menu}.rs`):**
+  - Displays live **`FG Latency` / `Latência FG: +XX.X ms`** in Detailed (when FG is active) and Advanced F9 (`FLUIDEZ` section with dispatch breakdown), plus optically centered F9 footer notes.
+  - Exposes DLSS 4.5 Multi-Frame Generation **`5×` and `6×`** on supported RTX 50-series GPUs (`Streamline 2.14.16` + `nvngx_dlssg 310.9.16`) while respecting per-backend hardware caps (AMD FSR `3.1.6`/`4.0.2` remains capped at `2×`).
+
+### Launcher Profile Sharing, Preview Modal & Auto-Hardware Calibration (`reMono-Launcher.exe`)
+- **`REMONO1:` Share Codes, Auto-Hardware-Style Import Preview Modal, Double Confirmation & Full-Slot Handling (`launcher/src-tauri/src/{config,settings,main}.rs`, `launcher/src/{types,state,views,main,style}.*`):**
+  - Export any saved profile slot (1–5) as a compact **`REMONO1:<base64url(gzip(json))>`** share code (1-click copy for Discord/chat, tolerant of markdown quotes/backticks, protected against gzip bombs) or `.json` file.
+  - Importing a code or `.json` opens a read-only **Import Preview Modal** displaying the full settings summary table, live **Estimated VRAM** for your GPU, expandable list of all graphics keys, and a complete **Compatibility Report** highlighting every unsupported/future-version (`unknown`), invalid (`reset_default`), or hardware-adapted (`hardware_adjusted`) option.
+  - When all 5 slots are full, never overwrites Slot 1 silently — lets you choose which slot to replace OR **Apply directly without saving to a slot** (with automatic safety snapshot backup), gated behind **double confirmation**.
+- **RX 5700 / 8 GB Mesh-Emulation Auto-Hardware Sweetspot (`launcher/src/views.ts`, `docs/AUTO-HARDWARE-MATRIX.md`):**
+  - Updates the 8 GB mesh-emulated Auto-Hardware profile to the physically calibrated **`70% / 50% / 50%` + `MESH_EMU_SHADOW_GI_OPT_SETTINGS` + `3.0 GB` Stream Pool + `FSR Performance 50%` + `0.5` sharpening** preset (validated by automated Rust unit test `views_ts_preset_tables_and_auto_hardware_keys_are_all_valid`).
+- **Storage Banner, Large Pages CRLF Fix & Updated Offline Guide (`launcher/src/views.ts`, `launcher/src-tauri/src/{pcsetup,benchmark}.rs`, `docs/LAUNCHER-GUIDE.md`):**
+  - Adds a non-intrusive Home banner when the game folder resides on a mechanical HDD / external USB drive, fixes `SeLockMemoryPrivilege` CRLF/`*SID` verification in `pcsetup.rs`, clamps MFG choices to hardware `cap.maxMult`, and updates `docs/LAUNCHER-GUIDE.md` + the embedded ChatGPT diagnostic prompt to `v1.3.9+`.
+
 ## 1.3.8
 
 **Non-RT Rain Wet-Surface Firefly Clamp (`LARP_REMONO_WET_FIREFLY_CLAMP`), 8 GB Mesh-Emulation FG Ring Stability (`256 MiB`), Auto-Hardware Save Integrity & PC Setup (`Large Pages` / `Windows Defender`) Fixes** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.7`, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs). Directly resolves every issue reproduced during real-world `1920×1080` gameplay on AMD RX 5700 (8 GB RDNA 1 + Ryzen 5 5500 6C/12T) and Windows 11 PC Setup.

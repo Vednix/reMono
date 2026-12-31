@@ -9,7 +9,7 @@ import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from 
 import type { AdviceItem, BenchmarkSummary, Hardware, Lang, ModEntry, SetupCheck, ShaderTier, Tab, Values } from './types'
 
 const UPSCALERS = ['default', 'off', 'dlss', 'fsr', 'xess']
-const FG_MODES = ['default', 'off', '2x', '3x', '4x']
+const FG_MODES = ['default', 'off', '2x', '3x', '4x', '5x', '6x']
 const FG_GENS = ['default', 'dlss', 'fsr', 'xess']
 const FPS_CAPS = ['default', '20', '30', '40', '60', '90', '120']
 
@@ -82,10 +82,11 @@ export function effectiveConsoleProfile(s: AppState): 'series-s' | 'series-x' | 
 export function fgCapInfo(
   s: AppState,
   lang: Lang,
-): { max2x: boolean; reason: string | null; generator: 'dlss' | 'fsr' | 'xess' } {
+): { max2x: boolean; maxMult: 2 | 4 | 6; reason: string | null; generator: 'dlss' | 'fsr' | 'xess' } {
   const hw = s.hardware
   const gpu = (hw?.gpu ?? '').toLowerCase()
   const isIntel = /\bintel\b|\barc\b/.test(gpu) && !/\bnvidia\b|\bgeforce\b|\brtx\b|\bradeon\b|\bamd\b/.test(gpu)
+  const isRtx50 = /\brtx\s*50\d{2}\b/.test(gpu)
   const supportsDlss = hw ? hw.supportsDlss : /\brtx\b/.test(gpu)
   const rawGen = (s.settings['frame_generator'] ?? 'default').trim().toLowerCase()
   const generator: 'dlss' | 'fsr' | 'xess' =
@@ -99,6 +100,7 @@ export function fgCapInfo(
   if (generator === 'fsr') {
     return {
       max2x: true,
+      maxMult: 2,
       generator,
       reason: lang === 'en' ? 'FSR 3.1: max 2×' : 'FSR 3.1: máx. 2×',
     }
@@ -106,11 +108,28 @@ export function fgCapInfo(
   if (generator === 'xess' && !isIntel) {
     return {
       max2x: true,
+      maxMult: 2,
       generator,
       reason: lang === 'en' ? 'XeSS FG: max 2× (non-Arc)' : 'XeSS FG: máx. 2× (não-Arc)',
     }
   }
-  return { max2x: false, generator, reason: null }
+  if (generator === 'xess') {
+    return {
+      max2x: false,
+      maxMult: 4,
+      generator,
+      reason: lang === 'en' ? 'XeSS FG (Arc): max 4×' : 'XeSS FG (Arc): máx. 4×',
+    }
+  }
+  if (!isRtx50) {
+    return {
+      max2x: false,
+      maxMult: 4,
+      generator,
+      reason: lang === 'en' ? '5×/6× requires RTX 50 (DLSS 4.5)' : '5×/6× requer RTX 50 (DLSS 4.5)',
+    }
+  }
+  return { max2x: false, maxMult: 6, generator, reason: null }
 }
 
 function threadOptions(logicalCores: number): number[] {
@@ -689,6 +708,35 @@ export const RESET_ENTRY_GPU_OPT_SETTINGS: Record<string, string> = Object.fromE
   Object.keys(ENTRY_GPU_OPT_SETTINGS).map((k) => [k, 'default']),
 )
 
+/**
+ * Additional Shadow / GI / Cull optimizations calibrated on physical AMD RX 5700
+ * (1920×1080 VIrage fast-drive 150+220 km/h) alongside `ENTRY_GPU_OPT_SETTINGS`
+ * and `70% / 50% / 50%` density to lift native FPS to 31–32+ FPS (~57–58 FPS with FSR FG 2×).
+ */
+export const MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = {
+  directional_shadow_quality: 'low',
+  local_shadow_quality: 'low',
+  directional_screen_space_shadow_quality: '1',
+  shadow_grass_shadows: 'low',
+  shadow_long_shadows: 'off',
+  shadow_particle_shadows: 'off',
+  shadow_alpha_shadow_quality: 'low',
+  shadow_alpha_tinted_shadows: 'off',
+  world_height_shadow_quality: '0',
+  global_illumination_quality: 'low',
+  lighting_quality: 'low',
+  bvh_quality: 'low',
+  rt_directional_shadows: 'low',
+  rt_local_shadows: 'low',
+  rt_lod_light_shadows: 'off',
+  map_msaa: 'off',
+  small_cull_threshold: '2',
+}
+
+export const RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = Object.fromEntries(
+  Object.keys(MESH_EMU_SHADOW_GI_OPT_SETTINGS).map((k) => [k, 'default']),
+)
+
 export function computeRecommendedPresetPlan(
   hw: Hardware | null,
   lang: Lang,
@@ -815,6 +863,7 @@ export function computeRecommendedPresetPlan(
         crowd_density: crowdVal,
         motion_blur: 'off',
         ...ENTRY_GPU_OPT_SETTINGS,
+        ...MESH_EMU_SHADOW_GI_OPT_SETTINGS,
         frame_rate: entryFpsCap,
         frame_generation: fgMode,
         frame_generator: fgGen,
@@ -869,13 +918,20 @@ export function computeRecommendedPresetPlan(
     // 8 GB GPUs with Hardware RT (~900 MB BVH) or Mesh Emulation (~256 MB ring + larger AliasPool)
     // hit VRAM eviction & CPU-detile thrash in dense city driving on Full textures; Textures -1 prevents it.
     const isMeshEmu = hw?.supportsMeshShaders === false
+    const isMeshEmuMid = isMeshEmu && !is12GbMid
     const compactTextures = is6Gb || (is8Gb && (supportsRt || isMeshEmu))
     // 6-core CPUs with Hardware RT BVH builds or Mesh Emulation benefit from lighter draw/traffic/crowd.
+    // On 8 GB Mesh-Emulated GPUs (RX 5700 class), 70% / 50% / 50% + Shadow/GI Low is the calibrated
+    // 31–32+ FPS native sweetspot (preserving full draw fidelity without dropping to 60%).
     const trimCpuDensity = logicalCores <= 12 && (supportsRt || isMeshEmu)
-    const drawVal = trimCpuDensity ? '80%' : 'default'
-    const trafficVal = trimCpuDensity ? '75%' : 'default'
-    const crowdVal = trimCpuDensity ? '75%' : 'default'
-    const densityDisp = trimCpuDensity ? '80% / 75% / 75%' : '100% / 100% / 100%'
+    const drawVal = isMeshEmuMid ? '70%' : trimCpuDensity ? '80%' : 'default'
+    const trafficVal = isMeshEmuMid ? '50%' : trimCpuDensity ? '75%' : 'default'
+    const crowdVal = isMeshEmuMid ? '50%' : trimCpuDensity ? '75%' : 'default'
+    const densityDisp = isMeshEmuMid
+      ? '70% / 50% / 50%'
+      : trimCpuDensity
+        ? '80% / 75% / 75%'
+        : '100% / 100% / 100%'
     const res =
       computeTier === 'mid'
         ? dw < 1920 || dh < 1080
@@ -889,18 +945,24 @@ export function computeRecommendedPresetPlan(
     const midOutW = Number(effectiveRes.split('x')[0]) || dw
     // On sub-1080p monitors (e.g. 1280x800, 1366x768, 1600x900), raise upscaler mode so
     // internal resolution stays near ~720p instead of dropping to ~480p-540p.
+    // On 8 GB Mesh-Emulated GPUs (RX 5700 / 5700 XT) at 1080p, calibrated VIrage fast-drive
+    // sweetspot is FSR Performance (50%) + 3 GB Stream Pool + safe Entry GPU opts (28+ FPS native / ~52 FPS FG 2x).
     const midUpMode =
       midOutW < 1920
         ? midOutW <= 1366 && supportsDlss
           ? 'native'
           : 'ultra quality'
-        : defaultUpMode
+        : isMeshEmuMid
+          ? 'performance'
+          : defaultUpMode
     const midUpModeDisp =
       midUpMode === 'native'
         ? 'Native (100%)'
         : midUpMode === 'ultra quality'
           ? 'Ultra Quality (77%)'
-          : defaultUpModeDisp
+          : midUpMode === 'performance'
+            ? 'Performance (50%)'
+            : defaultUpModeDisp
     const intHint = estimateInternalResText(effectiveRes, upscalerDisp, midUpMode, lang)
     const baseResDisp =
       res === 'default'
@@ -914,14 +976,19 @@ export function computeRecommendedPresetPlan(
           : '2560×1440 (1440p)'
     const resDisp = intHint ? `${baseResDisp} · ${intHint}` : baseResDisp
     const preload = vramGb < 9.5 || ramGb <= 16.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
-    const midReflex = !includeFg && is6Gb ? 'off' : isNvidia ? 'on' : 'off'
-    const midLatency = !includeFg && is6Gb ? 2 : 1
+    const midReflex = !includeFg && (is6Gb || isMeshEmuMid) ? 'off' : isNvidia ? 'on' : 'off'
+    const midLatency = !includeFg && (is6Gb || isMeshEmuMid) ? 2 : 1
+    const midStreamBudget = isMeshEmuMid ? 3072 : null
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const rebarPill = is12GbMid ? 'ReBAR Auto (On)' : 'ReBAR Auto (Off < 12 GB)'
     const tierLabel = is12GbMid
       ? en
         ? 'Mid-Compute (12 GB+) · Series X 1080p Capped'
         : 'GPU Intermediária (12 GB+) · Series X Teto 1080p'
+      : isMeshEmuMid
+        ? en
+          ? 'Mid Mesh-Emulated (8 GB · RX 5700 Class) · Series S 1080p Sweetspot'
+          : 'GPU Intermediária c/ Emulação Mesh (8 GB · Classe RX 5700) · Sweetspot 1080p'
       : is6Gb
         ? en
           ? 'Compact VRAM (6 GB) · Series S 1080p (-1 Textures)'
@@ -937,6 +1004,10 @@ export function computeRecommendedPresetPlan(
       ? en
         ? 'Caps output at 1080p even on 1440p/4K displays to match GPU compute tier while keeping Series X fidelity and full textures.'
         : 'Trava a saída em 1080p mesmo em monitores 1440p/4K para acompanhar o poder da GPU, mantendo fidelidade Series X e texturas no máximo.'
+      : isMeshEmuMid
+        ? en
+          ? 'Calibrated on physical RX 5700 (1080p VIrage fast-drive): FSR Performance (50%) + 0.5 sharpening, Textures -1, 3.0 GB Stream Pool (0 refusals), 70/50/50 density and safe Shadow/GI GPU opts push native FPS to ~31–32+ FPS (~57–58 FPS with FSR FG 2×) and eliminate flickering background buildings.'
+          : 'Calibrado em RX 5700 física (1080p VIrage fast-drive): FSR Performance (50%) + nitidez 0,5, Texturas -1, Pool 3,0 GB (0 recusas), densidade 70/50/50 e otimizações seguras de Sombras/GI elevam o FPS nativo para ~31–32+ FPS (~57–58 FPS com FSR FG 2×) e eliminam prédios piscando ao fundo.'
       : compactTextures && is8Gb
         ? en
           ? 'Series S at 1080p with Textures -1 so Hardware RT + 8 GB VRAM never hits the texture eviction / CPU detile thrash loop.'
@@ -962,7 +1033,7 @@ export function computeRecommendedPresetPlan(
         preloadNoDepth: preload,
         rebarDirectMode: 'auto',
         rt: rtVal,
-        streamBudget: null,
+        streamBudget: midStreamBudget,
         cardBudget: null,
         lazyPipelines: false,
         lowVramFg: false,
@@ -971,7 +1042,7 @@ export function computeRecommendedPresetPlan(
       settings: {
         upscaler,
         upscaler_mode: midUpMode,
-        upscaler_sharpening: 'default',
+        upscaler_sharpening: isMeshEmuMid ? '0.5' : 'default',
         upscaler_sharpener: 'default',
         scaling_mode: 'default',
         taa: 'default',
@@ -980,8 +1051,9 @@ export function computeRecommendedPresetPlan(
         draw_scale: drawVal,
         traffic_density: trafficVal,
         crowd_density: crowdVal,
-        motion_blur: 'default',
-        ...RESET_ENTRY_GPU_OPT_SETTINGS,
+        motion_blur: isMeshEmuMid ? 'off' : 'default',
+        ...(isMeshEmuMid ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
+        ...(isMeshEmuMid ? MESH_EMU_SHADOW_GI_OPT_SETTINGS : RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS),
         frame_rate: '60',
         frame_generation: fgMode,
         frame_generator: fgGen,
@@ -1003,7 +1075,9 @@ export function computeRecommendedPresetPlan(
         {
           label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão',
           value: densityDisp,
-          ...(trimCpuDensity ? { note: en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT' } : {}),
+          ...(trimCpuDensity
+            ? { note: isMeshEmu ? (en ? '6-core CPU + Mesh Emu' : 'CPU 6 núcleos + Emulação Mesh') : (en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT') }
+            : {}),
         },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
         { label: 'Frame Generation', value: fgRowValue },
@@ -1075,6 +1149,7 @@ export function computeRecommendedPresetPlan(
       crowd_density: 'default',
       motion_blur: 'default',
       ...RESET_ENTRY_GPU_OPT_SETTINGS,
+      ...RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS,
       frame_rate: '60',
       frame_generation: fgMode,
       frame_generator: fgGen,
@@ -1712,6 +1787,10 @@ interface VramEstimate {
   baseTargetsGb: number
   texturesGb: number
   rtFxGb: number
+  fgGb: number
+  nrGb: number
+  rrGb: number
+  hdrGb: number
   totalGb: number
   gpuTotalGb: number | null
   usableBudgetGb: number | null
@@ -1727,15 +1806,15 @@ function estimateVramUsage(s: AppState): VramEstimate {
   const gpuTotalGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : null
   // Match real Windows DXGI VRAM Target observed in F9 HUD (~3.0 GB on 4 GB, ~4.9 GB on 6 GB,
   // ~7.0 GB on 8 GB, ~14.8 GB on 16 GB).
-  const usableBudgetGb =
+  const dxgiBudgetGb =
     gpuTotalGb != null
       ? gpuTotalGb * (gpuTotalGb <= 4.5 ? 0.76 : gpuTotalGb <= 6.5 ? 0.82 : gpuTotalGb <= 8.5 ? 0.87 : 0.925)
       : null
-  const effectiveBudgetGb =
+  const usableBudgetGb =
     cfg.launch.cardBudget != null
-      ? Math.min(cfg.launch.cardBudget / 1024, usableBudgetGb ?? cfg.launch.cardBudget / 1024)
-      : usableBudgetGb
-  const ultraTight = effectiveBudgetGb != null && effectiveBudgetGb < 5.0
+      ? Math.min(cfg.launch.cardBudget / 1024, dxgiBudgetGb ?? cfg.launch.cardBudget / 1024)
+      : dxgiBudgetGb
+  const ultraTight = usableBudgetGb != null && usableBudgetGb < 5.0
 
   // Resolve output resolution (pixels in millions)
   let outW = hw?.desktopWidth ?? 1920
@@ -1760,7 +1839,8 @@ function estimateVramUsage(s: AppState): VramEstimate {
           : 'fsr'
       : upscalerRaw
   const upMode = (s.settings['upscaler_mode'] ?? 'default').toLowerCase()
-  let scale = 2 / 3
+  // Engine default in settings.rs is Performance (50%) when upscaler is active and mode is `default`.
+  let scale = 0.5
   if (effectiveUp === 'off') {
     scale = 1.0
   } else {
@@ -1768,7 +1848,7 @@ function estimateVramUsage(s: AppState): VramEstimate {
     else if (upMode === 'ultra quality' || upMode === 'ultra-quality') scale = 0.77
     else if (upMode === 'quality') scale = 2 / 3
     else if (upMode === 'balanced') scale = 0.58
-    else if (upMode === 'performance') scale = 0.5
+    else if (upMode === 'performance' || upMode === 'default') scale = 0.5
     else if (upMode === 'ultra performance' || upMode === 'ultra-performance') scale = 1 / 3
   }
   const renderPixelsM = outPixelsM * scale * scale
@@ -1776,26 +1856,56 @@ function estimateVramUsage(s: AppState): VramEstimate {
   const settingVal = (k: string) => (s.settings[k] ?? 'default').toLowerCase()
 
   // 1. Base engine, geometry, Title Memory Copies, Driver/Unpooled, Heaps Free Space & render targets
-  // Calibrated to v1.3.3–v1.3.6 measured gameplay peaks (4 GB, RX 5700 8 GB, RTX 5070 Ti 16 GB).
+  // Calibrated to v1.3.6–v1.3.8 & Modern v2.0 Wave 5 measured peaks (4 GB, RX 5700 8 GB, RTX 5070 Ti 16 GB).
   let baseGb = seriesS ? 2.05 : 2.5
   if (ultraTight) {
     // 4 GB ultra-tight mode spills Title Memory Copies & overflow geometry to PC RAM (L0)
     baseGb -= 0.95
   }
-  const targetsGb = 0.42 + outPixelsM * 0.17 + renderPixelsM * 0.3
+  let targetsGb = 0.42 + outPixelsM * 0.17 + renderPixelsM * 0.3
+  const taaOff = settingVal('taa') === '0' || settingVal('taa') === 'off'
+  if (taaOff && effectiveUp === 'off') {
+    targetsGb = Math.max(0.2, targetsGb - (0.08 + renderPixelsM * 0.05))
+  }
+  const hdrOn = settingVal('hdr') === 'on'
+  const hdrGb = hdrOn ? 0.1 + outPixelsM * 0.025 : 0
+  if (settingVal('map_msaa') === 'on') targetsGb += 0.05
+  const waterQ = settingVal('water_quality')
+  if (waterQ === 'low') targetsGb -= 0.05
+  else if (waterQ === 'high' && seriesS) targetsGb += 0.05
+  else if (waterQ === 'ultra') targetsGb += 0.1
+  if (settingVal('water_reflection_ssr') === 'off') targetsGb -= 0.04
+  const waterRx = parseInt(s.settings['water_reflection_res_x'] ?? '', 10)
+  if (Number.isFinite(waterRx) && waterRx > 0 && waterRx <= 256) targetsGb -= 0.03
+  if (settingVal('tessellation') === 'off') targetsGb -= 0.04
+  else if (settingVal('tessellation') === 'high' && seriesS) targetsGb += 0.04
+  if (settingVal('tree_tessellation_enabled') === 'on') targetsGb += 0.04
+  if (settingVal('deepsurface_quality') === 'low') targetsGb -= 0.03
+  if (settingVal('fur_display_quality') === 'low') targetsGb -= 0.03
+  else if (settingVal('fur_display_quality') === 'high') targetsGb += 0.05
+  if (settingVal('hair_simulation_quality') === 'low') targetsGb -= 0.03
+  if (settingVal('particle_quality') === 'low') targetsGb -= 0.03
+  else if (settingVal('particle_quality') === 'high') targetsGb += 0.04
+  if (settingVal('decal_quality') === 'low') targetsGb -= 0.03
+  if (settingVal('volumetrics_raymarch_resolution_unclamped') === 'on') targetsGb += 0.08
+  if (settingVal('volumetrics_lighting_quality') === 'low') targetsGb -= 0.04
+  if (settingVal('lighting_quality') === 'high') targetsGb += 0.04
+
   const preload = (cfg.launch.preloadNoDepth || hw?.recommendedPreload || 'auto').toLowerCase()
   const psoGb =
     preload === 'off' || preload === 'drawn' || ultraTight
       ? 0.2
       : preload === 'all' || preload === 'force'
         ? 0.45
-        : 0.32
+        : preload === 'essential'
+          ? 0.26
+          : 0.32
   // ReBAR Direct Slab keeps mapped upload/copy slabs resident in dedicated VRAM (never reduces VRAM).
   const rb = rebarDirectActive(s)
   const rebarDelta = rb.active ? (gpuTotalGb != null && gpuTotalGb < 11.5 ? 0.25 : 0.15) : 0
   const meshEmuActive = Boolean(cfg.launch.forceMeshEmulation || hw?.supportsMeshShaders === false)
   const meshEmuGb = meshEmuActive ? (ultraTight ? 0.18 : 0.3) : 0
-  const baseTargetsGb = Math.max(0.9, baseGb + targetsGb + psoGb + rebarDelta + meshEmuGb)
+  const baseTargetsGb = Math.max(0.85, baseGb + Math.max(0.2, targetsGb) + hdrGb + psoGb + rebarDelta + meshEmuGb)
 
   // 2. Streamed textures, warm Texture Objects (sustained driving), individual Ultra/High texture keys & world density
   const defaultStreamMb = seriesS ? 3977 : 6236
@@ -1811,18 +1921,26 @@ function estimateVramUsage(s: AppState): VramEstimate {
         ? 0.66
         : 1.0
   let texExtraGb = 0
-  const addHiUl = (k: string, hi: number, ul: number) => {
+  const addTexDelta = (k: string, lo: number, hi: number, ul: number) => {
     const v = settingVal(k)
-    if (v === 'high') texExtraGb += hi
+    if (v === 'low') texExtraGb += lo
+    else if (v === 'high') texExtraGb += hi
     else if (v === 'ultra') texExtraGb += ul
   }
-  addHiUl('texture_streaming_quality', 0.15, 0.3)
-  addHiUl('vehicle_max_texture_quality', 0.1, 0.2)
-  addHiUl('ped_max_texture_quality', 0.05, 0.1)
-  addHiUl('ped_prop_max_texture_quality', 0.05, 0.1)
-  addHiUl('weapon_max_texture_quality', 0.04, 0.08)
-  addHiUl('volumetrics_quality', 0.08, 0.16)
-  if (settingVal('hair_gpu_memory_budget') === 'high') texExtraGb += 0.08
+  addTexDelta('texture_quality', -0.25, 0.1, 0.25)
+  addTexDelta('texture_streaming_quality', -0.15, 0.15, 0.3)
+  addTexDelta('vehicle_max_texture_quality', -0.08, 0.1, 0.2)
+  addTexDelta('ped_max_texture_quality', -0.06, 0.05, 0.1)
+  addTexDelta('ped_prop_max_texture_quality', -0.05, 0.05, 0.1)
+  addTexDelta('weapon_max_texture_quality', -0.04, 0.04, 0.08)
+  addTexDelta('volumetrics_quality', -0.08, 0.08, 0.16)
+  if (settingVal('hair_gpu_memory_budget') === 'low') texExtraGb -= 0.06
+  else if (settingVal('hair_gpu_memory_budget') === 'high') texExtraGb += 0.08
+  const vehHd = parseInt(s.settings['vehicle_hd_count'] ?? '', 10)
+  if (Number.isFinite(vehHd)) {
+    const baseHd = seriesS ? 0 : 2
+    texExtraGb += (vehHd - baseHd) * 0.05
+  }
 
   const parsePct = (k: string) => {
     const raw = s.settings[k]
@@ -1831,17 +1949,20 @@ function estimateVramUsage(s: AppState): VramEstimate {
     return Number.isFinite(n) ? n : 100
   }
   const worldScale = (parsePct('draw_scale') + parsePct('traffic_density') + parsePct('crowd_density')) / 300
-  const worldDelta = (worldScale - 1.0) * 0.55
-  // On 12 GB+ GPUs DXGI grants headroom so Texture Objects stays warmer across city zones (~+12%)
+  let worldDelta = (worldScale - 1.0) * 0.55
+  const objDist = parseFloat(s.settings['object_detail_distance'] ?? '')
+  if (Number.isFinite(objDist) && objDist > 0) worldDelta += (objDist - 1.0) * 0.2
+  const treeQ = settingVal('tree_quality')
+  if (treeQ === 'low') worldDelta -= 0.06
+  else if (treeQ === 'high' || treeQ === 'ultra') worldDelta += 0.08
   const residencyFactor = gpuTotalGb != null && gpuTotalGb >= 11.5 && texFactor >= 1.0 ? 1.12 : 1.0
   let texturesGb = ((seriesS ? 2.65 : 3.25) + texExtraGb) * streamFactor * texFactor * residencyFactor + worldDelta
   if (ultraTight) {
-    // Overflow streamed textures spill to PC RAM (L0) once VRAM reaches ceiling
     texturesGb = Math.min(texturesGb, texFactor <= 0.45 ? 0.65 : 0.9)
   }
   texturesGb = Math.max(0.42, texturesGb)
 
-  // 3. Ray Tracing, per-setting lighting/reflection/shadow Ultra/High overrides, Upscaler,
+  // 3. Ray Tracing, per-setting lighting/reflection/shadow overrides, Upscaler,
   // Ray Reconstruction / RR Ultra, DLSS 5 Neural Rendering & Frame Generation (DLSS-G vs FSR/XeSS).
   const rtPreset = detectRtPreset(s)
   const rtOn = cfg.launch.rt !== 'off' && (hw ? hw.supportsRt : true)
@@ -1856,15 +1977,22 @@ function estimateVramUsage(s: AppState): VramEstimate {
     addRtHiUl('rt_directional_shadows', 0.07, 0.14)
     addRtHiUl('rt_local_shadows', 0.07, 0.14)
     if (settingVal('rt_lod_light_shadows') === 'on') rtGb += 0.08
+    if (settingVal('rt_dynamic_shadows') === 'off') rtGb = Math.max(0.25, rtGb - 0.08)
   }
   addRtHiUl('reflection_quality', 0.08, 0.18)
   addRtHiUl('global_illumination_quality', 0.1, 0.2)
-  if (settingVal('mirror_quality') === 'ultra') rtGb += 0.14
+  if (settingVal('mirror_quality') === 'low') rtGb = Math.max(0, rtGb - 0.04)
+  else if (settingVal('mirror_quality') === 'ultra') rtGb += 0.14
   for (const sk of ['directional_shadow_quality', 'local_shadow_quality']) {
     const sv = settingVal(sk)
-    if (sv === 'ultra') rtGb += 0.12
+    if (sv === 'low') rtGb = Math.max(0, rtGb - 0.04)
+    else if (sv === 'ultra') rtGb += 0.12
     else if (sv === 'high' && seriesS) rtGb += 0.06
   }
+  if (settingVal('shadow_long_shadows') === 'on') rtGb += 0.05
+  if (settingVal('shadow_grass_shadows') === 'high' || settingVal('shadow_grass_shadows') === 'ultra') rtGb += 0.05
+  if (settingVal('shadow_alpha_shadow_quality') === 'high' || settingVal('shadow_alpha_shadow_quality') === 'ultra') rtGb += 0.04
+  if (settingVal('shadow_soft_shadows') === 'ultra') rtGb += 0.04
 
   const upGb =
     effectiveUp === 'off'
@@ -1873,28 +2001,50 @@ function estimateVramUsage(s: AppState): VramEstimate {
         ? 0.24 + outPixelsM * 0.015
         : 0.2 + outPixelsM * 0.01
   const rrVal = settingVal('ray_reconstruction')
-  const rrUltra = rrVal === 'ultra' || rrVal === 'raw'
-  const rrOn = (rrVal === 'on' || rrUltra) && effectiveUp === 'dlss' && rtOn
+  const rrUltra =
+    rrVal === 'ultra' ||
+    rrVal === 'raw' ||
+    settingVal('rr_raw') === 'on' ||
+    cfg.launch.remonoOptOverrides?.['LARP_REMONO_RR_ULTRA'] === true
+  const rrOn = (rrVal === 'on' || rrVal === 'ultra' || rrVal === 'raw') && effectiveUp === 'dlss' && rtOn
   const rrGb = !rrOn
     ? 0
     : rrUltra
       ? 0.56 + outPixelsM * 0.045
       : 0.42 + outPixelsM * 0.03
-  const nrOn = settingVal('neural_rendering') === 'on'
+  const nrVal = settingVal('neural_rendering')
+  const nrOn = nrVal === 'on' || nrVal === 'force'
   const nrScaleNum = parseFloat(s.settings['neural_rendering_scale'] ?? '100') / 100 || 1
   const nrGb = nrOn ? 0.95 + 0.65 * nrScaleNum + outPixelsM * 0.06 * nrScaleNum : 0
   const fg = settingVal('frame_generation')
-  const fgMult = fg === '4x' ? 4 : fg === '3x' ? 3 : fg === '2x' ? 2 : 0
+  const fgMult =
+    effectiveUp === 'off'
+      ? 0
+      : fg === '6x'
+        ? 6
+        : fg === '5x'
+          ? 5
+          : fg === '4x'
+            ? 4
+            : fg === '3x'
+              ? 3
+              : fg === '2x' || fg === 'on'
+                ? 2
+                : 0
   const fgGen = settingVal('frame_generator')
   const fgDlss = fgGen === 'dlss' || (fgGen === 'default' && Boolean(hw?.supportsDlss))
-  const lowVramFgActive = ultraTight && fgMult > 0
+  const fgXess = fgGen === 'xess'
+  const lowVramFgActive = (ultraTight || Boolean(cfg.launch.lowVramFg)) && fgMult > 0
   const fgGb =
     fgMult > 0
-      ? (fgDlss ? 0.45 + outPixelsM * 0.095 + (fgMult - 2) * 0.16 : 0.18 + outPixelsM * 0.04) *
-        (lowVramFgActive ? 0.7 : 1.0)
+      ? (fgDlss
+          ? 0.45 + outPixelsM * 0.095 + (fgMult - 2) * 0.16
+          : fgXess
+            ? 0.12 + outPixelsM * 0.03 + (fgMult - 2) * 0.09
+            : 0.1 + outPixelsM * 0.035) * (lowVramFgActive ? 0.8 : 1.0)
       : 0
   const rtFxGb = rtGb + upGb + rrGb + nrGb + fgGb
-  const totalGb = Math.max(0.9, baseTargetsGb - (lowVramFgActive ? 0.15 : 0)) + texturesGb + rtFxGb
+  const totalGb = Math.max(0.85, baseTargetsGb - (ultraTight && fgMult > 0 ? 0.1 : 0)) + texturesGb + rtFxGb
   let status: 'ok' | 'warn' | 'bad' = 'ok'
   if (usableBudgetGb != null) {
     if (totalGb > usableBudgetGb * 1.04) status = 'bad'
@@ -1904,6 +2054,10 @@ function estimateVramUsage(s: AppState): VramEstimate {
     baseTargetsGb,
     texturesGb,
     rtFxGb,
+    fgGb,
+    nrGb,
+    rrGb,
+    hdrGb,
     totalGb,
     gpuTotalGb,
     usableBudgetGb,
@@ -1968,9 +2122,25 @@ function renderVramEstimator(s: AppState, lang: Lang): string {
       </div>
       <div class="vram-est-foot">
         <div class="vram-est-legend">
-          <span><i class="vram-dot base"></i>${lang === 'en' ? 'Engine & Targets' : 'Motor & Alvos'} ${est.baseTargetsGb.toFixed(1)} GB</span>
+          <span><i class="vram-dot base"></i>${lang === 'en' ? 'Engine & Targets' : 'Motor & Alvos'} ${est.baseTargetsGb.toFixed(1)} GB${est.hdrGb > 0 ? ` (HDR +${est.hdrGb.toFixed(2)})` : ''}</span>
           <span><i class="vram-dot tex"></i>${lang === 'en' ? 'Textures' : 'Texturas'} ${est.texturesGb.toFixed(1)} GB</span>
-          <span><i class="vram-dot fx"></i>RT / Upscaling / FG ${est.rtFxGb.toFixed(1)} GB</span>
+          <span><i class="vram-dot fx"></i>RT / Upscaling / FG ${est.rtFxGb.toFixed(1)} GB${
+            [
+              est.fgGb > 0 ? `FG +${est.fgGb.toFixed(2)}` : '',
+              est.rrGb > 0 ? `RR +${est.rrGb.toFixed(2)}` : '',
+              est.nrGb > 0 ? `DLSS 5 +${est.nrGb.toFixed(2)}` : '',
+            ]
+              .filter(Boolean)
+              .length > 0
+              ? ` (${[
+                  est.fgGb > 0 ? `FG +${est.fgGb.toFixed(2)}` : '',
+                  est.rrGb > 0 ? `RR +${est.rrGb.toFixed(2)}` : '',
+                  est.nrGb > 0 ? `DLSS 5 +${est.nrGb.toFixed(2)}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')})`
+              : ''
+          }</span>
         </div>
         <span class="vram-est-hint">${esc(tipText)}</span>
       </div>
@@ -2669,6 +2839,35 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
   const vramGb = hw.vramBytes ? hw.vramBytes / 1073741824 : null
   const banners: string[] = []
 
+  const storageCheck = s.pcChecks.find((c) => c.id === 'storage')
+  if (storageCheck && (storageCheck.status === 'bad' || storageCheck.status === 'warn')) {
+    const isHdd = storageCheck.status === 'bad'
+    banners.push(`
+      <div class="banner ${isHdd ? 'warn' : 'info'}">
+        <div>
+          <h3>${
+            isHdd
+              ? lang === 'en'
+                ? 'Mechanical HDD detected for game/cache storage'
+                : 'HD mecânico detectado na pasta do jogo/cache'
+              : lang === 'en'
+                ? 'External USB drive detected for game/cache storage'
+                : 'Drive USB externo detectado na pasta do jogo/cache'
+          }</h3>
+          <p>${
+            isHdd
+              ? lang === 'en'
+                ? 'Running from a mechanical HDD can cause world-streaming hitches, texture pop-in when driving fast, and slower shader loading. reMono automatically enables up to 2 GB of RAM→VRAM texture caching to help smooth streaming; moving the game to an NVMe or SATA SSD is strongly recommended.'
+                : 'Rodar o jogo em um HD mecânico pode causar engasgos (stutter) ao carregar o mapa, demora de texturas em alta velocidade e carregamento lento de shaders. O reMono ativa automaticamente até 2 GB de cache RAM→VRAM para suavizar o streaming; para a melhor fluidez, recomenda-se mover o jogo para um SSD NVMe ou SATA.'
+              : lang === 'en'
+                ? 'External USB storage has higher latency and lower streaming bandwidth than an internal NVMe/SATA SSD, which may cause brief streaming stutters at high speed.'
+                : 'Unidades USB externas têm latência maior e menor banda de streaming que um SSD interno NVMe/SATA, podendo causar breves engasgos ao dirigir em alta velocidade.'
+          }</p>
+        </div>
+      </div>
+    `)
+  }
+
   if (hw.gpu && hw.supportsMeshShaders === false) {
     banners.push(`
       <div class="banner info">
@@ -2823,6 +3022,7 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
           }</span>
         </div>
         <div class="inline-actions-row">
+          <button type="button" class="btn sm primary" data-action="open-import-code">${en ? 'Paste Code' : 'Colar código'}</button>
           <button type="button" class="btn sm" data-action="import-profile-json">${en ? 'Import .json' : 'Importar .json'}</button>
           <button type="button" class="btn sm" data-action="open-profiles-dir">${en ? 'profiles\\ Folder' : 'Pasta profiles\\'}</button>
         </div>
@@ -2843,6 +3043,33 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
       `
           : ''
       }
+      ${
+        s.importingCodeOpen
+          ? `
+        <div class="profile-save-inline">
+          <span class="profile-slot-num" title="${
+            s.importingCodeSlot
+              ? en
+                ? `Target Slot ${s.importingCodeSlot}`
+                : `Destino: Slot ${s.importingCodeSlot}`
+              : en
+                ? 'Next free slot'
+                : 'Próximo slot livre'
+          }">${s.importingCodeSlot ?? '+'}</span>
+          <input type="text" id="profile-code-input" value="${esc(s.profileCodeDraft)}" placeholder="${
+            en
+              ? 'Paste REMONO1:... share code here'
+              : 'Cole aqui o código REMONO1:... recebido'
+          }">
+          <button type="button" class="btn sm" data-action="paste-clipboard-code">${en ? 'Paste' : 'Colar'}</button>
+          <button type="button" class="btn sm primary" data-action="commit-import-code">${
+            en ? 'Import' : 'Importar'
+          }</button>
+          <button type="button" class="btn sm" data-action="cancel-import-code">${en ? 'Cancel' : 'Cancelar'}</button>
+        </div>
+      `
+          : ''
+      }
       <div class="profile-slots-grid">
         ${slots
           .map(({ slot, info }) => {
@@ -2859,6 +3086,14 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
                     </span>
                     <span class="profile-slot-cta">+ ${en ? 'Save current' : 'Salvar atual'}</span>
                   </button>
+                  <div class="profile-slot-foot">
+                    <button type="button" class="profile-foot-btn" data-action="open-import-code" data-value="${slot}" title="${
+                      en ? `Paste REMONO1 code into Slot ${slot}` : `Colar código REMONO1 no Slot ${slot}`
+                    }">${en ? 'Paste code' : 'Colar código'}</button>
+                    <button type="button" class="profile-foot-btn" data-action="import-profile-json" data-value="${slot}" title="${
+                      en ? `Import .json file into Slot ${slot}` : `Importar .json direto no Slot ${slot}`
+                    }">.json</button>
+                  </div>
                 </div>
               `
             }
@@ -2876,14 +3111,17 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
                   </span>
                   <span class="profile-slot-spec">${esc(spec)}</span>
                 </button>
-                <div class="profile-slot-actions">
-                  <button type="button" class="profile-mini-btn" data-action="export-profile-json" data-value="${slot}" title="${
-                    en ? 'Export profile as .json' : 'Exportar perfil como .json'
-                  }">&#8681;</button>
-                  <button type="button" class="profile-mini-btn" data-action="open-save-profile" data-value="${slot}" title="${
+                <div class="profile-slot-foot">
+                  <button type="button" class="profile-foot-btn primary" data-action="export-profile-code" data-value="${slot}" title="${
+                    en ? 'Copy shareable REMONO1:... code to clipboard' : 'Copiar código REMONO1:... para compartilhar no chat'
+                  }">${en ? 'Copy code' : 'Código'}</button>
+                  <button type="button" class="profile-foot-btn" data-action="export-profile-json" data-value="${slot}" title="${
+                    en ? 'Export profile as .json file' : 'Exportar perfil como arquivo .json'
+                  }">JSON</button>
+                  <button type="button" class="profile-foot-btn icon" data-action="open-save-profile" data-value="${slot}" title="${
                     en ? 'Overwrite / rename with current config' : 'Sobrescrever / renomear com a config atual'
                   }">&#9998;</button>
-                  <button type="button" class="profile-mini-btn danger" data-action="delete-custom-profile" data-value="${slot}" title="${
+                  <button type="button" class="profile-foot-btn icon danger" data-action="delete-custom-profile" data-value="${slot}" title="${
                     en ? 'Clear slot' : 'Limpar slot'
                   }">&times;</button>
                 </div>
@@ -3352,8 +3590,9 @@ function renderHome(s: AppState): string {
             ${esc(t(lang, 'home.fg'))}
             ${(() => {
               const cap = fgCapInfo(s, lang)
-              if (!cap.max2x || !cap.reason) return ''
-              const clamped = fg === '3x' || fg === '4x'
+              if (!cap.reason) return ''
+              const fgNum = parseInt(fg, 10) || 0
+              const clamped = fgNum > cap.maxMult
               return `<span class="pill ${clamped ? 'warn' : 'info'}">${esc(cap.reason)}</span>`
             })()}
           </div>
@@ -3363,12 +3602,14 @@ function renderHome(s: AppState): string {
         <div class="setting-ctrl">
           ${(() => {
             const cap = fgCapInfo(s, lang)
-            const shownFg = cap.max2x && (fg === '3x' || fg === '4x') ? '2x' : fg
+            const fgNum = parseInt(fg, 10) || 0
+            const shownFg = fgNum > cap.maxMult ? `${cap.maxMult}x` : fg
             return segButtons(
               'setting-frame_generation',
               shownFg,
               FG_MODES.map((m) => {
-                const blocked = cap.max2x && (m === '3x' || m === '4x')
+                const mNum = parseInt(m, 10) || 0
+                const blocked = mNum > cap.maxMult
                 return {
                   value: m,
                   label: m === 'default' ? 'Auto' : m.toUpperCase(),
@@ -5517,24 +5758,27 @@ function renderSettingsTab(s: AppState): string {
               ${lang === 'en' ? 'Frame Generation &amp; Generator' : 'Frame Generation &amp; Gerador'}
               ${(() => {
                 const cap = fgCapInfo(s, lang)
-                if (!cap.max2x || !cap.reason) return ''
-                const clamped = fg === '3x' || fg === '4x'
+                if (!cap.reason) return ''
+                const fgNum = parseInt(fg, 10) || 0
+                const clamped = fgNum > cap.maxMult
                 return `<span class="pill ${clamped ? 'warn' : 'info'}">${esc(cap.reason)}</span>`
               })()}
               ${renderImpactBadges('frame_generation', false, lang)}
             </div>
-            <div class="setting-desc">${lang === 'en' ? 'DLSS 2×–4× uses Streamline (+ MFG-Unlocker on RTX 20/30/40); FSR 3.1 supports up to 2× on any GPU; XeSS supports 2× on NVIDIA/AMD and up to 4× on Intel Arc.' : 'DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR 3.1 suporta até 2× em qualquer GPU; XeSS suporta 2× em NVIDIA/AMD e até 4× em Intel Arc.'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'DLSS 2×–6× uses Streamline (5×/6× on RTX 50 DLSS 4.5; + MFG-Unlocker on RTX 20/30/40); FSR 3.1 supports up to 2× on any GPU; XeSS supports 2× on NVIDIA/AMD and up to 4× on Intel Arc.' : 'DLSS 2×–6× usa Streamline (5×/6× em RTX 50 DLSS 4.5; + MFG-Unlocker em RTX 20/30/40); FSR 3.1 suporta até 2× em qualquer GPU; XeSS suporta 2× em NVIDIA/AMD e até 4× em Intel Arc.'}</div>
             ${renderInlineDepAlerts(s, upDeps, 'fg', lang)}
           </div>
           <div class="setting-ctrl">
             ${(() => {
               const cap = fgCapInfo(s, lang)
-              const shownFg = cap.max2x && (fg === '3x' || fg === '4x') ? '2x' : fg
+              const fgNum = parseInt(fg, 10) || 0
+              const shownFg = fgNum > cap.maxMult ? `${cap.maxMult}x` : fg
               return segButtons(
                 'setting-frame_generation',
                 shownFg,
                 FG_MODES.map((m) => {
-                  const blocked = cap.max2x && (m === '3x' || m === '4x')
+                  const mNum = parseInt(m, 10) || 0
+                  const blocked = mNum > cap.maxMult
                   return {
                     value: m,
                     label: m === 'default' ? 'Auto' : m.toUpperCase(),
@@ -7678,6 +7922,547 @@ function renderModals(s: AppState): string {
                     }</button>`
               }
             </div>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.pendingProfileImport) {
+    const imp = s.pendingProfileImport
+    const { preview } = imp
+    const en = lang === 'en'
+    const isStep2 = imp.step === 2
+    const cleanName = (imp.nameDraft.trim() || preview.profileName || (en ? 'Imported Profile' : 'Perfil Importado')).slice(0, 32)
+    const targetInfo =
+      imp.mode === 'slot' && imp.targetSlot != null
+        ? s.customProfiles[imp.targetSlot - 1] ?? null
+        : null
+    const willOverwrite = imp.mode === 'slot' && imp.targetSlot != null && targetInfo != null
+    const willApply = imp.mode === 'apply-only' || imp.applyNow
+
+    // Estimate VRAM using the exact unified Auto-Hardware estimator on the imported config
+    const virtualState: AppState = {
+      ...s,
+      config: s.config ? { ...s.config, launch: preview.launch } : s.config,
+      settings: preview.settings,
+    }
+    const vramEst = s.config ? estimateVramUsage(virtualState) : null
+
+    const getVal = (k: string): string => {
+      const v = preview.settings[k]
+      return v && v !== 'default' ? v : ''
+    }
+    const profConsole = preview.info.ps5Pro
+      ? 'PS5 Pro (Series X + Ultra)'
+      : preview.launch.console === 'series-s'
+        ? 'Xbox Series S'
+        : 'Xbox Series X'
+    const resVal =
+      preview.launch.resolution === 'default'
+        ? en
+          ? 'Auto / Monitor'
+          : 'Auto / Monitor'
+        : preview.launch.resolution.replace('x', '×')
+    const rtVal =
+      preview.launch.rt === 'off'
+        ? en
+          ? 'Off (Raster / Non-RT)'
+          : 'Desligado (Sem RT)'
+        : preview.info.rt === 'RT+RR'
+          ? 'Hardware RT + Ray Reconstruction'
+          : 'Hardware Ray Tracing'
+    const upVal = preview.info.upscaler
+    const sharp = getVal('upscaler_sharpening')
+    const fgVal =
+      preview.info.fg === 'FG Off'
+        ? en
+          ? 'Off (Native)'
+          : 'Desligado (Nativo)'
+        : `${preview.info.fg}${getVal('frame_generator') ? ` (${getVal('frame_generator').toUpperCase()})` : ''}`
+    const reflexVal = getVal('reflex')
+    const texVal = getVal('texture_detail') || (en ? 'Default (Full)' : 'Padrão (Máximo)')
+    const drawVal = getVal('draw_scale') || '100%'
+    const trafVal = getVal('traffic_density') || '100%'
+    const crowdVal = getVal('crowd_density') || '100%'
+    const giVal = getVal('global_illumination_quality')
+    const reflVal = getVal('reflection_quality')
+    const shadVal = getVal('shadow_quality') || getVal('directional_shadow_quality')
+    const optOverrides = Object.entries(preview.launch.remonoOptOverrides ?? {})
+
+    const rows: { label: string; value: string; note?: string }[] = [
+      { label: en ? 'Console Profile' : 'Perfil de Console', value: profConsole },
+      { label: en ? 'Resolution' : 'Resolução', value: resVal },
+      { label: 'Ray Tracing', value: rtVal },
+      {
+        label: en ? 'Upscaler' : 'Upscaler',
+        value: upVal,
+        note: sharp ? `${en ? 'Sharp' : 'Nitidez'} ${sharp}` : undefined,
+      },
+      {
+        label: 'Frame Generation',
+        value: fgVal,
+        note: reflexVal ? `Reflex: ${reflexVal.toUpperCase()}` : undefined,
+      },
+      { label: en ? 'FPS Limit' : 'Limite de FPS', value: preview.info.fpsCap },
+      { label: en ? 'Texture Detail' : 'Texturas', value: texVal },
+      {
+        label: en ? 'Draw / Traffic / Crowd' : 'Distância / Tráfego / Multidão',
+        value: `${drawVal} / ${trafVal} / ${crowdVal}`,
+      },
+    ]
+    if (giVal || reflVal || shadVal) {
+      rows.push({
+        label: en ? 'GI / Reflections / Shadows' : 'GI / Reflexos / Sombras',
+        value: `${giVal || 'default'} / ${reflVal || 'default'} / ${shadVal || 'default'}`,
+      })
+    }
+    if (preview.launch.streamBudget != null) {
+      rows.push({
+        label: 'Stream Pool Budget',
+        value: `${preview.launch.streamBudget} MB`,
+      })
+    }
+    rows.push({
+      label: en ? 'Shaders Preload & ReBAR' : 'Pré-carga Shaders & ReBAR',
+      value: `${formatPreloadLabel(preview.launch.preloadNoDepth || 'drawn', lang)} · ReBAR ${preview.launch.rebarDirectMode.toUpperCase()}`,
+    })
+    if (optOverrides.length > 0) {
+      const enabledCount = optOverrides.filter(([, on]) => on).length
+      const disabledCount = optOverrides.length - enabledCount
+      rows.push({
+        label: en ? 'reMono Engine Flags' : 'Flags do Motor reMono',
+        value: `${optOverrides.length} ${en ? 'custom' : 'personalizada(s)'}`,
+        note: `${enabledCount} ON · ${disabledCount} OFF`,
+      })
+    }
+
+    const rawEntries = Object.entries(preview.settings).sort(([a], [b]) => a.localeCompare(b))
+
+    const badgeFor = (kind: string): [string, string] => {
+      switch (kind) {
+        case 'newer_version':
+          return ['warn', en ? 'Newer version' : 'Versão mais nova']
+        case 'unknown':
+          return ['warn', en ? 'Unsupported / Ignored' : 'Não aplicada / Ignorada']
+        case 'reset_default':
+          return ['bad', en ? 'Reset to default' : 'Voltou p/ padrão']
+        case 'hardware_adjusted':
+          return ['info', en ? 'Adjusted for your PC' : 'Ajustada p/ seu PC']
+        default:
+          return ['info', en ? 'Adjusted' : 'Ajustada']
+      }
+    }
+
+    const canProceed = imp.mode === 'apply-only' || (imp.targetSlot != null && imp.targetSlot >= 1 && imp.targetSlot <= 5)
+
+    return `
+      <div class="modal-backdrop" data-action="cancel-profile-import">
+        <div class="modal wide" style="max-width:680px" onclick="event.stopPropagation()">
+          <div class="modal-head">
+            <div class="modal-head-text">
+              <h2 class="modal-title">${
+                isStep2
+                  ? en
+                    ? 'Final Confirmation — Import Profile'
+                    : 'Confirmação Final — Importar Perfil'
+                  : en
+                    ? 'Import Profile Preview'
+                    : 'Prévia do Perfil Importado'
+              }</h2>
+              <p class="modal-sub-tight">${
+                isStep2
+                  ? en
+                    ? 'Second check: review destination and confirm below.'
+                    : 'Segunda verificação: confira o destino e confirme abaixo.'
+                  : en
+                    ? 'Review all settings and compatibility adjustments before saving or applying.'
+                    : 'Confira todas as configurações e avisos de compatibilidade antes de salvar ou aplicar.'
+              }</p>
+            </div>
+            <button type="button" class="btn sm" data-action="cancel-profile-import" title="${en ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+          </div>
+
+          <div class="modal-body" style="max-height:70vh;overflow-y:auto">
+            <div class="preset-hw-summary" style="margin-bottom:10px">
+              <span class="pill info">${esc(cleanName)}</span>
+              ${
+                preview.sourceVersion
+                  ? `<span class="pill ${preview.newerVersion ? 'warn' : ''}">${en ? 'From' : 'Origem'} v${esc(preview.sourceVersion)}</span>`
+                  : `<span class="pill">${en ? 'External / Older JSON' : 'JSON externo / antigo'}</span>`
+              }
+              <span class="pill">${rawEntries.length} ${en ? 'graphics keys' : 'chaves gráficas'}</span>
+              ${
+                vramEst
+                  ? `<span class="pill ${vramEst.status === 'ok' ? 'ok' : vramEst.status === 'warn' ? 'warn' : 'bad'}">${
+                      en ? 'Est. VRAM' : 'VRAM Est.'
+                    }: ${vramEst.totalGb.toFixed(1)} GB${vramEst.usableBudgetGb ? ` / ~${vramEst.usableBudgetGb.toFixed(1)} GB DXGI` : ''}</span>`
+                  : ''
+              }
+              ${
+                preview.issues.length === 0
+                  ? `<span class="pill ok">${en ? '100% compatible' : '100% compatível'}</span>`
+                  : `<span class="pill warn">${preview.issues.length} ${en ? 'compat note(s)' : 'aviso(s) compat.'}</span>`
+              }
+            </div>
+
+            ${
+              !isStep2
+                ? `
+              <div class="preset-preview-table" style="margin-bottom:10px">
+                ${rows
+                  .map(
+                    (r) => `
+                  <div class="preset-preview-row">
+                    <span class="preset-preview-k">${esc(r.label)}</span>
+                    <span class="preset-preview-v">${esc(r.value)}${r.note ? ` <em class="preset-preview-note">(${esc(r.note)})</em>` : ''}</span>
+                  </div>
+                `,
+                  )
+                  .join('')}
+              </div>
+
+              ${
+                rawEntries.length > 0
+                  ? `
+                <div style="margin-bottom:10px">
+                  <button type="button" class="btn sm" data-action="toggle-import-all-settings">
+                    ${
+                      imp.showAllSettings
+                        ? en
+                          ? `Hide raw graphics keys (${rawEntries.length})`
+                          : `Ocultar chaves gráficas detalhadas (${rawEntries.length})`
+                        : en
+                          ? `Show all ${rawEntries.length} graphics keys in this profile`
+                          : `Ver todas as ${rawEntries.length} chaves gráficas deste perfil`
+                    }
+                  </button>
+                  ${
+                    imp.showAllSettings
+                      ? `
+                    <div class="preset-preview-table" style="margin-top:8px;max-height:170px;overflow-y:auto">
+                      ${rawEntries
+                        .map(
+                          ([k, v]) => `
+                        <div class="preset-preview-row">
+                          <span class="preset-preview-k"><code>${esc(k)}</code></span>
+                          <span class="preset-preview-v"><code>${esc(v)}</code></span>
+                        </div>
+                      `,
+                        )
+                        .join('')}
+                    </div>
+                  `
+                      : ''
+                  }
+                </div>
+              `
+                  : ''
+              }
+
+              ${
+                preview.issues.length > 0
+                  ? `
+                <div class="banner warn modal-card-flush" style="margin-bottom:10px">
+                  <div style="width:100%">
+                    <h3>${
+                      en
+                        ? `Compatibility Adjustments (${preview.issues.length})`
+                        : `Ajustes de Compatibilidade (${preview.issues.length})`
+                    }</h3>
+                    <p style="margin-bottom:6px">${
+                      en
+                        ? 'Options unsupported by this version or incompatible with your GPU/monitor were safely ignored, adjusted, or reset to default:'
+                        : 'Opções não suportadas nesta versão ou incompatíveis com sua GPU/monitor foram ignoradas, ajustadas ou resetadas para o padrão com segurança:'
+                    }</p>
+                    <div class="compat-issues-list" style="max-height:180px;margin-top:6px">
+                      ${preview.issues
+                        .map((it) => {
+                          const [tone, lbl] = badgeFor(it.kind)
+                          const diff =
+                            it.from != null && it.to != null
+                              ? `<code>${esc(it.from)}</code> &rarr; <code>${esc(it.to)}</code>`
+                              : it.from != null
+                                ? `<code>${esc(it.from)}</code>`
+                                : ''
+                          return `
+                            <div class="compat-issue-row">
+                              <div class="compat-issue-top">
+                                <span class="pill ${tone}">${esc(lbl)}</span>
+                                <strong class="compat-issue-key">${esc(it.key)}</strong>
+                                ${diff ? `<span class="compat-issue-diff">${diff}</span>` : ''}
+                              </div>
+                              <div class="compat-issue-reason">${esc(it.reason)}</div>
+                            </div>
+                          `
+                        })
+                        .join('')}
+                    </div>
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+
+              <div class="import-dest-box">
+                <div class="import-dest-head">
+                  <strong>${en ? 'Where should this profile go?' : 'Onde deseja salvar / aplicar este perfil?'}</strong>
+                  ${
+                    preview.allSlotsFull
+                      ? `<span class="pill warn">${en ? 'All 5 slots full' : 'Todos os 5 slots cheios'}</span>`
+                      : ''
+                  }
+                </div>
+                ${
+                  preview.allSlotsFull
+                    ? `<p class="import-dest-hint">${
+                        en
+                          ? 'All 5 quick-save slots are occupied. Choose a slot below to replace, or choose <strong>Apply directly without saving to a slot</strong> (your current config gets an automatic safety snapshot).'
+                          : 'Todos os 5 slots rápidos estão ocupados. Escolha qual slot substituir abaixo OU selecione <strong>Aplicar direto sem salvar em slot</strong> (sua config atual recebe backup automático de segurança).'
+                      }</p>`
+                    : `<p class="import-dest-hint">${
+                        en
+                          ? 'Pick an empty slot, replace an existing slot, or apply directly without occupying a slot.'
+                          : 'Escolha um slot livre, substitua um slot existente ou aplique direto sem ocupar nenhum slot.'
+                      }</p>`
+                }
+
+                <div class="import-slot-picker">
+                  ${[1, 2, 3, 4, 5]
+                    .map((slotNum) => {
+                      const ex = s.customProfiles[slotNum - 1] ?? null
+                      const selected = imp.mode === 'slot' && imp.targetSlot === slotNum
+                      return `
+                        <button type="button" class="import-slot-chip${selected ? ' active' : ''}${ex ? ' occupied' : ' empty'}" data-action="select-import-slot" data-value="${slotNum}">
+                          <span class="import-slot-chip-num">Slot ${slotNum}</span>
+                          <span class="import-slot-chip-lbl">${
+                            ex
+                              ? esc(ex.name)
+                              : en
+                                ? 'Empty'
+                                : 'Livre'
+                          }</span>
+                          <span class="import-slot-chip-tag">${
+                            ex
+                              ? en
+                                ? 'Replace'
+                                : 'Substituir'
+                              : en
+                                ? 'Free'
+                                : 'Livre'
+                          }</span>
+                        </button>
+                      `
+                    })
+                    .join('')}
+                  <button type="button" class="import-slot-chip apply-only${imp.mode === 'apply-only' ? ' active' : ''}" data-action="select-import-apply-only">
+                    <span class="import-slot-chip-num">${en ? 'No slot' : 'Sem slot'}</span>
+                    <span class="import-slot-chip-lbl">${en ? 'Apply directly only' : 'Aplicar direto sem slot'}</span>
+                    <span class="import-slot-chip-tag">${en ? 'Safe backup' : 'Backup auto'}</span>
+                  </button>
+                </div>
+
+                ${
+                  imp.mode === 'slot'
+                    ? `
+                  <div class="import-dest-extra">
+                    <label class="import-name-field">
+                      <span>${en ? 'Profile name' : 'Nome do perfil'}:</span>
+                      <input type="text" id="import-profile-name-input" maxlength="32" value="${esc(imp.nameDraft)}" placeholder="${esc(preview.profileName)}">
+                    </label>
+                    <button type="button" class="btn sm ${imp.applyNow ? 'primary' : ''}" data-action="toggle-import-apply-now">
+                      ${
+                        imp.applyNow
+                          ? en
+                            ? '✓ Also apply to game now'
+                            : '✓ Também aplicar no jogo agora'
+                          : en
+                            ? 'Save to slot only (apply later)'
+                            : 'Só salvar no slot (aplicar depois)'
+                      }
+                    </button>
+                  </div>
+                `
+                    : ''
+                }
+              </div>
+            `
+                : `
+              <div class="banner ${willOverwrite ? 'danger' : 'warn'} modal-card-flush" style="margin-bottom:10px">
+                <div>
+                  <h3>${
+                    willOverwrite
+                      ? en
+                        ? `Second Check: Overwrite Slot ${imp.targetSlot} ("${targetInfo!.name}")?`
+                        : `Segunda Verificação: Substituir o Slot ${imp.targetSlot} ("${targetInfo!.name}")?`
+                      : imp.mode === 'apply-only'
+                        ? en
+                          ? `Second Check: Apply "${cleanName}" directly without saving to a slot?`
+                          : `Segunda Verificação: Aplicar "${cleanName}" direto sem salvar em slot?`
+                        : en
+                          ? `Second Check: Save "${cleanName}" to Slot ${imp.targetSlot}?`
+                          : `Segunda Verificação: Salvar "${cleanName}" no Slot ${imp.targetSlot}?`
+                  }</h3>
+                  <p>${
+                    willOverwrite
+                      ? en
+                        ? `The previous profile saved in Slot ${imp.targetSlot} ("${targetInfo!.name}") will be replaced by "${cleanName}".`
+                        : `O perfil anterior salvo no Slot ${imp.targetSlot} ("${targetInfo!.name}") será substituído por "${cleanName}".`
+                      : imp.mode === 'apply-only'
+                        ? en
+                          ? 'Your 5 saved slots will remain untouched. Your active game settings will be backed up automatically before applying.'
+                          : 'Seus 5 slots salvos continuam intactos. Suas configurações ativas recebem um backup automático de segurança antes de aplicar.'
+                        : en
+                          ? `Slot ${imp.targetSlot} is currently empty and will store "${cleanName}".`
+                          : `O Slot ${imp.targetSlot} está vazio e passará a guardar "${cleanName}".`
+                  }</p>
+                  ${
+                    willApply && imp.mode === 'slot'
+                      ? `<p style="margin-top:6px"><strong>${
+                          en
+                            ? 'Active config will also be updated immediately (automatic safety snapshot saved first).'
+                            : 'A configuração ativa do jogo também será atualizada agora (backup automático salvo antes).'
+                        }</strong></p>`
+                      : ''
+                  }
+                  ${
+                    preview.issues.length > 0
+                      ? `<p style="margin-top:6px">${
+                          en
+                            ? `${preview.issues.length} compatibility adjustment(s) reviewed on the previous step will be applied safely.`
+                            : `Os ${preview.issues.length} ajuste(s) de compatibilidade revisados no passo anterior serão aplicados com segurança.`
+                        }</p>`
+                      : ''
+                  }
+                </div>
+              </div>
+
+              <div class="preset-preview-table">
+                ${rows
+                  .slice(0, 8)
+                  .map(
+                    (r) => `
+                  <div class="preset-preview-row">
+                    <span class="preset-preview-k">${esc(r.label)}</span>
+                    <span class="preset-preview-v">${esc(r.value)}</span>
+                  </div>
+                `,
+                  )
+                  .join('')}
+              </div>
+            `
+            }
+          </div>
+
+          <div class="modal-footer-split">
+            <span class="modal-check-desc">${
+              isStep2
+                ? en
+                  ? 'Final step — click Confirm to execute.'
+                  : 'Último passo — clique em Confirmar para concluir.'
+                : en
+                  ? 'Nothing is changed until the second confirmation.'
+                  : 'Nada é salvo ou alterado até a segunda confirmação.'
+            }</span>
+            <div class="modal-actions-row">
+              ${
+                isStep2
+                  ? `<button type="button" class="btn" data-action="back-profile-import">${en ? 'Back' : 'Voltar'}</button>
+                     <button type="button" class="btn ${willOverwrite ? 'danger' : 'primary play-cta'}" data-action="confirm-profile-import">${
+                       willOverwrite
+                         ? en
+                           ? `Confirm & Replace Slot ${imp.targetSlot}`
+                           : `Confirmar e Substituir Slot ${imp.targetSlot}`
+                         : imp.mode === 'apply-only'
+                           ? en
+                             ? 'Confirm & Apply Now'
+                             : 'Confirmar e Aplicar Agora'
+                           : willApply
+                             ? en
+                               ? `Confirm Save Slot ${imp.targetSlot} & Apply`
+                               : `Confirmar Slot ${imp.targetSlot} e Aplicar`
+                             : en
+                               ? `Confirm Save to Slot ${imp.targetSlot}`
+                               : `Confirmar e Salvar no Slot ${imp.targetSlot}`
+                     }</button>`
+                  : `<button type="button" class="btn" data-action="cancel-profile-import">${en ? 'Cancel' : 'Cancelar'}</button>
+                     <button type="button" class="btn primary play-cta" data-action="advance-profile-import" ${canProceed ? '' : 'disabled'}>${
+                       canProceed
+                         ? en
+                           ? 'Continue to Confirm'
+                           : 'Continuar para Confirmar'
+                         : en
+                           ? 'Select a Slot or Apply Directly'
+                           : 'Escolha um Slot ou Aplicar Direto'
+                     }</button>`
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  if (s.profileCompatReport) {
+    const { context, report } = s.profileCompatReport
+    const en = lang === 'en'
+    const badgeFor = (kind: string): [string, string] => {
+      switch (kind) {
+        case 'newer_version':
+          return ['warn', en ? 'Newer version' : 'Versão mais nova']
+        case 'unknown':
+          return ['warn', en ? 'Unsupported / Ignored' : 'Não aplicada / Ignorada']
+        case 'reset_default':
+          return ['bad', en ? 'Reset to default' : 'Voltou p/ padrão']
+        case 'hardware_adjusted':
+          return ['info', en ? 'Adjusted for your PC' : 'Ajustada p/ seu PC']
+        default:
+          return ['info', en ? 'Adjusted' : 'Ajustada']
+      }
+    }
+    const title =
+      context === 'import'
+        ? en
+          ? `Profile Imported to Slot ${report.slot} — Compatibility Notes`
+          : `Perfil importado no Slot ${report.slot} — Avisos de Compatibilidade`
+        : en
+          ? `Profile Loaded (Slot ${report.slot}) — Compatibility Notes`
+          : `Perfil carregado (Slot ${report.slot}) — Avisos de Compatibilidade`
+    const sub = en
+      ? `"${report.profileName}" applied ${report.appliedSettings} graphics option(s), with ${report.issues.length} compatibility adjustment(s) so nothing breaks on this version or GPU:`
+      : `"${report.profileName}" aplicou ${report.appliedSettings} opção(ões) gráfica(s), com ${report.issues.length} ajuste(s) de compatibilidade para não quebrar nesta versão ou GPU:`
+    return `
+      <div class="modal-backdrop" data-action="close-profile-compat-modal">
+        <div class="modal" style="max-width:620px" onclick="event.stopPropagation()">
+          <div class="modal-head-text">
+            <h2>${esc(title)}</h2>
+            <p style="margin-top:6px;font-size:12.5px;color:var(--fg-muted)">${esc(sub)}</p>
+          </div>
+          <div class="compat-issues-list">
+            ${report.issues
+              .map((it) => {
+                const [tone, lbl] = badgeFor(it.kind)
+                const diff =
+                  it.from != null && it.to != null
+                    ? `<code>${esc(it.from)}</code> &rarr; <code>${esc(it.to)}</code>`
+                    : it.from != null
+                      ? `<code>${esc(it.from)}</code>`
+                      : ''
+                return `
+                  <div class="compat-issue-row">
+                    <div class="compat-issue-top">
+                      <span class="pill ${tone}">${esc(lbl)}</span>
+                      <strong class="compat-issue-key">${esc(it.key)}</strong>
+                      ${diff ? `<span class="compat-issue-diff">${diff}</span>` : ''}
+                    </div>
+                    <div class="compat-issue-reason">${esc(it.reason)}</div>
+                  </div>
+                `
+              })
+              .join('')}
+          </div>
+          <div class="modal-actions" style="margin-top:14px">
+            <button type="button" class="btn primary" data-action="close-profile-compat-modal">${en ? 'Got it' : 'Entendi'}</button>
           </div>
         </div>
       </div>

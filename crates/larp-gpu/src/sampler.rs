@@ -91,19 +91,28 @@ impl Fields {
 
 static VRAM_KNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static VRAM_ULTRA_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MESH_EMU_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Records the selected adapter's effective VRAM budget before static samplers
-/// are primed, avoiding any `cardmem::look()` <-> `host::host()` lock cycle.
-pub(crate) fn init_vram_budget(vram_bytes: u64) {
+/// Records the selected adapter's effective VRAM budget and mesh-emulation
+/// status before static samplers are primed, avoiding any `cardmem::look()`
+/// <-> `host::host()` lock cycle.
+pub(crate) fn init_vram_budget(vram_bytes: u64, mesh_emulated: bool) {
     let ultra = vram_bytes > 0 && vram_bytes < (5 << 30);
     VRAM_ULTRA_TIGHT.store(ultra, std::sync::atomic::Ordering::Relaxed);
+    MESH_EMU_HOST.store(mesh_emulated, std::sync::atomic::Ordering::Relaxed);
     VRAM_KNOWN.store(true, std::sync::atomic::Ordering::Release);
     let on = aniso_16x_enabled();
-    tracing::info!(on, ultra_tight = ultra, "samplers: 16x anisotropic world filtering floor (LARP_ANISO_16X)");
+    tracing::info!(
+        on,
+        ultra_tight = ultra,
+        mesh_emulated,
+        "samplers: 16x anisotropic world filtering floor (LARP_REMONO_ANISO_16X / LARP_ANISO_16X)"
+    );
 }
 
-/// Resolves `LARP_ANISO_16X` policy (`auto`: enabled on GPUs `>= 5 GiB`, off on
-/// 4 GB-class GPUs to preserve sampling headroom unless explicitly enabled).
+/// Resolves `LARP_ANISO_16X` policy (`auto`: enabled on `>= 5 GiB` hardware-mesh
+/// GPUs, off on 4 GB-class or mesh-emulated GPUs to preserve sampling/bandwidth
+/// headroom unless explicitly enabled).
 #[cfg(test)]
 fn parse_aniso_16x_policy(raw: Option<&str>, ultra_tight: bool) -> bool {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
@@ -134,7 +143,8 @@ pub(crate) fn aniso_16x_enabled() -> bool {
         return v;
     }
     if VRAM_KNOWN.load(std::sync::atomic::Ordering::Acquire) {
-        return !VRAM_ULTRA_TIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        return !VRAM_ULTRA_TIGHT.load(std::sync::atomic::Ordering::Relaxed)
+            && !MESH_EMU_HOST.load(std::sync::atomic::Ordering::Relaxed);
     }
     let asked = crate::cardmem::asked_budget();
     !(asked > 0 && asked < (5 << 30))

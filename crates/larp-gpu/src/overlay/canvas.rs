@@ -302,6 +302,60 @@ impl Canvas {
         w as f32
     }
 
+    /// Draws clean anti-aliased UI text optically centered vertically around `mid_y`
+    /// using tight `ink_bounds` (eliminating GDI internal-leading vertical drift).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_ui_mid_y(
+        &mut self,
+        face: Face,
+        x: f32,
+        mid_y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        text: &str,
+    ) -> f32 {
+        if text.is_empty() || alpha <= 0.0 {
+            return 0.0;
+        }
+        let Some(found) = GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(face);
+            g.cached(size, weight, text)
+        }) else {
+            return 0.0;
+        };
+        let (w, h, mask) = (found.0, found.1, &found.2);
+        let x0 = match align {
+            Align::Left => x,
+            Align::Center => x - w as f32 * 0.5,
+            Align::Right => x - w as f32,
+        }
+        .round() as i32;
+        let ink_cy = match ink_bounds(w, h, mask) {
+            Some((_, iy0, _, iy1)) => (iy0 + iy1 + 1) as f32 * 0.5,
+            None => h as f32 * 0.5,
+        };
+        let y0 = (mid_y - ink_cy).round() as i32;
+        for yy in 0..h {
+            let py = y0 + yy as i32;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let row_off = (yy * w) as usize;
+            for xx in 0..w {
+                let m = mask[row_off + xx as usize];
+                if m > 0 {
+                    self.put(x0 + xx as i32, py, color, alpha * f32::from(m) / 255.0);
+                }
+            }
+        }
+        w as f32
+    }
+
     /// Clips `text` with `"..."` so its rendered width fits inside `max_w`.
     pub fn fit_text(face: Face, size: f32, weight: i32, text: &str, max_w: f32) -> String {
         if max_w <= 4.0 || text.is_empty() {

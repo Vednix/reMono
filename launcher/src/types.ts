@@ -128,10 +128,49 @@ export interface CustomProfileInfo {
   fpsCap: string
 }
 
+export interface ProfileCompatIssue {
+  key: string
+  kind: 'newer_version' | 'unknown' | 'reset_default' | 'adjusted' | 'hardware_adjusted' | string
+  from: string | null
+  to: string | null
+  reason: string
+}
+
+export interface ProfileImportReport {
+  slot: number
+  profileName: string
+  sourceVersion: string | null
+  newerVersion: boolean
+  appliedSettings: number
+  issues: ProfileCompatIssue[]
+}
+
+export interface ProfileImportPreview {
+  profileName: string
+  sourceVersion: string | null
+  newerVersion: boolean
+  suggestedSlot: number | null
+  allSlotsFull: boolean
+  info: CustomProfileInfo
+  launch: LaunchOptions
+  settings: Values
+  issues: ProfileCompatIssue[]
+}
+
+export interface CommittedImportProfile {
+  savedSlot: number | null
+  customProfiles: (CustomProfileInfo | null)[]
+  applied: boolean
+  config: Config | null
+  settings: Values | null
+  snapshot: ConfigSnapshotInfo | null
+}
+
 export interface LoadedCustomProfile {
   config: Config
   settings: Values
   profile: CustomProfileInfo
+  report: ProfileImportReport
 }
 
 export interface Bootstrap {

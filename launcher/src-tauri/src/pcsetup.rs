@@ -1732,9 +1732,11 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                    if ($LASTEXITCODE -ne 0) {{ throw ('secedit /export failed with exit code ' + $LASTEXITCODE) }}; \
                    $txt = Get-Content -Raw -Path $inf; \
                    $tok = '*{sid}'; \
+                   $usr = $env:USERNAME; \
+                   $hasPriv = $txt -match ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(?:' + [regex]::Escape($tok) + '|(?<![A-Za-z0-9_\\\\-])' + [regex]::Escape($usr) + '(?![A-Za-z0-9_\\\\-]))'); \
                    if ($txt -match '(?m)^SeLockMemoryPrivilege\\s*=') {{ \
-                     if ($txt -notmatch [regex]::Escape($tok)) {{ \
-                       $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=\\s*.*)$', ('$1,' + $tok)); \
+                     if (-not $hasPriv) {{ \
+                       $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=[^\\r\\n]*)', ('$1,' + $tok)); \
                      }} \
                    }} elseif ($txt -match '(?m)^\\[Privilege Rights\\]\\r?\\n') {{ \
                      $txt = [regex]::Replace($txt, '(?m)^(\\[Privilege Rights\\]\\r?\\n)', ('$1SeLockMemoryPrivilege = ' + $tok + \"`r`n\"), 1); \
@@ -1746,7 +1748,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                    if ($LASTEXITCODE -ne 0) {{ throw ('secedit /configure failed with exit code ' + $LASTEXITCODE) }}; \
                    secedit /export /cfg $inf2 /areas USER_RIGHTS | Out-Null; \
                    $verify = Get-Content -Raw -Path $inf2; \
-                   if ($verify -notmatch ('(?m)^SeLockMemoryPrivilege\\s*=.*' + [regex]::Escape($tok))) {{ \
+                   if ($verify -notmatch ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(?:' + [regex]::Escape($tok) + '|(?<![A-Za-z0-9_\\\\-])' + [regex]::Escape($usr) + '(?![A-Za-z0-9_\\\\-]))')) {{ \
                      throw 'SeLockMemoryPrivilege verification failed after secedit /configure'; \
                    }}; \
                  }} finally {{ \

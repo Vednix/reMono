@@ -654,7 +654,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
         let text_x = (pad + 10.5) * k;
         let max_w = ((total_w - pad * 2.0 - 10.5) * k).max(40.0);
         let fit = Canvas::fit_text(Face::Ui, 11.0 * k, 600, note, max_w);
-        c.text_ui(Face::Ui, text_x, (band_mid_y - 6.8) * k, 11.0 * k, 600, FG_MUTED, 0.92, Align::Left, &fit);
+        c.text_ui_mid_y(Face::Ui, text_x, band_mid_y * k, 11.0 * k, 600, FG_MUTED, 0.92, Align::Left, &fit);
     }
 
     // Crisp outer glass border

@@ -1451,8 +1451,13 @@ float3 despike_tile(float3 c, float3 n[8], float soft_weight) {
     float lc = dot(c, LUMA);
     float l_sum = 0.0;
     float3 rgb_sum = 0.0;
+    // Track top 4 of 8 neighbors so `top4` is the exact 3x3 median:
+    // catches 1-px, 2-px, AND 3-px wet-clearcoat firefly clusters during
+    // camera motion while leaving genuine >=4-px headlights/reflections intact.
     float top1 = 0.0;
     float top2 = 0.0;
+    float top3 = 0.0;
+    float top4 = 0.0;
     float3 soft_rgb = c;
     float soft_w = 1.0;
     [unroll]
@@ -1462,10 +1467,13 @@ float3 despike_tile(float3 c, float3 n[8], float soft_weight) {
         l_sum += lv;
         rgb_sum += v;
         if (lv > top1) {
-            top2 = top1;
-            top1 = lv;
+            top4 = top3; top3 = top2; top2 = top1; top1 = lv;
         } else if (lv > top2) {
-            top2 = lv;
+            top4 = top3; top3 = top2; top2 = lv;
+        } else if (lv > top3) {
+            top4 = top3; top3 = lv;
+        } else if (lv > top4) {
+            top4 = lv;
         }
         float w = exp(-abs(lv - lc) * 3.0);
         soft_rgb += v * w;
@@ -1473,10 +1481,10 @@ float3 despike_tile(float3 c, float3 n[8], float soft_weight) {
     }
     float l_avg = l_sum * 0.125;
     float3 rgb_avg = rgb_sum * 0.125;
-    float ceil_l = max(top2 * 1.35 + 0.08, l_avg * 2.0 + 0.12);
+    float ceil_l = max(top4 * 1.45 + 0.06, l_avg * 1.85 + 0.09);
     float3 out_c = c;
     if (lc > ceil_l) {
-        if (lc > l_avg * 3.5 + 0.25 && lc > top2 * 2.0 + 0.15) {
+        if (lc > l_avg * 3.0 + 0.20 && lc > top4 * 2.0 + 0.12) {
             out_c = rgb_avg;
         } else {
             out_c = c * (ceil_l / max(lc, 1e-6));
@@ -1867,7 +1875,7 @@ void clamp_spec_packed(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
         for (uint k = tid; k < 100u; k += 64u) {
             int2 coord = clamp(base + int2(int(k % 10u), int(k / 10u)), int2(0, 0), lim);
             float3 v = unpack_spec(spec_u[coord]);
-            spec_u_tile[k] = finite3(v) ? clamp(v, 0.0, 16.0) : 0.0;
+            spec_u_tile[k] = finite3(v) ? clamp(v, 0.0, 10.0) : 0.0;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1887,7 +1895,7 @@ void clamp_spec_packed(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
             spec_u_tile[(cy + 1u) * 10u + cx],
             spec_u_tile[(cy + 1u) * 10u + (cx + 1u)],
         };
-        was = despike_tile(c0, nb, 0.0);
+        was = despike_tile(c0, nb, 0.15 * outdoor);
     } else {
         was = unpack_spec(spec_u[at.xy]);
         was = finite3(was) ? max(was, 0.0) : 0.0;
@@ -1925,7 +1933,7 @@ void clamp_spec_float(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         for (uint k = tid; k < 100u; k += 64u) {
             int2 coord = clamp(base + int2(int(k % 10u), int(k / 10u)), int2(0, 0), lim);
             float3 v = spec_f[coord].rgb;
-            spec_f_tile[k] = finite3(v) ? clamp(v, 0.0, 16.0) : 0.0;
+            spec_f_tile[k] = finite3(v) ? clamp(v, 0.0, 10.0) : 0.0;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1946,7 +1954,7 @@ void clamp_spec_float(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             spec_f_tile[(cy + 1u) * 10u + cx],
             spec_f_tile[(cy + 1u) * 10u + (cx + 1u)],
         };
-        was = despike_tile(c0, nb, 0.0);
+        was = despike_tile(c0, nb, 0.15 * outdoor);
     } else {
         was = finite3(orig.rgb) ? max(orig.rgb, 0.0) : 0.0;
     }

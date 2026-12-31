@@ -521,7 +521,7 @@ fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
         && def.choices[i].value > 1.0
     {
         if let Ok((_gen, most)) = larp_gpu::dlssfg::offered()
-            && most <= 1
+            && def.choices[i].value > f64::from(most)
         {
             return true;
         }
