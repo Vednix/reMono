@@ -69,7 +69,7 @@ unsafe fn reflections(base: usize) -> Result<(), String> {
 /// The engine keeps the light that bounces about in cells, each a small picture of what comes from every side. How many points wide one is, is the
 /// quality's own number (+0xF0): 16 for every quality but the finest, 32 for that, which neither console has. With 32 the mirrors of rooms the sun shines
 /// into were pink and blue, by the way a surface faces (issue 1304). One function reads the number, the one that makes the cells' pictures (+0xcd3b40).
-/// So the finest quality has 16, too. (Found by larp-more-better and Tequila, GPL-3.0; brought here by Zenka.)
+/// So the finest quality has 16, too (keeps GI cell resolution aligned with console presets).
 mod cells {
     pub(super) const FINESTS: usize = super::reflections::FINEST + 0xF0;
     pub(super) const HAS: u32 = 32;

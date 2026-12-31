@@ -2663,6 +2663,10 @@ mod tests {
         let hw_rx5700 = crate::hardware::Hardware {
             gpu: Some("AMD Radeon RX 5700".into()),
             vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            gpus: Vec::new(),
+            selected_gpu_token: "auto".into(),
+            active_gpu_index: Some(1),
+            multi_gpu: false,
             cpu_name: Some("AMD Ryzen 5 5500".into()),
             logical_cores: 12,
             total_ram_bytes: Some(32 * 1024 * 1024 * 1024),

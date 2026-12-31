@@ -91,6 +91,16 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
       tab: 'controls',
     },
     {
+      id: 'set-tree-quality',
+      title: en ? 'Full 3D Trees (Tree Quality)' : 'Árvores 3D Completas (Qualidade das Árvores)',
+      subtitle: en ? 'Modern zero pop-in 3D tree reach (High = 1.5×, Ultra = 2× Full 3D Trees)' : 'Alcance de árvores 3D sem pop-in no Modern (Alto = 1,5×, Ultra = 2× Árvores 3D)',
+      category: en ? 'Graphics' : 'Gráficos',
+      keywords: 'tree trees arvores 3d full pop-in vegetacao folhagem reach tree_quality',
+      tab: 'settings',
+      settingsSub: 'principais',
+      targetKey: 'tree_quality',
+    },
+    {
       id: 'nav-mods',
       title: en ? 'Mod Manager (VISE, ViceHook, Kerosene, VarIableWeather, Co-op)' : 'Gerenciador de Mods (VISE, ViceHook, Kerosene, VarIableWeather, Co-op)',
       subtitle: en ? 'Install, update, toggle, and configure community mods directly from GitHub' : 'Instalar, atualizar, ativar e configurar mods da comunidade direto do GitHub',

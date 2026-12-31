@@ -759,13 +759,18 @@ fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
     assert_eq!(f.counts.host_restores.load(Relaxed), restores_before + 1);
     assert_eq!(f.counts.host_errors.load(Relaxed), 0);
     b.holds(second, &file, 0);
-    // The entry stays as a duplicate until its TTL, without being renewed by use in VRAM.
+    // Under smart host-cache mode, restoring immediately unlinks the duplicate snapshot to free Shared VRAM.
     {
         let books = f.books();
-        assert_eq!(books.store.host.entries.len(), 1);
-        let entry = books.store.host.entries.values().next().expect("one entry");
-        assert!(entry.resident);
-        assert!(books.store.host.resident_bytes > 0);
+        if host_cache::smart_auto_enabled() {
+            assert!(books.store.host.entries.is_empty());
+            assert_eq!(books.store.host.resident_bytes, 0);
+        } else {
+            assert_eq!(books.store.host.entries.len(), 1);
+            let entry = books.store.host.entries.values().next().expect("one entry");
+            assert!(entry.resident);
+            assert!(books.store.host.resident_bytes > 0);
+        }
     }
     println!("{}", f.line());
     b.quiet();
@@ -796,10 +801,18 @@ fn host_cache_expires_without_a_new_eviction_and_refreshes_on_one() {
     let snap = |bytes| HostSnapshot { pieces: Vec::new(), bytes };
     let mut released = Vec::new();
     c.insert(name, key, snap(100), 10, &mut released);
-    // A restore does not renew the TTL, and marks the duplicate resident.
+    // A restore does not renew the TTL; under smart mode it immediately unlinks the duplicate.
     assert!(c.find(name, &key).is_some());
-    c.found(name, &key, 100);
-    assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
+    let dropped_on_restore = c.found(name, &key, 100);
+    if host_cache::smart_auto_enabled() {
+        assert!(dropped_on_restore.is_some());
+        assert_eq!((c.resident_bytes, c.resident_peak), (0, 0));
+        assert!(c.entries.is_empty());
+        // Re-insert so the remaining TTL-expiration assertions test exact idle-TTL expiry.
+        c.insert(name, key, snap(100), 10, &mut released);
+    } else {
+        assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
+    }
     c.expire(39, &mut released);
     assert_eq!(c.entries.len(), 1);
     c.expire(40, &mut released);
@@ -814,7 +827,8 @@ fn host_cache_expires_without_a_new_eviction_and_refreshes_on_one() {
     released.clear();
     c.insert(name, key, snap(100), 100, &mut released);
     assert!(c.refresh(name, &key, 120, &mut released));
-    assert_eq!((c.refresh, c.entries.len(), c.captures), (1, 1, 2));
+    let expected_captures = if host_cache::smart_auto_enabled() { 3 } else { 2 };
+    assert_eq!((c.refresh, c.entries.len(), c.captures), (1, 1, expected_captures));
     c.expire(149, &mut released);
     assert_eq!(c.entries.len(), 1);
     c.expire(150, &mut released);
@@ -1026,7 +1040,11 @@ fn what_waits_for_its_snapshot_counts_and_is_let_go() {
     let made = f.card.snapshot_stats().0;
     f.books().store.host.started = Instant::now().checked_sub(2 * HOST_TTL).expect("a PC that runs for a minute");
     f.trim();
-    assert_eq!((f.books().store.host.entries.len(), f.card.snapshot_stats()), (0, (made, 0)));
+    if host_cache::smart_auto_enabled() {
+        assert_eq!((f.books().store.host.entries.len(), f.card.snapshot_stats()), (0, (0, 0)));
+    } else {
+        assert_eq!((f.books().store.host.entries.len(), f.card.snapshot_stats()), (0, (made, 0)));
+    }
     f.card.snapshot_trim();
     assert_eq!(f.card.snapshot_stats(), (0, 0));
     b.quiet();

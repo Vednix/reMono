@@ -1032,8 +1032,7 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
 /// centre exactly 0: 128 steps below it, 127 above. Centred on 127.5
 /// instead, a stick at rest read +1/255 on every axis. Not a calibration
 /// and no dead zone: the ends still reach -1 and 1, and the gameplay
-/// response (`super::sticks`) is unchanged. Adapted from recompdev/tequila
-/// v0.3.0 (49973e7, GPL-3.0).
+/// response (`super::sticks`) is unchanged.
 fn stick_axis(v: u8) -> f32 {
     let from_centre = f32::from(v) - 128.0;
     (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)

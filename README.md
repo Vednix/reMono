@@ -56,7 +56,7 @@
 - **🔥 3-Tier Shader & Pipeline Pre-Compiler:** `Ultra-Fast (~10k)` / `Recommended` / `Complete` compiled cleanly inside the Launcher **before** launch (zero blocking in-game popup windows), with RAM-aware thread capping, pause/resume, and automatic driver/engine update detection.
 - **📦 Modular SHA-256 Updater (`manifest.json`):** Downloads only the component that changed (`launcher`, `modern`, or `legacy`) with independent version tracking and rollback, while preserving 100% of saves, mods, runtimes, and shader caches.
 - **🛠️ Automated PC Setup:** One-click diagnostics & fixes for **2 MiB Large Pages** (`SeLockMemoryPrivilege`), **Windows Defender exclusions**, **NVIDIA 2 GB Shader Cache Heap** (for both Legacy & Modern), **RAM Dual-Channel / XMP** (SMBIOS), **NVMe/SSD storage**, **Power Plan**, **ReBAR**, and **1-click SHA-256 Runtimes** (Agility SDK, SDL3, DLSS, Ray Reconstruction, DLSS 5 Neural Rendering, FSR 3.1.6, XeSS 3.0.2 FG, PresentMon 2.6.1).
-- **💾 Saves, 5 Profile Slots & Mods:** Instant checkpoints, automatic exit backups (last 20), portable `.zip` save+config import/export, 5 custom Quick-Save profile slots (`profiles/slot-1..5.json`), native **DualSense / DualShock 4 HID** (adaptive triggers, haptics, light bar), and **FasterMP** support (automatic `F9 → Shift+F9` remap + GitHub mod manager).
+- **💾 Saves, 5 Profile Slots (`REMONO1:` Share Codes) & Mods:** Instant checkpoints, automatic exit backups (last 20), portable `.zip` save+config import/export, 5 custom Quick-Save profile slots (`profiles/slot-1..5.json`) with **1-click `REMONO1:` share codes** & Import Preview Modal, native **DualSense / DualShock 4 HID** (adaptive triggers, haptics, light bar), and **FasterMP** support (automatic `F9 → Shift+F9` remap + GitHub mod manager).
 
 ### 🎮 Unified Neon Sunset Glass In-Game UI (`F9`, `F10` & Toasts)
 - **📊 `F9` Performance HUD (6 Modes):** `Off → Mini Top Strip → Compact → Summary → Full → Advanced (2-Column)` with **Equalizer** or **Sparkline** frametime graph, `1% Low` / `0.1% Low`, real-time **Limiter** diagnosis (CPU/GPU/VRAM/Thermal/PCIe/BG CPU), color-coded **VRAM pool breakdown**, active **Engine** readout, and live **NVML / CPU / HWiNFO / Afterburner** sensors.
@@ -64,8 +64,8 @@
 - **🔔 Clean Top-Center Pills:** Non-intrusive **Cyan `Loading Pipelines`** and **Amber `Compiling Pipelines`** pills with animated circular spinner + progress bar, plus **reMono Boot Intro** (`sunset.rgb`).
 
 ### 🧠 Graphics, VRAM & CPU Engineering (`v1.3.0 → v2.0.0`)
-- **💎 Console-Faithful Reflections & Lighting:** **Ray Reconstruction Ultra (`rr_raw`)** + real hit-distance & specular reflection motion vectors (0% butterfly shimmer in motion), plane-aware **Toksvig** roughness broadening, **16× static water anisotropy**, **DLSS 5 Color Tone (`0%–100%`)**, fixed **RT OFF night lighting** (`estimate.rs`), and wet-surface **Non-RT Firefly Clamp** (`v1.3.8`).
-- **🧱 Tight-VRAM Survival (`4 GB / 6 GB / 8 GB`):** `1536 B` copy slabs, **Foveated VRS Tier 2** (`1×1 / 1×2 / 2×2`), **NVAPI `op98`** (`-192 MB` RT VRAM), **Sealed Scene-Cut Mip Drain**, and **Modern 4 GB Overflow Spillover** (`set_beside` + `Space` L0 heaps) keeping dedicated VRAM safely within budget without OOM crashes.
+- **💎 Console-Faithful Reflections, Lighting & Full 3D Trees:** **Ray Reconstruction Ultra (`rr_raw`)** + real hit-distance & specular reflection motion vectors (0% butterfly shimmer in motion), **Full 3D Trees** (`1× / 1.5× / 2×` reach + smooth 10 m / 50 m crossfades), **Steady RT Water Reflections** (zero distant tree popping), full-res dynamic CSM shadows (zero bridge flicker), plane-aware **Toksvig** roughness broadening, **16× static water anisotropy**, **DLSS 5 Color Tone (`0%–100%`)**, **DLSS 4.5 MFG `5×/6×`**, fixed **RT OFF night lighting**, and wet-surface **Non-RT Firefly Clamp**.
+- **🧱 Tight-VRAM Survival (`4 GB / 6 GB / 8 GB`):** Proactive **WDDM Local-VRAM Governor**, `1536 B` copy slabs, **Foveated VRS Tier 2** (`1×1 / 1×2 / 2×2`), **NVAPI `op98`** (`-192 MB` RT VRAM), **Sealed Scene-Cut Mip Drain**, and **Modern 4 GB Overflow Spillover** keeping dedicated VRAM safely within budget with `0` OOM crashes.
 - **⚙️ Safe Opt-Out Everywhere (`LARP_REMONO_*=0`):** Every micro-optimization is in-memory only (never modifies game files on disk) and can be toggled individually with `=0`.
 
 ---
@@ -78,14 +78,14 @@
 
 | Scenario | `Legado v1.3.6` (Avg / 1% Low) | `Modern v2.0` (Avg / 1% Low) | `Modern` Gain | Hitches `≥50 ms` | Peak VRAM |
 |---|---:|---:|---:|---:|---:|
-| **1440p Series X · RT Console · DLSS Quality** | `39.06` / `24.44 FPS` | **`49.33` / `36.52 FPS`** | **`+26.3%` FPS · `+49.4%` 1%L** | **`0`** | `7,795 MB` |
-| **1080p Series S · Non-RT · DLSS Performance** | `44.81` / `30.81 FPS` | **`54.92` / `43.74 FPS`** | **`+22.6%` FPS · `+42.0%` 1%L** | **`0`** | `5,377 MB` |
-| **1440p Series X · Non-RT · DLSS Performance** | `41.54` / `26.47 FPS` | **`49.53` / `37.72 FPS`** | **`+19.2%` FPS · `+42.5%` 1%L** | **`0`** | `6,492 MB` |
-| **4K Series X · RT Console · DLSS Quality** | `37.25` / `24.48 FPS` | **`46.79` / `33.92 FPS`** | **`+25.6%` FPS · `+38.6%` 1%L** | **`0`** | `9,404 MB` |
-| **4K PS5 Pro Ultra · RT + RR Ultra + GI Ultra** | `26.99` / `20.22 FPS` | **`29.49` / `24.11 FPS`** | **`+9.3%` FPS · `+19.2%` 1%L** | **`0`** | `10,816 MB` |
-| **Entry Auto-HW (`1080p → 720p` FSR Quality · `-1` Tex)** | `42.41` / `23.51 FPS` | **`52.48` / `37.82 FPS`** | **`+23.7%` FPS · `+60.9%` 1%L** | **`0`** | `5,304 MB` |
+| **1440p Series X · RT Console · DLSS Quality** | `39.06` / `24.44 FPS` | **`50.26` / `37.56 FPS`** | **`+28.7%` FPS · `+53.7%` 1%L** | **`0`** | `7,924 MB` |
+| **1080p Series S · Non-RT · DLSS Performance** | `44.81` / `30.81 FPS` | **`55.70` / `42.01 FPS`** | **`+24.3%` FPS · `+36.4%` 1%L** | **`0`** | `5,515 MB` |
+| **1440p Series X · Non-RT · DLSS Performance** | `41.54` / `26.47 FPS` | **`53.19` / `40.00 FPS`** | **`+28.0%` FPS · `+51.1%` 1%L** | **`0`** | `6,661 MB` |
+| **4K Series X · RT Console · DLSS Quality** | `37.25` / `24.48 FPS` | **`46.25` / `33.32 FPS`** | **`+24.2%` FPS · `+36.1%` 1%L** | `1` | `9,641 MB` |
+| **4K PS5 Pro Ultra · RT + RR Ultra + GI Ultra** | `26.99` / `20.22 FPS` | **`29.26` / `22.62 FPS`** | **`+8.4%` FPS · `+11.9%` 1%L** | `4` | `11,087 MB` |
+| **Entry Auto-HW (`1080p → 720p` FSR Quality · `-1` Tex)** | `42.41` / `23.51 FPS` | **`62.52` / `47.71 FPS`** | **`+47.4%` FPS · `+102.9%` 1%L** | **`0`** | `4,966 MB` |
 
-**Physical AMD RX 5700 8 GB (RDNA 1 · Legado Engine):** `31.8–33.9 FPS` native (`0` TDRs, `0` ring overflows) → **`~60.5 FPS`** displayed with **AMD FSR `3.1.6` FG 2×** (`6,560 MB` peak VRAM) or **`52.5 FPS`** ultra-smooth with **Intel XeSS `3.0.2` FG 2×**.
+**Physical AMD RX 5700 8 GB (RDNA 1 · Legado v1.3.9):** `31.1–32.2 FPS` native on `1080p` high-speed driving (`0` TDRs, `0` overflows) → **`~57.6–60.5 FPS`** displayed with **AMD FSR `3.1.6` FG 2×** or **`52.5 FPS`** ultra-smooth with **Intel XeSS `3.0.2` FG 2×**.
 
 ---
 

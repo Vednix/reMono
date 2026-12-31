@@ -1682,8 +1682,12 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
-            if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied for reMono.exe.".into())
+            let modern_exe = crate::engines::resolve_engine_exe(root, config, crate::engines::EngineKind::Modern);
+            let modern_converted = crate::engines::effective_cache_dir(root, config, crate::engines::EngineKind::Modern)
+                .join("remono-game.exe");
+            let modern_pair = modern_exe.as_deref().map(|m| (m, modern_converted.as_path()));
+            if crate::process::run_nvprofile_elevated(exe, root, modern_pair) {
+                Ok("NVIDIA shader cache profile (2 GB) applied for reMono Legacy and Modern.".into())
             } else {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }

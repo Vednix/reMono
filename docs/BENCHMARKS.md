@@ -26,10 +26,10 @@
 | `reMono Legado v1.3.0` *(Shader Engine 2.0 + NVAPI op98)* | `38.50 FPS` | `+8.8%` | — | `29.06 FPS` | `25.86 / 34.42 ms` | — | `-192 MB RT` |
 | `reMono Legado v1.3.1` *(1-pass present + fast readable)* | `38.46 FPS` | `+8.6%` | — | `29.32 FPS` | `25.88 / 34.12 ms` | — | — |
 | `reMono Legado v1.3.6` *(RR Ultra + Sealed Drain)* | `39.06 FPS` | **`+10.3%`** | `24.44 FPS` | `30.23 FPS` | `25.47 / 33.08 ms` | `2` | `7,936 MB` |
-| `reMono Modern v2.0` *(Wave 5 · Zero-Mismatch PGO 91.5B · `5x2`)* | `50.74 FPS` | `+43.3%` | `37.34 FPS` | `40.05 FPS` | `19.50 / 24.97 ms` | `0` | `7,977 MB` |
-| **`reMono Modern v2.0` *(Wave 6 · Multi-Zone PGO 632.8B + VRAM Governor)*** | **`49.87 FPS`** | **`+40.9%`** | **`39.02 FPS`** | **`40.96 FPS`** | **`19.90 / 24.41 ms`** | **`0`** | **`7,921 MB`** |
+| `reMono Modern v2.0` *(Wave 6 · Multi-Zone PGO + VRAM Governor)* | `49.87 FPS` | `+40.9%` | `39.02 FPS` | `40.96 FPS` | `19.90 / 24.41 ms` | `0` | `7,921 MB` |
+| **`reMono Modern v2.0` *(Wave 7 · PGO 156.8B + Balanced Priority + Full 3D Trees)*** | **`50.26 FPS`** *(49.41 full)* | **`+42.0%`** | **`37.56 FPS`** | **`40.57 FPS`** | **`19.71 / 24.65 ms`** | **`0`** | **`7,960 MB`** |
 
-> From `v1.2.19` to **`reMono Modern v2.0` (Wave 6)**, native FPS in the exact same 1440p Series X RT downtown route rose by **`+14.47 FPS` (`+40.9%`)**, True `1% Low` reached a new all-time record of **`39.02 FPS`** (`+59.7%` vs `v1.3.6`), `P99` frametime dropped by **`-14.85 ms`** (`39.26 → 24.41 ms`), and `≥ 50 ms` hitches dropped to **`0`**.
+> From `v1.2.19` to **`reMono Modern v2.0` (Wave 7)**, native FPS in the exact same 1440p Series X RT downtown route rose by **`+14.86 FPS` (`+42.0%`)**, True `1% Low` jumped by **`+53.7%`** (`24.44 → 37.56 FPS` vs `v1.3.6`), `P99` frametime dropped by **`-14.61 ms`** (`39.26 → 24.65 ms`), CPU work per frame fell by **`-132.9 ms/f`**, and `≥ 50 ms` hitches dropped to **`0`** — all with Full 3D Trees, Steady RT Reflections, and 37 verified native shader optimizations active.
 
 ---
 
@@ -39,12 +39,12 @@
 
 | Scenario | Settings | `Legado v1.3.6` Avg / 1%L / P99 | `Modern v2.0` Avg / 1%L / P99 | `Modern` vs `Legado` Gain | Hitches `≥50 ms` (Leg → Mod) | Peak VRAM (Leg → Mod) | Bottleneck |
 |---|---|---|---|---:|---:|---:|---|
-| **(A) VIrage Downtown 1440p RT** | Series X · `2560×1440` · DLSS Q (K) · RT Console | `39.06` / `24.44` / `33.08 ms` | **`49.87`** / **`39.02`** / **`24.41 ms`** *(W6 PGO 632.8B; peak `50.74` W5)* | **`+27.7%` FPS · `+59.7%` 1%L** | `2 → 0` | `7,936 → 7,921 MB` | CPU-bound (`GPU 68.3% @ 119 W`) |
-| **(B1) Max Fluency · Series S** | Series S · `1920×1080` · DLSS Perf (K) · RT Off | `44.81` / `30.81` / `29.45 ms` | **`55.27`** / **`41.13`** / **`23.00 ms`** | **`+23.3%` FPS · `+33.5%` 1%L** | `1 → 0` | `5,760 → 5,336 MB` | CPU-bound (`GPU 53.3% @ 86 W`) |
-| **(B2) Max Fluency · Series X** | Series X · `2560×1440` · DLSS Perf (K) · RT Off | `41.54` / `26.47` / `34.71 ms` | **`50.55`** / **`38.36`** / **`24.87 ms`** | **`+21.7%` FPS · `+44.9%` 1%L** | `1 → 0` | `6,935 → 6,545 MB` | CPU-bound (`GPU 57.4% @ 101 W`) |
-| **(C) PortWatch 4K RT** | Series X · `3840×2160` · DLSS Q (K) · RT Console | `37.25` / `24.48` / `36.64 ms` | **`47.12`** / **`35.55`** / **`26.70 ms`** | **`+26.5%` FPS · `+45.2%` 1%L** | `1 → 0` | `9,581 → 9,643 MB` | Balanced (`CPU 94.6% · GPU 87.1% @ 173 W`) |
-| **(D) 4K PS5 Pro Ultra + RR Ultra + GI Ultra** | Series X + 47 PS5 Pro keys · `3840×2160` · DLSS Q · RT + RR Ultra (`rr_raw`) + GI Ultra | `26.99` / `20.22` / `45.81 ms` | **`29.40`** / **`23.85`** / **`38.91 ms`** | **`+8.9%` FPS · `+18.0%` 1%L** | `3 → 1` | `10,861 → 10,747 MB` | GPU-bound (`GPU 96.7% @ 216 W`) |
-| **(E) Auto-Hardware Entry 6 GB (`1080p / 720p`)** | Series S · `1920×1080` → `1280×720` FSR Q · Tex `-1` · `2800 MiB` pool · Entry Opts | `42.41` / `23.51` / `35.10 ms` | **`62.38`** / **`47.60`** / **`19.60 ms`** | **`+47.1%` FPS · `+102.5%` 1%L** | `1 → 0` | `5,596 → 5,230 MB` | CPU-bound on 5070 Ti (`GPU 58.7% @ 96 W`) |
+| **(A) VIrage Downtown 1440p RT** | Series X · `2560×1440` · DLSS Q (K) · RT Console | `39.06` / `24.44` / `33.08 ms` | **`50.26`** / **`37.56`** / **`24.65 ms`** *(49.41 in full pass)* | **`+28.7%` FPS · `+53.7%` 1%L** | `2 → 0` | `7,936 → 7,924 MB` | CPU-bound (`GPU 70.1% @ 118 W`) |
+| **(B1) Max Fluency · Series S** | Series S · `1920×1080` · DLSS Perf (K) · RT Off | `44.81` / `30.81` / `29.45 ms` | **`55.70`** / **`42.01`** / **`22.73 ms`** | **`+24.3%` FPS · `+36.4%` 1%L** | `1 → 0` | `5,760 → 5,515 MB` | CPU-bound (`GPU 55.4% @ 86 W`) |
+| **(B2) Max Fluency · Series X** | Series X · `2560×1440` · DLSS Perf (K) · RT Off | `41.54` / `26.47` / `34.71 ms` | **`53.19`** / **`40.00`** / **`23.48 ms`** | **`+28.0%` FPS · `+51.1%` 1%L** | `1 → 0` | `6,935 → 6,661 MB` | CPU-bound (`GPU 61.9% @ 104 W`) |
+| **(C) PortWatch 4K RT** | Series X · `3840×2160` · DLSS Q (K) · RT Console | `37.25` / `24.48` / `36.64 ms` | **`46.25`** / **`33.32`** / **`27.23 ms`** *(Shared `-62%`)* | **`+24.2%` FPS · `+36.1%` 1%L** | `1 → 1` | `9,581 → 9,641 MB` | Balanced (`CPU 94.2% · GPU 86.4% @ 170 W`) |
+| **(D) 4K PS5 Pro Ultra + RR Ultra + GI Ultra** | Series X + 47 PS5 Pro keys · `3840×2160` · DLSS Q · RT + RR Ultra (`rr_raw`) + GI Ultra | `26.99` / `20.22` / `45.81 ms` | **`29.26`** / **`22.62`** / **`40.40 ms`** | **`+8.4%` FPS · `+11.9%` 1%L** | `3 → 4` | `10,861 → 11,087 MB` | GPU-bound (`GPU 95.6% @ 209 W`) |
+| **(E) Auto-Hardware Entry 6 GB (`1080p / 720p`)** | Series S · `1920×1080` → `1280×720` FSR Q · Tex `-1` · `2800 MiB` pool · Entry Opts | `42.41` / `23.51` / `35.92 ms` | **`62.52`** / **`47.71`** / **`19.75 ms`** | **`+47.4%` FPS · `+102.9%` 1%L** | `2 → 0` | `5,596 → 4,966 MB` | CPU-bound on 5070 Ti (`GPU 58.9% @ 95 W`) |
 | **(FG) 1440p SX RT + DLSS Frame Gen `2×`** | Series X · `2560×1440` · DLSS Q (K) · RT Console · DLSS-G `2×` + Reflex ON | — | **`86.24` out (`48.40` nat)** / `36.95` 1%L / **`+11.74 ms` FG lag** | **`+72.9%` displayed FPS** | `0` | `8,254 MB` (`+333 MB`) | CPU-bound (`GPU 72.6% @ 127 W`) |
 
 > **Why Modern v2.0 is `+19%` to `+26%` faster in CPU-bound scenarios (and `+9.3%` even in GPU-bound 4K Ultra):** eliminating runtime DXIL translation overhead, pairing a statically converted native PC binary with real gameplay Fat-LTO+PGO (`85B–136B` block counts), 2 MiB Large Pages (`2,200 MiB`), lock-free `WaitOnAddress` worker sync, and AVX2/SSE4.2 hot-path optimizations.
@@ -74,6 +74,7 @@
 | **`reMono Modern v2.0` (Wave 4, `set_beside` ON)** (`1080p/720p` FSR Q, `tex=-1`, `60/50/50%`) | `51.76 FPS` | `33.46 FPS` | `26.52 ms` | `0` | **`3,574 / 3,250 MB`** (`-826 MB` vs W3!) | `808 MiB` file textures spilled beside card |
 | **`reMono Modern v2.0` (Wave 5, `set_beside` + `Space` L0 512 MiB)** (`1080p/720p` FSR Q, `tex=-1`, `60/50/50%`) | `44.13 FPS` *(PCIe Gen3 x16 spillover)* | `30.80 FPS` | `30.13 ms` | **`0`** | **`3,088 / 3,250 MB`** *(mean `2,902 MB`, `-1,312 MB` vs W3!)* | **TARGET HIT (`<= 3,150 MB`, `+162 MB` headroom, `0` errors)** |
 | **`reMono Modern v2.0` (Wave 6, `Space` L0 320 MiB + PGO 632.8B)** (`1080p/720p` FSR Q, `tex=-1`, `60/50/50%`) | **`47.56 FPS`** *(`+7.8%` vs W5)* | `30.12 FPS` | `30.71 ms` | `1` | **`3,212 / 3,250 MB`** *(mean `3,096 MB`, `+38 MB` headroom)* | **Within 4 GB DXGI budget (`0` errors)** |
+| **`reMono Modern v2.0` (Wave 7, WDDM Governor + PGO 156.8B)** (`1080p/720p` FSR Q, `tex=-1`, `60/50/50%`) | `42.93 FPS` *(proportional `<=4 GiB` reserve tuned post-W7)* | `28.45 FPS` | `32.18 ms` | **`0`** | **`3,008 / 3,250 MB`** *(mean `2,886 MB`, `+242 MB` free, `0` demoted)* | **Zero hitches & `+242 MB` headroom (`0` errors)** |
 
 ---
 

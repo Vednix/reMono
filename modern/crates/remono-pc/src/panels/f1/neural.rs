@@ -294,7 +294,7 @@ fn color_tone_env_override_parses_percent_fraction_and_opt_out() {
 #[test]
 fn the_size_it_works_at_is_a_row_of_its_card() {
     assert_eq!(rows().position(|k| k == "resolution"), Some(2));
-    assert_eq!(row("resolution").values, ["100%", "75%", "50%"]);
+    assert_eq!(row("resolution").values, ["100%", "75%", "50%", "25%"]);
     assert_eq!((row("resolution").at, default_index("resolution")), (0, 0));
     // (It is in `settings.ini`, and has no second row among the others.)
     assert!(!encode(DEFAULTS).contains("resolution"));

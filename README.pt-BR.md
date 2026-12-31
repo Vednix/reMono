@@ -56,7 +56,7 @@ O `reMono v2.0` reúne **dois motores dedicados dentro de um único Launcher**, 
 - **🔥 Pré-Compilador de Shaders em 3 Níveis:** `Ultra-Rápido (~10k)` / `Recomendado` / `Completo` rodam 100% dentro do Launcher **antes** de abrir o jogo (zero janelinhas bloqueando o boot), com limite automático de threads conforme sua RAM, pausar/retomar e detecção de troca de driver.
 - **📦 Atualizador Modular SHA-256 (`manifest.json`):** Baixa apenas o componente atualizado (`launcher`, `modern` ou `legacy`) com versionamento e rollback independentes, preservando 100% dos seus saves, mods, runtimes e caches.
 - **🛠️ PC Setup Automático:** Verificações e correções em 1 clique para **Large Pages de 2 MiB** (`SeLockMemoryPrivilege`), **exclusões do Windows Defender**, **perfil NVIDIA Shader Cache 2 GB** (Legado e Modern), **Dual-Channel / XMP** (SMBIOS), **armazenamento NVMe/SSD**, **Plano de Energia**, **ReBAR** e **Runtimes SHA-256 em 1 clique** (Agility SDK, SDL3, DLSS, Ray Reconstruction, DLSS 5 Neural Rendering, FSR 3.1.6, XeSS 3.0.2 FG e PresentMon 2.6.1).
-- **💾 Saves, 5 Slots de Perfil & Mods:** Checkpoints instantâneos, backup automático ao sair (últimos 20), importar/exportar `.zip` (save + config), 5 slots de perfil (`profiles/slot-1..5.json`), suporte nativo a **DualSense / DualShock 4 HID** (gatilhos adaptáveis, háptica, barra de luz) e **FasterMP** (remap automático `F9 → Shift+F9` + gerenciador de mods via GitHub).
+- **💾 Saves, 5 Slots de Perfil (`REMONO1:`) & Mods:** Checkpoints instantâneos, backup automático ao sair (últimos 20), importar/exportar `.zip` (save + config), 5 slots de perfil (`profiles/slot-1..5.json`) com **códigos de compartilhamento `REMONO1:`** e Modal de Prévia/Compatibilidade, suporte nativo a **DualSense / DualShock 4 HID** (gatilhos adaptáveis, háptica, barra de luz) e **FasterMP** (remap automático `F9 → Shift+F9` + gerenciador de mods via GitHub).
 
 ### 🎮 Overlays In-Game Unificados Neon Sunset Glass (`F9`, `F10` & Pílulas)
 - **📊 HUD de Desempenho `F9` (6 Modos):** `Desligado → Mini Barra → Compacto → Resumo → Completo → Avançado (2 Colunas)` com gráfico **Equalizer** ou **Sparkline**, `1% Low` / `0.1% Low`, diagnóstico **Limiter** em tempo real (CPU/GPU/VRAM/Térmico/PCIe/Apps em 2º plano), barra empilhada de **pools de VRAM**, linha do **Motor ativo** e sensores ao vivo (**NVML / CPU / HWiNFO / Afterburner**).
@@ -64,8 +64,8 @@ O `reMono v2.0` reúne **dois motores dedicados dentro de um único Launcher**, 
 - **🔔 Pílulas Discretas no Topo-Centro:** Distingue **Ciano `Carregando Pipelines`** (leitura de cache) de **Âmbar `Compilando Pipelines`** (compilação GPU) com spinner animado e barra de progresso, além da **Intro Oficial `reMono`** (`sunset.rgb`).
 
 ### 🧠 Engenharia Gráfica, VRAM & CPU (`v1.3.0 → v2.0.0`)
-- **💎 Reflexos e Iluminação Fiéis ao Console:** **Ray Reconstruction Ultra (`rr_raw`)** + hit-distance real e vetores de movimento especulares (0% efeito borboleta em movimento), **Toksvig** consciente de plano, **anisotropia 16× na água**, **DLSS 5 Color Tone (`0%–100%`)**, correção da **noite com `RT OFF`** (`estimate.rs`) e **Wet Firefly Clamp** sem RT (`v1.3.8`).
-- **🧱 Sobrevivência em VRAM Apertada (`4 GB / 6 GB / 8 GB`):** Copy slabs de `1536 B`, **VRS Foveado Tier 2** (`1×1 / 1×2 / 2×2`), **NVAPI `op98`** (`-192 MB` de VRAM em RT), **Drenagem Selada de Mips** e **Spillover Automático 4 GB no Modern** (`set_beside` + heaps `L0` em `Space`) mantendo a VRAM dedicada segura sem OOM.
+- **💎 Reflexos, Iluminação & Árvores 3D Fiéis ao Console:** **Ray Reconstruction Ultra (`rr_raw`)** + hit-distance real e vetores de movimento especulares (0% efeito borboleta), **Árvores 3D Completas** (`1× / 1,5× / 2×` + transição suave 10 m / 50 m), **Reflexos RT Estáveis na Água** (zero popping de árvores), sombras dinâmicas CSM em resolução cheia (zero flicker sob pontes), **Toksvig** consciente de plano, **anisotropia 16× na água**, **DLSS 5 Color Tone (`0%–100%`)**, **DLSS 4.5 MFG `5×/6×`**, correção da **noite com `RT OFF`** e **Firefly Clamp** sem RT.
+- **🧱 Sobrevivência em VRAM Apertada (`4 GB / 6 GB / 8 GB`):** **Governador Proativo de VRAM WDDM**, copy slabs de `1536 B`, **VRS Foveado Tier 2** (`1×1 / 1×2 / 2×2`), **NVAPI `op98`** (`-192 MB` de VRAM em RT), **Drenagem Selada de Mips** e **Spillover Automático 4 GB no Modern** mantendo a VRAM dedicada segura sem OOM.
 - **⚙️ Opt-Out Seguro (`LARP_REMONO_*=0`):** Todas as otimizações rodam exclusivamente em memória (nunca alteram arquivos do jogo em disco) e podem ser desativadas individualmente com `=0`.
 
 ---
@@ -78,14 +78,14 @@ O `reMono v2.0` reúne **dois motores dedicados dentro de um único Launcher**, 
 
 | Cenário | `Legado v1.3.6` (Média / 1% Low) | `Modern v2.0` (Média / 1% Low) | Ganho do `Modern` | Engasgos `≥50 ms` | Pico VRAM |
 |---|---:|---:|---:|---:|---:|
-| **1440p Series X · RT Console · DLSS Quality** | `39,06` / `24,44 FPS` | **`49,33` / `36,52 FPS`** | **`+26,3%` FPS · `+49,4%` 1%L** | **`0`** | `7.795 MB` |
-| **1080p Series S · Sem RT · DLSS Performance** | `44,81` / `30,81 FPS` | **`54,92` / `43,74 FPS`** | **`+22,6%` FPS · `+42,0%` 1%L** | **`0`** | `5.377 MB` |
-| **1440p Series X · Sem RT · DLSS Performance** | `41,54` / `26,47 FPS` | **`49,53` / `37,72 FPS`** | **`+19,2%` FPS · `+42,5%` 1%L** | **`0`** | `6.492 MB` |
-| **4K Series X · RT Console · DLSS Quality** | `37,25` / `24,48 FPS` | **`46,79` / `33,92 FPS`** | **`+25,6%` FPS · `+38,6%` 1%L** | **`0`** | `9.404 MB` |
-| **4K PS5 Pro Ultra · RT + RR Ultra + GI Ultra** | `26,99` / `20,22 FPS` | **`29,49` / `24,11 FPS`** | **`+9,3%` FPS · `+19,2%` 1%L** | **`0`** | `10.816 MB` |
-| **Auto-HW Entrada (`1080p → 720p` FSR Quality · `-1` Tex)** | `42,41` / `23,51 FPS` | **`52,48` / `37,82 FPS`** | **`+23,7%` FPS · `+60,9%` 1%L** | **`0`** | `5.304 MB` |
+| **1440p Series X · RT Console · DLSS Quality** | `39,06` / `24,44 FPS` | **`50,26` / `37,56 FPS`** | **`+28,7%` FPS · `+53,7%` 1%L** | **`0`** | `7.924 MB` |
+| **1080p Series S · Sem RT · DLSS Performance** | `44,81` / `30,81 FPS` | **`55,70` / `42,01 FPS`** | **`+24,3%` FPS · `+36,4%` 1%L** | **`0`** | `5.515 MB` |
+| **1440p Series X · Sem RT · DLSS Performance** | `41,54` / `26,47 FPS` | **`53,19` / `40,00 FPS`** | **`+28,0%` FPS · `+51,1%` 1%L** | **`0`** | `6.661 MB` |
+| **4K Series X · RT Console · DLSS Quality** | `37,25` / `24,48 FPS` | **`46,25` / `33,32 FPS`** | **`+24,2%` FPS · `+36,1%` 1%L** | `1` | `9.641 MB` |
+| **4K PS5 Pro Ultra · RT + RR Ultra + GI Ultra** | `26,99` / `20,22 FPS` | **`29,26` / `22,62 FPS`** | **`+8,4%` FPS · `+11,9%` 1%L** | `4` | `11.087 MB` |
+| **Auto-HW Entrada (`1080p → 720p` FSR Quality · `-1` Tex)** | `42,41` / `23,51 FPS` | **`62,52` / `47,71 FPS`** | **`+47,4%` FPS · `+102,9%` 1%L** | **`0`** | `4.966 MB` |
 
-**AMD RX 5700 8 GB Física (RDNA 1 · Motor Legado):** `31,8–33,9 FPS` nativos (`0` TDRs, `0` overflows) → **`~60,5 FPS`** exibidos com **AMD FSR `3.1.6` FG 2×** (`6.560 MB` VRAM) ou **`52,5 FPS`** ultra-estáveis com **Intel XeSS `3.0.2` FG 2×**.
+**AMD RX 5700 8 GB Física (RDNA 1 · Motor Legado v1.3.9):** `31,1–32,2 FPS` nativos em direção rápida `1080p` (`0` TDRs, `0` overflows) → **`~57,6–60,5 FPS`** exibidos com **AMD FSR `3.1.6` FG 2×** ou **`52,5 FPS`** ultra-estáveis com **Intel XeSS `3.0.2` FG 2×**.
 
 ---
 

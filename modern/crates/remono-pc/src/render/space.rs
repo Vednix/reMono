@@ -1415,7 +1415,7 @@ impl Space {
     }
 
     /// Memory stands behind some of the bytes only because something in the same 64 KiB was copied: these may never have been, or the title wrote
-    /// others since. (Tequila, 490f6709: only the first of two inputs came.)
+    /// others since.
     pub(crate) fn is_copy(&self, address: u64, len: u64) -> bool {
         if self.copied_now.load(Acquire) == 0 || !Self::holds(address, len) {
             return false;

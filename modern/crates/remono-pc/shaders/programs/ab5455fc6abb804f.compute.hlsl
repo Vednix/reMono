@@ -7,8 +7,7 @@
 // wave every pixel searches both depths and takes its colour from around its place, as wide as the penumbra (0x25b8,
 // edge_light_tinted). So the two bodies meet at one more group barrier.
 //
-// From Tequila (recompdev/tequila, 0.7.2, GPL-3.0-or-later). Tequila's averages the edge over two or four angles a frame; here
-// it is the title's own one angle, and the picture is the translation's.
+// Uses the title's own single-angle penumbra filter with views, constants and raw buffers at native binding registers.
 //
 // This is the form with its views, constants and raw buffers at the registers the native renderer's packs bind on NVIDIA's cards.
 

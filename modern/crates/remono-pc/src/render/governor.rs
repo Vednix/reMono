@@ -50,11 +50,15 @@ impl Look {
         let fits = dedicated / 20 * 19;
         let ceiling = budget.min(fits.saturating_sub(others));
         let free = ceiling.saturating_sub(local.requested.max(used));
-        let effective = dedicated.min(ceiling);
+        let tier_bytes = if ceiling <= 6144 * MIB {
+            dedicated.min(ceiling)
+        } else {
+            dedicated
+        };
         Some(Self {
             local,
             ceiling,
-            reserve: leaves(effective),
+            reserve: leaves(tier_bytes),
             free,
         })
     }
