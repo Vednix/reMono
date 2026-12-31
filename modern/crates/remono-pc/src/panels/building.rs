@@ -24,7 +24,7 @@ use super::remono_ui::{
 /// How often pipeline progress is polled and the spinner advances.
 pub(crate) const LOOK: Duration = Duration::from_millis(125);
 /// Consecutive waiting looks before showing, and quiet looks before hiding.
-const COMES: u32 = 6;
+const COMES: u32 = 4;
 const GOES: u32 = 6;
 
 static TELLS: AtomicBool = AtomicBool::new(true);
@@ -66,7 +66,33 @@ struct Looks {
     began: Counts,
     waits: u32,
     quiet: u32,
+    /// 2-second hysteresis (16 × 125 ms) matching Legacy `classify_toast_kind`
+    /// so the pill never flickers between Amber (`Compiling`) and Cyan (`Loading`).
+    recent_compile_ticks: u8,
     shown: Option<Says>,
+}
+
+/// Exact parity with Legacy `make.rs::classify_toast_kind`:
+/// - Amber (`Compiling`) when fresh shader compilation happened within the last 2 s
+///   or dominates the batch;
+/// - Cyan (`Loading`) when calm disk-cache loading is happening with no recent cold compiles.
+fn classify_builds(
+    batch_compiled: u64,
+    batch_loaded: u64,
+    recent_compiled: bool,
+    total_compiled: u64,
+    total_loaded: u64,
+) -> bool {
+    if recent_compiled {
+        return true;
+    }
+    if batch_loaded > 0 {
+        return false;
+    }
+    if batch_compiled > 0 {
+        return true;
+    }
+    total_loaded <= total_compiled
 }
 
 impl Looks {
@@ -75,25 +101,35 @@ impl Looks {
         if waits {
             if self.waits == 0 && self.shown.is_none() {
                 self.began = self.last;
+                self.recent_compile_ticks = 0;
             }
             (self.waits, self.quiet) = (self.waits + 1, 0);
         } else {
             (self.waits, self.quiet) = (0, self.quiet + 1);
         }
         let compiled = now.compiled.saturating_sub(self.last.compiled);
-        let loaded = now.loaded.saturating_sub(self.last.loaded);
+        if compiled > 0 {
+            self.recent_compile_ticks = 16; // 2 s hysteresis at 125 ms/tick
+        } else {
+            self.recent_compile_ticks = self.recent_compile_ticks.saturating_sub(1);
+        }
         self.last = now;
         if self.waits >= COMES || (self.shown.is_some() && self.quiet < GOES) {
-            let builds = if compiled + loaded == 0 {
-                self.shown.is_none_or(|s| s.builds)
-            } else {
-                compiled > 0
-            };
-            let done = (now.compiled + now.loaded).saturating_sub(self.began.compiled + self.began.loaded);
+            let batch_compiled = now.compiled.saturating_sub(self.began.compiled);
+            let batch_loaded = now.loaded.saturating_sub(self.began.loaded);
+            let builds = classify_builds(
+                batch_compiled,
+                batch_loaded,
+                self.recent_compile_ticks > 0,
+                now.compiled,
+                now.loaded,
+            );
+            let done = batch_compiled + batch_loaded;
             let total = (done + now.waiting).max(done).max(1);
             self.shown = Some(Says { builds, done, total });
         } else {
             self.shown = None;
+            self.recent_compile_ticks = 0;
         }
         self.shown
     }
@@ -211,12 +247,24 @@ fn game_rect() -> (u32, u32, RECT) {
 
 fn in_front() -> bool {
     unsafe {
+        let Some(ours) = crate::system::window::handle() else {
+            return false;
+        };
+        let hwnd = ours as HWND;
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
         let front = GetForegroundWindow();
-        let mut class = [0u16; 16];
+        if front.is_null() || front as usize == ours {
+            return true;
+        }
+        let mut class = [0u16; 32];
         let n = GetClassNameW(front, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
-        !front.is_null()
-            && (crate::system::window::handle() == Some(front as usize)
-                || String::from_utf16_lossy(&class[..n]) == "Ghost")
+        let cls = String::from_utf16_lossy(&class[..n]);
+        matches!(
+            cls.as_str(),
+            "Ghost" | "Shell_TrayWnd" | "TaskListThumbnailWnd" | "MultitaskingViewFrame" | "ForegroundStaging"
+        )
     }
 }
 
@@ -276,6 +324,12 @@ mod tests {
             assert_eq!(l.look(waits), None);
         }
         assert_eq!(l.look(Counts { compiled: 13, ..waits }), Some(Says { builds: true, done: 3, total: 23 }));
+        // 2-second hysteresis keeps Amber (`Compiling`) steady so the pill never flickers on mixed batches.
+        assert_eq!(l.look(Counts { compiled: 13, loaded: 90, ..waits }), Some(Says { builds: true, done: 43, total: 63 }));
+        // Once 2 s pass without fresh compiles, it smoothly switches to Cyan (`Loading` from disk cache).
+        for _ in 0..16 {
+            let _ = l.look(Counts { compiled: 13, loaded: 90, ..waits });
+        }
         assert_eq!(l.look(Counts { compiled: 13, loaded: 90, ..waits }), Some(Says { builds: false, done: 43, total: 63 }));
         let after = Counts { compiled: 13, loaded: 90, ..quiet };
         for _ in 0..GOES - 1 {

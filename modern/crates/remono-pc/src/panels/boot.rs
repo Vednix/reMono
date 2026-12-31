@@ -117,6 +117,18 @@ fn format_shader_progress(cached: bool, pct: u64, made: u64, total: u64) -> Stri
     }
 }
 
+fn boot_key_label() -> String {
+    let label = KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if !label.is_empty() {
+        return label.clone();
+    }
+    let (vk, _) = remono_input::mnk::start_key();
+    match vk {
+        0x10 | 0xA0 | 0xA1 => "SHIFT".to_owned(),
+        other => remono_input::mnk::vk_name(other).to_ascii_uppercase(),
+    }
+}
+
 fn status_text() -> (bool, String) {
     if CONFIRMED_AT.get().is_some() {
         return (false, "LOADING".into());
@@ -126,8 +138,7 @@ fn status_text() -> (bool, String) {
             2 => "ⓧ",
             1 => "Ⓐ",
             _ => {
-                let label = KEY.lock().unwrap_or_else(|e| e.into_inner());
-                let cap = if label.is_empty() { "ENTER" } else { label.as_str() };
+                let cap = boot_key_label();
                 return (true, format!("READY TO PLAY   [{cap}]"));
             }
         };
@@ -322,7 +333,20 @@ pub(crate) fn note_present(frame: u64, world_drawn: bool) {
     }
 }
 
-/// Player confirmed Start via keyboard (Enter / Space) while the boot curtain is armed.
+/// Returns true when `vk` is a valid keyboard confirm key for the `sunset.rgb` boot curtain
+/// (the bound Xbox `A` key — `SHIFT` by default — plus `Enter`, `Space`, or `Esc`).
+pub(crate) fn is_confirm_vk(vk: usize) -> bool {
+    let (bound, _) = remono_input::mnk::start_key();
+    if matches!(vk, 0x0D | 0x20 | 0x1B) {
+        return true;
+    }
+    if matches!(bound, 0x10 | 0xA0 | 0xA1) && matches!(vk, 0x10 | 0xA0 | 0xA1) {
+        return true;
+    }
+    vk == usize::from(bound)
+}
+
+/// Player confirmed Start via keyboard while the boot curtain is armed.
 pub(crate) fn confirm_key() {
     if ARMED.load(Acquire) && active() {
         DEVICE.store(0, Relaxed);

@@ -1604,6 +1604,21 @@ pub fn enabled() -> bool {
     store().is_some()
 }
 
+/// First keyboard key bound to Xbox `A` (confirm/start) in `bindings.ini` (defaults to
+/// `SHIFT` / `0x10`, matching reMono Legacy) plus whether `Enter` (`0x0D`) is also bound.
+pub fn start_key() -> (u8, bool) {
+    load_bindings().map_or((0x10, true), |b| {
+        let primary = b
+            .buttons
+            .iter()
+            .find_map(|&(vk, bit)| {
+                (bit == A && !matches!(vk, 0..=6 | WHEEL_UP | WHEEL_DOWN | 0x78 | 0x79)).then_some(vk)
+            })
+            .unwrap_or(0x10);
+        (primary, b.buttons.contains(&(0x0D, A)))
+    })
+}
+
 pub fn prompt_mode() -> PromptMode {
     if let Some(b) = load_bindings() {
         return b.prompts;

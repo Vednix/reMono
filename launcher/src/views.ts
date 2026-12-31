@@ -797,32 +797,40 @@ export function computeRecommendedPresetPlan(
   if (computeTier === 'entry') {
     const is4Gb = vramGb < 5.5
     const isLegacy4Gb = is4Gb && hw?.supportsMeshShaders === false
+    const isLegacyEntry = !is4Gb && hw?.supportsMeshShaders === false
+    const lowRam16 = ramGb <= 16.5
     const monitorBelow1080 = dw < 1920 || dh < 1080
     const safeAutoRes = resolveAutoResolution('default', 'series-s', false, hw)
     const safeEntryRes =
       safeAutoRes && safeAutoRes !== 'default' ? safeAutoRes : '1280x720'
     const res = monitorBelow1080 ? safeEntryRes : '1920x1080'
     const outW = Number(res.split('x')[0]) || 1920
-    // Keep internal render near ~720p on sub-1080p monitors without triggering
-    // the Series S non-DLSS Native block (FSR/XeSS use Ultra Quality 77%; DLSS uses Native on <= 1366px).
+    // Keep internal render near ~720p on Turing/RDNA2+ entry GPUs, while pre-Mesh-Shader
+    // 6 GB GPUs (e.g. GTX 1060 6 GB) use FSR Performance (50%) in 1080p so native FPS stays smooth.
     const entryUpMode =
       outW >= 1920
-        ? isLegacy4Gb
-          ? 'balanced'
-          : 'quality'
+        ? isLegacyEntry
+          ? 'performance'
+          : isLegacy4Gb
+            ? 'balanced'
+            : 'quality'
         : outW >= 1500
-          ? 'ultra quality'
+          ? isLegacyEntry
+            ? 'balanced'
+            : 'ultra quality'
           : supportsDlss
             ? 'native'
             : 'ultra quality'
     const entryUpDisp =
-      entryUpMode === 'balanced'
-        ? 'Balanced (58%)'
-        : entryUpMode === 'ultra quality'
-          ? 'Ultra Quality (77%)'
-          : entryUpMode === 'native'
-            ? 'Native (100%)'
-            : 'Quality (67%)'
+      entryUpMode === 'performance'
+        ? 'Performance (50%)'
+        : entryUpMode === 'balanced'
+          ? 'Balanced (58%)'
+          : entryUpMode === 'ultra quality'
+            ? 'Ultra Quality (77%)'
+            : entryUpMode === 'native'
+              ? 'Native (100%)'
+              : 'Quality (67%)'
     const intHint = estimateInternalResText(res, upscalerDisp, entryUpMode, lang)
     const resLabel = outW >= 1920 ? '1920×1080 (1080p Full HD' : `${res.replace('x', '×')} (${en ? 'Monitor Native' : 'Nativa Monitor'}`
     const resDisp = `${resLabel} · ${intHint})`
@@ -832,11 +840,13 @@ export function computeRecommendedPresetPlan(
       ? en ? '2 levels down (-2) · Fits 4 GB + Mesh Emu' : '2 níveis abaixo (-2) · Cabe em 4 GB + Mesh Emu'
       : is4Gb
         ? en ? '1 level down (-1) · Crisp + 16 MiB Heaps' : '1 nível abaixo (-1) · Nítido + Blocos 16 MiB'
-        : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
-    const entryStreamBudget = is4Gb ? null : 2800
-    const drawVal = isLegacy4Gb ? '60%' : is4Gb ? (isModern ? '70%' : '60%') : (isModern ? '80%' : '70%')
-    const trafficVal = isLegacy4Gb ? '40%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
-    const crowdVal = isLegacy4Gb ? '40%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
+        : isLegacyEntry && lowRam16
+          ? en ? '1 level down (-1) · 2.4 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,4 GB (0 Spill)'
+          : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
+    const entryStreamBudget = is4Gb ? null : isLegacyEntry && lowRam16 ? 2400 : 2800
+    const drawVal = isLegacy4Gb || isLegacyEntry ? '60%' : is4Gb ? (isModern ? '70%' : '60%') : (isModern ? '80%' : '70%')
+    const trafficVal = isLegacy4Gb ? '40%' : isLegacyEntry ? '50%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
+    const crowdVal = isLegacy4Gb ? '40%' : isLegacyEntry ? '50%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
     const densityDisp = `${drawVal} / ${trafficVal} / ${crowdVal}`
     const entryFpsCap = isLegacy4Gb ? '30' : '60'
     const entryLowVramFg = is4Gb && includeFg

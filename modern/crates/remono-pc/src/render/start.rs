@@ -261,9 +261,15 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
-            let new = r.programs.keep(&own);
-            if new > 0 {
-                tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+            // Bulk offline pipeline compilation is owned by reMono Launcher's Shaders tab
+            // (Ultra-Fast / Recommended / Complete). Running `keep(&own)` unconditionally on
+            // `created.bin` (~84k entries) during live boot saturates NVIDIA's D3D12 compiler
+            // lock and stalls the first world frame for minutes. Opt-in via LARP_REMONO_AHEAD_KEEP=1.
+            if std::env::var("LARP_REMONO_AHEAD_KEEP").is_ok_and(|v| v.trim() == "1") {
+                let new = r.programs.keep(&own);
+                if new > 0 {
+                    tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+                }
             }
         };
         thread("pc-ahead".into(), Box::new(ahead))?;

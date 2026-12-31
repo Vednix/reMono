@@ -1652,6 +1652,59 @@ impl ShaderCompiler {
                         }
                     }
 
+                    // Ensure Modern has a real `VICPSOS1` graphics+compute pipeline catalog BEFORE
+                    // Passo 2/2 (`prepare-pipelines`) runs so Ultra-Fast/Recommended/Complete never
+                    // fall back to compute-only (~2.6k) and leave world graphics PSOs cold on first boot.
+                    {
+                        let modern_pipes_dir = cache_dir.join("pipelines");
+                        let has_catalog = [
+                            cache_dir.join("render.pipelines"),
+                            modern_pipes_dir.join("pc").join("created.bin"),
+                            modern_pipes_dir.join("created-pipelines.bin"),
+                        ]
+                        .iter()
+                        .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() >= 100 * 1024));
+                        if !has_catalog {
+                            let _ = fs::create_dir_all(&modern_pipes_dir);
+                            let dst = modern_pipes_dir.join("created-pipelines.bin");
+                            let legacy_seed = [
+                                base.join("cache").join("pipelines").join("created-pipelines.bin"),
+                                base.join("cache-legacy").join("pipelines").join("created-pipelines.bin"),
+                            ]
+                            .into_iter()
+                            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() >= 100 * 1024));
+                            if let Some(src) = legacy_seed {
+                                if fs::hard_link(&src, &dst).is_ok() || fs::copy(&src, &dst).is_ok() {
+                                    emit_console(
+                                        &app,
+                                        "[reMono Modern] Catálogo gráfico de pipelines sincronizado a partir do cache local (zero compilação fria no boot).",
+                                    );
+                                }
+                            } else {
+                                emit_console(
+                                    &app,
+                                    format!(
+                                        "[reMono Modern] Gerando catálogo gráfico de pipelines a partir de shaders.rpf ({})...",
+                                        tier.label_pt()
+                                    ),
+                                );
+                                if let Err(err) = crate::catalog_predictor::generate_expanded_catalog(
+                                    &base,
+                                    &cache_dir,
+                                    &config.paths.game_dir,
+                                    &modern_pipes_dir,
+                                    tier.max_phase(),
+                                    |line| emit_console(&app, line),
+                                ) {
+                                    emit_console(
+                                        &app,
+                                        format!("[reMono Modern] Aviso: catálogo preditivo indisponível ({err}); usando fallback de compute."),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     // Passo 2/2: Headless D3D12 pipeline pre-compilation INSIDE the reMono Launcher UI
                     // respecting the selected tier (Ultra-Rápido ~10k / Recomendado / Completo) with zero popup window.
                     set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);

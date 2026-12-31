@@ -245,7 +245,6 @@ fn set_up() -> Result<Option<usize>, String> {
         render::watch_scene_bars(base);
         settings::install(base)?;
         render::install(base, &places)?;
-        engine::remono_cpu::install(base, image.info());
         panels::install();
         advice::begins();
         achievements::install(base);
@@ -257,6 +256,10 @@ fn set_up() -> Result<Option<usize>, String> {
         #[cfg(feature = "bench-remote")]
         crate::bench_remote::begins(base, image.info().size_of_image as usize);
         remono_input::install(base, host)?;
+        // Install CPU micro-patches AFTER `remono_input::install` so `native_actions`
+        // validates stock prologues (notably `LOCK_FN` at `0x4b40`) and activates cleanly
+        // while still benefiting from the faster in-place lock fast-path at runtime.
+        engine::remono_cpu::install(base, image.info());
         achievements::tell_of_steps();
         scripthook::install(title::BUILD, base);
         trainer::install(base);

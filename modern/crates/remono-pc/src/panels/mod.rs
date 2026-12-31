@@ -297,8 +297,8 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const IN_THE_MAKING: usize = 0xE5;
     let again = lparam & STILL_DOWN != 0;
     // Confirm Start on the `sunset.rgb` boot curtain BEFORE `left_alone` short-circuits
-    // normal game keys (Enter / Space / Escape) while the F10 menu is closed.
-    if message == WM_KEYDOWN && !again && matches!(wparam, 0x0D | 0x20 | 0x1B) && boot::active() {
+    // normal game keys (bound A key = Shift by default, plus Enter / Space / Escape).
+    if message == WM_KEYDOWN && !again && boot::active() && boot::is_confirm_vk(wparam) {
         boot::confirm_key();
     }
     if THREAD.get().is_none() {
