@@ -2,6 +2,30 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.7
+
+**Polaris/Vega Wave64 Guard + Clean-Room Mesh-as-Vertex-Shader (`LARP_REMONO_MESH_VS`), Calibrated VRAM Estimator, Zero-Flicker Launcher Startup, Aspect-Ratio Protection & F9 Dual-Engine Parity** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.6` on hardware Mesh-Shader GPUs, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs). Consolidates the Legacy `v1.3.x` branch cleanly ahead of `v2.0` convergence.
+
+### Engine GPU, Mesh Emulation & Overlay Parity (`reMono.exe`)
+- **Wave64-Only Host Guard (`crates/larp-shader/src/emit/mesh_emu.rs`, `crates/larp-gpu/src/host.rs`):**
+  - Records `D3D12_OPTIONS1::WaveLaneCountMin` (`set_host_min_wave`) at device initialization so Wave64-only GPUs (AMD Polaris RX 470/480/570/580/590 and Vega, `WaveLaneCountMin >= 64`) never receive `WaveSize(32)` on emulated mesh compute shaders.
+- **Clean-Room Mesh-as-Vertex-Shader Lowering (`LARP_REMONO_MESH_VS`, default `auto`, `1`/`0` override; `crates/larp-shader/src/emit/{mesh_emu,shader}.rs`, `crates/larp-gpu/src/{pipeline,pipeline/host,pipeline/manifest,mesh_emu}.rs`):**
+  - Lowers eligible emulated mesh shaders (no LDS, barrier, wave/quad op, atomic, or memory store; `waveReadLaneFirst` mapped per-vertex in VS) into a minimal index-only Compute pass (`16 B` group-ID slot, `-91%` ring vertex write bandwidth) paired with a direct `vs_6_6` Vertex Shader (`99/100` offline `dxil.dll` validation PASS; `98.5%` / `1,470/1,492` live coverage in-game with `0` errors and pixel-identical output).
+  - Isolates Mesh-as-VS warm pipeline manifests in `warm-manifest-v3-mesh-vs.bin` + `Parts::mesh_vs` (`manifest.rs`) so toggling `LARP_REMONO_MESH_VS` never collides with classic `warm-manifest-v2-mesh-emu.bin` and leaves hardware Mesh-Shader GPUs (`warm-manifest-v1.bin`, RTX / GTX 16xx / RX 6000+ / Arc) 100% untouched.
+  - Empirically tuned to **`auto`** after A-B-B-A verification on physical AMD RX 5700 (RDNA 1 + Ryzen 5 5500 6C/12T): auto-enables on Wave64-only Polaris/Vega GPUs (`WaveLaneCountMin >= 64`, where `-61.5%` mesh compute and `-91%` ring write bandwidth directly relieve GPU/bandwidth limits), and keeps Classic by default on RDNA 1 / Pascal (`33.92` vs `34.11 FPS`, lower `prep_ms` `7.16` vs `7.60 ms`, tighter `P99` `38.78` vs `41.67 ms`, `0 s` extra PSO compile), while keeping `LARP_REMONO_MESH_VS=1` available for opt-in.
+- **F9 Advanced Dual-Engine Parity (`crates/larp-gpu/src/overlay/{perf,perf_ui}.rs`):**
+  - Adds **`Motor: Legado (DXIL Runtime)`** under `CONFIGURATION` and an optically centered discrete footer note (`LARP_REMONO_BENCH_NOTE`) with cyan status dot, matching the unified F9 visual contract pixel-for-pixel.
+- **Expanded Safe Entry-Tier Tuning (`crates/larp-game/src/settings.rs`):**
+  - Registers 5 additional verified `[untested]` entry-tier knobs for 4 GB / GTX 1650 / GTX 1660S presets without degrading visual integrity.
+
+### Launcher UX, VRAM Calibration & Resolution Protection (`reMono-Launcher.exe`)
+- **Zero-Flicker Launcher Startup (`launcher/src/{style.css,main.ts}`):**
+  - Coalesces concurrent startup refreshes in `requestAnimationFrame` (`scheduleRender()`), suppresses redundant `remono-page-in` replay on same-view re-renders (`.page-wrap.no-anim`), and marks boot refreshes `silent = true`, eliminating the 2–4 s flicker after opening the Launcher.
+- **Recalibrated VRAM Usage Estimator (`launcher/src/views.ts`):**
+  - Fixes 7 under-estimation sources (inverted `rebarDelta` sign, individual `[untested]` keys, `DLSS 5 NR`, `RR Ultra`/`raw` with `upscaler=default`, `DLSS-G` vs `FSR/XeSS FG`, `meshEmu` ring overhead, and warm `Texture Objects` residency), calibrated against 11 live measured scenarios across 4 GB, 8 GB (RX 5700), and 16 GB (RTX 5070 Ti) tiers (`~10 GB` under-report fixed to match `~13–14 GB` real 4K Ultra + NR + FG peaks).
+- **Aspect-Ratio Protection, 5K Support & Auto-Hardware Sync (`launcher/src/views.ts`, `launcher/src-tauri/src/config.rs`):**
+  - Filters output resolutions in **Simple** mode to the active monitor's native aspect ratio (preventing accidental black bars), keeps the full range (`960×540` up to **`5120×2880` 5K**) in **Advanced** mode with an inline black-bars warning when aspect ratio diverges `> 4%`, fixes invalid Auto-Hardware `draw_scale`/`traffic_density`/`crowd_density` percentage steps (`65%/75%/85%` and `45%/60%/70%` → valid `60%/70%/80%` and `40%/50%/65%/75%` so values are never silently dropped to `100%`), syncs Entry/Low-Mid GPU auto-hardware (`GTX 1650 / GTX 1660S / RX 5600`: `1080p` output / `~720p` internal FSR Quality + 5 safe tuning keys), and registers `LARP_REMONO_MESH_VS` in `REMONO_OPT_KEYS`.
+
 ## 1.3.6
 
 **Ray Reconstruction Ultra (`rr_raw` + Real `hit_distance` + `rr/motion` Specular MVs), Sealed Scene-Cut Drain, 16× Water Anisotropy, Multi-GPU `LARP_ADAPTER`, VRAM Shared Telemetry & Offline ChatGPT Manual Bundle** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.5`, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs). Delivers clean, shimmer-free 4K Ray Reconstruction Ultra with real hit-distance snapshots and specular reflection motion vectors, seals scene-cut `mips_us`/`prep_ms` drain peaks without sacrificing streaming, enables `16×` static sampler anisotropy on ocean foam and ripples while skipping cracked glass, adds explicit `LARP_ADAPTER` multi-GPU selection and `shared_mb` VRAM audit telemetry, verifies AMD FSR `3.1.6` FG `2×` (`~60.5 FPS` displayed) vs Intel XeSS `3.0.2` FG `2×` (`52.5 FPS` displayed) on physical AMD RDNA 1 (RX 5700), and upgrades the Launcher's diagnostic `.zip` and AI prompt with an embedded offline `LAUNCHER-GUIDE.md`.

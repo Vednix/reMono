@@ -92,6 +92,7 @@ pub(crate) struct Shader {
 /// mesh shader container (`larp_shader::emit::mesh_emu::translate`).
 pub(crate) struct MeshEmuShader {
     pub(crate) translated: Translated,
+    pub(crate) vs_translated: Option<Translated>,
     pub(crate) cs_dxil: Arc<[u8]>,
     pub(crate) vertex: Arc<[u8]>,
     pub(crate) group_bytes: u32,
@@ -380,7 +381,23 @@ impl Shader {
             }
         };
         let cs_dxil: Arc<[u8]> = Arc::from(std::mem::take(&mut programs.compute.dxil));
-        let vertex = intern_passthrough_vs(programs.layout_key, programs.vertex);
+        let (vertex, vs_translated) = if let Some(mut vs_host) = programs.vs_host {
+            let v: Arc<[u8]> = Arc::from(std::mem::take(&mut vs_host.dxil));
+            let vt = Translated {
+                host: vs_host,
+                used: native_t.used.clone(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                dxil: Mutex::new(Some(Arc::clone(&v))),
+                plan: OnceLock::new(),
+            };
+            (v, Some(vt))
+        } else {
+            (intern_passthrough_vs(programs.layout_key, programs.vertex), None)
+        };
         let translated = Translated {
             host: programs.compute,
             used: native_t.used.clone(),
@@ -394,6 +411,7 @@ impl Shader {
         };
         Some(MeshEmuShader {
             translated,
+            vs_translated,
             cs_dxil,
             vertex,
             group_bytes: programs.group_bytes,

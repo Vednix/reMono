@@ -74,6 +74,16 @@ let toastTimer: number | null = null
 let saveConfigTimer: number | null = null
 let highlightTimer: number | null = null
 let modsUpdatesAutoChecked = false
+let lastRenderedViewKey = ''
+let pendingRenderFrame: number | null = null
+
+function scheduleRender(): void {
+  if (pendingRenderFrame != null) return
+  pendingRenderFrame = requestAnimationFrame(() => {
+    pendingRenderFrame = null
+    render()
+  })
+}
 
 function openSpotlight(): void {
   if (!state.config || !state.config.launch.firstBootDone) return
@@ -383,12 +393,23 @@ function patchConsoleLogsDom(added: { source: string; text: string; category: 'g
 }
 
 function render(): void {
+  if (pendingRenderFrame != null) {
+    cancelAnimationFrame(pendingRenderFrame)
+    pendingRenderFrame = null
+  }
+  const viewKey = `${state.config?.launch.firstBootDone ? 'main' : 'welcome'}:${state.tab}:${state.settingsSub}:${state.setupSub}`
+  const sameView = lastRenderedViewKey !== '' && viewKey === lastRenderedViewKey
+  lastRenderedViewKey = viewKey
   const main = root.querySelector('.main-scroll')
   const prevScroll = main ? main.scrollTop : 0
   const hadModal = Boolean(root.querySelector('.modal-backdrop'))
   const prevModalBody = root.querySelector('.bench-modal-body')
   const prevModalScroll = prevModalBody ? prevModalBody.scrollTop : 0
   root.innerHTML = renderApp(state)
+  if (sameView) {
+    const pw = root.querySelector('.page-wrap')
+    if (pw) pw.classList.add('no-anim')
+  }
   root.querySelectorAll<HTMLElement>('[data-pct-width]').forEach((el) => {
     if (el.dataset.pctWidth) el.style.width = el.dataset.pctWidth
   })
@@ -582,7 +603,8 @@ async function refreshShaderCache(silent = false): Promise<void> {
   } catch (err) {
     if (!silent) showToast(`Erro ao ler cache de shaders: ${err}`, true)
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
 async function refreshShaderCacheQuick(): Promise<void> {
@@ -594,25 +616,26 @@ async function refreshShaderCacheQuick(): Promise<void> {
   } catch {
     // Keep existing snapshot on transient error
   }
-  render()
+  scheduleRender()
 }
 
-async function refreshRuntimes(): Promise<void> {
+async function refreshRuntimes(silent = false): Promise<void> {
   if (!state.config) return
   try {
     state.runtimes = await invoke<RuntimePackage[]>('runtime_status', {
       larpExe: state.config.paths.larpExe,
     })
   } catch (err) {
-    showToast(`Erro ao verificar runtimes: ${err}`, true)
+    if (!silent) showToast(`Erro ao verificar runtimes: ${err}`, true)
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
-async function refreshPcChecks(): Promise<void> {
+async function refreshPcChecks(silent = false): Promise<void> {
   if (!state.config) return
   state.checkingPc = true
-  render()
+  if (!silent) render()
   try {
     state.pcChecks = await invoke<SetupCheck[]>('pc_checks', {
       config: state.config,
@@ -620,14 +643,15 @@ async function refreshPcChecks(): Promise<void> {
       texture: state.settings['texture_detail'] ?? 'default',
     })
   } catch (err) {
-    showToast(`Erro ao verificar PC Setup: ${err}`, true)
+    if (!silent) showToast(`Erro ao verificar PC Setup: ${err}`, true)
   } finally {
     state.checkingPc = false
-    render()
+    if (silent) scheduleRender()
+    else render()
   }
 }
 
-async function refreshBenchmarkStatus(refreshHw = false): Promise<void> {
+async function refreshBenchmarkStatus(refreshHw = false, silent = false): Promise<void> {
   if (!state.config) return
   try {
     if (refreshHw) {
@@ -640,16 +664,18 @@ async function refreshBenchmarkStatus(refreshHw = false): Promise<void> {
   } catch {
     // non-fatal
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
-async function refreshConfigSnapshot(): Promise<void> {
+async function refreshConfigSnapshot(silent = false): Promise<void> {
   try {
     state.configSnapshot = await invoke<ConfigSnapshotInfo | null>('config_snapshot_info')
   } catch {
     // non-fatal
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
 function isReference4kActive(): boolean {
@@ -776,14 +802,15 @@ async function ensurePresentmonInstalled(): Promise<boolean> {
   }
 }
 
-async function refreshMods(): Promise<void> {
+async function refreshMods(silent = false): Promise<void> {
   if (!state.config) return
   try {
     state.mods = await invoke<ModsPayload>('list_mods', { config: state.config })
   } catch (err) {
-    showToast(`Erro ao listar mods: ${err}`, true)
+    if (!silent) showToast(`Erro ao listar mods: ${err}`, true)
   }
-  render()
+  if (silent) scheduleRender()
+  else render()
 }
 
 async function refreshBindings(): Promise<void> {
@@ -820,7 +847,7 @@ async function checkUpdates(silent = false): Promise<void> {
   const hadUpdate = Boolean(state.updateInfo?.updateAvailable)
   state.checkingUpdate = true
   state.updateCheckError = null
-  render()
+  if (!silent) render()
   try {
     state.updateInfo = await invoke<UpdateInfo>('check_update', {
       gitUrl: state.config.community.gitUrl,
@@ -842,7 +869,8 @@ async function checkUpdates(silent = false): Promise<void> {
       } else if (!state.updateInfo?.updateAvailable) {
         state.updateBannerRevealed = false
       }
-      render()
+      if (silent) scheduleRender()
+      else render()
     }
   }
 }
@@ -3717,7 +3745,7 @@ async function init(): Promise<void> {
 
   // First paint immediately shows hardware, settings, and live shader gate (< 50 ms).
   render()
-  void refreshConfigSnapshot()
+  void refreshConfigSnapshot(true)
 
   await listen<ProcessStatus>('process-status', (ev) => {
     const wasActive = Boolean(state.processStatus?.active)
@@ -3833,10 +3861,10 @@ async function init(): Promise<void> {
       })
   }
   void refreshShaderCache(true)
-  void refreshRuntimes()
-  void refreshBenchmarkStatus()
-  void refreshMods()
-  void refreshPcChecks()
+  void refreshRuntimes(true)
+  void refreshBenchmarkStatus(false, true)
+  void refreshMods(true)
+  void refreshPcChecks(true)
   void checkUpdates(true)
 }
 

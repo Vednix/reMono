@@ -100,6 +100,8 @@ pub const REMONO_OPT_KEYS: &[&str] = &[
     "LARP_REMONO_RR_TOKSVIG_WET",
     "LARP_REMONO_SEAL_DRAIN_BUDGET",
     "LARP_REMONO_STATIC_ANISO_16X",
+    // v1.3.7 Polaris/Vega Wave64 Mesh-as-Vertex-Shader (auto / 1 / 0)
+    "LARP_REMONO_MESH_VS",
     // Legacy v1.3.4 keys kept recognized for existing saved configs
     "LARP_FOLIAGE_PBR_REPLACE",
     "LARP_VRS_DISTANT_WINDOWS",

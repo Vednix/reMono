@@ -1263,6 +1263,6 @@ mod tests {
             .expect("LAUNCHER-GUIDE.md must be embedded inside diagnostic zip");
         let mut content = String::new();
         std::io::Read::read_to_string(&mut guide, &mut content).unwrap();
-        assert!(content.contains("v1.3.6+"));
+        assert!(content.contains("v1.3.7+"));
     }
 }

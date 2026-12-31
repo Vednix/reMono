@@ -545,6 +545,11 @@ impl Shader {
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
     /// space 3.
     pub fn lds(&mut self) -> V {
+        // BEGIN MESH EMULATION
+        if self.mesh.is_some() {
+            super::mesh_emu::note_meets();
+        }
+        // END MESH EMULATION
         if let Some(g) = self.lds {
             return g;
         }
@@ -565,10 +570,13 @@ impl Shader {
         args: &[V],
     ) -> V {
         // BEGIN MESH EMULATION
-        if self.mesh.is_some() && matches!(opcode, 94 | 168 | 169 | 171 | 172)
-            && let Some(v) = super::mesh_emu::export(self, block, opcode, args)
-        {
-            return v;
+        if self.mesh.is_some() {
+            if matches!(opcode, 93 | 94 | 95 | 96 | 118 | 168 | 169 | 171 | 172)
+                && let Some(v) = super::mesh_emu::export(self, block, opcode, args)
+            {
+                return v;
+            }
+            super::mesh_emu::note_op(name, opcode);
         }
         // END MESH EMULATION
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -1045,7 +1053,7 @@ impl Shader {
         }
         HEAP_VIEWS_TAKEN.set(table_views_used);
         // BEGIN MESH EMULATION
-        if emulated && self.flags & flags::WAVE_OPS == 0 && self.wave_size.is_none() {
+        if emulated && self.threads.is_some() && self.flags & flags::WAVE_OPS == 0 && self.wave_size.is_none() {
             self.wave_size = super::mesh_emu::compute_wave_size();
         }
         // END MESH EMULATION

@@ -2067,13 +2067,29 @@ impl HostPipeline {
             Cow::Owned(combined)
         };
 
-        // 2. Graphics root signature: optional PS bindings (PIXEL visibility) +
-        //    ring SRV (t240, space1, VERTEX visibility).
+        // 2. Graphics root signature: optional Mesh-as-VS bindings (VERTEX visibility) +
+        //    optional PS bindings (PIXEL visibility) + ring SRV (t240, space1, VERTEX visibility).
         let mut gfx_params = Vec::new();
         let mut gfx_ranges = Vec::new();
         let mut gfx_samplers = Vec::new();
         let mut gfx_places = Vec::new();
         let mut gfx_stages = Vec::new();
+        if let Some(ref vs_t) = emu.vs_translated {
+            let vs_stage = push_stage_bindings(
+                &host.device,
+                ms,
+                vs_t,
+                D3D12_SHADER_VISIBILITY_VERTEX,
+                true,
+                false,
+                &is_shared_sys_srv,
+                &mut gfx_params,
+                &mut gfx_ranges,
+                &mut gfx_samplers,
+                &mut gfx_places,
+            )?;
+            gfx_stages.push(vs_stage);
+        }
         if let (Some((ps_shader, ps_quad)), Some(ps_t)) = (ps_pair, ps_translated) {
             let stage_fallback =
                 fallback && !ps_quad && ps_shader.translated().is_some_and(|t| t.replaced);

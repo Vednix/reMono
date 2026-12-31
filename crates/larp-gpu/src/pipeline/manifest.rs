@@ -45,6 +45,7 @@ use larp_shader::emit::Strips;
 
 const FILE: &str = "warm-manifest-v1.bin";
 const FILE_MESH_EMU: &str = "warm-manifest-v2-mesh-emu.bin";
+const FILE_MESH_VS: &str = "warm-manifest-v3-mesh-vs.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -325,7 +326,10 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let file = if crate::host::host().is_some_and(|h| h.mesh_emulated()) {
+    let mesh_emu = crate::host::host().is_some_and(|h| h.mesh_emulated());
+    let file = if mesh_emu && larp_shader::emit::mesh_emu::mesh_vs_enabled() {
+        FILE_MESH_VS
+    } else if mesh_emu {
         FILE_MESH_EMU
     } else {
         FILE
@@ -557,6 +561,10 @@ struct Parts {
     diagnostics: bool,
     /// Whether mesh shaders are emulated (Compute + Passthrough Vertex).
     mesh_emulated: bool,
+    /// Whether Mesh-as-Vertex-Shader lowering (`LARP_REMONO_MESH_VS`) is active
+    /// alongside mesh emulation. Isolated from classic `warm-manifest-v2-mesh-emu.bin`
+    /// so toggling `LARP_REMONO_MESH_VS` never serves stale PSO blob names.
+    mesh_vs: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
     /// What the static samplers' places and cross-process numbering are this run
@@ -583,6 +591,9 @@ impl Parts {
         part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
         part(&[u8::from(self.mesh_emulated)]);
+        if self.mesh_vs {
+            part(b"mesh-vs-v1");
+        }
         part(&self.replacements);
         part(&self.samplers);
         for module in &self.modules {
@@ -618,6 +629,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         postfx: crate::shader_cache::postfx_asked(),
         diagnostics: cfg!(feature = "diagnostics"),
         mesh_emulated: host.mesh_emulated(),
+        mesh_vs: host.mesh_emulated() && larp_shader::emit::mesh_emu::mesh_vs_enabled(),
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers and verifies their numbering.
         samplers: super::samplers::markers(&host.device),
@@ -747,6 +759,7 @@ mod tests {
             postfx: Strips::default(),
             diagnostics: false,
             mesh_emulated: false,
+            mesh_vs: false,
             replacements: [3; 32],
             samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
@@ -764,7 +777,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 17] = [
+        let flips: [(&str, Flip); 18] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -774,6 +787,7 @@ mod tests {
             ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("mesh emulated", |p| p.mesh_emulated = true),
+            ("mesh vs", |p| p.mesh_vs = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places".to_vec()),
             ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),

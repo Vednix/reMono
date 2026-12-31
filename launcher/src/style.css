@@ -1308,7 +1308,8 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
 
 /* ---------- Toast ---------- */
 .modal-backdrop.no-anim,
-.modal.no-anim {
+.modal.no-anim,
+.page-wrap.no-anim {
   animation: none !important;
 }
 .toast {

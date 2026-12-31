@@ -61,6 +61,17 @@ pub struct OverlayConfigSummary {
 
 static CONFIG_SUMMARY: std::sync::RwLock<Option<OverlayConfigSummary>> = std::sync::RwLock::new(None);
 
+fn bench_note() -> Option<String> {
+    static NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NOTE.get_or_init(|| {
+        std::env::var("LARP_REMONO_BENCH_NOTE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+    .clone()
+}
+
 /// Publishes the latest active graphics configuration for the F9 Advanced panel.
 pub fn set_config_summary(summary: OverlayConfigSummary) {
     if let Ok(mut guard) = CONFIG_SUMMARY.write() {
@@ -1173,6 +1184,11 @@ mod sampler {
             }
         }
         rows.push(row(tr("CONFIGURATION", "CONFIGURAÇÃO"), String::new(), PerfTone::Accent));
+        rows.push(row(
+            tr("Engine", "Motor"),
+            tr("Legacy (DXIL Runtime)", "Legado (DXIL Runtime)").to_owned(),
+            PerfTone::Accent,
+        ));
         let cfg = super::config_summary();
         let console = crate::console::current();
         let profile = if cfg.ps5_pro && console == crate::console::Console::SeriesX {
@@ -2022,6 +2038,7 @@ mod sampler {
                     rows,
                     vram_stack,
                     pool_rows,
+                    footer_note: super::bench_note(),
                 };
             }
 
@@ -2339,6 +2356,7 @@ mod sampler {
                 rows,
                 vram_stack,
                 pool_rows,
+                footer_note: super::bench_note(),
             }
         }
 

@@ -2010,9 +2010,16 @@ fn maybe_log_stats() {
     let f_cls = FLUSH_REASONS[FlushReason::CloseOrOther as usize].swap(0, Ordering::Relaxed);
     let vs_syncs = WAVE_VS_SYNCS.swap(0, Ordering::Relaxed);
     let vs_skipped = WAVE_VS_SKIPPED.swap(0, Ordering::Relaxed);
+    let (mvs_lowered, mvs_fallback) = larp_shader::emit::mesh_emu::mesh_vs_counts();
     tracing::info!(
         ring_mb = cap_mb,
         slabs,
+        mesh_vs = format_args!(
+            "{}({}/{})",
+            if larp_shader::emit::mesh_emu::mesh_vs_enabled() { "on" } else { "off" },
+            mvs_lowered,
+            mvs_fallback
+        ),
         waves,
         avg_wave = format_args!("{avg_wave:.2}"),
         vs_syncs,
@@ -2344,9 +2351,11 @@ mod tests {
             .expect("1-arg DISPATCH command signature must create cleanly");
         let _draw_sig = create_simple_sig(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)
             .expect("1-arg DRAW_INDEXED command signature must create cleanly");
-        // Verify BaseVertexLocation & alignment invariants for every legal mesh stride (16..=512).
-        for stride in (16u32..=512).step_by(4) {
-            let g_vtx = stride * 128;
+        // Verify BaseVertexLocation & alignment invariants for every legal mesh stride (16..=512)
+        // plus Mesh-as-Vertex-Shader (`g_vtx = 16`, `group_bytes = 1552`).
+        for g_vtx in std::iter::once(larp_shader::emit::mesh_emu::MESH_VS_GROUP_STRIDE)
+            .chain((16u32..=512).step_by(4).map(|s| s * 128))
+        {
             let gb = 1536 + g_vtx;
             for (off, eff_x) in [(0u32, 1u32), (256, 7), (128_000, 63), (60_000_000, 12)] {
                 let need = (((eff_x + 1) * gb) + g_vtx + 255) & !255;
@@ -2358,9 +2367,14 @@ mod tests {
                 assert!(vtx_base + (eff_x + 1) * g_vtx <= off + need);
                 let base_vertex = (vtx_base / g_vtx) * 128;
                 assert!(base_vertex < i32::MAX as u32);
-                // Check SV_VertexID decode matches exact vtx_base + local_group * g_vtx + vtx * 4
+                // Check SV_VertexID decode matches exact slot/vertex address in both classic and Mesh-as-VS modes
                 let sv_vid = base_vertex + (eff_x - 1) * 128 + 127;
-                assert_eq!((sv_vid >> 7) * g_vtx + (sv_vid & 127) * 4, vtx_base + (eff_x - 1) * g_vtx + 127 * 4);
+                if g_vtx == larp_shader::emit::mesh_emu::MESH_VS_GROUP_STRIDE {
+                    assert_eq!((sv_vid >> 7) * g_vtx, vtx_base + (eff_x - 1) * g_vtx);
+                    assert_eq!(sv_vid & 127, 127);
+                } else {
+                    assert_eq!((sv_vid >> 7) * g_vtx + (sv_vid & 127) * 4, vtx_base + (eff_x - 1) * g_vtx + 127 * 4);
+                }
             }
         }
     }
