@@ -24,13 +24,20 @@ pub(in crate::panels) const UI: &str = "Segoe UI";
 /// The colours of every box (reMono calm dark theme: rgba(8, 12, 20, 0.94) + #38bdf8 sky accent).
 pub(in crate::panels) mod theme {
     use super::Rgb;
-    /// The box's background, its border, and the line between its parts.
-    pub const BG: Rgb = (8, 12, 20);
-    pub const BORDER: Rgb = (34, 48, 70);
-    pub const DIVIDER: Rgb = (24, 35, 52);
+    /// Canonical reMono Legacy Neon Sunset Glass backdrop & surface tokens (`menu_ui.rs`).
+    pub const BG: Rgb = (10, 15, 27);
+    pub const HEADER_BG: Rgb = (13, 19, 34);
+    pub const ROW_BG: Rgb = (17, 25, 43);
+    pub const ROW_HOVER: Rgb = (25, 36, 61);
+    pub const ROW_SEL: Rgb = (22, 34, 60);
+    pub const DESC_BG: Rgb = (7, 11, 20);
+    pub const WELL: Rgb = (8, 12, 23);
+    pub const BORDER: Rgb = (44, 60, 86);
+    pub const GLASS_BORDER: Rgb = (148, 163, 184);
+    pub const DIVIDER: Rgb = (28, 40, 62);
     /// The bar behind the row picked, and behind a graph.
-    pub const ROW_HI: Rgb = (14, 22, 36);
-    pub const GRAPH_BG: Rgb = (11, 17, 29);
+    pub const ROW_HI: Rgb = (22, 34, 60);
+    pub const GRAPH_BG: Rgb = (11, 17, 31);
     /// The Neon Sunset + reMono sky accents:
     /// - `NEON_PINK` (#f472b6) + `CYAN` (#38bdf8) for the canonical Neon Sunset top hairline & version pill.
     /// - `SKY` (#0ea5e9) + `CYAN` (#38bdf8) for primary action buttons & hover/toggle fills.
@@ -507,6 +514,36 @@ impl Canvas {
                     let t = ((fx - x0) / span).clamp(0.0, 1.0);
                     let at = (py * w + px) as usize * 4;
                     over(&mut buf[at..at + 4], mix(left, right, t), cover * alpha);
+                }
+            }
+        }
+    }
+
+    /// Soft radial glow (matches Legacy `menu_ui.rs::radial_glow`) for Neon Sunset Glass corners.
+    pub(in crate::panels) fn radial_glow(&mut self, cx: f32, cy: f32, radius: f32, col: Rgb, alpha: f32) {
+        if radius <= 1.0 || alpha <= 0.0 {
+            return;
+        }
+        let (w, h) = (self.width as i32, self.height as i32);
+        let x0 = (cx - radius).floor().max(0.0) as i32;
+        let x1 = (cx + radius).ceil().min(w as f32) as i32;
+        let y0 = (cy - radius).floor().max(0.0) as i32;
+        let y1 = (cy + radius).ceil().min(h as f32) as i32;
+        let inv_r = 1.0 / radius;
+        let buf = self.pixels_mut();
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy) * inv_r;
+            let dy2 = dy * dy;
+            if dy2 >= 1.0 {
+                continue;
+            }
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx) * inv_r;
+                let d2 = dx * dx + dy2;
+                if d2 < 1.0 {
+                    let falloff = (1.0 - d2.sqrt()).powi(2);
+                    let at = (py * w + px) as usize * 4;
+                    over(&mut buf[at..at + 4], col, falloff * alpha);
                 }
             }
         }

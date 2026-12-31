@@ -1347,10 +1347,10 @@ export function essentialRuntimeIdsForGpu(gpu: string): string[] {
       ids.push('fsr')
     }
   } else if (isIntel) {
-    ids.push('xess', 'fsr')
+    ids.push('xess', 'fsr', 'anr-optiscaler')
   } else {
-    // AMD Radeon, NVIDIA GTX (no Tensor Cores / no DLSS), or unknown GPU -> universal AMD FidelityFX (FSR)
-    ids.push('fsr')
+    // AMD Radeon, NVIDIA GTX (no Tensor Cores / no DLSS), or unknown GPU -> universal FSR + ANR (Exp.)
+    ids.push('fsr', 'anr-optiscaler')
   }
   return ids
 }
@@ -3860,8 +3860,22 @@ function renderHome(s: AppState): string {
           <div class="setting-desc">${esc(t(lang, 'home.upscalerDesc'))}</div>
           ${nativeFallbackPill(upscalerMode, nativeBlock, lang)}
           ${renderInlineDepAlerts(s, missingDeps, 'upscaler', lang)}
+          ${
+            cfg.launch.useAnrOptiscaler
+              ? `<div style="margin-top:4px;font-size:11.5px;color:var(--accent)">${
+                  lang === 'en'
+                    ? 'Upscaler managed by OptiScaler (ANR) — press Insert in-game to change.'
+                    : 'Upscaler gerenciado pelo OptiScaler (ANR) — pressione Insert dentro do jogo para alterar.'
+                }</div>`
+              : ''
+          }
         </div>
         <div class="setting-ctrl">
+          <span style="${cfg.launch.useAnrOptiscaler ? 'opacity:0.42;pointer-events:none' : 'display:contents'}" ${
+            cfg.launch.useAnrOptiscaler
+              ? `title="${esc(lang === 'en' ? 'Managed by OptiScaler (press Insert in-game)' : 'Gerenciado pelo OptiScaler (pressione Insert no jogo)')}"`
+              : ''
+          }>
           ${segButtons(
             'setting-upscaler',
             upscaler,
@@ -3870,6 +3884,7 @@ function renderHome(s: AppState): string {
               label: u === 'default' ? 'Auto' : u === 'off' ? 'Off' : u === 'xess' ? 'XeSS' : u.toUpperCase(),
             })),
           )}
+          </span>
           <select data-action="setting-upscaler_mode">
             ${upscalerModeOptions(UPSCALER_MODES, upscalerMode, nativeBlock, lang)}
           </select>
@@ -6140,8 +6155,22 @@ function renderSettingsTab(s: AppState): string {
             <div class="setting-desc">${lang === 'en' ? 'DLSS is recommended on GeForce RTX; Quality balances sharpness and FPS.' : 'DLSS é recomendado em GeForce RTX; Quality oferece a melhor relação entre nitidez e FPS.'}</div>
             ${nativeFallbackPill(upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
             ${renderInlineDepAlerts(s, upDeps, 'upscaler', lang)}
+            ${
+              cfg.launch.useAnrOptiscaler
+                ? `<div style="margin-top:4px;font-size:11.5px;color:var(--accent)">${
+                    lang === 'en'
+                      ? 'Upscaler managed by OptiScaler (ANR) — press Insert in-game to change.'
+                      : 'Upscaler gerenciado pelo OptiScaler (ANR) — pressione Insert dentro do jogo para alterar.'
+                  }</div>`
+                : ''
+            }
           </div>
           <div class="setting-ctrl">
+            <span style="${cfg.launch.useAnrOptiscaler ? 'opacity:0.42;pointer-events:none' : 'display:contents'}" ${
+              cfg.launch.useAnrOptiscaler
+                ? `title="${esc(lang === 'en' ? 'Managed by OptiScaler (press Insert in-game)' : 'Gerenciado pelo OptiScaler (pressione Insert no jogo)')}"`
+                : ''
+            }>
             ${segButtons(
               'setting-upscaler',
               upscaler,
@@ -6150,6 +6179,7 @@ function renderSettingsTab(s: AppState): string {
                 label: u === 'default' ? 'Auto' : u === 'off' ? 'Off' : u === 'xess' ? 'XeSS' : u.toUpperCase(),
               })),
             )}
+            </span>
             <select data-action="setting-upscaler_mode">
               ${upscalerModeOptions(UPSCALER_MODES, upscalerMode, nativeBlockedReason(s, seriesS, upscaler, cfg.launch.resolution, lang), lang)}
             </select>
