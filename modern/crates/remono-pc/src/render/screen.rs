@@ -338,7 +338,7 @@ impl State {
         let mut field = None;
         let mut for_the_bundle = None;
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
-        let read = unsafe {
+        let (read, boot_patch) = unsafe {
             let bright = planes[under].colours == BRIGHT;
             // (These two take it in `COMMON` alone. The window's own passes read it at home.)
             let opened = super::neural::asked() || warp::wanted();
@@ -390,6 +390,18 @@ impl State {
             if bundled {
                 for_the_bundle = Some(copy_for_a_bundle(&self.device, &list, buffer, Use::Target.api(), &mut flight.keeps));
             }
+            let mut now = Use::Target;
+            let boot_patch = if crate::panels::boot::probe_due() {
+                barrier(&list, buffer, now, Use::CopiedFrom);
+                now = Use::CopiedFrom;
+                crate::panels::boot::sample_patch(&self.device, &list, buffer, shown, size)
+            } else {
+                None
+            };
+            if boot_patch.is_some() && !panes.is_empty() {
+                barrier(&list, buffer, now, Use::Target);
+                now = Use::Target;
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, air.fence.GetCompletedValue());
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
@@ -398,10 +410,11 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
-            let mut now = Use::Target;
             let read = if self.shots.wants(frame) {
-                barrier(&list, buffer, now, Use::CopiedFrom);
-                now = Use::CopiedFrom;
+                if !matches!(now, Use::CopiedFrom) {
+                    barrier(&list, buffer, now, Use::CopiedFrom);
+                    now = Use::CopiedFrom;
+                }
                 Some(read_back(&self.device, &list, buffer)?)
             } else {
                 None
@@ -414,7 +427,7 @@ impl State {
                 intel.tells(&list, reflex::next_present(), of.map(|(inputs, plain)| xess::Work { inputs, plain: &plain.0, canvas, each }));
                 flight.keeps.extend(inputs.as_ref().map(|i| Box::new(i.copies.clone()) as _));
             }
-            read
+            (read, boot_patch)
         };
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
@@ -424,8 +437,13 @@ impl State {
         if let Some(copy) = for_the_bundle {
             self.bundle.shown(bundle::Shown { copy, fence: air.fence.clone(), n: air.n, size, format: shown, white: chain.white, interface: true });
         }
-        if let Some((bytes, footprint)) = read {
+        if read.is_some() || boot_patch.is_some() {
             air.settle(queue)?;
+        }
+        if let Some(patch) = boot_patch {
+            crate::panels::boot::inspect_patch(patch);
+        }
+        if let Some((bytes, footprint)) = read {
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
             self.shots.take(frame, shot);
         }

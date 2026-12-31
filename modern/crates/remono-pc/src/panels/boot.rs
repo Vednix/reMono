@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
 use super::remono_ui::{self, FloatingPicture};
 
 /// Extra hold after the player confirms Start on the `sunset.rgb` boot curtain
@@ -16,6 +19,7 @@ const HOLD_AFTER_CONFIRM: Duration = Duration::from_millis(1200);
 const ART_BYTES: usize = (1920 * 1080 + 256 * 256) * 4;
 
 static DONE: AtomicBool = AtomicBool::new(false);
+static MENU: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
 static PERCENT: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -307,9 +311,178 @@ pub(crate) fn progress(made: u64, total: u64, cached: bool) {
     PERCENT.fetch_max(pct, Relaxed);
 }
 
+/// True once the title's native Start Prompt has been observed on the backbuffer
+/// (or the fallback timer expired).
+pub(crate) fn menu_ready() -> bool {
+    MENU.load(Acquire)
+}
+
+/// Returns true every 200 ms during boot (once startup pipelines are settled)
+/// so `screen.rs` can copy a tiny bottom-right strip and detect when the game's
+/// native "Press Shift / A to Play" prompt actually appears (preventing double-SHIFT).
+pub(crate) fn probe_due() -> bool {
+    if !active() || menu_ready() || crate::render::pipelines_waiting() > 0 {
+        return false;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static STEP: AtomicU64 = AtomicU64::new(u64::MAX);
+    let ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if ms > 15_000 {
+        tracing::warn!("boot: no prompt match within 15s, arming READY TO PLAY fallback");
+        MENU.store(true, Release);
+        return false;
+    }
+    STEP.swap(ms / 200, Relaxed) != ms / 200
+}
+
+#[derive(Clone, Copy)]
+enum ProbeTexel {
+    Rgba8,
+    Rgb10a2,
+    Rgba16f,
+}
+
+impl ProbeTexel {
+    fn from_format(fmt: DXGI_FORMAT) -> Option<Self> {
+        match fmt {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(Self::Rgba8),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Self::Rgb10a2),
+            DXGI_FORMAT_R16G16B16A16_FLOAT => Some(Self::Rgba16f),
+            _ => None,
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            Self::Rgba8 | Self::Rgb10a2 => 4,
+            Self::Rgba16f => 8,
+        }
+    }
+}
+
+pub(crate) struct Patch {
+    buffer: ID3D12Resource,
+    texel: ProbeTexel,
+    pitch: usize,
+    w: usize,
+    h: usize,
+}
+
+/// Copies the bottom-right strip (`width/3 × height/12`) of `back` (which must be
+/// in `COPY_SOURCE` state) into a small readback buffer before panels are drawn.
+///
+/// # Safety
+/// `list` must be open and `back` must stay alive until `air.settle()` completes.
+pub(crate) unsafe fn sample_patch(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList7,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    size: [u32; 2],
+) -> Option<Patch> {
+    let texel = ProbeTexel::from_format(format)?;
+    let (width, height) = (size[0], size[1]);
+    let w = width / 3;
+    let h = height / 12;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pitch = (w * texel.bytes() as u32).next_multiple_of(256);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(pitch) * u64::from(h),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: valid D3D12 readback buffer creation + sub-region texture copy.
+    unsafe {
+        device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+            .ok()?;
+        let buffer = buffer?;
+        let region = D3D12_BOX { left: width - w, top: height - h, front: 0, right: width, bottom: height, back: 1 };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(back),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format,
+                        Width: w,
+                        Height: h,
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&region));
+        Some(Patch { buffer, texel, pitch: pitch as usize, w: w as usize, h: h as usize })
+    }
+}
+
+fn prompt_pixels(data: &[u8], texel: ProbeTexel, pitch: usize, w: usize, h: usize) -> bool {
+    let mut bright = 0;
+    let mut dark = 0;
+    for row in data.chunks_exact(pitch).take(h) {
+        for p in row.chunks_exact(texel.bytes()).take(w) {
+            let green = match texel {
+                ProbeTexel::Rgba8 => p[1] as u16,
+                ProbeTexel::Rgb10a2 => ((u32::from_le_bytes(p.try_into().unwrap()) >> 12) & 255) as u16,
+                ProbeTexel::Rgba16f => u16::from_le_bytes([p[2], p[3]]) >> 7,
+            };
+            let (lo, hi) = match texel {
+                ProbeTexel::Rgba16f => (100, 114),
+                ProbeTexel::Rgb10a2 => (80, 115),
+                ProbeTexel::Rgba8 => (65, 185),
+            };
+            bright += usize::from(green >= hi);
+            dark += usize::from(green < lo);
+        }
+    }
+    bright > w * h / 300 && dark > w * h * 3 / 4
+}
+
+pub(crate) fn inspect_patch(patch: Patch) {
+    static PREVIOUS: AtomicBool = AtomicBool::new(false);
+    let mut ptr = std::ptr::null_mut();
+    // SAFETY: GPU copy has completed before inspect_patch is called.
+    unsafe {
+        if patch.buffer.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
+            let found = prompt_pixels(
+                std::slice::from_raw_parts(ptr.cast::<u8>(), patch.pitch * patch.h),
+                patch.texel,
+                patch.pitch,
+                patch.w,
+                patch.h,
+            );
+            patch.buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            if PREVIOUS.swap(found, Relaxed) && found {
+                MENU.store(true, Release);
+                tracing::info!("boot: native start prompt detected on backbuffer");
+            }
+        }
+    }
+}
+
 /// Called from `render/screen.rs` on presented frames to transition cleanly from
 /// the `sunset.rgb` boot curtain into the title menu or live gameplay.
-pub(crate) fn note_present(frame: u64, world_drawn: bool) {
+pub(crate) fn note_present(_frame: u64, world_drawn: bool) {
     if DONE.load(Acquire) {
         return;
     }
@@ -317,10 +490,10 @@ pub(crate) fn note_present(frame: u64, world_drawn: bool) {
         finish_now();
         return;
     }
-    // Once the title has rendered its native start menu frames and startup shaders
-    // have settled, arm `READY TO PLAY` so the player can confirm cleanly (or
-    // auto-finish if skip_start / scene takes us straight into gameplay).
-    if frame >= 30 && crate::render::pipelines_waiting() == 0 {
+    // Only arm `READY TO PLAY` once the title's native Start Prompt is actually
+    // on screen (and startup pipelines have settled), so a single SHIFT / A press
+    // dismisses the boot curtain AND enters the game simultaneously.
+    if menu_ready() && crate::render::pipelines_waiting() == 0 {
         let pads = remono_input::pads_now();
         if pads.buttons != 0 {
             DEVICE.store(1, Relaxed);
@@ -378,6 +551,17 @@ mod tests {
         assert!(!hold_elapsed(None, t0, HOLD_AFTER_CONFIRM));
         assert!(!hold_elapsed(Some(t0), t0 + Duration::from_millis(1199), HOLD_AFTER_CONFIRM));
         assert!(hold_elapsed(Some(t0), t0 + Duration::from_millis(1200), HOLD_AFTER_CONFIRM));
+    }
+
+    #[test]
+    fn black_and_blank_gray_are_not_boot_prompts() {
+        let mut data = vec![0u8; 256 * 16];
+        let test = |pixels: &[u8]| prompt_pixels(pixels, ProbeTexel::Rgba8, 256, 60, 16);
+        assert!(!test(&data));
+        data.fill(32);
+        assert!(!test(&data));
+        data[512..592].fill(255);
+        assert!(test(&data));
     }
 
     #[test]

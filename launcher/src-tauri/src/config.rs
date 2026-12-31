@@ -1964,16 +1964,34 @@ fn sanitize_settings_map(
     issues: &mut Vec<ProfileCompatIssue>,
 ) -> BTreeMap<String, String> {
     let mut clean = BTreeMap::new();
-    for (k, raw_v) in raw_settings {
-        match settings::check_setting_value(k, raw_v) {
+    let mut wants_rr_raw = false;
+    for (raw_k, raw_v) in raw_settings {
+        // Normalize cross-engine INI aliases seamlessly so imported profiles carry over cleanly.
+        if raw_k == "rr_raw" {
+            if matches!(raw_v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true") {
+                wants_rr_raw = true;
+            }
+            continue;
+        }
+        let mapped_k: &str = match raw_k.as_str() {
+            "texture_upgrades_a_frame" => "max_tex_upgrades_per_frame",
+            "decoration_texture_shift" => "decoration_resolution_shift",
+            "people_texture_limit" => "ped_max_texture_quality",
+            "people_props_texture_limit" => "ped_prop_max_texture_quality",
+            "vehicle_texture_limit" => "vehicle_max_texture_quality",
+            "weapon_texture_limit" => "weapon_max_texture_quality",
+            other => other,
+        };
+        let k = mapped_k.to_owned();
+        match settings::check_setting_value(&k, raw_v) {
             settings::SettingCheck::Default => {}
             settings::SettingCheck::Exact(canonical) => {
-                clean.insert(k.clone(), canonical.to_owned());
+                clean.insert(k, canonical.to_owned());
             }
             settings::SettingCheck::Adjusted(canonical) => {
                 clean.insert(k.clone(), canonical.to_owned());
                 issues.push(ProfileCompatIssue {
-                    key: k.clone(),
+                    key: k,
                     kind: "adjusted".into(),
                     from: Some(raw_v.clone()),
                     to: Some(canonical.to_owned()),
@@ -1982,7 +2000,7 @@ fn sanitize_settings_map(
             }
             settings::SettingCheck::Unknown => {
                 issues.push(ProfileCompatIssue {
-                    key: k.clone(),
+                    key: raw_k.clone(),
                     kind: "unknown".into(),
                     from: Some(raw_v.clone()),
                     to: None,
@@ -1991,7 +2009,7 @@ fn sanitize_settings_map(
             }
             settings::SettingCheck::LaunchOnly => {
                 issues.push(ProfileCompatIssue {
-                    key: k.clone(),
+                    key: raw_k.clone(),
                     kind: "unknown".into(),
                     from: Some(raw_v.clone()),
                     to: None,
@@ -2000,7 +2018,7 @@ fn sanitize_settings_map(
             }
             settings::SettingCheck::Invalid => {
                 issues.push(ProfileCompatIssue {
-                    key: k.clone(),
+                    key: raw_k.clone(),
                     kind: "reset_default".into(),
                     from: Some(raw_v.clone()),
                     to: Some("default".into()),
@@ -2008,6 +2026,11 @@ fn sanitize_settings_map(
                 });
             }
         }
+    }
+    if wants_rr_raw
+        && clean.get("ray_reconstruction").is_some_and(|v| v == "on")
+    {
+        clean.insert("ray_reconstruction".into(), "ultra".into());
     }
 
     if let Some(hw) = hw {

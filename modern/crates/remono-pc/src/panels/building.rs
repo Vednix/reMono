@@ -97,7 +97,9 @@ fn classify_builds(
 
 impl Looks {
     fn look(&mut self, now: Counts) -> Option<Says> {
-        let waits = now.standing > 0 || now.waited.saturating_sub(self.last.waited) >= LOOK.as_micros() as u64 / 2;
+        let waits = now.standing > 0
+            || now.waiting > 0
+            || now.waited.saturating_sub(self.last.waited) >= LOOK.as_micros() as u64 / 2;
         if waits {
             if self.waits == 0 && self.shown.is_none() {
                 self.began = self.last;

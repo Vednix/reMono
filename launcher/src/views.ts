@@ -64,7 +64,7 @@ export const PS5_PRO_SETTINGS: Record<string, string> = {
   water_surface_wave_sim_quality: 'high',
   weapon_max_texture_quality: 'medium',
   map_msaa: 'on',
-  vrs_enabled: 'on',
+  vrs_enabled: 'off',
   timecycle_quality: 'medium',
 }
 
@@ -775,6 +775,10 @@ export function computeRecommendedPresetPlan(
   const computeTier = classifyGpuComputeTier(hw)
   const gpuLower = (hw?.gpu ?? '').toLowerCase()
   const isNvidia = gpuLower.includes('nvidia') || gpuLower.includes('geforce') || gpuLower.includes('rtx') || gpuLower.includes('gtx')
+  const isRtx40 = /\brtx\s*40\d{2}\b|\bada\b/.test(gpuLower)
+  const isRtx50 = /\brtx\s*50\d{2}\b|blackwell/.test(gpuLower)
+  const isUltraFlagship = /\brtx\s*(?:4090|5090)\b/.test(gpuLower)
+  const isLightRtGpu = /\brtx\s*(?:2060|3050)\b/.test(gpuLower)
   const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
   const supportsDlss = hw ? hw.supportsDlss : gpuLower.includes('rtx')
   const supportsRt = hw ? hw.supportsRt : true
@@ -906,6 +910,7 @@ export function computeRecommendedPresetPlan(
         frame_generator: fgGen,
         reflex: entryReflex,
         ray_reconstruction: 'off',
+        vrs_enabled: 'off',
         neural_rendering: 'off',
         neural_rendering_scale: '100%',
         frame_warp: 'default',
@@ -961,15 +966,18 @@ export function computeRecommendedPresetPlan(
     // 6-core CPUs with Hardware RT BVH builds or Mesh Emulation benefit from lighter draw/traffic/crowd.
     // On 8 GB Mesh-Emulated GPUs (RX 5700 class), 70% / 50% / 50% + Shadow/GI Low is the calibrated
     // 31–32+ FPS native sweetspot (preserving full draw fidelity without dropping to 60%).
+    // Light-RT GPUs (RTX 3050 8 GB / RTX 2060 6 GB) also trim draw/traffic/crowd to 80/75/75 + Entry GPU opts.
     const trimCpuDensity = logicalCores <= 12 && (supportsRt || isMeshEmu)
-    const drawVal = isMeshEmuMid ? '70%' : trimCpuDensity ? (isModern ? '90%' : '80%') : 'default'
-    const trafficVal = isMeshEmuMid ? '50%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
-    const crowdVal = isMeshEmuMid ? '50%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const drawVal = isMeshEmuMid ? '70%' : isLightRtGpu ? '80%' : trimCpuDensity ? (isModern ? '90%' : '80%') : 'default'
+    const trafficVal = isMeshEmuMid ? '50%' : isLightRtGpu ? '75%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const crowdVal = isMeshEmuMid ? '50%' : isLightRtGpu ? '75%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
     const densityDisp = isMeshEmuMid
       ? '70% / 50% / 50%'
-      : trimCpuDensity
-        ? `${drawVal} / ${trafficVal} / ${crowdVal}`
-        : '100% / 100% / 100%'
+      : isLightRtGpu
+        ? '80% / 75% / 75%'
+        : trimCpuDensity
+          ? `${drawVal} / ${trafficVal} / ${crowdVal}`
+          : '100% / 100% / 100%'
     const res =
       computeTier === 'mid'
         ? dw < 1920 || dh < 1080
@@ -985,6 +993,8 @@ export function computeRecommendedPresetPlan(
     // internal resolution stays near ~720p instead of dropping to ~480p-540p.
     // On 8 GB Mesh-Emulated GPUs (RX 5700 / 5700 XT) at 1080p, calibrated VIrage fast-drive
     // sweetspot is FSR Performance (50%) + 3 GB Stream Pool + safe Entry GPU opts (28+ FPS native / ~52 FPS FG 2x).
+    // On light-RT GPUs (RTX 3050 8 GB / RTX 2060 6 GB), DLSS Balanced (58% ~624p) + Entry GPU opts keeps
+    // hardware RT smooth even with 16 GB RAM.
     const midUpMode =
       midOutW < 1920
         ? midOutW <= 1366 && supportsDlss
@@ -992,15 +1002,19 @@ export function computeRecommendedPresetPlan(
           : 'ultra quality'
         : isMeshEmuMid
           ? 'performance'
-          : defaultUpMode
+          : isLightRtGpu
+            ? 'balanced'
+            : defaultUpMode
     const midUpModeDisp =
       midUpMode === 'native'
         ? 'Native (100%)'
         : midUpMode === 'ultra quality'
           ? 'Ultra Quality (77%)'
-          : midUpMode === 'performance'
-            ? 'Performance (50%)'
-            : defaultUpModeDisp
+          : midUpMode === 'balanced'
+            ? 'Balanced (58%)'
+            : midUpMode === 'performance'
+              ? 'Performance (50%)'
+              : defaultUpModeDisp
     const intHint = estimateInternalResText(effectiveRes, upscalerDisp, midUpMode, lang)
     const baseResDisp =
       res === 'default'
@@ -1014,15 +1028,23 @@ export function computeRecommendedPresetPlan(
           : '2560×1440 (1440p)'
     const resDisp = intHint ? `${baseResDisp} · ${intHint}` : baseResDisp
     const preload = vramGb < 9.5 || ramGb <= 16.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
-    const midReflex = !includeFg && (is6Gb || isMeshEmuMid || isModern) ? 'off' : isNvidia ? 'on' : 'off'
-    const midLatency = !includeFg && (is6Gb || isMeshEmuMid) ? 2 : 1
+    const midReflex = !includeFg && (is6Gb || isMeshEmuMid || isLightRtGpu || isModern) ? 'off' : isNvidia ? 'on' : 'off'
+    const midLatency = !includeFg && (is6Gb || isMeshEmuMid || isLightRtGpu) ? 2 : 1
     const midStreamBudget = isMeshEmuMid ? 3072 : null
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
+    // Enable DLSS Ray Reconstruction on RTX 40/50 8 GB+ (e.g. RTX 4060 / 5060) and 10 GB+ RTX cards
+    // where ~250–300 MB VRAM fits safely and removes glossy floor / wet-asphalt RT reflection noise.
+    // Keep RR off on light-RT cards (RTX 3050 / 2060) and older 6–8 GB RTX 20/30 cards by default.
+    const midAutoRr = supportsDlss && supportsRt && !isLightRtGpu && !is6Gb && (isRtx40 || isRtx50 || vramGb >= 9.5)
     const rebarPill = is12GbMid ? 'ReBAR Auto (On)' : 'ReBAR Auto (Off < 12 GB)'
     const tierLabel = is12GbMid
       ? en
         ? 'Mid-Compute (12 GB+) · Series X 1080p Capped'
         : 'GPU Intermediária (12 GB+) · Series X Teto 1080p'
+      : isLightRtGpu
+        ? en
+          ? `Entry-RT GPU (${Math.round(vramGb)} GB · RTX 3050/2060 Class) · Series S 1080p Balanced`
+          : `GPU RT de Entrada (${Math.round(vramGb)} GB · Classe RTX 3050/2060) · Series S 1080p Balanced`
       : isMeshEmuMid
         ? en
           ? 'Mid Mesh-Emulated (8 GB · RX 5700 Class) · Series S 1080p Sweetspot'
@@ -1042,6 +1064,10 @@ export function computeRecommendedPresetPlan(
       ? en
         ? 'Caps output at 1080p even on 1440p/4K displays to match GPU compute tier while keeping Series X fidelity and full textures.'
         : 'Trava a saída em 1080p mesmo em monitores 1440p/4K para acompanhar o poder da GPU, mantendo fidelidade Series X e texturas no máximo.'
+      : isLightRtGpu
+        ? en
+          ? 'Tuned for RTX 3050 8 GB / RTX 2060 class GPUs (including 16 GB RAM PCs): Series S at 1080p with DLSS Balanced (58%), Textures -1, Essential RAM preload, 80/75/75 density, safe Entry GPU opts (-15%+ GPU), VRS Off, and Reflex Off + Latency 2 for smooth native FPS with Hardware RT.'
+          : 'Calibrado para GPUs classe RTX 3050 8 GB / RTX 2060 (inclusive PCs com 16 GB de RAM): Series S em 1080p com DLSS Balanced (58%), Texturas -1, pré-carga Essencial na RAM, densidade 80/75/75, otimizações seguras de GPU (-15%+ GPU), VRS Off e Reflex Off + Latency 2 para ótimo FPS nativo com RT por Hardware.'
       : isMeshEmuMid
         ? en
           ? 'Calibrated on physical RX 5700 (1080p VIrage fast-drive): FSR Performance (50%) + 0.5 sharpening, Textures -1, 3.0 GB Stream Pool (0 refusals), 70/50/50 density and safe Shadow/GI GPU opts push native FPS to ~31–32+ FPS (~57–58 FPS with FSR FG 2×) and eliminate flickering background buildings.'
@@ -1089,14 +1115,15 @@ export function computeRecommendedPresetPlan(
         draw_scale: drawVal,
         traffic_density: trafficVal,
         crowd_density: crowdVal,
-        motion_blur: isMeshEmuMid ? 'off' : 'default',
-        ...(isMeshEmuMid ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
+        motion_blur: isMeshEmuMid || isLightRtGpu ? 'off' : 'default',
+        ...(isMeshEmuMid || isLightRtGpu ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
         ...(isMeshEmuMid ? MESH_EMU_SHADOW_GI_OPT_SETTINGS : RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS),
         frame_rate: '60',
         frame_generation: fgMode,
         frame_generator: fgGen,
         reflex: midReflex,
-        ray_reconstruction: 'off',
+        ray_reconstruction: midAutoRr ? 'on' : 'off',
+        vrs_enabled: 'off',
         neural_rendering: 'off',
         neural_rendering_scale: '100%',
         frame_warp: 'default',
@@ -1110,13 +1137,21 @@ export function computeRecommendedPresetPlan(
           label: 'Ray Tracing',
           value: supportsRt ? 'Hardware DXR (Console)' : en ? 'Off · SM 6.6 Non-RT' : 'Desligado · SM 6.6 Sem RT',
         },
+        {
+          label: 'Ray Reconstruction / VRS',
+          value: midAutoRr
+            ? en ? 'RR On (Clean Floor/RT Reflections) · VRS Off' : 'RR Ligado (Reflexos RT Limpos) · VRS Off'
+            : en ? 'RR Off · VRS Off' : 'RR Desligado · VRS Off',
+        },
         { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: compactTextures ? (en ? '1 level down (-1)' : '1 nível abaixo (-1)') : (en ? 'Default (Full)' : 'Padrão (Máximo)') },
         {
           label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão',
           value: densityDisp,
-          ...(trimCpuDensity
-            ? { note: isMeshEmu ? (en ? '6-core CPU + Mesh Emu' : 'CPU 6 núcleos + Emulação Mesh') : (en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT') }
-            : {}),
+          ...(isLightRtGpu
+            ? { note: en ? 'Light-RT GPU + Entry Opts' : 'GPU RT Entrada + Opts' }
+            : trimCpuDensity
+              ? { note: isMeshEmu ? (en ? '6-core CPU + Mesh Emu' : 'CPU 6 núcleos + Emulação Mesh') : (en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT') }
+              : {}),
         },
         { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
         { label: 'Frame Generation', value: fgRowValue },
@@ -1134,11 +1169,34 @@ export function computeRecommendedPresetPlan(
 
   const preload = hw?.recommendedPreload ?? 'auto'
   const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
+  const highAutoRr = supportsDlss && supportsRt
   const capAt1440p = computeTier === 'mid-high' && (dw > 2560 || dh > 1440)
   const highRes = capAt1440p ? '2560x1440' : 'default'
   const resolvedHighRes = resolveAutoResolution(highRes, 'series-x', false, hw)
   const effectiveHighRes = resolvedHighRes !== 'default' ? resolvedHighRes : `${dw}x${dh}`
-  const highIntHint = estimateInternalResText(effectiveHighRes, upscalerDisp, defaultUpMode, lang)
+  const highOutW = Number(effectiveHighRes.split('x')[0]) || dw
+  // Resolution-aware upscaler mode for Flagship / Mid-High targeting near-60 FPS native
+  // with crisp RT reflections:
+  // - Flagship on 1080p: Ultra Quality (77% ~832p) avoids crushing rays to 720p while staying near 60 FPS
+  // - 1440p: Quality (67% ~960p)
+  // - Flagship on 4K: Performance (50% = 1080p internal, or Balanced 58% on RTX 4090/5090) — never attempts 4K native!
+  const highUpMode =
+    computeTier === 'flagship' && highOutW > 2560
+      ? isUltraFlagship
+        ? 'balanced'
+        : 'performance'
+      : computeTier === 'flagship' && highOutW <= 1920
+        ? 'ultra quality'
+        : defaultUpMode
+  const highUpModeDisp =
+    highUpMode === 'ultra quality'
+      ? 'Ultra Quality (77%)'
+      : highUpMode === 'balanced'
+        ? 'Balanced (58%)'
+        : highUpMode === 'performance'
+          ? 'Performance (50%)'
+          : defaultUpModeDisp
+  const highIntHint = estimateInternalResText(effectiveHighRes, upscalerDisp, highUpMode, lang)
   const baseHighDisp = capAt1440p
     ? '2560×1440 (1440p Cap)'
     : resolvedHighRes !== 'default' && resolvedHighRes !== `${dw}x${dh}`
@@ -1153,11 +1211,11 @@ export function computeRecommendedPresetPlan(
       : en ? 'Mid-High GPU (12 GB+) · Series X up to 1440p' : 'GPU Média-Alta (12 GB+) · Series X até 1440p'
   const highTierNote = capAt1440p
     ? en
-      ? 'Full Xbox Series X fidelity capped at 1440p on your 4K display to keep high native FPS, with automatic RAM preload and ReBAR Direct Slab.'
-      : 'Fidelidade completa do Xbox Series X limitada em 1440p no seu monitor 4K para manter FPS nativo alto, com pré-carga automática e ReBAR Direct Slab.'
+      ? `Full Xbox Series X fidelity capped at 1440p on your 4K display to keep high native FPS${highAutoRr ? ', with DLSS Ray Reconstruction for spotless reflections, VRS Off,' : ''} automatic RAM preload and ReBAR Direct Slab.`
+      : `Fidelidade completa do Xbox Series X limitada em 1440p no seu monitor 4K para manter FPS nativo alto${highAutoRr ? ', com DLSS Ray Reconstruction para reflexos limpos, VRS Off,' : ''} pré-carga automática e ReBAR Direct Slab.`
     : en
-      ? 'Full 1:1 Xbox Series X fidelity at your monitor native resolution with automatic RAM preload and ReBAR Direct Slab.'
-      : 'Fidelidade máxima 1:1 do Xbox Series X na resolução nativa do seu monitor, com pré-carga automática e ReBAR Direct Slab.'
+      ? `Full 1:1 Xbox Series X fidelity at your monitor native resolution (${upscalerDisp} ${highUpModeDisp} tuned for near-60 FPS native)${highAutoRr ? ', with DLSS Ray Reconstruction ON + VRS Off for crisp floor/asphalt reflections,' : ''} automatic RAM preload and ReBAR Direct Slab.`
+      : `Fidelidade máxima 1:1 do Xbox Series X na resolução nativa do seu monitor (${upscalerDisp} ${highUpModeDisp} calibrado para aproximar 60 FPS nativos)${highAutoRr ? ', com DLSS Ray Reconstruction ligado + VRS Off para reflexos limpos no chão/asfalto,' : ''} pré-carga automática e ReBAR Direct Slab.`
   return {
     tier: 'high',
     tierLabel: highTierLabel,
@@ -1176,7 +1234,7 @@ export function computeRecommendedPresetPlan(
     },
     settings: {
       upscaler,
-      upscaler_mode: defaultUpMode,
+      upscaler_mode: highUpMode,
       upscaler_sharpening: 'default',
       upscaler_sharpener: 'default',
       scaling_mode: 'default',
@@ -1193,7 +1251,8 @@ export function computeRecommendedPresetPlan(
       frame_generation: fgMode,
       frame_generator: fgGen,
       reflex: includeFg ? (isNvidia ? 'on' : 'off') : isModern ? 'off' : 'default',
-      ray_reconstruction: 'off',
+      ray_reconstruction: highAutoRr ? 'on' : 'off',
+      vrs_enabled: 'off',
       neural_rendering: 'off',
       neural_rendering_scale: '100%',
       frame_warp: 'default',
@@ -1202,10 +1261,16 @@ export function computeRecommendedPresetPlan(
       { label: en ? 'Active Engine' : 'Motor Selecionado', value: engineRowValue },
       { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series X' },
       { label: en ? 'Output Resolution' : 'Resolução de Saída', value: highResDisp },
-      { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
+      { label: 'Upscaler', value: `${upscalerDisp} · ${highUpModeDisp}` },
       {
         label: 'Ray Tracing',
         value: supportsRt ? 'Hardware DXR (Console)' : en ? 'Off · SM 6.6 Non-RT' : 'Desligado · SM 6.6 Sem RT',
+      },
+      {
+        label: 'Ray Reconstruction / VRS',
+        value: highAutoRr
+          ? en ? 'RR On (Clean RT Reflections · RTX) · VRS Off' : 'RR Ligado (Reflexos RT Limpos · RTX) · VRS Off'
+          : en ? 'RR Off · VRS Off' : 'RR Desligado · VRS Off',
       },
       { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: en ? 'Default (Full)' : 'Padrão (Máximo)' },
       { label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão', value: '100% / 100% / 100%' },
@@ -1218,8 +1283,8 @@ export function computeRecommendedPresetPlan(
       },
     ],
     toastMsg: en
-      ? `Recommended Preset applied (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
-      : `Preset Recomendado aplicado (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${defaultUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
+      ? `Recommended Preset applied (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${highUpMode} · ${highAutoRr ? 'RR ON · ' : ''}FG ${fgMode.toUpperCase()} · 60 FPS)!`
+      : `Preset Recomendado aplicado (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${highUpMode} · ${highAutoRr ? 'RR ON · ' : ''}FG ${fgMode.toUpperCase()} · 60 FPS)!`,
   }
 }
 
