@@ -2,6 +2,20 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 2.0.1
+
+**First-Boot Auto-Hardware & CPU-Aware FPS Cap, Faster Ultra-Fast Shader Prep (~6k + Prologue Seed) with Smoothed ETA, Official Logo on F9 Mini Overlay (Default ON), and Legacy-Style Lateral F10 Simple Sidebar.**
+
+### Modern Engine (`reMono-modern.exe` + `remono_modern.dll` — `v2.0.1`)
+- **Expanded Prologue + Open-World Embedded Seed & Faster Ultra-Fast Prep (`usual_seed.bin`, `prepare.rs`):** Merges opening Prologue pipelines into the embedded clean-room gameplay seed and limits `Ultra-Fast (~6k)` to priority gameplay + compute pipelines (~6,000 instead of padding to 10,000 with cold entries), cutting first-time GPU pipeline prep time nearly in half while preventing cold prologue stalls.
+- **Official reMono Icon on F9 `Mini` Overlay (Default ON):** Embeds the official 32×32 RGBA reMono emblem on the left of the compact F9 `Mini` capsule and enables `Mini` by default when `LARP_PERF_OVERLAY` is unset (`=0` / `off` still hides 100% of overlays).
+- **Legacy-Style Lateral `F10` Simple Sidebar (`look.rs`, `dmenu.rs`):** Defaults `F10` Simple mode to the docked lateral sidebar (auto-docking left when F9 is active on the right) while keeping all Modern options, removing truncated top-bar hints and redundant footer clutter.
+
+### reMono Launcher (`reMono-Launcher.exe` — `v2.0.1`)
+- **Automatic First-Boot Auto-Hardware & CPU-Aware FPS Cap (`main.ts`, `views.ts`, `config.rs`):** Applies `Auto-Hardware` automatically when completing the first-boot wizard on a clean install (never starting at `30 FPS` console default / `DLSS 100%`), defaults resolution to monitor-native (`default`), and scales `frame_rate` by CPU threads + GPU tier (`30 FPS` 4 GB legacy · `60 FPS` entry/mid `≤12T` · `90 FPS` mid/mid-high `≥16T` Modern · `120 FPS` Flagship `≥16T` Modern / `90 FPS` Legacy).
+- **Smoothed EMA ETA Estimator (`shaders.rs`):** Replaces raw elapsed-time division with a warmed-up exponential moving average (`3 s` / `12 items` warm-up), eliminating misleading `"1h+"` initial ETA spikes.
+- **`Mini` Overlay Naming & Default (`views.ts`, `i18n.ts`, `config.rs`):** Renames `Mini LARP` → `Mini` across the Launcher and enables `Mini` by default on fresh installs.
+
 ## 2.0.0
 
 **Dual-Engine Architecture (`reMono Modern` Native D3D12 + `reMono Legado` v1.3.11), Modular `manifest.json` Updater, Non-Blocking Async World Pipelines, Smart Auto-Hardware (`RTX Ray Reconstruction`, `RTX 3050 8 GB`, Flagship 1080p/1440p/4K), Multi-GPU Selector, Calm Dark `F10` Menu (100% PT-BR), Full 3D Trees & Isolated Caches.** Introduces the clean-room native D3D12 Modern engine (`engines/modern/reMono-modern.exe` + `remono_modern.dll`, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs) alongside the updated Legacy D3D12.X engine (`engines/legacy/reMono.exe` `v1.3.11`, `translator-id: cf1b712316762b685aebef821902d9f7`), delivering major native CPU/GPU performance gains, zero-stall async world geometry compilation, proactive WDDM VRAM governance, Full 3D Trees with smooth crossfades, steady RT reflections, and a unified Dual-Engine Launcher with 1-Click Play, `Ctrl+K` quick search, ultra-compact `REMONO:<VER>:` share codes, Multi-GPU selection, unsupported-GPU warnings, and component-level updates without restarting the Launcher.

@@ -1007,7 +1007,44 @@ fn download_verified_zip(app: &AppHandle, client: &Client, info: &UpdateInfo, di
     ensure!(checksums_url.starts_with("https://"), "Only HTTPS checksum URLs are allowed");
 
     emit_progress(app, "checksum", "Verificando SHA256SUMS.txt...", 0, None);
-    let checksums = client.get(checksums_url).send()?.error_for_status()?.text()?;
+    // Use a dedicated short-timeout client (25 s) with automatic retry for the tiny
+    // SHA256SUMS.txt file so a stalled CDN TCP socket never freezes the modal for 10 min.
+    let fast_client = http_client(Duration::from_secs(25))?;
+    let mut checksums = None;
+    let mut last_err = None;
+    for attempt in 1..=2 {
+        match fast_client
+            .get(checksums_url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.text())
+        {
+            Ok(body) => {
+                checksums = Some(body);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    emit_progress(
+                        app,
+                        "checksum",
+                        "Tempo limite ao verificar SHA256SUMS.txt — tentando novamente...",
+                        0,
+                        None,
+                    );
+                    std::thread::sleep(Duration::from_millis(800));
+                }
+            }
+        }
+    }
+    let checksums = match checksums {
+        Some(body) => body,
+        None => anyhow::bail!(
+            "Failed to download SHA256SUMS.txt (timeout/network): {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ),
+    };
     let expected_name = asset_url.rsplit('/').next().unwrap_or(ASSET_NAME);
     let expected = parse_checksum(&checksums, expected_name)
         .or_else(|| parse_checksum(&checksums, ASSET_NAME))

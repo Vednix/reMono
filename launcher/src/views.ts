@@ -315,7 +315,7 @@ function outdatedReasonText(reason: string | null | undefined, lang: 'pt-BR' | '
 function formatShaderTierLabel(tier: string, lang: 'pt-BR' | 'en'): string {
   const k = tier.trim().toLowerCase()
   if (k === 'essential' || k === 'ultra' || k === 'ultrafast') {
-    return lang === 'en' ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)'
+    return lang === 'en' ? 'Ultra-Fast (~6k)' : 'Ultra-Rápido (~6k)'
   }
   if (k === 'quick' || k === 'basic' || k === 'fast') return lang === 'en' ? 'Quick' : 'Rápido'
   if (k === 'recommended') return lang === 'en' ? 'Recommended' : 'Recomendado'
@@ -1030,6 +1030,12 @@ export function computeRecommendedPresetPlan(
           : '2560×1440 (1440p)'
     const resDisp = intHint ? `${baseResDisp} · ${intHint}` : baseResDisp
     const preload = vramGb < 9.5 || ramGb <= 16.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
+    const midFpsCap =
+      logicalCores <= 12
+        ? '40'
+        : isModern && !isLightRtGpu && !is6Gb && !isMeshEmuMid
+          ? '90'
+          : '60'
     const midReflex = !includeFg && (is6Gb || isMeshEmuMid || isLightRtGpu || isModern) ? 'off' : isNvidia ? 'on' : 'off'
     const midLatency = !includeFg && (is6Gb || isMeshEmuMid || isLightRtGpu) ? 2 : 1
     const midStreamBudget = isMeshEmuMid ? 3072 : null
@@ -1120,7 +1126,7 @@ export function computeRecommendedPresetPlan(
         motion_blur: isMeshEmuMid || isLightRtGpu ? 'off' : 'default',
         ...(isMeshEmuMid || isLightRtGpu ? ENTRY_GPU_OPT_SETTINGS : RESET_ENTRY_GPU_OPT_SETTINGS),
         ...(isMeshEmuMid ? MESH_EMU_SHADOW_GI_OPT_SETTINGS : RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS),
-        frame_rate: '60',
+        frame_rate: midFpsCap,
         frame_generation: fgMode,
         frame_generator: fgGen,
         reflex: midReflex,
@@ -1155,7 +1161,7 @@ export function computeRecommendedPresetPlan(
               ? { note: isMeshEmu ? (en ? '6-core CPU + Mesh Emu' : 'CPU 6 núcleos + Emulação Mesh') : (en ? '6-core CPU + RT' : 'CPU 6 núcleos + RT') }
               : {}),
         },
-        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
+        { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: `${midFpsCap} FPS` },
         { label: 'Frame Generation', value: fgRowValue },
         { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
         {
@@ -1164,11 +1170,21 @@ export function computeRecommendedPresetPlan(
         },
       ],
       toastMsg: en
-        ? `Recommended Preset applied (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`
-        : `Preset Recomendado aplicado (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · 60 FPS)!`,
+        ? `Recommended Preset applied (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · ${midFpsCap} FPS)!`
+        : `Preset Recomendado aplicado (${consoleProf === 'series-x' ? 'Series X' : 'Series S'} · ${effectiveRes.replace('x', '×')} · ${upscalerDisp} ${midUpMode} · FG ${fgMode.toUpperCase()} · ${midFpsCap} FPS)!`,
     }
   }
 
+  const highFpsCap =
+    computeTier === 'flagship'
+      ? logicalCores >= 16
+        ? isModern
+          ? '120'
+          : '90'
+        : '60'
+      : logicalCores >= 16 && isModern
+        ? '90'
+        : '60'
   const preload = hw?.recommendedPreload ?? 'auto'
   const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
   const highAutoRr = supportsDlss && supportsRt
@@ -1249,7 +1265,7 @@ export function computeRecommendedPresetPlan(
       motion_blur: 'default',
       ...RESET_ENTRY_GPU_OPT_SETTINGS,
       ...RESET_MESH_EMU_SHADOW_GI_OPT_SETTINGS,
-      frame_rate: '60',
+      frame_rate: highFpsCap,
       frame_generation: fgMode,
       frame_generator: fgGen,
       reflex: includeFg ? (isNvidia ? 'on' : 'off') : isModern ? 'off' : 'default',
@@ -1276,7 +1292,7 @@ export function computeRecommendedPresetPlan(
       },
       { label: en ? 'Texture Detail' : 'Detalhe das Texturas', value: en ? 'Default (Full)' : 'Padrão (Máximo)' },
       { label: en ? 'Draw / Traffic / Crowd' : 'Distância / Trânsito / Multidão', value: '100% / 100% / 100%' },
-      { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: '60 FPS' },
+      { label: en ? 'Native FPS Cap' : 'Limite de FPS Nativo', value: `${highFpsCap} FPS` },
       { label: 'Frame Generation', value: fgRowValue },
       { label: en ? 'DLSS 5 / Overrides' : 'DLSS 5 / Extras', value: en ? 'Off (Clean reset)' : 'Desligado (Reset limpo)' },
       {
@@ -1285,8 +1301,8 @@ export function computeRecommendedPresetPlan(
       },
     ],
     toastMsg: en
-      ? `Recommended Preset applied (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${highUpMode} · ${highAutoRr ? 'RR ON · ' : ''}FG ${fgMode.toUpperCase()} · 60 FPS)!`
-      : `Preset Recomendado aplicado (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${highUpMode} · ${highAutoRr ? 'RR ON · ' : ''}FG ${fgMode.toUpperCase()} · 60 FPS)!`,
+      ? `Recommended Preset applied (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${highUpMode} · ${highAutoRr ? 'RR ON · ' : ''}FG ${fgMode.toUpperCase()} · ${highFpsCap} FPS)!`
+      : `Preset Recomendado aplicado (Series X · ${effectiveHighRes.replace('x', '×')} · ${upscalerDisp} ${highUpMode} · ${highAutoRr ? 'RR ON · ' : ''}FG ${fgMode.toUpperCase()} · ${highFpsCap} FPS)!`,
   }
 }
 
@@ -4060,7 +4076,7 @@ function renderHome(s: AppState): string {
         <div class="setting-ctrl">
           ${segButtons('launch-perf-mode', cfg.launch.perfOverlayMode === 'mini-reMono' ? 'mini-remono' : cfg.launch.perfOverlayMode, [
             { value: 'off', label: 'Off' },
-            { value: 'mini-larp', label: 'Mini LARP' },
+            { value: 'mini-larp', label: 'Mini' },
             { value: 'mini-remono', label: lang === 'en' ? 'Compact' : 'Compacto' },
             { value: 'summary', label: lang === 'en' ? 'Summary' : 'Resumo' },
             { value: 'full', label: lang === 'en' ? 'Detailed' : 'Detalhado' },
@@ -4126,19 +4142,19 @@ function renderShadersTab(s: AppState): string {
   const tiers: { id: ShaderTier; shortName: string; title: string; count: string; desc: string }[] = [
     {
       id: 'essential',
-      shortName: lang === 'en' ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)',
-      title: lang === 'en' ? 'Ultra-Fast (~10k · Default)' : 'Ultra-Rápido (~10k · Padrão)',
+      shortName: lang === 'en' ? 'Ultra-Fast (~6k)' : 'Ultra-Rápido (~6k)',
+      title: lang === 'en' ? 'Ultra-Fast (~6k · Default)' : 'Ultra-Rápido (~6k · Padrão)',
       count: adv
         ? lang === 'en'
-          ? 'Essential ~10k · 1st time ~2–6 min'
-          : 'Essenciais ~10k · 1ª vez ~2–6 min'
+          ? 'Essential ~6k · 1st time ~3–7 min'
+          : 'Essenciais ~6k · 1ª vez ~3–7 min'
         : lang === 'en'
-          ? 'First time: ~2–6 min · Instant Boot'
-          : '1ª vez: ~2 a 6 min · Início Rápido',
+          ? 'First time: ~3–7 min · Instant Boot'
+          : '1ª vez: ~3 a 7 min · Início Rápido',
       desc:
         lang === 'en'
-          ? 'Compiles compute, prologue, and core open-world pipelines (~10k) upfront — 8× faster first boot! Remaining map pipelines build silently as needed without hurting FPS.'
-          : 'Compila antes de jogar compute, prólogo e cidade principal (~10k) — até 8× mais rápido na 1ª vez! O restante compila silenciosamente sob demanda sem travar o jogo.',
+          ? 'Compiles compute, prologue, and core open-world pipelines (~6k) upfront — fastest first boot! Remaining map pipelines compile asynchronously in the background without stalling FPS.'
+          : 'Compila antes de jogar compute, prólogo e cidade principal (~6k) — início mais rápido! O restante compila de forma assíncrona em segundo plano sem travar o jogo.',
     },
     {
       id: 'recommended',
@@ -6466,7 +6482,7 @@ function renderSettingsTab(s: AppState): string {
           <div class="setting-ctrl">
             ${segButtons('launch-perf-mode', cfg.launch.perfOverlayMode === 'mini-reMono' ? 'mini-remono' : cfg.launch.perfOverlayMode, [
               { value: 'off', label: 'Off' },
-              { value: 'mini-larp', label: 'Mini LARP' },
+              { value: 'mini-larp', label: 'Mini' },
               { value: 'mini-remono', label: lang === 'en' ? 'Compact' : 'Compacto' },
               { value: 'summary', label: lang === 'en' ? 'Summary' : 'Resumo' },
               { value: 'full', label: lang === 'en' ? 'Detailed' : 'Detalhado' },

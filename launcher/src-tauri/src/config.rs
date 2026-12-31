@@ -313,7 +313,7 @@ impl Default for LaunchOptions {
             engine_mode: "auto".into(),
             gpu_adapter: "auto".into(),
             console: "series-x".into(),
-            resolution: "2560x1440".into(),
+            resolution: "default".into(),
             skip_intro: true,
             loading_art: true,
             stream_budget: None,
@@ -335,8 +335,8 @@ impl Default for LaunchOptions {
             shader_warm_profile: "auto".into(),
             high_priority: false,
             process_priority: "normal".into(),
-            perf_overlay: false,
-            perf_overlay_mode: "off".into(),
+            perf_overlay: true,
+            perf_overlay_mode: "mini-larp".into(),
             perf_overlay_corner: "right".into(),
             perf_mem_unit: "gb".into(),
             perf_graph_style: "equalizer".into(),
@@ -2966,7 +2966,7 @@ mod tests {
         };
         let reset = factory_reset_launch(&prev, &hw_50);
         assert_eq!(reset.console, "series-x");
-        assert_eq!(reset.resolution, "2560x1440");
+        assert_eq!(reset.resolution, "default");
         assert_eq!(reset.rt, "hardware");
         assert_eq!(reset.rebar_direct_mode, "auto");
         assert_eq!(reset.preload_no_depth, "all");

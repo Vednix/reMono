@@ -1109,9 +1109,9 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
         .map(|size| font(size, false))
         .find(|&face| c.text_size(&v.hint, face).0 <= hint_room)
         .unwrap_or(font(11.5, false));
-    if hint_room > px(80.0) {
-        let hint = cut(&mut c, &v.hint, hint_face, hint_room);
-        c.text_mid(end, px(42.0), &hint, hint_face, theme::MUTED, true);
+    // Only draw the top header hotkey hint when it fits completely without truncation.
+    if hint_room > px(120.0) && c.text_size(&v.hint, hint_face).0 <= hint_room {
+        c.text_mid(end, px(42.0), &v.hint, hint_face, theme::MUTED, true);
     }
 
     // The tabs, with Q and E in boxes at either end.
@@ -1853,11 +1853,16 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
         1.0,
         1.0,
     );
-    let label = format!("{}   {}", v.tools_key, v.tools_label);
-    let link_w = c.text_mid(px(w-36.0),px(g.foot_text),&label,font(16.0,true),theme::CYAN,true);
-    // On a pad the link is View's: Expert mode.
-    let link_hit = if v.tools_is_expert { Hit::Expert } else { Hit::More };
-    hits.shortcuts.push((link_hit,rect(w-144.0,g.foot_line,w-16.0,h)));
+    // On a pad, keep the footer View/Expert hint; on keyboard, Advanced & More Actions are already
+    // on the top toggle and action bar, so omit the redundant bottom-right "T Ferramentas" link.
+    let link_w = if v.tools_is_expert {
+        let label = format!("{}   {}", v.tools_key, v.tools_label);
+        let w_link = c.text_mid(px(w-36.0),px(g.foot_text),&label,font(16.0,true),theme::CYAN,true);
+        hits.shortcuts.push((Hit::Expert,rect(w-144.0,g.foot_line,w-16.0,h)));
+        w_link
+    } else {
+        0
+    };
     let note = cut(&mut c, &v.note, foot, px(w - 72.0) - link_w - px(24.0));
     c.text_mid(px(36.0), px(g.foot_text), &note, foot, theme::AMBER, false);
     }

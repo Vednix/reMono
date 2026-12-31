@@ -321,12 +321,18 @@ const TIER_ENV: &str = "LARP_REMONO_PIPELINE_TIER";
 fn tier_limit() -> Option<usize> {
     let raw = std::env::var(TIER_ENV).ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
-        "essential" | "ultra" | "ultrafast" => Some(10_000),
+        "essential" | "ultra" | "ultrafast" => Some(6_500),
         "basic" | "quick" | "fast" => Some(25_000),
         "recommended" => Some(50_000),
         "complete" | "full" | "" => None,
         _ => None,
     }
+}
+
+fn is_essential_tier() -> bool {
+    std::env::var(TIER_ENV)
+        .ok()
+        .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "essential" | "ultra" | "ultrafast"))
 }
 
 /// Startup pre-compilation inside the game process is intentionally disabled in reMono:
@@ -655,8 +661,18 @@ fn all(
             }
         }
     }
+    let priority_len = priority.len();
     let mut wanted = in_order(listed, priority);
-    if let Some(limit) = tier_limit()
+    if is_essential_tier() && priority_len > 0 {
+        let cap = priority_len.min(tier_limit().unwrap_or(priority_len));
+        if wanted.len() > cap {
+            tracing::info!(
+                "PC renderer: Ultra-Fast priority mode ({TIER_ENV}): compiling {cap} essential gameplay + compute pipelines (embedded seed: {usual_count}) out of {}",
+                wanted.len()
+            );
+            wanted.truncate(cap);
+        }
+    } else if let Some(limit) = tier_limit()
         && wanted.len() > limit
     {
         tracing::info!(

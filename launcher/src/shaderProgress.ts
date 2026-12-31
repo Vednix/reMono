@@ -19,7 +19,7 @@ const PHASES: [string, string][] = [
 
 export function tierName(tier: ShaderTier, lang: Lang): string {
   const names: Record<ShaderTier, [string, string]> = {
-    essential: ['Ultra-Fast (~10k)', 'Ultra-Rápido (~10k)'],
+    essential: ['Ultra-Fast (~6k)', 'Ultra-Rápido (~6k)'],
     basic: ['Quick', 'Rápido'],
     recommended: ['Recommended', 'Recomendado'],
     complete: ['Complete', 'Completo'],

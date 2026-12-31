@@ -4069,9 +4069,24 @@ fn view(s: &State) -> View {
         editing: s.menu.look.editing,
         ask_reset: s.menu.look.ask_reset || s.menu.look.ask_tempt,
         see: menu::see(s),
-        dock: matches!(menu_layout(s).as_str(), "left" | "right"),
-        // Auto-dock left when F9 overlay is open on the right so F10 and F9 never collide.
-        dock_right: menu_layout(s) == "right" && !(crate::panels::FIGURES.load(std::sync::atomic::Ordering::Relaxed) > 0 && !crate::settings::panel_left()),
+        // Simple mode defaults to Legacy-style lateral docked sidebar (right edge, auto-docking
+        // left whenever the F9 overlay is active on the right); Advanced uses the centered grid
+        // unless the user explicitly chose `menu_layout = left/right`.
+        dock: {
+            let layout = menu_layout(s);
+            if matches!(layout.as_str(), "left" | "right") {
+                true
+            } else if layout == "box" || layout == "center" {
+                false
+            } else {
+                !s.menu.look.expert
+            }
+        },
+        dock_right: {
+            let layout = menu_layout(s);
+            let wants_right = if layout == "left" { false } else { true };
+            wants_right && !(crate::panels::FIGURES.load(std::sync::atomic::Ordering::Relaxed) > 0 && !crate::settings::panel_left())
+        },
         text: text_size(s).2,
         words: Words {
             buttons: [

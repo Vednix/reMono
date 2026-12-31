@@ -108,8 +108,10 @@ pub fn install() {
         Ok(_) => _ = THREAD.set(say),
         Err(e) => tracing::warn!("panels: there are none: {e}"),
     }
-    let begins = std::env::var("LARP_PERF_OVERLAY").unwrap_or_default();
-    let figures = overlay::size_named(&begins);
+    let figures = match std::env::var("LARP_PERF_OVERLAY") {
+        Ok(raw) => overlay::size_named(&raw),
+        Err(_) => overlay::MINI_LARP,
+    };
     FIGURES.store(figures, Relaxed);
     if figures > 0 || rows::limits() || rows::fps_line() || notice::waits() {
         tell(Event::Changed);

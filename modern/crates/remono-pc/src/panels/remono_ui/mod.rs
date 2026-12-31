@@ -98,8 +98,69 @@ pub(crate) enum StripTone {
     Rgb([u8; 3]),
 }
 
-/// Renders the canonical reMono Mini LARP top capsule (`108 FPS (54 Native) | 18.5 ms | 1% 34`),
-/// pixel-identical to `v1.3.5` `overlay.rs::mini_strip`.
+/// Embedded 32×32 RGBA official reMono icon for the Mini F9 capsule (`remono-icon.png`).
+const MINI_ICON_RGBA: &[u8] = include_bytes!("remono_mini_icon.rgba");
+const MINI_ICON_DIM: usize = 32;
+
+fn blit_mini_icon(canvas: &mut canvas::Canvas, dst_x: f32, dst_y: f32, size_px: f32) {
+    if MINI_ICON_RGBA.len() != MINI_ICON_DIM * MINI_ICON_DIM * 4 || size_px < 2.0 {
+        return;
+    }
+    let x0 = dst_x.floor().max(0.0) as u32;
+    let y0 = dst_y.floor().max(0.0) as u32;
+    let x1 = (dst_x + size_px).ceil().min(canvas.w as f32) as u32;
+    let y1 = (dst_y + size_px).ceil().min(canvas.h as f32) as u32;
+    let inv = (MINI_ICON_DIM as f32 - 1.0) / (size_px - 1.0).max(1.0);
+    let sample = |sx: usize, sy: usize, ch: usize| -> f32 {
+        MINI_ICON_RGBA[(sy * MINI_ICON_DIM + sx) * 4 + ch] as f32
+    };
+    for py in y0..y1 {
+        let fy = ((py as f32 - dst_y) * inv).clamp(0.0, (MINI_ICON_DIM - 1) as f32);
+        let sy0 = fy.floor() as usize;
+        let sy1 = (sy0 + 1).min(MINI_ICON_DIM - 1);
+        let ty = fy - sy0 as f32;
+        for px in x0..x1 {
+            let fx = ((px as f32 - dst_x) * inv).clamp(0.0, (MINI_ICON_DIM - 1) as f32);
+            let sx0 = fx.floor() as usize;
+            let sx1 = (sx0 + 1).min(MINI_ICON_DIM - 1);
+            let tx = fx - sx0 as f32;
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let a = (sample(sx0, sy0, 3) * w00
+                + sample(sx1, sy0, 3) * w10
+                + sample(sx0, sy1, 3) * w01
+                + sample(sx1, sy1, 3) * w11)
+                / 255.0;
+            if a <= 0.01 {
+                continue;
+            }
+            let r = (sample(sx0, sy0, 0) * w00
+                + sample(sx1, sy0, 0) * w10
+                + sample(sx0, sy1, 0) * w01
+                + sample(sx1, sy1, 0) * w11)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let g = (sample(sx0, sy0, 1) * w00
+                + sample(sx1, sy0, 1) * w10
+                + sample(sx0, sy1, 1) * w01
+                + sample(sx1, sy1, 1) * w11)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (sample(sx0, sy0, 2) * w00
+                + sample(sx1, sy0, 2) * w10
+                + sample(sx0, sy1, 2) * w01
+                + sample(sx1, sy1, 2) * w11)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            canvas.fill_rect(px as f32, py as f32, 1.0, 1.0, [r, g, b], a);
+        }
+    }
+}
+
+/// Renders the canonical reMono Mini top capsule (`[logo] 108 FPS (54 Native) | 18.5 ms | 1% 34`),
+/// pixel-identical to `v1.3.5` `overlay.rs::mini_strip` with the embedded reMono brand icon.
 pub(crate) fn render_mini_larp(
     native_fps: Option<f32>,
     fg_fps: Option<f64>,
@@ -133,11 +194,14 @@ pub(crate) fn render_mini_larp(
 
     let height_v: f32 = 34.0;
     let height = (height_v * k).ceil() as u32;
-    let max_w: f32 = 680.0;
+    let max_w: f32 = 720.0;
     let max_w_px = (max_w * k).ceil() as u32;
 
-    let pad_x: f32 = 12.0;
-    let mut measure_x = pad_x;
+    let pad_x: f32 = 10.0;
+    // Official reMono logo icon (20x20 logical) on the left of the Mini capsule.
+    let icon_v: f32 = 20.0;
+    let icon_gap: f32 = 8.0;
+    let mut measure_x = pad_x + icon_v + icon_gap;
     for (idx, (text, tone)) in spans.iter().enumerate() {
         if idx > 0 {
             measure_x += if text == "|" || spans[idx - 1].0 == "|" { 7.5 } else { 4.5 };
@@ -175,7 +239,12 @@ pub(crate) fn render_mini_larp(
     pill.fill_gradient_h(6.0 * k, 0.5 * k, (width as f32 - 12.0 * k).max(1.0), 1.8 * k, CYAN, PINK, 0.92);
     pill.stroke_rounded_rect(0.0, 0.0, width as f32, height as f32, r, 1.0 * k, BORDER, BORDER, 0.22);
 
-    let mut x = pad_x;
+    // Blit the official reMono icon cleanly on the left of the Mini capsule.
+    let icon_px = icon_v * k;
+    let icon_y = ((height as f32 - icon_px) * 0.5).max(1.0);
+    blit_mini_icon(&mut pill, pad_x * k, icon_y, icon_px);
+
+    let mut x = pad_x + icon_v + icon_gap;
     for (idx, (text, tone)) in spans.iter().enumerate() {
         if idx > 0 {
             x += if text == "|" || spans[idx - 1].0 == "|" { 7.5 } else { 4.5 };

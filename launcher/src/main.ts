@@ -1087,6 +1087,15 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.runtimeProgress = {}
       }
       state.config.launch.firstBootDone = true
+      // On a clean install with no user graphics overrides yet, apply Auto-Hardware
+      // immediately so the game never boots at 30 FPS console default / DLSS 100%.
+      if (!state.settings['frame_rate'] && !state.settings['upscaler']) {
+        const lang = getLang(state)
+        const activeEngine = resolveActiveEngineForAuto(state)
+        const plan = computeRecommendedPresetPlan(state.hardware, lang, false, activeEngine)
+        Object.assign(state.config.launch, plan.launch)
+        await saveSettingsBatch(plan.settings)
+      }
       await persistConfigNow()
       if (!state.shaderCache) {
         await refreshShaderCache()

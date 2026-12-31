@@ -599,6 +599,54 @@ pub struct ShaderProgressEvent {
     pub error: Option<String>,
 }
 
+/// Smoothed EMA ETA estimator for shader/pipeline compilation so initial heavy PSOs
+/// never spike the displayed ETA to "1h+" before settling down to seconds.
+struct EtaEstimator {
+    started: Instant,
+    last_t: Instant,
+    last_done: u64,
+    ema_rate: Option<f64>,
+}
+
+impl EtaEstimator {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_t: now,
+            last_done: 0,
+            ema_rate: None,
+        }
+    }
+
+    fn update(&mut self, done: u64, total: u64) -> (f64, Option<u64>) {
+        let now = Instant::now();
+        let total_dt = now.duration_since(self.started).as_secs_f64().max(0.05);
+        let avg_rate = done as f64 / total_dt;
+        let step_dt = now.duration_since(self.last_t).as_secs_f64();
+        if done > self.last_done && step_dt >= 0.35 {
+            let inst_rate = (done - self.last_done) as f64 / step_dt;
+            let blended = match self.ema_rate {
+                Some(prev) => prev * 0.72 + inst_rate * 0.28,
+                None => avg_rate.max(inst_rate * 0.5),
+            };
+            self.ema_rate = Some(blended);
+            self.last_t = now;
+            self.last_done = done;
+        }
+        let rate = self.ema_rate.unwrap_or(avg_rate);
+        // Wait until at least 3 s and 12 items (or >= 1% done) before displaying ETA
+        // to avoid wildly inflated "1h+" initial estimates on the first heavy PSO batch.
+        let warmed = total_dt >= 3.0 && (done >= 12 || (total > 0 && done.saturating_mul(100) >= total));
+        let eta = if warmed && rate > 0.2 && total > done {
+            Some(((total - done) as f64 / rate).round() as u64)
+        } else {
+            None
+        };
+        (rate, eta)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheRepairReport {
@@ -1557,7 +1605,7 @@ impl ShaderCompiler {
                         {
                             active.lock().unwrap().child = Some(child);
                         }
-                        let t0 = Instant::now();
+                        let mut eta_est = EtaEstimator::new();
                         if let Some(out) = stdout {
                             for line in BufReader::new(out).lines().map_while(Result::ok) {
                                 if let Some(rest) = line.strip_prefix("PACK_PROGRESS ") {
@@ -1576,9 +1624,7 @@ impl ShaderCompiler {
                                             }
                                         }
                                     }
-                                    let dt = t0.elapsed().as_secs_f64().max(0.05);
-                                    let rate = done as f64 / dt;
-                                    let eta = (rate > 0.1 && total > done).then(|| ((total - done) as f64 / rate) as u64);
+                                    let (rate, eta) = eta_est.update(done, total);
                                     set_taskbar_progress(&app, ProgressBarStatus::Normal, Some(pct.min(100)));
                                     let _ = app.emit(
                                         "shader-progress",
@@ -1772,7 +1818,7 @@ impl ShaderCompiler {
                     {
                         active.lock().unwrap().child = Some(pchild);
                     }
-                    let t1 = Instant::now();
+                    let mut eta_est = EtaEstimator::new();
                     let mut last_done = 0u64;
                     let mut last_total = 0u64;
                     if let Some(out) = pout {
@@ -1793,9 +1839,7 @@ impl ShaderCompiler {
                                 }
                                 last_done = done;
                                 last_total = total;
-                                let dt = t1.elapsed().as_secs_f64().max(0.05);
-                                let rate = done as f64 / dt;
-                                let eta = (rate > 0.1 && total > done).then(|| ((total - done) as f64 / rate) as u64);
+                                let (rate, eta) = eta_est.update(done, total);
                                 set_taskbar_progress(&app, ProgressBarStatus::Normal, Some(pct.min(100)));
                                 let _ = app.emit(
                                     "shader-progress",
