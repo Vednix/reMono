@@ -214,6 +214,11 @@ fn shader_replace_fingerprint_inner(dir: Option<&Path>, include_no_rt: bool, inc
                     if !include_nvapi && name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("nvapi")) {
                         continue;
                     }
+                    // Opt-in sidecar (LARP_REMONO_SOFT_SUN_SHADOWS=1, default OFF) must never
+                    // invalidate an already-warm shader cache on update.
+                    if name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("soft-sun")) {
+                        continue;
+                    }
                 }
                 stack.push(p);
             } else if ft.is_file() {
@@ -1518,6 +1523,7 @@ impl ShaderCompiler {
                         && expected_stamp.as_deref().is_some_and(|s| saved_stamp.as_deref() == Some(s));
 
                     if !pack_ready {
+                        crate::engines::ensure_engine_runtime_links(&base, &modern_exe);
                         let mut cmd = process::command(&modern_exe);
                         cmd.current_dir(&base)
                             .arg("prepare-pack")
@@ -2161,6 +2167,7 @@ impl ShaderCompiler {
                     format!("[reMono Shaders] Perfil de RAM/Lotes: {warm_label} (BATCH={warm_batch}, FLOOR={warm_floor_gb} GB)"),
                 );
 
+                crate::engines::ensure_engine_runtime_links(root, exe);
                 let mut wcmd = process::command(exe);
                 wcmd.current_dir(root)
                     .env("LARP_GAME_DIR", &config.paths.game_dir)

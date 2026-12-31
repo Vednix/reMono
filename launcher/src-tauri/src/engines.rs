@@ -246,13 +246,17 @@ pub fn detect_inventory(base: &Path, config: &Config, hw: &Hardware) -> EngineIn
     );
     let modern_unsupported = effective == EngineKind::Modern && !hw.supports_mesh_shaders;
     let gpu_label = hw.gpu.as_deref().unwrap_or("GPU selecionada");
+    let legacy_ver_str = legacy_ver
+        .as_ref()
+        .map(|v| v.version.as_str())
+        .unwrap_or("1.3.9");
     let (modern_warning_pt, modern_warning_en) = if modern_unsupported {
         (
             Some(format!(
-                "A GPU selecionada ({gpu_label}) não possui suporte a Mesh Shaders em hardware (DX12 Tier 1 + SM 6.6). O Motor Modern pode falhar ao iniciar, exibir tela preta ou ter desempenho severamente reduzido. Recomendamos voltar para o Motor Legado (v1.3.6) com mesh_emu."
+                "A GPU selecionada ({gpu_label}) não possui suporte a Mesh Shaders em hardware (DX12 Tier 1 + SM 6.6). O Motor Modern pode falhar ao iniciar, exibir tela preta ou ter desempenho severamente reduzido. Recomendamos voltar para o Motor Legado (v{legacy_ver_str}) com mesh_emu."
             )),
             Some(format!(
-                "The selected GPU ({gpu_label}) does not support hardware Mesh Shaders (DX12 Tier 1 + SM 6.6). Modern Engine may fail to launch, show a black screen, or suffer severe slowdown. Switching back to Legacy Engine (v1.3.6) with mesh_emu is strongly recommended."
+                "The selected GPU ({gpu_label}) does not support hardware Mesh Shaders (DX12 Tier 1 + SM 6.6). Modern Engine may fail to launch, show a black screen, or suffer severe slowdown. Switching back to Legacy Engine (v{legacy_ver_str}) with mesh_emu is strongly recommended."
             )),
         )
     } else {
@@ -291,6 +295,60 @@ pub fn detect_inventory(base: &Path, config: &Config, hw: &Hardware) -> EngineIn
             pack_abi: None,
         },
     }
+}
+
+/// Ensures shared runtime binaries that Windows resolves relative to an executable's
+/// own directory (most critically D3D12 Agility SDK `.\D3D12\D3D12Core.dll`, whose
+/// `D3D12SDKPath` ignores `current_dir`, plus `SDL3.dll`) are available beside `target_dir`
+/// when launching from `engines/{legacy,modern}/` or `cache-modern/`.
+/// Uses NTFS hard links (zero extra disk space, no admin needed) and falls back to copy.
+pub fn ensure_engine_runtime_links(base: &Path, exe_or_dir: &Path) {
+    let target_dir = if exe_or_dir.is_dir() {
+        exe_or_dir
+    } else {
+        match exe_or_dir.parent() {
+            Some(p) => p,
+            None => return,
+        }
+    };
+    if target_dir == base || !target_dir.exists() {
+        return;
+    }
+    fn sync_file(src: &Path, dst: &Path) {
+        if !src.is_file() {
+            return;
+        }
+        let same = match (fs::metadata(src), fs::metadata(dst)) {
+            (Ok(a), Ok(b)) => a.len() == b.len() && a.modified().ok() == b.modified().ok(),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::remove_file(dst);
+        if fs::hard_link(src, dst).is_err() {
+            let _ = fs::copy(src, dst);
+        }
+    }
+    let src_d3d12 = base.join("D3D12");
+    if src_d3d12.is_dir() {
+        let dst_d3d12 = target_dir.join("D3D12");
+        let _ = fs::create_dir_all(&dst_d3d12);
+        if let Ok(rd) = fs::read_dir(&src_d3d12) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        sync_file(&p, &dst_d3d12.join(name));
+                    }
+                }
+            }
+        }
+    }
+    sync_file(&base.join("SDL3.dll"), &target_dir.join("SDL3.dll"));
 }
 
 /// Maps the detected GPU to `reMono-modern.exe prepare-pack` / `run --card` specification.

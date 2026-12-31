@@ -3224,8 +3224,8 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
           }">${s.importingCodeSlot ?? '+'}</span>
           <input type="text" id="profile-code-input" value="${esc(s.profileCodeDraft)}" placeholder="${
             en
-              ? 'Paste REMONO1:... share code here'
-              : 'Cole aqui o código REMONO1:... recebido'
+              ? 'Paste REMONO:... share code here'
+              : 'Cole aqui o código REMONO:... recebido'
           }">
           <button type="button" class="btn sm" data-action="paste-clipboard-code">${en ? 'Paste' : 'Colar'}</button>
           <button type="button" class="btn sm primary" data-action="commit-import-code">${
@@ -3279,7 +3279,7 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
                 </button>
                 <div class="profile-slot-foot">
                   <button type="button" class="profile-foot-btn primary" data-action="export-profile-code" data-value="${slot}" title="${
-                    en ? 'Copy shareable REMONO1:... code to clipboard' : 'Copiar código REMONO1:... para compartilhar no chat'
+                    en ? 'Copy compact REMONO:... code to clipboard' : 'Copiar código compacto REMONO:... para compartilhar no chat'
                   }">${en ? 'Copy code' : 'Código'}</button>
                   <button type="button" class="profile-foot-btn" data-action="export-profile-json" data-value="${slot}" title="${
                     en ? 'Export profile as .json file' : 'Exportar perfil como arquivo .json'
@@ -4440,14 +4440,16 @@ function renderShadersTab(s: AppState): string {
       const inv = s.engines
       const mode = s.config?.launch.engineMode || 'auto'
       const eff = inv?.effective ?? 'legacy'
+      const modVerLabel = inv?.modern.version ? `v${inv.modern.version}` : 'v2.0.0'
+      const legVerLabel = inv?.legacy.version ? `v${inv.legacy.version}` : 'v1.3.9'
       return `
       <div class="card" style="margin-bottom:14px">
         <div class="card-title">
-          <span>${lang === 'en' ? 'Dual-Engine Selection (Modern v2.0 / Legacy v1.3.6)' : 'Seleção de Motor (Modern v2.0 / Legado v1.3.6)'}</span>
+          <span>${lang === 'en' ? `Dual-Engine Selection (Modern ${esc(modVerLabel)} / Legacy ${esc(legVerLabel)})` : `Seleção de Motor (Modern ${esc(modVerLabel)} / Legado ${esc(legVerLabel)})`}</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn sm ${mode === 'auto' ? 'primary' : ''}" data-action="set-engine-mode" data-value="auto" ${compiling ? 'disabled' : ''}>${lang === 'en' ? 'Auto (GPU)' : 'Automático (GPU)'}</button>
-            <button type="button" class="btn sm ${mode === 'modern' ? 'primary' : ''}" data-action="set-engine-mode" data-value="modern" ${compiling || (inv && !inv.modern.installed) ? 'disabled' : ''}>Modern (v2.0)</button>
-            <button type="button" class="btn sm ${mode === 'legacy' ? 'primary' : ''}" data-action="set-engine-mode" data-value="legacy" ${compiling || (inv && !inv.legacy.installed) ? 'disabled' : ''}>Legado (v1.3.6)</button>
+            <button type="button" class="btn sm ${mode === 'modern' ? 'primary' : ''}" data-action="set-engine-mode" data-value="modern" ${compiling || (inv && !inv.modern.installed) ? 'disabled' : ''}>Modern (${esc(modVerLabel)})</button>
+            <button type="button" class="btn sm ${mode === 'legacy' ? 'primary' : ''}" data-action="set-engine-mode" data-value="legacy" ${compiling || (inv && !inv.legacy.installed) ? 'disabled' : ''}>Legado (${esc(legVerLabel)})</button>
           </div>
         </div>
         <div style="font-size:12.5px;color:var(--fg-muted);margin-bottom:10px">${esc(lang === 'en' ? (inv?.reasonEn ?? 'Automatic GPU selection active.') : (inv?.reasonPt ?? 'Seleção automática por GPU ativa.'))}</div>
@@ -4503,7 +4505,7 @@ function renderShadersTab(s: AppState): string {
               ? `<button type="button" class="btn primary play-cta" data-action="browse-path" data-key="gameDir" data-dir="1">${lang === 'en' ? 'Select Game Folder' : 'Selecionar Pasta do Jogo'}</button>`
               : compiling
                 ? `<button type="button" class="btn danger play-cta" data-action="stop-shaders">${esc(t(lang, 'shaders.pauseCompile'))}</button>`
-                : ''
+                : `<button type="button" class="btn primary play-cta" data-action="start-shaders">${esc(compileBtnLabel)}</button>`
           }
         </div>
       </div>
@@ -7578,7 +7580,21 @@ function renderDock(s: AppState): string {
             : compiling
               ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${lang === 'en' ? 'Compiling Shaders...' : 'Compilando Shaders...'}</button>`
               : needInitialShaders
-                ? `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${esc(t(lang, 'dock.needShaders'))}</button>`
+                ? s.tab === 'shaders'
+                  ? `<button type="button" class="btn primary play-cta" data-action="start-shaders">${
+                      s.engines?.effective === 'modern'
+                        ? lang === 'en' ? 'Prepare Shaders · Modern' : 'Preparar Shaders · Modern'
+                        : (() => {
+                            const tn =
+                              s.shaderTier === 'complete'
+                                ? lang === 'en' ? 'Complete' : 'Completo'
+                                : s.shaderTier === 'recommended'
+                                  ? lang === 'en' ? 'Recommended' : 'Recomendado'
+                                  : lang === 'en' ? 'Ultra-Fast (~10k)' : 'Ultra-Rápido (~10k)'
+                            return lang === 'en' ? `Compile · ${tn}` : `Compilar · ${tn}`
+                          })()
+                    }</button>`
+                  : `<button type="button" class="btn warn play-cta" data-action="tab" data-value="shaders">${esc(t(lang, 'dock.needShaders'))}</button>`
                 : needOutdatedShaders
                   ? s.tab === 'shaders'
                     ? `<button type="button" class="btn primary play-cta" data-action="start-shaders">${

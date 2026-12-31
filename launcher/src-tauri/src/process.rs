@@ -385,6 +385,8 @@ fn prepare_modern_command(
     fs::create_dir_all(cache_dir).context("Creating the Modern cache directory")?;
     let data = config::data_dir(&paths.data_dir)?;
     fs::create_dir_all(&data).context("Creating the shared data directory")?;
+    crate::engines::ensure_engine_runtime_links(base, modern_exe);
+    crate::engines::ensure_engine_runtime_links(base, cache_dir);
 
     let mut child = command(modern_exe);
     #[cfg(windows)]
@@ -587,6 +589,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         !config::is_launcher_exe(&paths.larp_exe),
         "Executável reMono está apontando para o próprio launcher (reMono-Launcher.exe). Selecione reMono.exe em Configurações -> Avançado."
     );
+    crate::engines::ensure_engine_runtime_links(root, &paths.larp_exe);
     let mut child = command(&paths.larp_exe);
     #[cfg(windows)]
     if kind == Kind::Play {

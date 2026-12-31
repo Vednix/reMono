@@ -1511,7 +1511,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       const code = state.profileCodeDraft.trim()
       if (!code) {
         showToast(
-          lang === 'en' ? 'Paste a REMONO1:... code first.' : 'Cole um código REMONO1:... primeiro.',
+          lang === 'en' ? 'Paste a REMONO:... code first.' : 'Cole um código REMONO:... primeiro.',
           true,
         )
         return
