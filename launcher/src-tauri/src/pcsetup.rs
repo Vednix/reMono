@@ -59,13 +59,15 @@ impl Check {
 }
 
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB
-/// (suggested, never forced: the Setup tab applies it on request).
+/// `vram_gb` GB: Series S up to 10 GB; Texture Detail −1 on 6 GB cards (`5.0..7.0 GB`)
+/// and −2 on 4 GB cards (`< 5.0 GB`) (suggested, never forced: Setup applies on request).
 pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
-    } else if vram_gb < 7.0 {
+    } else if vram_gb < 5.0 {
         Some(("series-s", "2 levels down"))
+    } else if vram_gb < 7.0 {
+        Some(("series-s", "1 level down"))
     } else if vram_gb < 11.0 {
         Some(("series-s", "default"))
     } else {
@@ -454,11 +456,16 @@ fn check_driver(facts: &Facts) -> Option<Check> {
 fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
     let title = "Settings for your VRAM";
-    let ok = console == want_console && (want_texture == "default" || texture == want_texture);
-    let wanted = if want_texture == "default" {
-        "Series S".to_owned()
-    } else {
-        "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
+    let tex_ok = match want_texture {
+        "default" => true,
+        "1 level down" => matches!(texture, "1 level down" | "2 levels down"),
+        _ => texture == want_texture,
+    };
+    let ok = console == want_console && tex_ok;
+    let wanted = match want_texture {
+        "default" => "Series S".to_owned(),
+        "1 level down" => "Series S and Texture Detail −1 level (prevents VRAM spill on 6 GB cards)".to_owned(),
+        _ => "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 4 GB cards)".to_owned(),
     };
     Some(if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
@@ -1977,7 +1984,8 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
-        assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
+        assert_eq!(recommended_preset(4.0), Some(("series-s", "2 levels down")));
+        assert_eq!(recommended_preset(5.9), Some(("series-s", "1 level down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
