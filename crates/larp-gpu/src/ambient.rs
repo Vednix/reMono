@@ -1442,12 +1442,11 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 
 #if defined(BOUND) || defined(CLAMP_SPEC_PACKED) || defined(CLAMP_SPEC_FLOAT)
 #ifdef WET_FIREFLY_CLAMP
-// Non-RT outdoor wet-surface specular firefly despike + optional edge-preserving
-// smoothing (`LARP_REMONO_WET_FIREFLY_CLAMP`, default ON when `!rt::on()`).
-// Suppresses isolated 1-px/2-px white specular spikes on wet car paint during
-// camera motion and smooths half-res stairstepping on wet asphalt without
-// darkening smooth daytime sky reflections or multi-pixel headlights.
-float3 despike_tile(float3 c, float3 n[8], float soft_weight) {
+// Non-RT outdoor wet-surface specular firefly despike (`LARP_REMONO_WET_FIREFLY_CLAMP`,
+// default ON when `!rt::on()`). Suppresses isolated 1-3 px bright white specular
+// spikes on wet car paint during camera motion without writing spatial blur or
+// R9G9B9E5 re-packing noise back into untouched dry/shadow pixels.
+float3 despike_tile(float3 c, float3 n[8], float soft_weight, out bool clamped) {
     float lc = dot(c, LUMA);
     float l_sum = 0.0;
     float3 rgb_sum = 0.0;
@@ -1475,16 +1474,20 @@ float3 despike_tile(float3 c, float3 n[8], float soft_weight) {
         } else if (lv > top4) {
             top4 = lv;
         }
-        float w = exp(-abs(lv - lc) * 3.0);
-        soft_rgb += v * w;
-        soft_w += w;
+        if (soft_weight > 0.0) {
+            float w = exp(-abs(lv - lc) * 3.0);
+            soft_rgb += v * w;
+            soft_w += w;
+        }
     }
     float l_avg = l_sum * 0.125;
     float3 rgb_avg = rgb_sum * 0.125;
-    float ceil_l = max(top4 * 1.45 + 0.06, l_avg * 1.85 + 0.09);
+    float ceil_l = max(top4 * 1.75 + 0.12, l_avg * 2.25 + 0.18);
     float3 out_c = c;
+    clamped = false;
     if (lc > ceil_l) {
-        if (lc > l_avg * 3.0 + 0.20 && lc > top4 * 2.0 + 0.12) {
+        clamped = true;
+        if (lc > l_avg * 3.0 + 0.24 && lc > top4 * 2.2 + 0.16) {
             out_c = rgb_avg;
         } else {
             out_c = c * (ceil_l / max(lc, 1e-6));
@@ -1493,6 +1496,7 @@ float3 despike_tile(float3 c, float3 n[8], float soft_weight) {
     if (soft_weight > 0.0) {
         float3 smooth_c = soft_rgb / max(soft_w, 1e-6);
         out_c = lerp(out_c, smooth_c, soft_weight);
+        clamped = true;
     }
     return out_c;
 }
@@ -1537,6 +1541,7 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 g
 #ifdef BOUND_SKY
 #ifdef WET_FIREFLY_CLAMP
     float3 orig;
+    bool clamped = false;
     if (outdoor > 0.001) {
         uint cx = gtid.x + 1u;
         uint cy = gtid.y + 1u;
@@ -1551,13 +1556,13 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 g
             bound_tile[(cy + 1u) * 10u + cx],
             bound_tile[(cy + 1u) * 10u + (cx + 1u)],
         };
-        orig = despike_tile(c0, nb, 0.35 * outdoor);
+        orig = despike_tile(c0, nb, 0.0, clamped);
     } else {
         orig = reflected[at.xy];
         orig = finite3(orig) ? max(orig, 0.0) : 0.0;
     }
     if (outdoor >= 0.999) {
-        reflected[at.xy] = orig;
+        if (clamped) reflected[at.xy] = orig;
         return;
     }
 #else
@@ -1881,6 +1886,7 @@ void clamp_spec_packed(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
     GroupMemoryBarrierWithGroupSync();
     if (at.x >= w || at.y >= h) return;
     float3 was;
+    bool clamped = false;
     if (outdoor > 0.001) {
         uint cx = gtid.x + 1u;
         uint cy = gtid.y + 1u;
@@ -1895,13 +1901,13 @@ void clamp_spec_packed(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
             spec_u_tile[(cy + 1u) * 10u + cx],
             spec_u_tile[(cy + 1u) * 10u + (cx + 1u)],
         };
-        was = despike_tile(c0, nb, 0.15 * outdoor);
+        was = despike_tile(c0, nb, 0.0, clamped);
     } else {
         was = unpack_spec(spec_u[at.xy]);
         was = finite3(was) ? max(was, 0.0) : 0.0;
     }
     if (outdoor >= 0.999) {
-        spec_u[at.xy] = pack_spec(was);
+        if (clamped) spec_u[at.xy] = pack_spec(was);
         return;
     }
 #else
@@ -1940,6 +1946,7 @@ void clamp_spec_float(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     if (at.x >= w || at.y >= h) return;
     float4 orig = spec_f[at.xy];
     float3 was;
+    bool clamped = false;
     if (outdoor > 0.001) {
         uint cx = gtid.x + 1u;
         uint cy = gtid.y + 1u;
@@ -1954,12 +1961,12 @@ void clamp_spec_float(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
             spec_f_tile[(cy + 1u) * 10u + cx],
             spec_f_tile[(cy + 1u) * 10u + (cx + 1u)],
         };
-        was = despike_tile(c0, nb, 0.15 * outdoor);
+        was = despike_tile(c0, nb, 0.0, clamped);
     } else {
         was = finite3(orig.rgb) ? max(orig.rgb, 0.0) : 0.0;
     }
     if (outdoor >= 0.999) {
-        spec_f[at.xy] = float4(was, orig.a);
+        if (clamped) spec_f[at.xy] = float4(was, orig.a);
         return;
     }
 #else

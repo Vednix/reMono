@@ -251,6 +251,17 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
       targetKey: 'texture_detail',
     },
     {
+      id: 'set-discord-rpc',
+      title: en ? 'Discord Rich Presence (Built-in)' : 'Discord Rich Presence (Integrado)',
+      subtitle: en ? 'Optional native IPC status showing generic reMono runtime info' : 'Status opcional nativo exibindo dados genéricos do reMono',
+      category: en ? 'Settings · Main' : 'Configurações · Principais',
+      keywords: 'discord rpc rich presence integracao status app id',
+      tags: ['Discord', 'IPC'],
+      tab: 'settings',
+      settingsSub: 'principais',
+      targetKey: 'discord_rpc',
+    },
+    {
       id: 'set-upscaler',
       title: en ? 'Upscaler, DLSS / FSR / XeSS & Quality Mode' : 'Upscaler, DLSS / FSR / XeSS & Modo de Qualidade',
       subtitle: en ? 'Choose Off (TAAU), DLSS, FSR, XeSS and Native / Quality / Balanced / Performance / Ultra Performance' : 'Escolher Off (TAAU), DLSS, FSR, XeSS e Native / Quality / Balanced / Performance / Ultra Performance',

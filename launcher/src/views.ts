@@ -781,12 +781,14 @@ export function computeRecommendedPresetPlan(
   const isLightRtGpu = /\brtx\s*(?:2060|3050)\b/.test(gpuLower)
   const isIntel = gpuLower.includes('intel') && !isNvidia && !gpuLower.includes('radeon') && !gpuLower.includes('amd')
   const supportsDlss = hw ? hw.supportsDlss : gpuLower.includes('rtx')
+  const supportsDlssFg = supportsDlss && (isRtx40 || isRtx50)
   const supportsRt = hw ? hw.supportsRt : true
   const upscaler = supportsDlss ? 'dlss' : isIntel ? 'xess' : 'fsr'
   const upscalerDisp = upscaler === 'xess' ? 'XeSS' : upscaler.toUpperCase()
   const defaultUpMode = isIntel ? 'ultra quality' : 'quality'
   const defaultUpModeDisp = isIntel ? 'Ultra Quality (77%)' : 'Quality (67%)'
-  const fgGen = supportsDlss ? 'dlss' : isIntel ? 'xess' : 'fsr'
+  // Native DLSS Frame Generation requires RTX 40/50 Optical Flow; RTX 20/30 cards pair DLSS upscaling with FSR 3.1 FG.
+  const fgGen = supportsDlssFg ? 'dlss' : isIntel ? 'xess' : 'fsr'
   const fgGenDisp = fgGen === 'xess' ? 'XeSS' : fgGen.toUpperCase()
   const fgMode = includeFg ? '2x' : 'off'
   const fgRowValue = includeFg
@@ -968,13 +970,13 @@ export function computeRecommendedPresetPlan(
     // 31–32+ FPS native sweetspot (preserving full draw fidelity without dropping to 60%).
     // Light-RT GPUs (RTX 3050 8 GB / RTX 2060 6 GB) also trim draw/traffic/crowd to 80/75/75 + Entry GPU opts.
     const trimCpuDensity = logicalCores <= 12 && (supportsRt || isMeshEmu)
-    const drawVal = isMeshEmuMid ? '70%' : isLightRtGpu ? '80%' : trimCpuDensity ? (isModern ? '90%' : '80%') : 'default'
-    const trafficVal = isMeshEmuMid ? '50%' : isLightRtGpu ? '75%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
-    const crowdVal = isMeshEmuMid ? '50%' : isLightRtGpu ? '75%' : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const drawVal = isMeshEmuMid ? '70%' : isLightRtGpu ? (isModern ? '80%' : '70%') : trimCpuDensity ? (isModern ? '90%' : '80%') : 'default'
+    const trafficVal = isMeshEmuMid ? '50%' : isLightRtGpu ? (isModern ? '75%' : '65%') : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const crowdVal = isMeshEmuMid ? '50%' : isLightRtGpu ? (isModern ? '75%' : '65%') : trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
     const densityDisp = isMeshEmuMid
       ? '70% / 50% / 50%'
       : isLightRtGpu
-        ? '80% / 75% / 75%'
+        ? `${drawVal} / ${trafficVal} / ${crowdVal}`
         : trimCpuDensity
           ? `${drawVal} / ${trafficVal} / ${crowdVal}`
           : '100% / 100% / 100%'

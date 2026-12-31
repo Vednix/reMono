@@ -3663,7 +3663,7 @@ pub(crate) fn warm_listed(
     let made_cnt = AtomicU64::new(0);
     let cached_cnt = AtomicU64::new(0);
     let fail_cnt = AtomicU64::new(0);
-    let print_lock = Mutex::new(());
+    let print_lock = Mutex::new(Instant::now());
 
     let chunk_len = batch_size.unwrap_or(plan.len()).max(1);
     for chunk in plan.chunks(chunk_len) {
@@ -3739,8 +3739,9 @@ pub(crate) fn warm_listed(
                             }
                         }
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if d.is_multiple_of(64) || d == total {
-                            let _g = print_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let force_emit = d.is_multiple_of(64) || d == total;
+                        if force_emit {
+                            let mut last = print_lock.lock().unwrap_or_else(|e| e.into_inner());
                             println!(
                                 "WARM_PROGRESS {d}/{total} made={} cached={} failed={}",
                                 made_cnt.load(Ordering::Relaxed),
@@ -3748,6 +3749,18 @@ pub(crate) fn warm_listed(
                                 fail_cnt.load(Ordering::Relaxed)
                             );
                             let _ = std::io::stdout().flush();
+                            *last = Instant::now();
+                        } else if let Ok(mut last) = print_lock.try_lock()
+                            && last.elapsed() >= Duration::from_millis(200)
+                        {
+                            println!(
+                                "WARM_PROGRESS {d}/{total} made={} cached={} failed={}",
+                                made_cnt.load(Ordering::Relaxed),
+                                cached_cnt.load(Ordering::Relaxed),
+                                fail_cnt.load(Ordering::Relaxed)
+                            );
+                            let _ = std::io::stdout().flush();
+                            *last = Instant::now();
                         }
                     }
                 });

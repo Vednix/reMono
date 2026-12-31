@@ -119,6 +119,7 @@ struct Stats {
     shader_time: Duration,
     pipeline_time: Duration,
     total: Option<usize>,
+    last_report: Option<Instant>,
 }
 
 impl Stats {
@@ -134,11 +135,20 @@ impl Stats {
 
     // The total is exact only at EOF. Serialize progress with completions so
     // delayed workers cannot move the launcher's counter backwards.
-    fn report(&self) {
+    fn report(&mut self) {
         if let Some(total) = self.total {
             println!("PROGRESS {}/{total}", self.done);
             let _ = std::io::stdout().flush();
+            self.last_report = Some(Instant::now());
         }
+    }
+
+    fn should_report(&self) -> bool {
+        self.done.is_multiple_of(64)
+            || self.total == Some(self.done)
+            || self
+                .last_report
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
     }
 }
 
@@ -260,7 +270,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 s.record_pipeline(made);
                 s.shader_time += shader_time;
                 s.pipeline_time += pipeline_time;
-                if s.done.is_multiple_of(64) || s.total == Some(s.done) {
+                if s.should_report() {
                     s.report();
                 }
             }
