@@ -203,6 +203,32 @@ fn resolve_mfg_unlocker(
     .find(|file| file.is_file()))
 }
 
+/// Ensures `D3D12\D3D12Core.dll` (Agility SDK) and `SDL3.dll` from `base` are present
+/// beside `engines\legacy\reMono.exe`. Windows resolves `D3D12SDKPath = ".\\D3D12\\"`
+/// strictly relative to the `.exe`'s directory, failing with `0x887E0003` otherwise.
+pub(crate) fn ensure_legacy_runtime_links(base: &Path, exe_dir: &Path) {
+    if base == exe_dir || !exe_dir.is_dir() {
+        return;
+    }
+    let src_d3d12 = base.join("D3D12");
+    if src_d3d12.is_dir() {
+        let dst_d3d12 = exe_dir.join("D3D12");
+        let _ = fs::create_dir_all(&dst_d3d12);
+        for dll in ["D3D12Core.dll", "d3d12SDKLayers.dll"] {
+            let src = src_d3d12.join(dll);
+            let dst = dst_d3d12.join(dll);
+            if src.is_file() && !dst.is_file() && fs::hard_link(&src, &dst).is_err() {
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+    }
+    let src_sdl = base.join("SDL3.dll");
+    let dst_sdl = exe_dir.join("SDL3.dll");
+    if src_sdl.is_file() && !dst_sdl.is_file() && fs::hard_link(&src_sdl, &dst_sdl).is_err() {
+        let _ = fs::copy(&src_sdl, &dst_sdl);
+    }
+}
+
 /// Marker file tracking reversible ANR + OptiScaler injection inside an engine directory.
 const ANR_MARKER: &str = ".remono-anr-active.txt";
 
@@ -1238,7 +1264,12 @@ impl Runner {
             } else {
                 runtime_dir(&effective_cfg.paths.larp_exe)?
             };
-            let cmd = prepare_command(&effective_cfg, &root, kind)?;
+            let cmd = if let Some(exe_dir) = effective_cfg.paths.larp_exe.parent() {
+                ensure_legacy_runtime_links(base, exe_dir);
+                prepare_command(&effective_cfg, &root, kind)?
+            } else {
+                prepare_command(&effective_cfg, &root, kind)?
+            };
             let label = effective_cfg.paths.larp_exe.clone();
             (root, cmd, label)
         };

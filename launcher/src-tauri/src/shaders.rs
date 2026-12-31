@@ -2034,6 +2034,7 @@ impl ShaderCompiler {
             let run_result: Result<()> = (|| {
                 let exe = &config.paths.larp_exe;
                 let root = exe.parent().unwrap_or(&base);
+                process::ensure_legacy_runtime_links(&base, root);
                 let cache_dir = &config.paths.cache_dir;
                 fs::create_dir_all(cache_dir)?;
 
