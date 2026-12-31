@@ -2,7 +2,7 @@ import remonoBannerUrl from './assets/remono-banner.png'
 import remonoIconUrl from './assets/remono-icon.png'
 import { ICONS } from './icons'
 import { runtimeMessage } from './runtimeProgress'
-import { dockText, progressMeta, progressTitle } from './shaderProgress'
+import { dockText, overallProgressText, progressMeta, progressTitle } from './shaderProgress'
 import { buildSpotlightCatalog, filterSpotlightItems } from './spotlight'
 import { t } from './i18n'
 import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from './state'
@@ -152,13 +152,30 @@ function formatPreloadLabel(id: string, lang: Lang): string {
   if (!found) return id.toUpperCase()
   return lang === 'en' ? found.labelEn : found.labelPt
 }
-const WARM_RAM_PROFILES: { id: string; label: string; hintPt: string; hintEn: string }[] = [
-  { id: 'auto', label: 'Auto', hintPt: 'Ajusta os lotes automaticamente conforme a RAM do PC', hintEn: 'Auto-sizes batches for your RAM' },
-  { id: 'conservative', label: '8–16 GB (Lotes 512)', hintPt: 'Menor pico de RAM (lotes de 512 PSOs · mantém 4 GB livres)', hintEn: 'Lowest RAM peak (512 batches · 4 GB headroom)' },
-  { id: 'balanced', label: '16–32 GB (Lotes 2k)', hintPt: 'Equilibrado (lotes de 2.048 PSOs · mantém 3 GB livres)', hintEn: 'Balanced (2,048 batches · 3 GB headroom)' },
-  { id: 'aggressive', label: '32–64 GB (Lotes 8k)', hintPt: 'Rápido (lotes de 8.192 PSOs · mantém 2 GB livres)', hintEn: 'Fast (8,192 batches · 2 GB headroom)' },
-  { id: 'max', label: 'Máximo (64 GB+)', hintPt: 'Lote único completo sem fatiamento (máxima velocidade)', hintEn: 'Single full batch (maximum speed)' },
+const WARM_RAM_PROFILES: { id: string; labelPt: string; labelEn: string; hintPt: string; hintEn: string }[] = [
+  { id: 'auto', labelPt: 'Auto', labelEn: 'Auto', hintPt: 'Ajusta os lotes automaticamente conforme a RAM do PC', hintEn: 'Auto-sizes batches for your RAM' },
+  { id: 'conservative', labelPt: '8–16 GB (Lotes 512)', labelEn: '8–16 GB (512 Batches)', hintPt: 'Menor pico de RAM (lotes de 512 PSOs · mantém 4 GB livres)', hintEn: 'Lowest RAM peak (512 batches · 4 GB headroom)' },
+  { id: 'balanced', labelPt: '16–32 GB (Lotes 2k)', labelEn: '16–32 GB (2k Batches)', hintPt: 'Equilibrado (lotes de 2.048 PSOs · mantém 3 GB livres)', hintEn: 'Balanced (2,048 batches · 3 GB headroom)' },
+  { id: 'aggressive', labelPt: '32–64 GB (Lotes 8k)', labelEn: '32–64 GB (8k Batches)', hintPt: 'Rápido (lotes de 8.192 PSOs · mantém 2 GB livres)', hintEn: 'Fast (8,192 batches · 2 GB headroom)' },
+  { id: 'max', labelPt: 'Máximo (64 GB+)', labelEn: 'Max (64 GB+)', hintPt: 'Lote único completo sem fatiamento (máxima velocidade)', hintEn: 'Single full batch (maximum speed)' },
 ]
+
+export function translateUpdateMessage(msg: string, lang: Lang): string {
+  if (lang === 'en') {
+    return msg
+      .replace(/^Verificando /, 'Verifying ')
+      .replace(/^Tempo limite ao verificar SHA256SUMS\.txt — tentando novamente\.\.\.$/, 'Timed out verifying SHA256SUMS.txt — retrying...')
+      .replace(/^Baixando /, 'Downloading ')
+      .replace(/^Extraindo atualização verificada\.\.\.$/, 'Extracting verified update...')
+      .replace(/^Atualização concluída!$/, 'Update complete!')
+  }
+  return msg
+    .replace(/^Verifying /, 'Verificando ')
+    .replace(/^Timed out verifying SHA256SUMS\.txt — retrying\.\.\.$/, 'Tempo limite ao verificar SHA256SUMS.txt — tentando novamente...')
+    .replace(/^Downloading /, 'Baixando ')
+    .replace(/^Extracting verified update\.\.\.$/, 'Extraindo atualização verificada...')
+    .replace(/^Update complete!$/, 'Atualização concluída!')
+}
 const NR_SCALES = ['100%', '75%', '50%', '25%']
 
 const SUPPORTED_RESOLUTIONS: [string, number, number][] = [
@@ -4529,7 +4546,7 @@ function renderShadersTab(s: AppState): string {
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn sm ${mode === 'auto' ? 'primary' : ''}" data-action="set-engine-mode" data-value="auto" ${compiling ? 'disabled' : ''}>${lang === 'en' ? 'Auto (GPU)' : 'Automático (GPU)'}</button>
             <button type="button" class="btn sm ${mode === 'modern' ? 'primary' : ''}" data-action="set-engine-mode" data-value="modern" ${compiling || (inv && !inv.modern.installed) ? 'disabled' : ''}>Modern (${esc(modVerLabel)})</button>
-            <button type="button" class="btn sm ${mode === 'legacy' ? 'primary' : ''}" data-action="set-engine-mode" data-value="legacy" ${compiling || (inv && !inv.legacy.installed) ? 'disabled' : ''}>Legado (${esc(legVerLabel)})</button>
+            <button type="button" class="btn sm ${mode === 'legacy' ? 'primary' : ''}" data-action="set-engine-mode" data-value="legacy" ${compiling || (inv && !inv.legacy.installed) ? 'disabled' : ''}>${lang === 'en' ? 'Legacy' : 'Legado'} (${esc(legVerLabel)})</button>
           </div>
         </div>
         <div style="font-size:12.5px;color:var(--fg-muted);margin-bottom:10px">${esc(lang === 'en' ? (inv?.reasonEn ?? 'Automatic GPU selection active.') : (inv?.reasonPt ?? 'Seleção automática por GPU ativa.'))}</div>
@@ -4546,12 +4563,12 @@ function renderShadersTab(s: AppState): string {
         ${renderModernUnsupportedBanner(s, lang)}
         <div class="hw-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));margin-bottom:0">
           <div class="hw-chip" style="${eff === 'modern' ? 'border-left:3px solid #38bdf8' : ''}">
-            <div class="k">reMono Modern (Nativo D3D12) · ${eff === 'modern' ? (lang === 'en' ? 'ACTIVE' : 'ATIVO') : (inv?.modern.installed ? (lang === 'en' ? 'Installed' : 'Instalado') : (lang === 'en' ? 'Not installed' : 'Não instalado'))}</div>
+            <div class="k">reMono Modern (${lang === 'en' ? 'Native D3D12' : 'Nativo D3D12'}) · ${eff === 'modern' ? (lang === 'en' ? 'ACTIVE' : 'ATIVO') : (inv?.modern.installed ? (lang === 'en' ? 'Installed' : 'Instalado') : (lang === 'en' ? 'Not installed' : 'Não instalado'))}</div>
             <div class="v">${inv?.modern.installed ? `v${esc(inv.modern.version ?? '2.0.0')}` : (lang === 'en' ? 'Optional download' : 'Download sob demanda')}</div>
             <div class="s">engines\\modern\\ · cache-modern\\ (${s.shaderCache?.engine === 'modern' && s.shaderCache.modernPackReady ? `render.pack OK · ${fmtBytes(s.shaderCache.modernPackBytes ?? 0)}` : 'render.pack'})</div>
           </div>
           <div class="hw-chip" style="${eff === 'legacy' ? 'border-left:3px solid #38bdf8' : ''}">
-            <div class="k">reMono Legado (D3D12.X + mesh_emu) · ${eff === 'legacy' ? (lang === 'en' ? 'ACTIVE' : 'ATIVO') : (inv?.legacy.installed ? (lang === 'en' ? 'Installed' : 'Instalado') : (lang === 'en' ? 'Not installed' : 'Não instalado'))}</div>
+            <div class="k">reMono ${lang === 'en' ? 'Legacy' : 'Legado'} (D3D12.X + mesh_emu) · ${eff === 'legacy' ? (lang === 'en' ? 'ACTIVE' : 'ATIVO') : (inv?.legacy.installed ? (lang === 'en' ? 'Installed' : 'Instalado') : (lang === 'en' ? 'Not installed' : 'Não instalado'))}</div>
             <div class="v">${inv?.legacy.installed ? `v${esc(inv.legacy.version ?? appVer)}` : (lang === 'en' ? 'Not installed' : 'Não instalado')}</div>
             <div class="s">engines\\legacy\\ · cache-legacy\\ (GTX 10 / RX 5000 / Tier-1)</div>
           </div>
@@ -4677,8 +4694,8 @@ function renderShadersTab(s: AppState): string {
               : `<span style="color:var(--ok)">${lang === 'en' ? 'Ready' : 'Pronto'}</span>`
         }</div>
         <div class="s" id="live-shader-status-sub">${
-          compiling
-            ? `${pct}% · ${lang === 'en' ? 'see progress above' : 'veja o progresso acima'}`
+          compiling && prog
+            ? esc(overallProgressText(prog, lang))
             : needInitial
             ? (lang === 'en' ? 'Initial build required' : 'Preparo inicial obrigatório')
             : sc?.cacheOutdated
@@ -4822,7 +4839,7 @@ function renderShadersTab(s: AppState): string {
           ${segButtons(
             'launch-shader-warm-profile',
             s.config?.launch.shaderWarmProfile || 'auto',
-            WARM_RAM_PROFILES.map((w) => ({ value: w.id, label: w.label })),
+            WARM_RAM_PROFILES.map((w) => ({ value: w.id, label: lang === 'en' ? w.labelEn : w.labelPt })),
           )}
         </div>
       </div>
@@ -5072,7 +5089,19 @@ function renderModCard(s: AppState, mod: ModEntry): string {
           <button type="button" class="btn ${mod.updateAvailable ? 'warn' : 'primary'} sm" data-action="install-mod" data-id="${esc(mod.id)}" ${prog ? 'disabled' : ''}>
             ${
               prog
-                ? esc(prog.stage === 'download' ? 'Baixando...' : prog.stage === 'verify' ? 'Verificando SHA-256...' : 'Buscando...')
+                ? esc(
+                    prog.stage === 'download'
+                      ? lang === 'en'
+                        ? 'Downloading...'
+                        : 'Baixando...'
+                      : prog.stage === 'verify'
+                        ? lang === 'en'
+                          ? 'Verifying SHA-256...'
+                          : 'Verificando SHA-256...'
+                        : lang === 'en'
+                          ? 'Fetching...'
+                          : 'Buscando...',
+                  )
                 : mod.updateAvailable && mod.latestVersion
                   ? lang === 'en'
                     ? `Update to ${mod.latestVersion}`
@@ -5201,7 +5230,7 @@ function renderModsTab(s: AppState): string {
         : ''
     }
 
-    ${payload ? payload.curated.map((m) => renderModCard(s, m)).join('') : '<div class="card">Carregando catálogo de mods...</div>'}
+    ${payload ? payload.curated.map((m) => renderModCard(s, m)).join('') : `<div class="card">${lang === 'en' ? 'Loading mod catalog...' : 'Carregando catálogo de mods...'}</div>`}
 
     <div class="card">
       <div class="card-title">
@@ -5299,7 +5328,18 @@ function renderModsTab(s: AppState): string {
 
 function renderCheckRow(c: SetupCheck, lang: 'pt-BR' | 'en', applyingId: string | null): string {
   const pillCls = c.status === 'ok' ? 'ok' : c.status === 'bad' ? 'bad' : c.status === 'warn' ? 'warn' : 'info'
-  const pillLbl = c.status === 'ok' ? 'OK' : c.status === 'bad' ? 'Crítico' : c.status === 'warn' ? 'Atenção' : 'Info'
+  const pillLbl =
+    c.status === 'ok'
+      ? 'OK'
+      : c.status === 'bad'
+        ? lang === 'en'
+          ? 'Critical'
+          : 'Crítico'
+        : c.status === 'warn'
+          ? lang === 'en'
+            ? 'Warning'
+            : 'Atenção'
+          : 'Info'
   const isApplying = applyingId === c.id
   return `
     <div class="setting-row">
@@ -5378,12 +5418,16 @@ function renderSetupTab(s: AppState): string {
         ? `
       <div class="banner info">
         <div>
-          <h3>Transparência de Permissões (UAC)</h3>
-          <p>Nenhuma alteração no sistema é feita sem seu aviso. Itens marcados com <strong>🛡 Requer Admin (UAC)</strong> exibem uma confirmação detalhada antes de solicitar elevação do Windows.</p>
+          <h3>${lang === 'en' ? 'Permission Transparency (UAC)' : 'Transparência de Permissões (UAC)'}</h3>
+          <p>${
+            lang === 'en'
+              ? 'No system change is ever applied silently. Items marked with <strong>🛡 Requires Admin (UAC)</strong> display a detailed confirmation before requesting Windows elevation.'
+              : 'Nenhuma alteração no sistema é feita sem seu aviso. Itens marcados com <strong>🛡 Requer Admin (UAC)</strong> exibem uma confirmação detalhada antes de solicitar elevação do Windows.'
+          }</p>
         </div>
       </div>
       <div class="card">
-        ${s.pcChecks.length > 0 ? s.pcChecks.map((c) => renderCheckRow(c, lang, s.applyingPcFixId)).join('') : '<div style="color:var(--fg-muted)">Executando diagnóstico do sistema...</div>'}
+        ${s.pcChecks.length > 0 ? s.pcChecks.map((c) => renderCheckRow(c, lang, s.applyingPcFixId)).join('') : `<div style="color:var(--fg-muted)">${lang === 'en' ? 'Running system diagnostics...' : 'Executando diagnóstico do sistema...'}</div>`}
       </div>
     `
         : `
@@ -5419,18 +5463,18 @@ function renderSetupTab(s: AppState): string {
             let mutedInstall = !isRequiredForThisPc
             if (rt.id === 'dlss-nr') {
               if (isRtx50) {
-                nrHint = `<span class="pill info">Recomendado p/ sua RTX 50</span>`
+                nrHint = `<span class="pill info">${lang === 'en' ? 'Recommended for your RTX 50' : 'Recomendado p/ sua RTX 50'}</span>`
                 mutedInstall = false
               } else if (isRtxLegacy) {
-                nrHint = `<span class="pill">Só RTX 50 (use openNR abaixo)</span>`
+                nrHint = `<span class="pill">${lang === 'en' ? 'RTX 50 only (use openNR below)' : 'Só RTX 50 (use openNR abaixo)'}</span>`
                 mutedInstall = true
               }
             } else if (rt.id === 'dlss-nr-compat') {
               if (isRtxLegacy) {
-                nrHint = `<span class="pill info">Recomendado p/ sua RTX 20/30/40</span>`
+                nrHint = `<span class="pill info">${lang === 'en' ? 'Recommended for your RTX 20/30/40' : 'Recomendado p/ sua RTX 20/30/40'}</span>`
                 mutedInstall = false
               } else if (isRtx50) {
-                nrHint = `<span class="pill">Só RTX 20/30/40 (não precisa na RTX 50)</span>`
+                nrHint = `<span class="pill">${lang === 'en' ? 'RTX 20/30/40 only (not needed on RTX 50)' : 'Só RTX 20/30/40 (não precisa na RTX 50)'}</span>`
                 mutedInstall = true
               }
             } else if (rt.id === 'mfg' && isRtx50) {
@@ -5493,63 +5537,65 @@ function renderSetupTab(s: AppState): string {
 }
 
 function renderControlsTab(s: AppState): string {
+  const lang = getLang(s)
+  const en = lang === 'en'
   const cfg = s.config!
   const b = s.bindings?.bindings
 
   const keyGroups: { title: string; keys: [string, string][] }[] = [
     {
-      title: 'Movimento & Câmera',
+      title: en ? 'Movement & Camera' : 'Movimento & Câmera',
       keys: [
-        ['MoveUp', 'Frente'],
-        ['MoveDown', 'Trás'],
-        ['MoveLeft', 'Esquerda'],
-        ['MoveRight', 'Direita'],
-        ['Sprint', 'Correr (extra)'],
-        ['Dive', 'Mergulhar / Agachar'],
-        ['LookUp', 'Olhar Cima'],
-        ['LookDown', 'Olhar Baixo'],
-        ['LookLeft', 'Olhar Esq.'],
-        ['LookRight', 'Olhar Dir.'],
+        ['MoveUp', en ? 'Forward' : 'Frente'],
+        ['MoveDown', en ? 'Backward' : 'Trás'],
+        ['MoveLeft', en ? 'Left' : 'Esquerda'],
+        ['MoveRight', en ? 'Right' : 'Direita'],
+        ['Sprint', en ? 'Sprint (extra)' : 'Correr (extra)'],
+        ['Dive', en ? 'Dive / Crouch' : 'Mergulhar / Agachar'],
+        ['LookUp', en ? 'Look Up' : 'Olhar Cima'],
+        ['LookDown', en ? 'Look Down' : 'Olhar Baixo'],
+        ['LookLeft', en ? 'Look Left' : 'Olhar Esq.'],
+        ['LookRight', en ? 'Look Right' : 'Olhar Dir.'],
       ],
     },
     {
-      title: 'Combate & Ações Principais',
+      title: en ? 'Combat & Core Actions' : 'Combate & Ações Principais',
       keys: [
-        ['RT', 'Atirar / Acelerar (RT)'],
-        ['LT', 'Mirar / Frear (LT)'],
-        ['A', 'Correr / Aceitar (A/✕)'],
-        ['B', 'Recarregar / Voltar (B/○)'],
-        ['X', 'Pular / Escalar (X/□)'],
-        ['Y', 'Entrar Veículo (Y/△)'],
-        ['LB', 'Roda de Armas (LB/L1)'],
-        ['RB', 'Cobertura (RB/R1)'],
-        ['LS', 'Furtivo / Buzina (L3)'],
-        ['RS', 'Olhar Trás (R3)'],
-        ['QuickThrow', 'Arremesso Rápido'],
-        ['SwitchShoulder', 'Trocar Ombro'],
-        ['Focus', 'Habilidade / Foco'],
+        ['RT', en ? 'Shoot / Accelerate (RT)' : 'Atirar / Acelerar (RT)'],
+        ['LT', en ? 'Aim / Brake (LT)' : 'Mirar / Frear (LT)'],
+        ['A', en ? 'Sprint / Accept (A/✕)' : 'Correr / Aceitar (A/✕)'],
+        ['B', en ? 'Reload / Back (B/○)' : 'Recarregar / Voltar (B/○)'],
+        ['X', en ? 'Jump / Climb (X/□)' : 'Pular / Escalar (X/□)'],
+        ['Y', en ? 'Enter Vehicle (Y/△)' : 'Entrar Veículo (Y/△)'],
+        ['LB', en ? 'Weapon Wheel (LB/L1)' : 'Roda de Armas (LB/L1)'],
+        ['RB', en ? 'Cover (RB/R1)' : 'Cobertura (RB/R1)'],
+        ['LS', en ? 'Stealth / Horn (L3)' : 'Furtivo / Buzina (L3)'],
+        ['RS', en ? 'Look Back (R3)' : 'Olhar Trás (R3)'],
+        ['QuickThrow', en ? 'Quick Throw' : 'Arremesso Rápido'],
+        ['SwitchShoulder', en ? 'Switch Shoulder' : 'Trocar Ombro'],
+        ['Focus', en ? 'Special / Focus' : 'Habilidade / Foco'],
       ],
     },
     {
-      title: 'Veículos & Aeronaves',
+      title: en ? 'Vehicles & Aircraft' : 'Veículos & Aeronaves',
       keys: [
-        ['Handbrake', 'Freio de Mão'],
-        ['VehicleAim', 'Mirar no Veículo'],
-        ['Headlights', 'Faróis'],
-        ['AircraftYawLeft', 'Leme Esq. (Aeronave)'],
-        ['AircraftYawRight', 'Leme Dir. (Aeronave)'],
-        ['RightStickMouse', 'Mouse no Analógico Dir.'],
+        ['Handbrake', en ? 'Handbrake' : 'Freio de Mão'],
+        ['VehicleAim', en ? 'Vehicle Aim' : 'Mirar no Veículo'],
+        ['Headlights', en ? 'Headlights' : 'Faróis'],
+        ['AircraftYawLeft', en ? 'Yaw Left (Aircraft)' : 'Leme Esq. (Aeronave)'],
+        ['AircraftYawRight', en ? 'Yaw Right (Aircraft)' : 'Leme Dir. (Aeronave)'],
+        ['RightStickMouse', en ? 'Right Stick Mouse' : 'Mouse no Analógico Dir.'],
       ],
     },
     {
-      title: 'Menus & D-Pad',
+      title: en ? 'Menus & D-Pad' : 'Menus & D-Pad',
       keys: [
         ['Menu', 'Pause / Menu'],
-        ['View', 'Câmera / Mapa (View)'],
-        ['DpadUp', 'D-Pad Cima (Celular)'],
-        ['DpadDown', 'D-Pad Baixo'],
-        ['DpadLeft', 'D-Pad Esquerda'],
-        ['DpadRight', 'D-Pad Direita / Interagir'],
+        ['View', en ? 'Camera / Map (View)' : 'Câmera / Mapa (View)'],
+        ['DpadUp', en ? 'D-Pad Up (Phone)' : 'D-Pad Cima (Celular)'],
+        ['DpadDown', en ? 'D-Pad Down' : 'D-Pad Baixo'],
+        ['DpadLeft', en ? 'D-Pad Left' : 'D-Pad Esquerda'],
+        ['DpadRight', en ? 'D-Pad Right / Interact' : 'D-Pad Direita / Interagir'],
       ],
     },
   ]
@@ -5557,28 +5603,28 @@ function renderControlsTab(s: AppState): string {
   return `
     <div class="page-header">
       <div>
-        <h1>Controles — Xbox, PS4, PS5 &amp; Teclado/Mouse</h1>
-        <p>Configure recursos nativos do DualSense (PS5), DualShock 4 (PS4), controles Xbox e todas as teclas do PC.</p>
+        <h1>${en ? 'Controls — Xbox, PS4, PS5 &amp; Keyboard/Mouse' : 'Controles — Xbox, PS4, PS5 &amp; Teclado/Mouse'}</h1>
+        <p>${en ? 'Configure native DualSense (PS5), DualShock 4 (PS4), Xbox controllers, and all PC keybindings.' : 'Configure recursos nativos do DualSense (PS5), DualShock 4 (PS4), controles Xbox e todas as teclas do PC.'}</p>
       </div>
       <div class="header-actions">
-        <button type="button" class="btn sm" data-action="reset-bindings">Restaurar Teclas Padrão</button>
+        <button type="button" class="btn sm" data-action="reset-bindings">${en ? 'Restore Default Keys' : 'Restaurar Teclas Padrão'}</button>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-title"><span>Perfil Geral &amp; Ícones de Botões na Tela</span></div>
+      <div class="card-title"><span>${en ? 'General Profile &amp; On-Screen Button Prompts' : 'Perfil Geral &amp; Ícones de Botões na Tela'}</span></div>
       ${
         b
           ? `
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label">Ícones de Botões (Prompts)</div>
-            <div class="setting-desc">Define quais ícones aparecem na interface do jogo (Auto alterna entre Teclado, Xbox e PlayStation automaticamente).</div>
+            <div class="setting-label">${en ? 'Button Prompts' : 'Ícones de Botões (Prompts)'}</div>
+            <div class="setting-desc">${en ? 'Selects which button icons appear in-game (Auto switches automatically between Keyboard, Xbox, and PlayStation).' : 'Define quais ícones aparecem na interface do jogo (Auto alterna entre Teclado, Xbox e PlayStation automaticamente).'}</div>
           </div>
           <div class="setting-ctrl">
             ${segButtons('bind-prompts', b.prompts, [
               { value: 'auto', label: 'Auto' },
-              { value: 'keys', label: 'Teclado / Mouse' },
+              { value: 'keys', label: en ? 'Keyboard / Mouse' : 'Teclado / Mouse' },
               { value: 'xbox', label: 'Xbox' },
               { value: 'playstation', label: 'PS4 / PS5' },
             ])}
@@ -5589,14 +5635,14 @@ function renderControlsTab(s: AppState): string {
       }
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">Modo de Leitura PlayStation (DualShock 4 / DualSense)</div>
-          <div class="setting-desc">HID Nativo ativa gatilhos adaptativos, haptics, touchpad e lightbar via USB ou Bluetooth (controles Xbox usam XInput/SDL automaticamente).</div>
+          <div class="setting-label">${en ? 'PlayStation Input Mode (DualShock 4 / DualSense)' : 'Modo de Leitura PlayStation (DualShock 4 / DualSense)'}</div>
+          <div class="setting-desc">${en ? 'Native HID enables adaptive triggers, haptics, touchpad, and lightbar over USB or Bluetooth (Xbox controllers automatically use XInput/SDL).' : 'HID Nativo ativa gatilhos adaptativos, haptics, touchpad e lightbar via USB ou Bluetooth (controles Xbox usam XInput/SDL automaticamente).'}</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons('launch-ps-driver', cfg.launch.psDriverMode || 'hid', [
-            { value: 'hid', label: 'HID Nativo (Recomendado)' },
-            { value: 'sdl', label: 'Via SDL3' },
-            { value: 'off', label: 'Desligar HID (XInput)' },
+            { value: 'hid', label: en ? 'Native HID (Recommended)' : 'HID Nativo (Recomendado)' },
+            { value: 'sdl', label: en ? 'Via SDL3' : 'Via SDL3' },
+            { value: 'off', label: en ? 'Disable HID (XInput)' : 'Desligar HID (XInput)' },
           ])}
         </div>
       </div>
@@ -5607,8 +5653,8 @@ function renderControlsTab(s: AppState): string {
 
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">Gatilhos Adaptativos (PS5)</div>
-          <div class="setting-desc">Cria resistência realista nos gatilhos L2/R2 ao acelerar carros e disparar armas no DualSense. <strong>Auto</strong> liga sozinho no PS5 e não interfere em controles Xbox.</div>
+          <div class="setting-label">${en ? 'Adaptive Triggers (PS5)' : 'Gatilhos Adaptativos (PS5)'}</div>
+          <div class="setting-desc">${en ? 'Creates realistic L2/R2 trigger resistance when accelerating vehicles and firing weapons on DualSense. <strong>Auto</strong> activates automatically on PS5 and does not affect Xbox controllers.' : 'Cria resistência realista nos gatilhos L2/R2 ao acelerar carros e disparar armas no DualSense. <strong>Auto</strong> liga sozinho no PS5 e não interfere em controles Xbox.'}</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons(
@@ -5617,15 +5663,15 @@ function renderControlsTab(s: AppState): string {
             isAdvanced(s)
               ? [
                   { value: 'auto', label: 'Auto' },
-                  { value: 'on', label: 'Forçar On' },
+                  { value: 'on', label: en ? 'Force On' : 'Forçar On' },
                   { value: 'off', label: 'Off' },
-                  { value: 'test', label: 'Teste Forte' },
+                  { value: 'test', label: en ? 'Strong Test' : 'Teste Forte' },
                   { value: 'demo', label: 'Demo PS5' },
                 ]
               : [
-                  { value: 'auto', label: 'Auto (Recomendado)' },
-                  { value: 'on', label: 'Sempre Ligado' },
-                  { value: 'off', label: 'Desligado' },
+                  { value: 'auto', label: en ? 'Auto (Recommended)' : 'Auto (Recomendado)' },
+                  { value: 'on', label: en ? 'Always On' : 'Sempre Ligado' },
+                  { value: 'off', label: en ? 'Off' : 'Desligado' },
                 ],
           )}
         </div>
@@ -5633,39 +5679,39 @@ function renderControlsTab(s: AppState): string {
 
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">Força &amp; Sensação dos Gatilhos</div>
-          <div class="setting-desc">Quão pesados os gatilhos L2/R2 ficam no DualSense. <strong>Rumble Padrão</strong> = resistência progressiva + vibração; <strong>Wall</strong> = trava seca firme estilo gatilho mecânico.</div>
+          <div class="setting-label">${en ? 'Trigger Strength &amp; Feel' : 'Força &amp; Sensação dos Gatilhos'}</div>
+          <div class="setting-desc">${en ? 'How heavy L2/R2 triggers feel on DualSense. <strong>Default Rumble</strong> = progressive resistance + vibration; <strong>Wall</strong> = firm mechanical trigger stop.' : 'Quão pesados os gatilhos L2/R2 ficam no DualSense. <strong>Rumble Padrão</strong> = resistência progressiva + vibração; <strong>Wall</strong> = trava seca firme estilo gatilho mecânico.'}</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons('launch-ds-strength', cfg.launch.dsTriggerStrength || 'strong', [
             { value: 'off', label: 'Off' },
-            { value: 'weak', label: 'Fraco' },
-            { value: 'medium', label: 'Médio' },
-            { value: 'strong', label: 'Forte' },
+            { value: 'weak', label: en ? 'Weak' : 'Fraco' },
+            { value: 'medium', label: en ? 'Medium' : 'Médio' },
+            { value: 'strong', label: en ? 'Strong' : 'Forte' },
           ])}
           ${segButtons('launch-ds-rumble', cfg.launch.dsTriggerRumble || 'default', [
-            { value: 'default', label: 'Rumble Padrão' },
-            { value: 'wall', label: 'Wall (Trava)' },
+            { value: 'default', label: en ? 'Default Rumble' : 'Rumble Padrão' },
+            { value: 'wall', label: en ? 'Wall (Firm Stop)' : 'Wall (Trava)' },
           ])}
         </div>
       </div>
 
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">Vibração HD / Haptics (PS5 USB)</div>
-          <div class="setting-desc">Transmite impactos, motor do carro e passos em alta definição pelos atuadores do DualSense (requer controle conectado via cabo USB com áudio do controle ativo no Windows).</div>
+          <div class="setting-label">${en ? 'HD Vibration / Haptics (PS5 USB)' : 'Vibração HD / Haptics (PS5 USB)'}</div>
+          <div class="setting-desc">${en ? 'Streams impacts, engine rumble, and footsteps in high definition through DualSense actuators (requires USB cable with controller audio enabled in Windows).' : 'Transmite impactos, motor do carro e passos em alta definição pelos atuadores do DualSense (requer controle conectado via cabo USB com áudio do controle ativo no Windows).'}</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons('launch-ds-haptics', cfg.launch.dsHapticsMode || 'auto', [
             { value: 'auto', label: 'Auto' },
-            { value: 'on', label: 'Forçar On' },
+            { value: 'on', label: en ? 'Force On' : 'Forçar On' },
             { value: 'off', label: 'Off' },
           ])}
           ${
             isAdvanced(s)
               ? `
           <select data-action="launch-haptics-gain">
-            <option value="" ${cfg.launch.hapticsGainDb == null ? 'selected' : ''}>Ganho: Auto</option>
+            <option value="" ${cfg.launch.hapticsGainDb == null ? 'selected' : ''}>${en ? 'Gain: Auto' : 'Ganho: Auto'}</option>
             ${[-12, -6, -3, 0, 3, 6, 12].map((db) => `<option value="${db}" ${cfg.launch.hapticsGainDb === db ? 'selected' : ''}>${db > 0 ? `+${db}` : db} dB</option>`).join('')}
           </select>
           `
@@ -5676,14 +5722,14 @@ function renderControlsTab(s: AppState): string {
 
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">Touchpad Capacitivo (PS4 / PS5)</div>
-          <div class="setting-desc"><strong>Auto</strong> = arrastar/dar zoom no mapa + deslizar para D-Pad; <strong>Split</strong> = clicar lado esquerdo abre View/Mapa e direito abre Menu; <strong>Só Mapa</strong> = apenas navegação no mapa.</div>
+          <div class="setting-label">${en ? 'Capacitive Touchpad (PS4 / PS5)' : 'Touchpad Capacitivo (PS4 / PS5)'}</div>
+          <div class="setting-desc">${en ? '<strong>Auto</strong> = drag/zoom map + swipe for D-Pad; <strong>Split</strong> = left click opens View/Map and right opens Menu; <strong>Map Only</strong> = map navigation only.' : '<strong>Auto</strong> = arrastar/dar zoom no mapa + deslizar para D-Pad; <strong>Split</strong> = clicar lado esquerdo abre View/Mapa e direito abre Menu; <strong>Só Mapa</strong> = apenas navegação no mapa.'}</div>
         </div>
         <div class="setting-ctrl">
           ${segButtons('launch-ds-touchpad', cfg.launch.dsTouchpad || 'auto', [
-            { value: 'auto', label: 'Auto (Mapa + Swipes)' },
-            { value: 'split', label: 'Split (Esq/Dir)' },
-            { value: 'map', label: 'Só Mapa' },
+            { value: 'auto', label: en ? 'Auto (Map + Swipes)' : 'Auto (Mapa + Swipes)' },
+            { value: 'split', label: en ? 'Split (Left/Right)' : 'Split (Esq/Dir)' },
+            { value: 'map', label: en ? 'Map Only' : 'Só Mapa' },
             { value: 'off', label: 'Off' },
           ])}
         </div>
@@ -5691,21 +5737,21 @@ function renderControlsTab(s: AppState): string {
 
       <div class="setting-row">
         <div class="setting-info">
-          <div class="setting-label">Barra de Luz / Lightbar (PS4 &amp; PS5)</div>
-          <div class="setting-desc">Cor da LED do controle (<strong>Dinâmica</strong> pisca azul/vermelho com a polícia e acompanha o personagem).</div>
+          <div class="setting-label">${en ? 'Lightbar (PS4 &amp; PS5)' : 'Barra de Luz / Lightbar (PS4 &amp; PS5)'}</div>
+          <div class="setting-desc">${en ? 'Controller LED color (<strong>Dynamic</strong> flashes red/blue with police chases and matches the active character).' : 'Cor da LED do controle (<strong>Dinâmica</strong> pisca azul/vermelho com a polícia e acompanha o personagem).'}</div>
         </div>
         <div class="setting-ctrl">
           <select data-action="launch-select" data-key="dsLightbar">
             ${[
-              ['dynamic', 'Dinâmica (do jogo)'],
-              ['off', 'Desligada'],
+              ['dynamic', en ? 'Dynamic (in-game)' : 'Dinâmica (do jogo)'],
+              ['off', en ? 'Off' : 'Desligada'],
               ['#38bdf8', 'reMono Cyan'],
               ['#f472b6', 'Neon Magenta'],
-              ['blue', 'Azul'],
-              ['red', 'Vermelho'],
-              ['green', 'Verde'],
-              ['purple', 'Roxo'],
-              ['white', 'Branco'],
+              ['blue', en ? 'Blue' : 'Azul'],
+              ['red', en ? 'Red' : 'Vermelho'],
+              ['green', en ? 'Green' : 'Verde'],
+              ['purple', en ? 'Purple' : 'Roxo'],
+              ['white', en ? 'White' : 'Branco'],
             ]
               .map(([v, lbl]) => `<option value="${v}" ${cfg.launch.dsLightbar === v ? 'selected' : ''}>${lbl}</option>`)
               .join('')}
@@ -5719,33 +5765,33 @@ function renderControlsTab(s: AppState): string {
         ? `
       <div class="card">
         <div class="card-title">
-          <span>Teclado &amp; Mouse (bindings.ini)</span>
+          <span>${en ? 'Keyboard &amp; Mouse (bindings.ini)' : 'Teclado &amp; Mouse (bindings.ini)'}</span>
           <span class="pill" style="font-family:var(--font-mono)">${esc(s.bindings?.path ?? '')}</span>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Mira Nativa 1:1 (NativeAim)</div><div class="setting-desc">Movimento direto de mouse sem aceleração de analógico.</div></div>
+          <div class="setting-info"><div class="setting-label">${en ? '1:1 Native Aim (NativeAim)' : 'Mira Nativa 1:1 (NativeAim)'}</div><div class="setting-desc">${en ? 'Direct raw mouse input without analog stick acceleration.' : 'Movimento direto de mouse sem aceleração de analógico.'}</div></div>
           <div class="setting-ctrl">${toggleBtn('bind-toggle', b.nativeAim, 'nativeAim')}</div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Sensibilidade (Câmera / Mira 1:1)</div><div class="setting-desc">Ajuste fino (no jogo, use [ e ] para ajustar a mira ao vivo).</div></div>
+          <div class="setting-info"><div class="setting-label">${en ? 'Sensitivity (Camera / 1:1 Aim)' : 'Sensibilidade (Câmera / Mira 1:1)'}</div><div class="setting-desc">${en ? 'Fine-tuning (in-game, press [ and ] to adjust aim sensitivity live).' : 'Ajuste fino (no jogo, use [ e ] para ajustar a mira ao vivo).'}</div></div>
           <div class="setting-ctrl">
             <span style="font-size:12px;color:var(--fg-muted)">Cam:</span>
             <input type="number" step="0.005" style="width:82px" value="${b.sensitivity}" data-action="bind-num" data-key="sensitivity">
-            <span style="font-size:12px;color:var(--fg-muted)">Mira:</span>
+            <span style="font-size:12px;color:var(--fg-muted)">${en ? 'Aim:' : 'Mira:'}</span>
             <input type="number" step="0.0001" style="width:88px" value="${b.aimSensitivity}" data-action="bind-num" data-key="aimSensitivity">
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Inverter Eixo Y / Mouse nos Menus / Scroll de Armas</div><div class="setting-desc">Preferências gerais de mouse e ações nativas PC.</div></div>
+          <div class="setting-info"><div class="setting-label">${en ? 'Invert Y-Axis / Menu Mouse / Weapon Scroll' : 'Inverter Eixo Y / Mouse nos Menus / Scroll de Armas'}</div><div class="setting-desc">${en ? 'General mouse preferences and native PC actions.' : 'Preferências gerais de mouse e ações nativas PC.'}</div></div>
           <div class="setting-ctrl">
             <span style="font-size:11.5px;color:var(--fg-muted)">Inv Y:</span>${toggleBtn('bind-toggle', b.invertY, 'invertY')}
             <span style="font-size:11.5px;color:var(--fg-muted)">Menus:</span>${toggleBtn('bind-toggle', b.menuMouse, 'menuMouse')}
             <span style="font-size:11.5px;color:var(--fg-muted)">Scroll:</span>${toggleBtn('bind-toggle', b.wheelWeaponSwitch, 'wheelWeaponSwitch')}
-            <span style="font-size:11.5px;color:var(--fg-muted)">Nativo:</span>${toggleBtn('bind-toggle', b.nativeActions, 'nativeActions')}
+            <span style="font-size:11.5px;color:var(--fg-muted)">${en ? 'Native:' : 'Nativo:'}</span>${toggleBtn('bind-toggle', b.nativeActions, 'nativeActions')}
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Direção por Teclado &amp; Auto-Centro de Veículo</div><div class="setting-desc">Curva suave no WASD e retorno automático da câmera ao dirigir (F8 no jogo).</div></div>
+          <div class="setting-info"><div class="setting-label">${en ? 'Keyboard Steering &amp; Vehicle Auto-Center' : 'Direção por Teclado &amp; Auto-Centro de Veículo'}</div><div class="setting-desc">${en ? 'Smooth WASD steering and automatic camera centering while driving (F8 in-game).' : 'Curva suave no WASD e retorno automático da câmera ao dirigir (F8 no jogo).'}</div></div>
           <div class="setting-ctrl">
             ${toggleBtn('bind-toggle', b.keyboardDriving, 'keyboardDriving')}
             ${segButtons('bind-autocenter', b.vehicleAutoCenter, [
@@ -5756,7 +5802,7 @@ function renderControlsTab(s: AppState): string {
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Modo de Corrida (SprintMode)</div><div class="setting-desc">Como o botão de correr funciona no teclado.</div></div>
+          <div class="setting-info"><div class="setting-label">${en ? 'Sprint Mode (SprintMode)' : 'Modo de Corrida (SprintMode)'}</div><div class="setting-desc">${en ? 'How the sprint key behaves on keyboard.' : 'Como o botão de correr funciona no teclado.'}</div></div>
           <div class="setting-ctrl">
             ${segButtons('bind-sprint', b.sprintMode, [
               { value: 'tap', label: 'Tap' },
@@ -5774,7 +5820,7 @@ function renderControlsTab(s: AppState): string {
         <div class="card">
           <div class="card-title">
             <span>${esc(grp.title)}</span>
-            <span style="font-size:11px;text-transform:none;font-weight:500">Clique em <strong>Capturar</strong> (ou <strong>+</strong>) e pressione qualquer tecla, botão do mouse (Mouse1–5) ou scroll</span>
+            <span style="font-size:11px;text-transform:none;font-weight:500">${en ? 'Click <strong>Capture</strong> (or <strong>+</strong>) and press any key, mouse button (Mouse1–5), or wheel' : 'Clique em <strong>Capturar</strong> (ou <strong>+</strong>) e pressione qualquer tecla, botão do mouse (Mouse1–5) ou scroll'}</span>
           </div>
           <div class="keybind-grid">
             ${grp.keys
@@ -5791,17 +5837,17 @@ function renderControlsTab(s: AppState): string {
                       (tok) => `
                     <span class="key-chip">
                       ${esc(tok)}
-                      <button type="button" class="key-chip-rm" title="Remover ${esc(tok)}" data-action="remove-bind-token" data-key="${esc(k)}" data-value="${esc(tok)}">&times;</button>
+                      <button type="button" class="key-chip-rm" title="${en ? 'Remove' : 'Remover'} ${esc(tok)}" data-action="remove-bind-token" data-key="${esc(k)}" data-value="${esc(tok)}">&times;</button>
                     </span>
                   `,
                     )
                     .join('')}
                   <button type="button" class="key-capture-btn ${isCapReplace ? 'listening' : ''}" data-action="start-bind-capture" data-key="${esc(k)}" data-append="0">
-                    ${isCapReplace ? 'Pressione tecla / mouse... (Esc)' : list.length > 0 ? 'Trocar' : 'Capturar'}
+                    ${isCapReplace ? (en ? 'Press key / mouse... (Esc)' : 'Pressione tecla / mouse... (Esc)') : list.length > 0 ? (en ? 'Change' : 'Trocar') : en ? 'Capture' : 'Capturar'}
                   </button>
                   ${
                     list.length > 0 && !isCapReplace
-                      ? `<button type="button" class="key-capture-btn ${isCapAppend ? 'listening' : ''}" data-action="start-bind-capture" data-key="${esc(k)}" data-append="1" title="Adicionar tecla secundária">${isCapAppend ? 'Pressione...' : '+'}</button>`
+                      ? `<button type="button" class="key-capture-btn ${isCapAppend ? 'listening' : ''}" data-action="start-bind-capture" data-key="${esc(k)}" data-append="1" title="${en ? 'Add secondary key' : 'Adicionar tecla secundária'}">${isCapAppend ? (en ? 'Press...' : 'Pressione...') : '+'}</button>`
                       : ''
                   }
                 </div>
@@ -5876,13 +5922,13 @@ function renderSettingsTab(s: AppState): string {
   let body = ''
   if (s.settingsSub === 'principais') {
     const worldEntries: [string, string, string][] = [
-      ['draw_scale', 'Distância de Renderização (Draw Distance)', 'Controla a distância de objetos, vegetação e nível de detalhe do mapa (100% = fiel ao console).'],
-      ['traffic_density', 'Densidade de Trânsito (Veículos)', 'Ajusta ao vivo a quantidade de carros nas ruas e estacionados (100% = padrão console).'],
-      ['crowd_density', 'Densidade de Multidão (Pedestres)', 'Ajusta ao vivo a população de pedestres nas calçadas e praias (100% = padrão console).'],
+      ['draw_scale', lang === 'en' ? 'Draw Distance (Render Scale)' : 'Distância de Renderização (Draw Distance)', lang === 'en' ? 'Controls object, vegetation, and world LOD distance (100% = console default).' : 'Controla a distância de objetos, vegetação e nível de detalhe do mapa (100% = fiel ao console).'],
+      ['traffic_density', lang === 'en' ? 'Traffic Density (Vehicles)' : 'Densidade de Trânsito (Veículos)', lang === 'en' ? 'Live adjustment for street and parked vehicle density (100% = console default).' : 'Ajusta ao vivo a quantidade de carros nas ruas e estacionados (100% = padrão console).'],
+      ['crowd_density', lang === 'en' ? 'Crowd Density (Pedestrians)' : 'Densidade de Multidão (Pedestres)', lang === 'en' ? 'Live adjustment for pedestrian population on sidewalks and beaches (100% = console default).' : 'Ajusta ao vivo a população de pedestres nas calçadas e praias (100% = padrão console).'],
       ['texture_detail', lang === 'en' ? 'Texture Detail' : 'Detalhe das Texturas', lang === 'en' ? 'Keep Full for maximum fidelity or reduce 1–2 levels on 6–8 GB GPUs.' : 'Deixe em Full para fidelidade máxima ou reduza 1–2 níveis em placas com 6–8 GB de VRAM.'],
       ['tree_quality', lang === 'en' ? 'Full 3D Trees (Tree Quality)' : 'Árvores 3D Completas (Qualidade das Árvores)', lang === 'en' ? 'Controls 3D foliage detail and zero pop-in reach in Modern (High = 1.5× 3D reach, Ultra = 2× Full 3D Trees).' : 'Controla o detalhe da vegetação 3D e o alcance sem pop-in no Modern (Alto = 1,5× alcance 3D, Ultra = 2× Árvores 3D Completas).'],
-      ['first_person', 'Câmera em Primeira Pessoa', 'Ativa visão em primeira pessoa a pé e dirigindo (tecla F7 alterna ao vivo).'],
-      ['first_person_fov', 'Campo de Visão (FOV 1ª Pessoa)', 'Ângulo horizontal em graus da câmera em primeira pessoa (70° a 120°).'],
+      ['first_person', lang === 'en' ? 'First-Person Camera' : 'Câmera em Primeira Pessoa', lang === 'en' ? 'Enables first-person view on foot and driving (press F7 in-game to toggle live).' : 'Ativa visão em primeira pessoa a pé e dirigindo (tecla F7 alterna ao vivo).'],
+      ['first_person_fov', lang === 'en' ? 'First-Person Field of View (FOV)' : 'Campo de Visão (FOV 1ª Pessoa)', lang === 'en' ? 'Horizontal angle in degrees for the first-person camera (70° to 120°).' : 'Ângulo horizontal em graus da câmera em primeira pessoa (70° a 120°).'],
     ]
     const worldHtml = worldEntries
       .map(([k, lbl, desc]) => {
@@ -5981,7 +6027,7 @@ function renderSettingsTab(s: AppState): string {
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Ray Tracing, Mundo, Distância de Renderização &amp; População</span></div>
+        <div class="card-title"><span>${lang === 'en' ? 'Ray Tracing, World, Draw Distance &amp; Population' : 'Ray Tracing, Mundo, Distância de Renderização &amp; População'}</span></div>
         ${renderRtPresetRow(s)}
         ${worldHtml}
       </div>
@@ -6076,7 +6122,7 @@ function renderSettingsTab(s: AppState): string {
           isAdvanced(s)
             ? `
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">DLSS INT8 (RTX 20/30) ${renderImpactBadges('dlss_int8', false, lang)}</div><div class="setting-desc">Aceleração INT8 em placas Turing/Ampere via dlssg_for_sm86.</div></div>
+          <div class="setting-info"><div class="setting-label">DLSS INT8 (RTX 20/30) ${renderImpactBadges('dlss_int8', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'INT8 acceleration on Turing/Ampere GPUs via dlssg_for_sm86.' : 'Aceleração INT8 em placas Turing/Ampere via dlssg_for_sm86.'}</div></div>
           <div class="setting-ctrl">
             <select data-action="launch-select" data-key="dlssInt8">
               ${['off', 'auto-precision', 'auto-performance', 'm-int8', 'm-perf', 'l-int8', 'l-perf']
@@ -6627,9 +6673,9 @@ function renderSettingsTab(s: AppState): string {
     const extraDefs = s.definitions.filter((d) => !d.launchOnly && d.advanced)
     body = `
       <div class="card">
-        <div class="card-title"><span>Motor reMono &amp; Orçamentos de Memória</span></div>
+        <div class="card-title"><span>${lang === 'en' ? 'reMono Engine &amp; Memory Budgets' : 'Motor reMono &amp; Orçamentos de Memória'}</span></div>
         <div class="setting-row">
-          <div class="setting-info"><div class="setting-label">Motor D3D12: One Queue · Heap Scatter · Send As Prepared</div><div class="setting-desc">Otimizações internas de submissão D3D12 (padrão recomendado: OneQ ON, Scatter ON).</div></div>
+          <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'D3D12 Engine: One Queue · Heap Scatter · Send As Prepared' : 'Motor D3D12: One Queue · Heap Scatter · Send As Prepared'}</div><div class="setting-desc">${lang === 'en' ? 'Internal D3D12 submission optimizations (recommended default: OneQ ON, Scatter ON).' : 'Otimizações internas de submissão D3D12 (padrão recomendado: OneQ ON, Scatter ON).'}</div></div>
           <div class="setting-ctrl">
             <span style="font-size:11.5px;color:var(--fg-muted)">OneQ:</span>${toggleBtn('launch-toggle', cfg.launch.oneQueue, 'oneQueue')}
             <span style="font-size:11.5px;color:var(--fg-muted)">Scatter:</span>${toggleBtn('launch-toggle', cfg.launch.heapScatter, 'heapScatter')}
@@ -6699,11 +6745,11 @@ function renderSettingsTab(s: AppState): string {
         <div class="card-title"><span>${lang === 'en' ? 'Game &amp; Cache Paths' : 'Caminhos do Jogo e Cache'}</span></div>
         ${(
           [
-            ['gameDir', 'Pasta do Jogo (MicrosoftGame.config)', true],
-            ['larpExe', 'Executável Principal (reMono.exe)', false],
-            ['dataDir', 'Pasta de Dados & Saves (data/)', true],
-            ['cacheDir', 'Pasta de Cache de Shaders (cache/)', true],
-            ['shaderReplace', 'Pasta shader-replace (opcional)', true],
+            ['gameDir', lang === 'en' ? 'Game Folder (MicrosoftGame.config)' : 'Pasta do Jogo (MicrosoftGame.config)', true],
+            ['larpExe', lang === 'en' ? 'Primary Executable (reMono.exe)' : 'Executável Principal (reMono.exe)', false],
+            ['dataDir', lang === 'en' ? 'Data & Saves Folder (data/)' : 'Pasta de Dados & Saves (data/)', true],
+            ['cacheDir', lang === 'en' ? 'Shader Cache Folder (cache/)' : 'Pasta de Cache de Shaders (cache/)', true],
+            ['shaderReplace', lang === 'en' ? 'shader-replace Folder (optional)' : 'Pasta shader-replace (opcional)', true],
           ] as const
         )
           .map(
@@ -6712,7 +6758,7 @@ function renderSettingsTab(s: AppState): string {
             <div class="setting-info"><div class="setting-label">${esc(label)}</div></div>
             <div class="path-row">
               <input type="text" class="mono" value="${esc(cfg.paths[key])}" data-action="path-input" data-key="${key}">
-              <button type="button" class="btn sm" data-action="browse-path" data-key="${key}" data-dir="${isDir ? '1' : '0'}">Procurar</button>
+              <button type="button" class="btn sm" data-action="browse-path" data-key="${key}" data-dir="${isDir ? '1' : '0'}">${lang === 'en' ? 'Browse' : 'Procurar'}</button>
             </div>
           </div>
         `,
@@ -6722,7 +6768,7 @@ function renderSettingsTab(s: AppState): string {
 
       ${
         isAdvanced(s) && extraDefs.length
-          ? `<div class="card"><div class="card-title"><span>Opções Experimentais do Motor ([untested])</span><span class="pill warn">Modo Avançado</span></div>${renderDefList(extraDefs)}</div>`
+          ? `<div class="card"><div class="card-title"><span>${lang === 'en' ? 'Experimental Engine Options ([untested])' : 'Opções Experimentais do Motor ([untested])'}</span><span class="pill warn">${lang === 'en' ? 'Advanced Mode' : 'Modo Avançado'}</span></div>${renderDefList(extraDefs)}</div>`
           : ''
       }
     `
@@ -7582,6 +7628,8 @@ export function renderSpotlightListHtml(s: AppState): string {
 }
 
 function renderConsoleDrawer(s: AppState): string {
+  const lang = getLang(s)
+  const en = lang === 'en'
   const filtered = s.logs.filter((l) => {
     if (s.consoleFilter === 'all') return true
     return l.category === s.consoleFilter
@@ -7590,19 +7638,19 @@ function renderConsoleDrawer(s: AppState): string {
     <section class="console-drawer ${s.consoleOpen ? '' : 'hidden'}">
       <div class="console-bar">
         <div style="display:flex;align-items:center;gap:8px">
-          <strong style="font-size:12px;font-family:var(--font-mono);color:var(--accent)">&gt;_ Console ao Vivo</strong>
+          <strong style="font-size:12px;font-family:var(--font-mono);color:var(--accent)">&gt;_ ${en ? 'Live Console' : 'Console ao Vivo'}</strong>
           ${segButtons('console-filter', s.consoleFilter, [
-            { value: 'all', label: 'Todos' },
-            { value: 'game', label: 'Jogo' },
+            { value: 'all', label: en ? 'All' : 'Todos' },
+            { value: 'game', label: en ? 'Game' : 'Jogo' },
             { value: 'shaders', label: 'Shaders' },
           ])}
         </div>
         <div style="display:flex;align-items:center;gap:6px">
           <button type="button" class="btn sm" data-action="zip-logs">ZIP Logs</button>
-          <button type="button" class="btn sm" data-action="copy-logs">Copiar</button>
-          <button type="button" class="btn sm" data-action="clear-logs">Limpar</button>
-          <button type="button" class="btn sm" data-action="open-logs">Abrir Pasta Logs</button>
-          <button type="button" class="btn sm" data-action="toggle-console">Ocultar</button>
+          <button type="button" class="btn sm" data-action="copy-logs">${en ? 'Copy' : 'Copiar'}</button>
+          <button type="button" class="btn sm" data-action="clear-logs">${en ? 'Clear' : 'Limpar'}</button>
+          <button type="button" class="btn sm" data-action="open-logs">${en ? 'Open Logs Folder' : 'Abrir Pasta Logs'}</button>
+          <button type="button" class="btn sm" data-action="toggle-console">${en ? 'Hide' : 'Ocultar'}</button>
         </div>
       </div>
       <div class="console-body" id="console-body">
@@ -7614,7 +7662,7 @@ function renderConsoleDrawer(s: AppState): string {
                   (l) => `<div class="log-line"><span class="log-ts">${esc(l.timestamp)}</span><span class="log-src ${esc(l.source)}">[${esc(l.source)}]</span><span>${esc(l.text)}</span></div>`,
                 )
                 .join('')
-            : '<div style="color:var(--fg-subtle)">Nenhuma saída ainda. Inicie o jogo ou a compilação de shaders para acompanhar os logs ao vivo aqui.</div>'
+            : `<div style="color:var(--fg-subtle)">${lang === 'en' ? 'No output yet. Launch the game or start shader compilation to watch live logs here.' : 'Nenhuma saída ainda. Inicie o jogo ou a compilação de shaders para acompanhar os logs ao vivo aqui.'}</div>`
         }
       </div>
     </section>
@@ -7984,7 +8032,7 @@ function renderModals(s: AppState): string {
                 ? `
               <div class="update-prog-box" data-update-prog-box>
                 <div class="update-prog-head">
-                  <span data-update-prog-msg>${esc(up.message)}</span>
+                  <span data-update-prog-msg>${esc(translateUpdateMessage(up.message, lang))}</span>
                   <span class="rt-dl-pct" data-update-prog-pct>${pct != null ? `${pct}%` : '...'}</span>
                 </div>
                 <div class="progress-track modal-progress-track"><div class="progress-fill ${pct == null ? 'indeterminate' : ''}" data-update-prog-fill></div></div>
@@ -8086,11 +8134,11 @@ function renderModals(s: AppState): string {
             <span class="modal-uac-icon">${ICONS.shield}</span>
             <h2 class="modal-title">${esc(t(lang, 'uac.title'))}</h2>
           </div>
-          <p class="modal-sub">Esta ação do PC Setup abrirá o prompt do Controle de Conta de Usuário (UAC) do Windows para aplicar uma configuração do sistema.</p>
+          <p class="modal-sub">${lang === 'en' ? 'This PC Setup action will open a Windows User Account Control (UAC) prompt to apply a system setting.' : 'Esta ação do PC Setup abrirá o prompt do Controle de Conta de Usuário (UAC) do Windows para aplicar uma configuração do sistema.'}</p>
           <div class="card modal-card-flush">
             <div class="modal-check-title">${esc(u.title)}</div>
             <div class="modal-check-desc">${esc(u.detail)}</div>
-            ${u.reboot ? `<div class="bench-running-hint">Aviso: Esta alteração exige reiniciar o Windows para entrar em vigor.</div>` : ''}
+            ${u.reboot ? `<div class="bench-running-hint">${lang === 'en' ? 'Note: This change requires restarting Windows to take effect.' : 'Aviso: Esta alteração exige reiniciar o Windows para entrar em vigor.'}</div>` : ''}
           </div>
           <div class="modal-footer">
             <button type="button" class="btn" data-action="uac-cancel">${esc(t(lang, 'uac.cancel'))}</button>
@@ -8136,38 +8184,54 @@ function renderModals(s: AppState): string {
   }
 
   if (s.showPhasesModal) {
+    const enPhases: Record<number, { tier: string; title: string; desc: string }> = {
+      0: { tier: 'Quick', title: 'Observed Gameplay Base', desc: 'Real pipelines captured during gameplay (city, streets, interiors, lighting).' },
+      1: { tier: 'Quick', title: 'Quad-Mask Variants', desc: 'Quad-mask variations across the 25 observed render passes.' },
+      2: { tier: 'Recommended', title: 'Mesh-Only (Geometry / Shadows)', desc: 'All predicted Mesh-only pairs derived from game shaders.' },
+      3: { tier: 'Recommended', title: 'Mesh + Pixel (Primary)', desc: 'Primary canonical Mesh + Pixel shader combinations.' },
+      4: { tier: 'Recommended', title: 'Vertex + Pixel (Primary)', desc: 'Classic Vertex + Pixel passes for UI, vehicles, and world effects.' },
+      5: { tier: 'Recommended', title: 'Extra SGD5 & Materials', desc: 'Additional shaders discovered inside SGD5 containers.' },
+      6: { tier: 'Complete', title: 'Expanded Mesh + Pixel', desc: 'Secondary blend/depth variations for new map areas.' },
+      7: { tier: 'Complete', title: 'Expanded Vertex + Pixel', desc: 'Rare weather, water, and post-processing effect variants.' },
+      8: { tier: 'Complete', title: 'Extra Compute & Ray Tracing', desc: 'Global illumination, RT shadows, and compute dispatches.' },
+      9: { tier: 'Complete', title: 'Full Map Coverage', desc: 'Residual patterns for maximum map coverage with minimal live compiles.' },
+    }
     return `
       <div class="modal-backdrop" data-action="close-modals">
         <div class="modal wide" data-action="modal-surface">
           <div class="modal-head">
             <div class="modal-head-text">
               <h2 class="modal-title">${lang === 'en' ? 'The 10 Compilation Phases' : 'Mapa das 10 Fases de Compilação'}</h2>
-              <p class="modal-sub-tight">Cada nível na aba Shaders &amp; Updates cobre um conjunto cumulativo de fases do catálogo.</p>
+              <p class="modal-sub-tight">${lang === 'en' ? 'Each tier in Shaders &amp; Updates covers a cumulative set of catalog phases.' : 'Cada nível na aba Shaders &amp; Updates cobre um conjunto cumulativo de fases do catálogo.'}</p>
             </div>
             <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
           </div>
           <div class="modal-body">
             <div class="card modal-card-flush">
               ${s.phasesInfo
-                .map(
-                  (p) => `
+                .map((p) => {
+                  const ep = lang === 'en' ? enPhases[p.phase] : undefined
+                  const tierTxt = ep ? ep.tier : p.tier
+                  const titleTxt = ep ? ep.title : p.title
+                  const descTxt = ep ? ep.desc : p.description
+                  return `
                 <div class="setting-row">
                   <div class="setting-info">
                     <div class="setting-label">
-                      Fase ${p.phase} — ${esc(p.title)}
-                      <span class="pill ${p.tier === 'Básico' ? 'ok' : p.tier === 'Recomendado' ? 'info' : 'warn'}">${esc(p.tier)}</span>
+                      ${lang === 'en' ? 'Phase' : 'Fase'} ${p.phase} — ${esc(titleTxt)}
+                      <span class="pill ${p.tier === 'Básico' ? 'ok' : p.tier === 'Recomendado' ? 'info' : 'warn'}">${esc(tierTxt)}</span>
                       <span class="pill mono">${esc(p.approxCount)}</span>
                     </div>
-                    <div class="setting-desc">${esc(p.description)}</div>
+                    <div class="setting-desc">${esc(descTxt)}</div>
                   </div>
                 </div>
-              `,
-                )
+              `
+                })
                 .join('')}
             </div>
           </div>
           <div class="modal-footer">
-            <button type="button" class="btn primary" data-action="close-modals">Fechar</button>
+            <button type="button" class="btn primary" data-action="close-modals">${lang === 'en' ? 'Close' : 'Fechar'}</button>
           </div>
         </div>
       </div>
@@ -8175,26 +8239,27 @@ function renderModals(s: AppState): string {
   }
 
   if (s.showFaqModal) {
+    const en = lang === 'en'
     return `
       <div class="modal-backdrop" data-action="close-modals">
         <div class="modal wide" data-action="modal-surface">
           <div class="modal-head">
             <div class="modal-head-text">
-              <h2 class="modal-title">Dúvidas Frequentes — Shaders &amp; Atualizações</h2>
-              <p class="modal-sub-tight">Tudo o que você precisa saber sobre a preparação gráfica e atualizações do reMono.</p>
+              <h2 class="modal-title">${en ? 'Frequently Asked Questions — Shaders &amp; Updates' : 'Dúvidas Frequentes — Shaders &amp; Atualizações'}</h2>
+              <p class="modal-sub-tight">${en ? 'Everything you need to know about graphics preparation and reMono updates.' : 'Tudo o que você precisa saber sobre a preparação gráfica e atualizações do reMono.'}</p>
             </div>
-            <button type="button" class="btn sm" data-action="close-modals" title="${lang === 'en' ? 'Close' : 'Fechar'}">${ICONS.close}</button>
+            <button type="button" class="btn sm" data-action="close-modals" title="${en ? 'Close' : 'Fechar'}">${ICONS.close}</button>
           </div>
           <div class="modal-body">
             <div class="card modal-card-flush">
-              <div class="setting-row"><div class="setting-info"><div class="setting-label">Quando é preciso preparar os shaders novamente?</div><div class="setting-desc">Apenas quando você atualiza o driver da placa de vídeo, troca de GPU ou quando uma nova versão do reMono traz melhorias nos gráficos. Sempre que isso acontecer, o launcher detecta automaticamente e exibe um aviso aqui para você atualizar em 1 clique (arquivos compatíveis são reaproveitados).</div></div></div>
-              <div class="setting-row"><div class="setting-info"><div class="setting-label">Qual nível devo escolher: Rápido, Recomendado ou Completo?</div><div class="setting-desc"><strong>Rápido</strong> prepara o mínimo para abrir o jogo logo; <strong>Recomendado</strong> cobre a maior parte da cidade, carros e luzes com ótimo equilíbrio entre tempo e fluidez; <strong>Completo</strong> prepara o mapa inteiro uma única vez para máxima estabilidade.</div></div></div>
-              <div class="setting-row"><div class="setting-info"><div class="setting-label">Posso pausar a compilação e continuar outro dia?</div><div class="setting-desc">Sim! Tudo o que já foi preparado fica salvo em disco. Na próxima vez que clicar em Iniciar Compilação, o launcher pula automaticamente o que já está pronto e continua de onde parou.</div></div></div>
-              <div class="setting-row"><div class="setting-info"><div class="setting-label">E se eu apagar a pasta de cache ou mudar de repositório?</div><div class="setting-desc">Se a pasta de cache for apagada, o launcher detecta automaticamente e pede o preparo inicial antes de abrir o jogo. No card de Atualizações você também pode apontar o reMono para qualquer fork Git oficial ou personalizado.</div></div></div>
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">${en ? 'When do I need to prepare shaders again?' : 'Quando é preciso preparar os shaders novamente?'}</div><div class="setting-desc">${en ? 'Only when you update your GPU driver, swap GPUs, or when a new reMono release improves graphics pipelines. Whenever that happens, the launcher detects it automatically and shows a 1-click update prompt (compatible files are reused).' : 'Apenas quando você atualiza o driver da placa de vídeo, troca de GPU ou quando uma nova versão do reMono traz melhorias nos gráficos. Sempre que isso acontecer, o launcher detecta automaticamente e exibe um aviso aqui para você atualizar em 1 clique (arquivos compatíveis são reaproveitados).'}</div></div></div>
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">${en ? 'Which tier should I pick: Ultra-Fast, Recommended, or Complete?' : 'Qual nível devo escolher: Ultra-Rápido, Recomendado ou Completo?'}</div><div class="setting-desc">${en ? '<strong>Ultra-Fast (~6k)</strong> prepares the essential opening &amp; city pipelines so you can play right away; <strong>Recommended</strong> covers most of the city, vehicles, and lighting with the best time/smoothness balance; <strong>Complete</strong> pre-compiles the entire catalog once for maximum stability.' : '<strong>Ultra-Rápido (~6k)</strong> prepara os pipelines essenciais de abertura e cidade para jogar logo; <strong>Recomendado</strong> cobre a maior parte da cidade, carros e luzes com ótimo equilíbrio entre tempo e fluidez; <strong>Completo</strong> prepara o mapa inteiro uma única vez para máxima estabilidade.'}</div></div></div>
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">${en ? 'Can I pause compilation and resume another day?' : 'Posso pausar a compilação e continuar outro dia?'}</div><div class="setting-desc">${en ? 'Yes! Everything already compiled is saved to disk. Next time you click Compile, the launcher automatically skips finished pipelines and resumes right where it left off.' : 'Sim! Tudo o que já foi preparado fica salvo em disco. Na próxima vez que clicar em Iniciar Compilação, o launcher pula automaticamente o que já está pronto e continua de onde parou.'}</div></div></div>
+              <div class="setting-row"><div class="setting-info"><div class="setting-label">${en ? 'What if I delete the cache folder or change repositories?' : 'E se eu apagar a pasta de cache ou mudar de repositório?'}</div><div class="setting-desc">${en ? 'If the cache folder is deleted, the launcher detects it automatically and prompts for initial preparation before launching. In the Updates card you can also point reMono to any official or custom Git fork.' : 'Se a pasta de cache for apagada, o launcher detecta automaticamente e pede o preparo inicial antes de abrir o jogo. No card de Atualizações você também pode apontar o reMono para qualquer fork Git oficial ou personalizado.'}</div></div></div>
             </div>
           </div>
           <div class="modal-footer">
-            <button type="button" class="btn primary" data-action="close-modals">Fechar</button>
+            <button type="button" class="btn primary" data-action="close-modals">${en ? 'Close' : 'Fechar'}</button>
           </div>
         </div>
       </div>

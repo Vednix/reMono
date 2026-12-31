@@ -46,6 +46,16 @@ export function progressTitle(sp: ShaderProgressEvent, lang: Lang): string {
   switch (sp.stage) {
     case 'preparing':
       return en ? 'Checking the local cache...' : 'Verificando o cache local...'
+    case 'pack': {
+      const isRaw = /render\.raw\.pack/i.test(sp.phaseTitle || '')
+      return isRaw
+        ? en
+          ? 'Step 1 of 3 · Building render.raw.pack (Ray Reconstruction)...'
+          : 'Passo 1 de 3 · Gerando render.raw.pack (Ray Reconstruction)...'
+        : en
+          ? 'Step 1 of 3 · Building native render.pack...'
+          : 'Passo 1 de 3 · Gerando render.pack nativo...'
+    }
     case 'translate':
       return en ? `Step 1 of 3 · Translating the game's shaders (${tier})` : `Passo 1 de 3 · Traduzindo os shaders do jogo (${tier})`
     case 'catalog':
@@ -73,6 +83,38 @@ export function progressTitle(sp: ShaderProgressEvent, lang: Lang): string {
       return en ? 'Shader compilation failed' : 'Erro na compilação de shaders'
     default:
       return sp.phaseTitle
+  }
+}
+
+export function overallProgressText(sp: ShaderProgressEvent, lang: Lang): string {
+  const en = lang === 'en'
+  const stepPct = sp.total > 0 ? Math.min(100, Math.round((sp.done / sp.total) * 100)) : null
+  switch (sp.stage) {
+    case 'preparing':
+      return en ? 'Step 1/3 · Preparing...' : 'Passo 1/3 · Preparando...'
+    case 'pack':
+    case 'translate': {
+      if (stepPct == null) return en ? 'Step 1/3 · Preparing...' : 'Passo 1/3 · Preparando...'
+      const overall = Math.round(stepPct * 0.45)
+      return en ? `${overall}% overall · Step 1/3` : `${overall}% geral · Passo 1/3`
+    }
+    case 'catalog':
+      return en ? '46% overall · Step 2/3' : '46% geral · Passo 2/3'
+    case 'warm': {
+      if (stepPct == null) return en ? '46% overall · Step 2/3' : '46% geral · Passo 2/3'
+      const overall = Math.min(97, 46 + Math.round(stepPct * 0.51))
+      return en ? `${overall}% overall · Step 2/3` : `${overall}% geral · Passo 2/3`
+    }
+    case 'finalizing':
+      return en ? '98% overall · Step 3/3' : '98% geral · Passo 3/3'
+    case 'done':
+      return en ? '100% · Ready' : '100% · Pronto'
+    default:
+      return stepPct != null
+        ? `${stepPct}% · ${en ? 'see progress above' : 'veja o progresso acima'}`
+        : en
+          ? 'Preparing... · see progress above'
+          : 'Preparando... · veja o progresso acima'
   }
 }
 

@@ -215,12 +215,12 @@ const CURATED: &[CuratedSpec] = &[
     CuratedSpec {
         id: "vicehook",
         name: "ViceHook",
-        category: "Mod Menu / Coordenadas",
+        category: "Mod Menu / Coordinates",
         default_repo: "https://github.com/0x000NULL/vicehook",
         is_coop_bundle: false,
         desc_pt: "Trainer leve com leitor de coordenadas XYZ em tempo real, teleporte preciso e controles de mundo.",
         desc_en: "Lightweight trainer with real-time XYZ coordinate display, precise teleport, and world controls.",
-        hotkey: "F3 / F4 (padrão ViceHook)",
+        hotkey: "F3 / F4 (ViceHook default)",
         guide_pt: "1. Clique em Instalar para baixar a DLL/ASI oficial na pasta mods/.\n2. Excelente para pegar coordenadas exatas do mapa e testar áreas densas de Downtown.\n3. Você pode ativar/desativar sem desinstalar usando o botão de alternância.",
         guide_en: "1. Click Install to download the official DLL/ASI into mods/.\n2. Ideal for reading exact world coordinates and benchmarking dense Downtown areas.\n3. Toggle on/off anytime without uninstalling.",
     },
@@ -239,12 +239,12 @@ const CURATED: &[CuratedSpec] = &[
     CuratedSpec {
         id: "variable-weather",
         name: "VarIable Weather Everywhere",
-        category: "Clima Dinâmico",
+        category: "Dynamic Weather",
         default_repo: "https://github.com/Adstar123/VarIable-Weather-Everywhere",
         is_coop_bundle: false,
         desc_pt: "Clima dinâmico realista em ciclos (nuvens, garoa, chuva, trovoadas, tempestades tropicais e furacões raros), compatível com missões e estações do save.",
         desc_en: "Realistic dynamic weather in spells (clouds, rain, thunderstorms, tropical storms, and rare hurricanes), mission-aware and chapter-season accurate.",
-        hotkey: "Automático (Modo Dev: PageUp / PageDown / Home / End)",
+        hotkey: "Auto (Dev Mode: PageUp / PageDown / Home / End)",
         guide_pt: "1. Clique em Instalar para baixar VarIableWeather.dll e VarIableWeather.ini direto em mods/.\n2. Totalmente compatível com o reMono! O launcher desliga automaticamente o 'Weather Fix' interno para os dois não disputarem o clima.\n3. Clique em '⚙ Configurar' neste card para ajustar frequência de chuvas (fair_share), intensidade (variance), furacões ou forçar um clima fixo (ex: Hurricane) sem editar texto manualmente.",
         guide_en: "1. Click Install to download VarIableWeather.dll and VarIableWeather.ini directly into mods/.\n2. Fully compatible with reMono! The launcher automatically turns off the built-in Weather Fix toggle so both never conflict.\n3. Click '⚙ Configure' on this card to adjust fair weather %, storm intensity, hurricanes, or force a fixed weather (e.g. Hurricane) directly from the launcher.",
     },
@@ -256,7 +256,7 @@ const CURATED: &[CuratedSpec] = &[
         is_coop_bundle: false,
         desc_pt: "Framework open-source (MIT) de modding e scripting compatível com o runtime do reMono, verificado automaticamente por SHA-256.",
         desc_en: "Open-source (MIT) modding and scripting runtime compatible with reMono, automatically verified via SHA-256.",
-        hotkey: "Automático (verifique o README da release)",
+        hotkey: "Auto (see release README)",
         guide_pt: "1. Clique em Instalar para baixar automaticamente o pacote correto para reMono (*-larp.zip) com verificação SHA-256 oficial da release.\n2. Todos os arquivos compatíveis são instalados na pasta mods/ preservando eventuais arquivos .ini existentes.\n3. Você pode atualizar em 1 clique sempre que uma nova release for detectada pelo verificador de updates de mods.",
         guide_en: "1. Click Install to automatically download the matching reMono build (*-larp.zip) with official release SHA-256 verification.\n2. Compatible binaries and configuration files are installed into mods/ while preserving any existing .ini settings.\n3. Update in 1 click whenever a newer release is detected by the mod update checker.",
     },
@@ -786,7 +786,7 @@ pub fn install(app: &AppHandle, base: &Path, config: &Config, id: &str) -> Resul
     let asset = select_release_asset(id, &release.assets)
         .context("Nenhum asset instalável (.zip, .dll ou .asi) encontrado nesta release")?;
 
-    emit_mod(app, id, "download", format!("Baixando {} ({})...", asset.name, release.tag_name));
+    emit_mod(app, id, "download", format!("Downloading {} ({})...", asset.name, release.tag_name));
     let mut dl = client.get(&asset.browser_download_url).send()?.error_for_status()?;
     let mut bytes = Vec::new();
     dl.read_to_end(&mut bytes)?;
@@ -795,7 +795,7 @@ pub fn install(app: &AppHandle, base: &Path, config: &Config, id: &str) -> Resul
         let l = a.name.to_ascii_lowercase();
         l.contains("sha256") && l.ends_with(".txt")
     }) {
-        emit_mod(app, id, "verify", format!("Verificando SHA-256 ({})...", sums_asset.name));
+        emit_mod(app, id, "verify", format!("Verifying SHA-256 ({})...", sums_asset.name));
         if let Ok(resp) = client.get(&sums_asset.browser_download_url).send()
             && resp.status().is_success()
             && let Ok(sums_text) = resp.text()
@@ -1247,7 +1247,7 @@ pub fn install_custom_mod(
             .context("Nenhum asset instalável (.zip, .dll ou .asi) encontrado nesta release")?
     };
 
-    emit_mod(app, &id, "download", format!("Baixando {} ({})...", asset.name, release.tag_name));
+    emit_mod(app, &id, "download", format!("Downloading {} ({})...", asset.name, release.tag_name));
     let mut dl = client.get(&asset.browser_download_url).send()?.error_for_status()?;
     let mut bytes = Vec::new();
     dl.read_to_end(&mut bytes)?;
@@ -1256,7 +1256,7 @@ pub fn install_custom_mod(
         let l = a.name.to_ascii_lowercase();
         l.contains("sha256") && l.ends_with(".txt")
     }) {
-        emit_mod(app, &id, "verify", format!("Verificando SHA-256 ({})...", sums_asset.name));
+        emit_mod(app, &id, "verify", format!("Verifying SHA-256 ({})...", sums_asset.name));
         if let Ok(r) = client.get(&sums_asset.browser_download_url).send()
             && r.status().is_success()
             && let Ok(sums_text) = r.text()

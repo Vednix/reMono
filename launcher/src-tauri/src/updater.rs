@@ -1006,7 +1006,7 @@ fn download_verified_zip(app: &AppHandle, client: &Client, info: &UpdateInfo, di
     ensure!(asset_url.starts_with("https://"), "Only HTTPS update URLs are allowed");
     ensure!(checksums_url.starts_with("https://"), "Only HTTPS checksum URLs are allowed");
 
-    emit_progress(app, "checksum", "Verificando SHA256SUMS.txt...", 0, None);
+    emit_progress(app, "checksum", "Verifying SHA256SUMS.txt...", 0, None);
     // Use a dedicated short-timeout client (25 s) with automatic retry for the tiny
     // SHA256SUMS.txt file so a stalled CDN TCP socket never freezes the modal for 10 min.
     let fast_client = http_client(Duration::from_secs(25))?;
@@ -1029,7 +1029,7 @@ fn download_verified_zip(app: &AppHandle, client: &Client, info: &UpdateInfo, di
                     emit_progress(
                         app,
                         "checksum",
-                        "Tempo limite ao verificar SHA256SUMS.txt — tentando novamente...",
+                        "Timed out verifying SHA256SUMS.txt — retrying...",
                         0,
                         None,
                     );
@@ -1050,7 +1050,7 @@ fn download_verified_zip(app: &AppHandle, client: &Client, info: &UpdateInfo, di
         .or_else(|| parse_checksum(&checksums, ASSET_NAME))
         .context("Could not find release ZIP hash in SHA256SUMS.txt")?;
 
-    emit_progress(app, "download", format!("Baixando reMono v{}...", info.latest_version), 0, info.asset_size);
+    emit_progress(app, "download", format!("Downloading reMono v{}...", info.latest_version), 0, info.asset_size);
     let mut resp = client.get(asset_url).send()?.error_for_status()?;
     let total = resp.content_length().or(info.asset_size);
     let mut tmp = NamedTempFile::new_in(dir)?;
@@ -1068,7 +1068,7 @@ fn download_verified_zip(app: &AppHandle, client: &Client, info: &UpdateInfo, di
         hasher.update(&buf[..n]);
         tmp.write_all(&buf[..n])?;
         if last.elapsed() >= Duration::from_millis(120) {
-            emit_progress(app, "download", format!("Baixando reMono v{}...", info.latest_version), written, total);
+            emit_progress(app, "download", format!("Downloading reMono v{}...", info.latest_version), written, total);
             last = Instant::now();
         }
     }
@@ -1178,15 +1178,16 @@ fn download_verified_asset(
     } else {
         let cs_url = checksums_url.context("Release is missing SHA256SUMS.txt and manifest sha256")?;
         ensure!(cs_url.starts_with("https://"), "Only HTTPS checksum URLs are allowed");
-        emit_progress(app, "checksum", "Verificando SHA256SUMS.txt...", 0, None);
-        let checksums = client.get(cs_url).send()?.error_for_status()?.text()?;
+        emit_progress(app, "checksum", "Verifying SHA256SUMS.txt...", 0, None);
+        let fast_client = http_client(Duration::from_secs(25))?;
+        let checksums = fast_client.get(cs_url).send()?.error_for_status()?.text()?;
         let expected_name = asset_url.rsplit('/').next().unwrap_or(ASSET_NAME);
         parse_checksum(&checksums, expected_name)
             .or_else(|| parse_checksum(&checksums, ASSET_NAME))
             .context("Could not find release ZIP hash in SHA256SUMS.txt")?
     };
 
-    emit_progress(app, "download", format!("Baixando {label}..."), 0, asset_size);
+    emit_progress(app, "download", format!("Downloading {label}..."), 0, asset_size);
     let mut resp = client.get(asset_url).send()?.error_for_status()?;
     let total = resp.content_length().or(asset_size);
     let mut tmp = NamedTempFile::new_in(dir)?;
@@ -1204,7 +1205,7 @@ fn download_verified_asset(
         hasher.update(&buf[..n]);
         tmp.write_all(&buf[..n])?;
         if last.elapsed() >= Duration::from_millis(120) {
-            emit_progress(app, "download", format!("Baixando {label}..."), written, total);
+            emit_progress(app, "download", format!("Downloading {label}..."), written, total);
             last = Instant::now();
         }
     }
@@ -1358,7 +1359,7 @@ pub fn install_component(
             app.exit(0);
         }
     }
-    emit_progress(app, "done", "Atualização concluída!", 0, None);
+    emit_progress(app, "done", "Update complete!", 0, None);
     Ok(info)
 }
 
@@ -1412,7 +1413,7 @@ fn install_info_and_restart(
     let client = http_client(Duration::from_secs(300))?;
     let mut zip_file = download_verified_zip(app, &client, &info, &install_dir)?;
 
-    emit_progress(app, "extract", "Extraindo atualização verificada...", 0, None);
+    emit_progress(app, "extract", "Extracting verified update...", 0, None);
     let mut archive = ZipArchive::new(zip_file.as_file_mut())?;
     let current_exe = std::env::current_exe().ok();
     let current_name = current_exe
@@ -1508,7 +1509,7 @@ fn install_info_and_restart(
             app.exit(0);
         }
     }
-    emit_progress(app, "done", "Atualização concluída!", 0, None);
+    emit_progress(app, "done", "Update complete!", 0, None);
     Ok(info)
 }
 

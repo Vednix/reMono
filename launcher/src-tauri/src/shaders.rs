@@ -44,7 +44,7 @@ impl ShaderTier {
 
     pub fn label_pt(self) -> &'static str {
         match self {
-            Self::Essential => "Ultra-Rápido (~10k)",
+            Self::Essential => "Ultra-Rápido (~6k)",
             Self::Basic => "Rápido",
             Self::Recommended => "Recomendado",
             Self::Complete => "Completo",
@@ -1751,6 +1751,34 @@ impl ShaderCompiler {
                         }
                     }
 
+                    // Fail fast with an actionable message if the user manually forced Modern Engine
+                    // on a GPU without hardware Mesh Shaders (e.g. GTX 1060 / RX 5000).
+                    ensure!(
+                        hw.supports_mesh_shaders,
+                        "Modern Engine requires hardware Mesh Shaders (DX12 Tier 1 + SM 6.6), which this GPU does not support. Switch to Legacy Engine or Auto (GPU) in Shaders & Updates."
+                    );
+
+                    // Seed `cache-modern/pipelines/pc/drawn.bin` with real observed gameplay descriptors
+                    // (Prologue, Credits, Jason's House, Leonida Keys, Vice City, RT/RR) on fresh installs
+                    // so `prepare-pipelines` pre-compiles real graphics pipelines instead of only Compute.
+                    let modern_pc_dir = cache_dir.join("pipelines").join("pc");
+                    let modern_drawn = modern_pc_dir.join("drawn.bin");
+                    let drawn_seed = base
+                        .join("engines")
+                        .join("modern")
+                        .join("modern-drawn-seed.bin");
+                    if drawn_seed.is_file()
+                        && fs::metadata(&modern_drawn).map_or(true, |m| m.len() < 4096)
+                    {
+                        let _ = fs::create_dir_all(&modern_pc_dir);
+                        if fs::copy(&drawn_seed, &modern_drawn).is_ok() {
+                            emit_console(
+                                &app,
+                                "[reMono Modern] Seeded real gameplay pipeline descriptors (Prologue + Jason's House + Keys + Vice City) for zero-stutter pre-compilation.",
+                            );
+                        }
+                    }
+
                     // Passo 2/2: Headless D3D12 pipeline pre-compilation INSIDE the reMono Launcher UI
                     // respecting the selected tier (Ultra-Rápido ~10k / Recomendado / Completo) with zero popup window.
                     set_taskbar_progress(&app, ProgressBarStatus::Indeterminate, None);
@@ -1804,13 +1832,19 @@ impl ShaderCompiler {
                             tier.label_pt()
                         ),
                     );
-                    let mut pchild = pcmd.spawn().context("Falha ao iniciar reMono-modern.exe prepare-pipelines")?;
+                    let mut pchild = pcmd.spawn().context("Failed to start reMono-modern.exe prepare-pipelines")?;
                     let pout = pchild.stdout.take();
                     let perr = pchild.stderr.take();
+                    let last_err_line = Arc::new(Mutex::new(String::new()));
                     if let Some(err_stream) = perr {
                         let app_err = app.clone();
+                        let last_err_ref = last_err_line.clone();
                         thread::spawn(move || {
                             for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    *last_err_ref.lock().unwrap() = trimmed.to_owned();
+                                }
                                 emit_console(&app_err, line);
                             }
                         });
@@ -1891,10 +1925,18 @@ impl ShaderCompiler {
                         emit_console(&app, "[reMono Modern] Compilação de pipelines pausada pelo usuário (progresso salvo).");
                         return Ok(());
                     }
-                    ensure!(
-                        pstatus.is_some_and(|s| s.success()),
-                        "reMono-modern prepare-pipelines encerrou com erro"
-                    );
+                    if !pstatus.is_some_and(|s| s.success()) {
+                        let code_str = pstatus
+                            .and_then(|s| s.code())
+                            .map(|c| format!("exit code {c}"))
+                            .unwrap_or_else(|| "terminated".into());
+                        let detail = last_err_line.lock().unwrap().clone();
+                        if detail.is_empty() {
+                            anyhow::bail!("reMono-modern prepare-pipelines failed ({code_str}). Check Live Console for details.");
+                        } else {
+                            anyhow::bail!("reMono-modern prepare-pipelines failed ({code_str}): {detail}");
+                        }
+                    }
                     write_cache_version(&cache_dir);
                     save_modern_checkpoint(
                         &cache_dir,

@@ -65,11 +65,13 @@ import {
   renderSaveCardsHtml,
   renderSpotlightListHtml,
   RESET_ENTRY_GPU_OPT_SETTINGS,
+  translateUpdateMessage,
 } from './views'
 import { runtimeMessage, currentRuntime } from './runtimeProgress'
-import { dockText, progressMeta, progressTitle } from './shaderProgress'
+import { dockText, overallProgressText, progressMeta, progressTitle } from './shaderProgress'
 
 const state = createInitialState()
+const tr = (pt: string, en: string): string => (getLang(state) === 'en' ? en : pt)
 const root = document.getElementById('app')!
 root.removeAttribute('style')
 document.body.removeAttribute('style')
@@ -286,11 +288,7 @@ function patchShaderProgressDom(sp: ShaderProgressEvent): boolean {
   }
   const statusSubEl = document.getElementById('live-shader-status-sub')
   if (statusSubEl && sp.active) {
-    statusSubEl.textContent = indet
-      ? lang === 'en'
-        ? 'Preparing... · see progress above'
-        : 'Preparando... · veja o progresso acima'
-      : `${pct}% · ${lang === 'en' ? 'see progress above' : 'veja o progresso acima'}`
+    statusSubEl.textContent = overallProgressText(sp, lang)
   }
   return true
 }
@@ -305,7 +303,7 @@ function patchUpdateProgressDom(up: UpdateProgress): boolean {
     const pctEl = box.querySelector<HTMLElement>('[data-update-prog-pct]')
     const fillEl = box.querySelector<HTMLElement>('[data-update-prog-fill]')
     const metaEl = box.querySelector<HTMLElement>('[data-update-prog-meta]')
-    if (msgEl) msgEl.textContent = up.message
+    if (msgEl) msgEl.textContent = translateUpdateMessage(up.message, getLang(state))
     if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '...'
     if (fillEl) {
       fillEl.style.width = `${pct ?? 100}%`
@@ -342,8 +340,8 @@ async function startShadersCompilation(forceClean = false): Promise<void> {
     tier: state.shaderTier,
     stage: 'preparing',
     phaseTitle: forceClean
-      ? 'Limpando blobs órfãos e reiniciando compilação...'
-      : 'Iniciando compilação de shaders...',
+      ? tr('Limpando blobs órfãos e reiniciando compilação...', 'Cleaning orphan blobs and restarting compilation...')
+      : tr('Iniciando compilação de shaders...', 'Starting shader compilation...'),
     done: 0,
     total: 0,
     made: 0,
@@ -457,7 +455,7 @@ function scheduleSaveConfig(): void {
   saveConfigTimer = window.setTimeout(() => {
     if (!state.config) return
     void invoke('save_config', { config: state.config }).catch((err) => {
-      showToast(`Erro ao salvar configuração: ${err}`, true)
+      showToast(tr(`Erro ao salvar configuração: ${err}`, `Failed to save configuration: ${err}`), true)
     })
   }, 120)
 }
@@ -481,7 +479,7 @@ async function syncSettingsFromDisk(notify = false): Promise<void> {
     state.lastSettingsMtime = mtime
     if (changed) {
       state.settings = loaded
-      if (notify) showToast('Configurações sincronizadas com settings.ini (F10).')
+      if (notify) showToast(tr('Configurações sincronizadas com settings.ini (F10).', 'Settings synced with settings.ini (F10).'))
       render()
     }
   } catch {
@@ -510,7 +508,7 @@ async function saveSetting(key: string, value: string): Promise<void> {
     }).catch(() => state.lastSettingsMtime)
   } catch (err) {
     if (state.settings === next) state.settings = previous
-    showToast(`Erro ao gravar settings.ini: ${err}`, true)
+    showToast(tr(`Erro ao gravar settings.ini: ${err}`, `Failed to write settings.ini: ${err}`), true)
   }
   render()
 }
@@ -528,7 +526,7 @@ async function saveSettingsBatch(changes: Values): Promise<boolean> {
     render()
     return true
   } catch (err) {
-    showToast(`Erro ao gravar settings.ini: ${err}`, true)
+    showToast(tr(`Erro ao gravar settings.ini: ${err}`, `Failed to write settings.ini: ${err}`), true)
     render()
     return false
   }
@@ -598,7 +596,7 @@ async function commitCapturedToken(token: string): Promise<void> {
     })
     showToast(`Tecla "${token}" vinculada a ${cap.action}.`)
   } catch (err) {
-    showToast(`Tecla não suportada: ${err}`, true)
+    showToast(tr(`Tecla não suportada: ${err}`, `Unsupported key: ${err}`), true)
   }
   render()
 }
@@ -622,7 +620,7 @@ async function refreshShaderCache(silent = false): Promise<void> {
       config: state.config,
     })
   } catch (err) {
-    if (!silent) showToast(`Erro ao ler cache de shaders: ${err}`, true)
+    if (!silent) showToast(tr(`Erro ao ler cache de shaders: ${err}`, `Failed to read shader cache: ${err}`), true)
   }
   if (silent) scheduleRender()
   else render()
@@ -648,7 +646,7 @@ async function refreshRuntimes(silent = false): Promise<void> {
       larpExe: state.config.paths.larpExe,
     })
   } catch (err) {
-    if (!silent) showToast(`Erro ao verificar runtimes: ${err}`, true)
+    if (!silent) showToast(tr(`Erro ao verificar runtimes: ${err}`, `Failed to check runtimes: ${err}`), true)
   }
   if (silent) scheduleRender()
   else render()
@@ -665,7 +663,7 @@ async function refreshPcChecks(silent = false): Promise<void> {
       texture: state.settings['texture_detail'] ?? 'default',
     })
   } catch (err) {
-    if (!silent) showToast(`Erro ao verificar PC Setup: ${err}`, true)
+    if (!silent) showToast(tr(`Erro ao verificar PC Setup: ${err}`, `Failed to check PC Setup: ${err}`), true)
   } finally {
     state.checkingPc = false
     if (silent) scheduleRender()
@@ -846,7 +844,7 @@ async function refreshMods(silent = false): Promise<void> {
   try {
     state.mods = await invoke<ModsPayload>('list_mods', { config: state.config })
   } catch (err) {
-    if (!silent) showToast(`Erro ao listar mods: ${err}`, true)
+    if (!silent) showToast(tr(`Erro ao listar mods: ${err}`, `Failed to list mods: ${err}`), true)
   }
   if (silent) scheduleRender()
   else render()
@@ -860,7 +858,7 @@ async function refreshBindings(): Promise<void> {
       gameDir: state.config.paths.gameDir,
     })
   } catch (err) {
-    showToast(`Erro ao ler bindings.ini: ${err}`, true)
+    showToast(tr(`Erro ao ler bindings.ini: ${err}`, `Failed to read bindings.ini: ${err}`), true)
   }
   render()
 }
@@ -876,7 +874,7 @@ async function refreshSaves(extra?: string): Promise<void> {
       extra: extra ?? null,
     })
   } catch (err) {
-    showToast(`Erro ao listar saves: ${err}`, true)
+    showToast(tr(`Erro ao listar saves: ${err}`, `Failed to list saves: ${err}`), true)
   }
   render()
 }
@@ -896,7 +894,7 @@ async function checkUpdates(silent = false): Promise<void> {
   } catch (err) {
     state.updateCheckError = String(err)
     if (!silent) {
-      showToast(`Falha ao verificar atualizações: ${err}`, true)
+      showToast(tr(`Falha ao verificar atualizações: ${err}`, `Failed to check for updates: ${err}`), true)
     }
   } finally {
     state.checkingUpdate = false
@@ -931,7 +929,7 @@ async function applyPcFix(checkId: string): Promise<void> {
       await saveSetting('texture_detail', '1 level down')
       if (state.settings['texture_detail'] !== '1 level down') return
     }
-    showToast('Perfil ajustado para Series S conforme recomendado para sua VRAM.')
+    showToast(tr('Perfil ajustado para Series S conforme recomendado para sua VRAM.', 'Profile adjusted to Series S as recommended for your VRAM.'))
     await refreshPcChecks()
     return
   }
@@ -979,9 +977,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
       try {
         const text = state.logs.map((l) => `${l.timestamp} [${l.source}] ${l.text}`).join('\n')
         await navigator.clipboard.writeText(text)
-        showToast('Logs copiados para a área de transferência.')
+        showToast(tr('Logs copiados para a área de transferência.', 'Logs copied to clipboard.'))
       } catch {
-        showToast('Não foi possível copiar os logs.', true)
+        showToast(tr('Não foi possível copiar os logs.', 'Could not copy logs.'), true)
       }
       return
     case 'clear-logs':
@@ -1105,12 +1103,12 @@ async function handleClick(el: HTMLElement): Promise<void> {
         render()
         showToast(
           state.config.paths.gameDir
-            ? 'Passo obrigatório: clique em "Compilar" no topo para preparar os shaders antes de jogar.'
-            : 'Selecione a pasta do jogo no topo e depois clique em "Compilar" para preparar os shaders.',
+            ? tr('Passo obrigatório: clique em "Compilar" no topo para preparar os shaders antes de jogar.', 'Required step: click "Compile" at the top to prepare shaders before playing.')
+            : tr('Selecione a pasta do jogo no topo e depois clique em "Compilar" para preparar os shaders.', 'Select your game folder at the top and then click "Compile" to prepare shaders.'),
         )
       } else {
         render()
-        showToast('Configuração inicial concluída!')
+        showToast(tr('Configuração inicial concluída!', 'Initial setup complete!'))
       }
       return
     }
@@ -1327,7 +1325,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       if (value === 'off') {
         state.config.launch.rt = 'off'
         await persistConfigNow()
-        showToast('Ray Tracing DESATIVADO (RT OFF · Máximo FPS). Interiores e iluminação global ficarão mais escuros.')
+        showToast(tr('Ray Tracing DESATIVADO (RT OFF · Máximo FPS). Interiores e iluminação global ficarão mais escuros.', 'Ray Tracing DISABLED (RT OFF · Max FPS). Interiors and global illumination will be darker.'))
       } else if (value === 'light') {
         state.config.launch.rt = 'hardware'
         await persistConfigNow()
@@ -1340,7 +1338,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           rt_lod_light_shadows: 'off',
           global_illumination_quality: 'low',
         })
-        showToast('Ray Tracing LEVE (Performance) aplicado — mantém iluminação global DXR com menor custo na GPU.')
+        showToast(tr('Ray Tracing LEVE (Performance) aplicado — mantém iluminação global DXR com menor custo na GPU.', 'LIGHT Ray Tracing (Performance) applied — keeps DXR global illumination at lower GPU cost.'))
       } else if (value === 'rr') {
         state.config.launch.rt = 'hardware'
         await persistConfigNow()
@@ -1358,9 +1356,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
         showToast(
           rrOk
             ? isPs5Pro
-              ? 'Ray Tracing PS5 Pro + DLSS Ray Reconstruction aplicado!'
-              : 'Ray Tracing Console + DLSS Ray Reconstruction aplicado!'
-            : 'Ray Tracing + Ray Reconstruction ativado (instale NVIDIA DLSS Ray Reconstruction em PC Setup → Runtimes).',
+              ? tr('Ray Tracing PS5 Pro + DLSS Ray Reconstruction aplicado!', 'PS5 Pro Ray Tracing + DLSS Ray Reconstruction applied!')
+              : tr('Ray Tracing Console + DLSS Ray Reconstruction aplicado!', 'Console Ray Tracing + DLSS Ray Reconstruction applied!')
+            : tr('Ray Tracing + Ray Reconstruction ativado (instale NVIDIA DLSS Ray Reconstruction em PC Setup → Runtimes).', 'Ray Tracing + Ray Reconstruction enabled (install NVIDIA DLSS Ray Reconstruction in PC Setup → Runtimes).'),
         )
       } else {
         state.config.launch.rt = 'hardware'
@@ -1377,8 +1375,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
         })
         showToast(
           isPs5Pro
-            ? 'Ray Tracing PADRÃO (PS5 Pro) aplicado!'
-            : 'Ray Tracing PADRÃO (Console · Recomendado) aplicado!',
+            ? tr('Ray Tracing PADRÃO (PS5 Pro) aplicado!', 'DEFAULT Ray Tracing (PS5 Pro) applied!')
+            : tr('Ray Tracing PADRÃO (Console · Recomendado) aplicado!', 'DEFAULT Ray Tracing (Console · Recommended) applied!'),
         )
       }
       render()
@@ -1787,6 +1785,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'confirm-apply-recommended': {
       state.showPresetPreviewModal = false
       const lang = getLang(state)
+      const prevEngineMode = state.config.launch.engineMode || 'auto'
+      state.config.launch.engineMode = 'auto'
       const plan = computeRecommendedPresetPlan(
         state.hardware,
         lang,
@@ -1832,6 +1832,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.remonoOptOverrides = {}
       await persistConfigNow()
       const savedOk = await saveSettingsBatch(plan.settings)
+      if (prevEngineMode !== 'auto') {
+        await refreshEngineInventory()
+        await refreshShaderCacheQuick()
+      }
       if (savedOk) showToast(plan.toastMsg)
       render()
       return
@@ -1849,6 +1853,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
       const dw = hw?.desktopWidth ?? 1920
       const dh = hw?.desktopHeight ?? 1080
       const lang = getLang(state)
+      if (hw?.supportsMeshShaders === false && state.config.launch.engineMode === 'modern') {
+        state.config.launch.engineMode = 'auto'
+      }
       if (value === 'recommended') {
         state.presetPreviewFg = false
         state.showPresetPreviewModal = true
@@ -2611,9 +2618,9 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'zip-logs':
       try {
         const zipPath = await invoke<string>('zip_logs', { config: state.config })
-        showToast(`Logs compactados em ${zipPath}`)
+        showToast(tr(`Logs compactados em ${zipPath}`, `Logs packaged into ${zipPath}`))
       } catch (err) {
-        showToast(`Erro ao compactar logs: ${err}`, true)
+        showToast(tr(`Erro ao compactar logs: ${err}`, `Failed to package logs: ${err}`), true)
       }
       return
     case 'start-shaders':
@@ -2626,7 +2633,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       if (state.shaderProgress?.active) {
         state.shaderProgress = {
           ...state.shaderProgress,
-          phaseTitle: 'Pausando compilação (salvando progresso em disco)...',
+          phaseTitle: tr('Pausando compilação (salvando progresso em disco)...', 'Pausing compilation (saving progress to disk)...'),
         }
         if (!patchShaderProgressDom(state.shaderProgress)) render()
       }
@@ -2640,13 +2647,13 @@ async function handleClick(el: HTMLElement): Promise<void> {
       const inp = document.getElementById('remono-git-url-input') as HTMLInputElement | null
       const url = (inp?.value ?? '').trim()
       if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) {
-        showToast('Informe uma URL válida começando com https:// (ex: https://github.com/usuario/reMono).', true)
+        showToast(tr('Informe uma URL válida começando com https:// (ex: https://github.com/usuario/reMono).', 'Enter a valid URL starting with https:// (e.g. https://github.com/user/reMono).'), true)
         return
       }
       state.config.community.gitUrl = url
       await persistConfigNow()
       state.updateInfo = null
-      showToast('Repositório Git salvo — consultando releases...')
+      showToast(tr('Repositório Git salvo — consultando releases...', 'Git repository saved — checking releases...'))
       void checkUpdates(false)
       return
     }
@@ -2654,7 +2661,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.community.gitUrl = 'https://github.com/Vednix/reMono'
       await persistConfigNow()
       state.updateInfo = null
-      showToast('Repositório restaurado para o padrão — consultando releases...')
+      showToast(tr('Repositório restaurado para o padrão — consultando releases...', 'Repository restored to default — checking releases...'))
       void checkUpdates(false)
       return
     case 'set-engine-mode': {
@@ -2723,7 +2730,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           includePrereleases: Boolean(state.config.launch.includePrereleases),
         })
       } catch (err) {
-        showToast(`Erro na atualização: ${err}`, true)
+        showToast(tr(`Erro na atualização: ${err}`, `Update failed: ${err}`), true)
       }
       return
     case 'load-releases': {
@@ -2741,7 +2748,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           state.selectedReleaseTag = firstOther.tag
         }
       } catch (err) {
-        showToast(`Falha ao listar versões no GitHub: ${err}`, true)
+        showToast(tr(`Falha ao listar versões no GitHub: ${err}`, `Failed to list GitHub releases: ${err}`), true)
       } finally {
         state.loadingReleases = false
         render()
@@ -2782,10 +2789,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'sync-mods':
       try {
         state.mods = await invoke<ModsPayload>('sync_mods_registry', { config: state.config })
-        showToast('Fontes remotas sincronizadas com sucesso!')
+        showToast(tr('Fontes remotas sincronizadas com sucesso!', 'Remote sources synced successfully!'))
         render()
       } catch (err) {
-        showToast(`Não foi possível sincronizar registry remoto: ${err}`, true)
+        showToast(tr(`Não foi possível sincronizar registry remoto: ${err}`, `Failed to sync remote registry: ${err}`), true)
       }
       return
     case 'open-mods-folder':
@@ -2825,7 +2832,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           id,
           entries: cfg.entries,
         })
-        showToast(`Configurações de ${cfg.fileName} salvas com sucesso!`)
+        showToast(tr(`Configurações de ${cfg.fileName} salvas com sucesso!`, `${cfg.fileName} settings saved successfully!`))
       } catch (err) {
         showToast(`Erro ao salvar config do mod: ${err}`, true)
       }
@@ -3020,13 +3027,13 @@ async function handleClick(el: HTMLElement): Promise<void> {
         if (id === 'variable-weather' && state.config.launch.weatherFix) {
           state.config.launch.weatherFix = false
           await persistConfigNow()
-          showToast('VarIable Weather instalado! O Weather Fix interno foi desligado automaticamente para evitar conflito.')
+          showToast(tr('VarIable Weather instalado! O Weather Fix interno foi desligado automaticamente para evitar conflito.', 'VarIable Weather installed! Built-in Weather Fix was turned off automatically to avoid conflicts.'))
         } else {
-          showToast('Mod instalado com sucesso!')
+          showToast(tr('Mod instalado com sucesso!', 'Mod installed successfully!'))
         }
       } catch (err) {
         delete state.modProgress[id]
-        showToast(`Erro ao instalar mod: ${err}`, true)
+        showToast(tr(`Erro ao instalar mod: ${err}`, `Failed to install mod: ${err}`), true)
       }
       render()
       return
@@ -3044,7 +3051,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         if (key === 'variable-weather' && enabling && state.config.launch.weatherFix) {
           state.config.launch.weatherFix = false
           await persistConfigNow()
-          showToast('VarIable Weather ativado (Weather Fix interno desligado automaticamente).')
+          showToast(tr('VarIable Weather ativado (Weather Fix interno desligado automaticamente).', 'VarIable Weather enabled (built-in Weather Fix turned off automatically).'))
         }
       } catch (err) {
         showToast(String(err), true)
@@ -3070,7 +3077,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'uninstall-mod':
       try {
         state.mods = await invoke<ModsPayload>('uninstall_mod', { config: state.config, id })
-        showToast('Mod removido.')
+        showToast(tr('Mod removido.', 'Mod uninstalled.'))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3082,7 +3089,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.modRepoOverrides[id] = draft
       await persistConfigNow()
       await refreshMods()
-      showToast('Fork personalizado salvo!')
+      showToast(tr('Fork personalizado salvo!', 'Custom fork saved!'))
       return
     }
     case 'reset-mod-repo':
@@ -3090,7 +3097,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       delete state.repoDrafts[id]
       await persistConfigNow()
       await refreshMods()
-      showToast('Repositório restaurado para o padrão.')
+      showToast(tr('Repositório restaurado para o padrão.', 'Repository restored to default.'))
       return
 
     case 'recheck-pc':
@@ -3133,7 +3140,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       render()
       try {
         await invoke('cancel_runtime_download')
-        showToast('Cancelando download...')
+        showToast(tr('Cancelando download...', 'Cancelling download...'))
       } catch (err) {
         state.cancellingRuntime = false
         render()
@@ -3147,7 +3154,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         .filter((r) => essentialIds.includes(r.id) && r.status !== 'Verified')
         .map((r) => r.id)
       if (idsToInstall.length === 0) {
-        showToast('Todas as dependências essenciais já estão instaladas e verificadas!')
+        showToast(tr('Todas as dependências essenciais já estão instaladas e verificadas!', 'All essential runtimes are already installed and verified!'))
         return
       }
       state.downloadingRuntime = idsToInstall[0]
@@ -3159,7 +3166,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           larpExe: state.config.paths.larpExe,
           ids: idsToInstall,
         })
-        showToast('Dependências essenciais instaladas e verificadas (SHA-256)!')
+        showToast(tr('Dependências essenciais instaladas e verificadas (SHA-256)!', 'Essential runtimes installed and verified (SHA-256)!'))
       } catch (err) {
         const msg = String(err)
         runtimeError(msg)
@@ -3264,7 +3271,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         bindingsPath: state.config.paths.bindings,
         gameDir: state.config.paths.gameDir,
       })
-      showToast('Controles restaurados para o padrão.')
+      showToast(tr('Controles restaurados para o padrão.', 'Controls restored to defaults.'))
       render()
       return
 
@@ -3275,7 +3282,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           config: state.config,
         })
         state.saveSlots = res.payload
-        showToast(`Checkpoint "${res.slotName}" salvo (save + configurações)!`)
+        showToast(tr(`Checkpoint "${res.slotName}" salvo (save + configurações)!`, `Checkpoint "${res.slotName}" saved (save + settings)!`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3295,8 +3302,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.saveSlots = res.payload
         showToast(
           res.slotName
-            ? `Save ativo zerado! Backup automático salvo em "${res.slotName}".`
-            : 'Save ativo zerado para iniciar do zero!',
+            ? tr(`Save ativo zerado! Backup automático salvo em "${res.slotName}".`, `Active save cleared! Automatic backup saved to "${res.slotName}".`)
+            : tr('Save ativo zerado para iniciar do zero!', 'Active save cleared to start fresh!'),
         )
       } catch (err) {
         showToast(String(err), true)
@@ -3308,13 +3315,13 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.saveSlots?.slots.find((slot) => !slot.name.startsWith('_auto_backup')) ??
         state.saveSlots?.slots[0]
       if (!latest) {
-        showToast('Nenhum checkpoint encontrado ainda.', true)
+        showToast(tr('Nenhum checkpoint encontrado ainda.', 'No checkpoint found yet.'), true)
         return
       }
       if (latest.hasConfig) {
         state.pendingSaveAction = {
           kind: 'restore-latest',
-          title: `Restaurar "${latest.name}"`,
+          title: tr(`Restaurar "${latest.name}"`, `Restore "${latest.name}"`),
           slotName: latest.name,
           configFiles: ['settings.ini', 'bindings.ini', 'launcher-config.json'],
           includeConfig: false,
@@ -3328,7 +3335,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           restoreConfig: false,
         })
         state.saveSlots = res.payload
-        showToast(`Checkpoint "${res.slotName}" restaurado (backup automático salvo).`)
+        showToast(tr(`Checkpoint "${res.slotName}" restaurado (backup automático salvo).`, `Checkpoint "${res.slotName}" restored (automatic backup saved).`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3337,10 +3344,10 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'export-save-zip': {
       const slotName = id || null
-      const defaultName = slotName ? `reMono-save-${slotName}.zip` : 'reMono-save-atual.zip'
+      const defaultName = slotName ? `reMono-save-${slotName}.zip` : 'reMono-save-current.zip'
       const outZip = await saveDialog({
         defaultPath: defaultName,
-        filters: [{ name: 'Arquivo ZIP', extensions: ['zip'] }],
+        filters: [{ name: tr('Arquivo ZIP', 'ZIP Archive'), extensions: ['zip'] }],
       })
       if (!outZip) return
       try {
@@ -3352,7 +3359,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         })
         const cfgNote =
           rep.configFiles.length > 0 ? ` + config (${rep.configFiles.join(', ')})` : ''
-        showToast(`Save exportado (${rep.saveFiles} arq${cfgNote}) em ${outZip}`)
+        showToast(tr(`Save exportado (${rep.saveFiles} arq${cfgNote}) em ${outZip}`, `Save exported (${rep.saveFiles} file(s)${cfgNote}) to ${outZip}`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3361,7 +3368,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'import-save-zip': {
       const picked = await openDialog({
         multiple: false,
-        filters: [{ name: 'Arquivo ZIP de Save', extensions: ['zip'] }],
+        filters: [{ name: tr('Arquivo ZIP de Save', 'Save ZIP Archive'), extensions: ['zip'] }],
       })
       if (typeof picked !== 'string') return
       try {
@@ -3369,7 +3376,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         if (info.hasConfig) {
           state.pendingSaveAction = {
             kind: 'import-zip',
-            title: 'Importar Save + Configurações (.zip)',
+            title: tr('Importar Save + Configurações (.zip)', 'Import Save + Settings (.zip)'),
             zipPath: picked,
             saveFiles: info.saveFiles,
             configFiles: info.configFiles,
@@ -3384,7 +3391,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           restoreConfig: false,
         })
         state.saveSlots = res.payload
-        showToast(`Save importado (${res.files} arquivo(s)) com backup automático do save anterior!`)
+        showToast(tr(`Save importado (${res.files} arquivo(s)) com backup automático do save anterior!`, `Save imported (${res.files} file(s)) with automatic backup of previous save!`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3528,8 +3535,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'export-settings-bundle': {
       const outZip = await saveDialog({
-        defaultPath: 'reMono-configuracoes.zip',
-        filters: [{ name: 'Pacote de Configurações ZIP', extensions: ['zip'] }],
+        defaultPath: 'reMono-settings.zip',
+        filters: [{ name: tr('Pacote de Configurações ZIP', 'Settings ZIP Bundle'), extensions: ['zip'] }],
       })
       if (!outZip) return
       try {
@@ -3538,7 +3545,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           config: state.config,
           outZip,
         })
-        showToast(`Configurações exportadas (${files.join(', ')}) em ${outZip}`)
+        showToast(tr(`Configurações exportadas (${files.join(', ')}) em ${outZip}`, `Settings exported (${files.join(', ')}) to ${outZip}`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3547,7 +3554,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'import-settings-bundle': {
       const picked = await openDialog({
         multiple: false,
-        filters: [{ name: 'Configurações reMono', extensions: ['zip', 'ini', 'json'] }],
+        filters: [{ name: tr('Configurações reMono', 'reMono Settings'), extensions: ['zip', 'ini', 'json'] }],
       })
       if (typeof picked !== 'string') return
       try {
@@ -3560,7 +3567,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         state.settings = await invoke<Values>('load_settings', {
           dataDir: state.config.paths.dataDir,
         }).catch(() => state.settings)
-        showToast(`Configurações importadas (${applied.join(', ')}) com sucesso!`)
+        showToast(tr(`Configurações importadas (${applied.join(', ')}) com sucesso!`, `Settings imported (${applied.join(', ')}) successfully!`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3577,7 +3584,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           name,
         })
         if (input) input.value = ''
-        showToast(`Backup "${name}" criado (save + configurações)!`)
+        showToast(tr(`Backup "${name}" criado (save + configurações)!`, `Backup "${name}" created (save + settings)!`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3589,7 +3596,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       if (slot?.hasConfig) {
         state.pendingSaveAction = {
           kind: 'restore-slot',
-          title: `Restaurar "${id}"`,
+          title: tr(`Restaurar "${id}"`, `Restore "${id}"`),
           slotName: id,
           configFiles: ['settings.ini', 'bindings.ini', 'launcher-config.json'],
           includeConfig: false,
@@ -3604,7 +3611,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
           restoreConfig: false,
         })
         state.saveSlots = res.payload
-        showToast(`Slot "${id}" restaurado (backup automático do anterior salvo).`)
+        showToast(tr(`Slot "${id}" restaurado (backup automático do anterior salvo).`, `Slot "${id}" restored (automatic backup of previous save created).`))
       } catch (err) {
         showToast(String(err), true)
       }
@@ -3619,7 +3626,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
         id,
         title: `Save: ${id}`,
         detail: slot
-          ? `${slot.kind} · ${fmtNum(slot.files)} arquivo(s) · ${fmtBytes(slot.sizeBytes)}`
+          ? `${slot.kind} · ${fmtNum(slot.files)} ${lang === 'en' ? 'file(s)' : 'arquivo(s)'} · ${fmtBytes(slot.sizeBytes)}`
           : lang === 'en'
             ? 'Save backup slot'
             : 'Slot de backup de save',
@@ -3766,8 +3773,8 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
       scheduleSaveConfig()
       showToast(
         n === 0
-          ? 'Backup automático ao fechar o jogo desativado.'
-          : `Backup automático configurado para manter os últimos ${n} saves.`,
+          ? tr('Backup automático ao fechar o jogo desativado.', 'Automatic backup on game exit disabled.')
+          : tr(`Backup automático configurado para manter os últimos ${n} saves.`, `Automatic backup set to keep the last ${n} saves.`),
       )
       render()
       return
@@ -3779,7 +3786,7 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
       const n = el.value.trim() === '' ? null : Number(el.value)
       if ((el instanceof HTMLInputElement && !el.validity.valid) || (n !== null && (!Number.isSafeInteger(n) || n <= 0))) {
         el.value = String(state.config.launch[field] ?? '')
-        showToast('Informe um número inteiro positivo em MiB ou deixe em branco.', true)
+        showToast(tr('Informe um número inteiro positivo em MiB ou deixe em branco.', 'Enter a positive integer in MiB or leave blank.'), true)
         return
       }
       state.config.launch[field] = n
@@ -3963,7 +3970,7 @@ window.addEventListener(
     if (token) {
       void commitCapturedToken(token)
     } else {
-      showToast(`Tecla "${ev.code}" não suportada pelo jogo.`, true)
+      showToast(tr(`Tecla "${ev.code}" não suportada pelo jogo.`, `Key "${ev.code}" is not supported by the game.`), true)
     }
   },
   true,
@@ -4236,8 +4243,22 @@ async function init(): Promise<void> {
   void refreshMods(true)
   void refreshPcChecks(true)
   void checkUpdates(true)
+
+  // Gentle background update check every 30 minutes while the launcher stays open & idle.
+  window.setInterval(() => {
+    if (
+      state.processStatus?.active ||
+      state.shaderProgress?.active ||
+      state.updateProgress ||
+      state.checkingUpdate ||
+      state.updateInfo?.updateAvailable
+    ) {
+      return
+    }
+    void checkUpdates(true)
+  }, 30 * 60 * 1000)
 }
 
 void init().catch((err) => {
-  root.innerHTML = `<div style="padding:24px;color:#fb7185;font-family:monospace">Erro fatal ao iniciar reMono Launcher: ${String(err)}</div>`
+  root.innerHTML = `<div style="padding:24px;color:#fb7185;font-family:monospace">Fatal error starting reMono Launcher: ${String(err)}</div>`
 })

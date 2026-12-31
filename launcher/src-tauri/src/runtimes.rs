@@ -200,8 +200,8 @@ const PACKAGES: &[Package] = &[
     #[cfg(windows)]
     Package {
         id: "dlss-nr",
-        title: "DLSS 5 Neural Rendering 310.9.16 (RTX 50 · Assinado NVIDIA)",
-        detail: "Opcional/Experimental (~745 MB). Renderização Neural DLSS 5 via NGX assinado pela NVIDIA (GeForce RTX 50).",
+        title: "DLSS 5 Neural Rendering 310.9.16 (RTX 50 · NVIDIA Signed)",
+        detail: "Optional/Experimental (~745 MB). DLSS 5 Neural Rendering via NVIDIA-signed NGX (GeForce RTX 50).",
         folder: "dlss",
         source: NR_ARCHIVE,
         members: &[Member::new(
@@ -214,7 +214,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-nr-compat",
         title: "DLSS 5 Neural Rendering 310.9.16 (RTX 20/30/40 · openNR)",
-        detail: "Opcional/Experimental (~745 MB). Backend openNR verificado por SHA-256 fora do caminho NGX (GeForce RTX 20/30/40).",
+        detail: "Optional/Experimental (~745 MB). SHA-256-verified openNR backend outside the NGX path (GeForce RTX 20/30/40).",
         folder: "dlss-nr-compat",
         source: NR_ARCHIVE,
         members: &[Member::new(
