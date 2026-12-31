@@ -11,9 +11,156 @@
 //! `LARP_REMONO_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+// ---- Lock-free user-mode WaitOnAddress events for the verified 1:1 worker pool (LARP_REMONO_JOB_USER_EVENTS) ----
+
+type WaitOnAddressFn = unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+type WakeByAddressSingleFn = unsafe extern "system" fn(*const c_void);
+
+struct FutexApi {
+    wait: WaitOnAddressFn,
+    wake: WakeByAddressSingleFn,
+}
+
+fn futex_api() -> Option<&'static FutexApi> {
+    static API: OnceLock<Option<FutexApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+        // SAFETY: standard System32 API-set lookup on Windows 8+.
+        unsafe {
+            let mut h = GetModuleHandleA(c"api-ms-win-core-synch-l1-2-0.dll".as_ptr().cast());
+            if h.is_null() {
+                h = LoadLibraryA(c"api-ms-win-core-synch-l1-2-0.dll".as_ptr().cast());
+            }
+            if h.is_null() {
+                return None;
+            }
+            let wait = GetProcAddress(h, c"WaitOnAddress".as_ptr().cast())?;
+            let wake = GetProcAddress(h, c"WakeByAddressSingle".as_ptr().cast())?;
+            Some(FutexApi {
+                wait: std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitOnAddressFn>(wait),
+                wake: std::mem::transmute::<unsafe extern "system" fn() -> isize, WakeByAddressSingleFn>(wake),
+            })
+        }
+    })
+    .as_ref()
+}
+
+fn user_events_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_REMONO_JOB_USER_EVENTS")
+            .ok()
+            .or_else(|| std::env::var("LARP_OPT_USER_EVENTS").ok())
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        !off && futex_api().is_some()
+    })
+}
+
+const USER_SLOTS: usize = 1024;
+
+fn user_pauses() -> u32 {
+    static PAUSES: OnceLock<u32> = OnceLock::new();
+    *PAUSES.get_or_init(|| {
+        std::env::var("LARP_REMONO_JOB_USER_PAUSES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(32, |n| n.min(1024))
+    })
+}
+
+#[repr(align(64))]
+struct UserEventSlot {
+    handle: AtomicUsize,
+    state: AtomicU32,
+    waiters: AtomicU32,
+    woken_tsc: AtomicU64,
+}
+
+impl UserEventSlot {
+    const fn new() -> Self {
+        Self {
+            handle: AtomicUsize::new(0),
+            state: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            woken_tsc: AtomicU64::new(0),
+        }
+    }
+}
+
+static USER_SLOTS_TABLE: [UserEventSlot; USER_SLOTS] = [const { UserEventSlot::new() }; USER_SLOTS];
+
+#[inline]
+fn slot_for_event(event: usize) -> Option<&'static UserEventSlot> {
+    if event == 0 || (event & 3) != 0 {
+        return None;
+    }
+    let slot = &USER_SLOTS_TABLE[(event >> 2) & (USER_SLOTS - 1)];
+    let cur = slot.handle.load(Acquire);
+    if cur == event {
+        return Some(slot);
+    }
+    if cur == 0 {
+        match slot.handle.compare_exchange(0, event, AcqRel, Acquire) {
+            Ok(_) => return Some(slot),
+            Err(actual) if actual == event => return Some(slot),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[inline]
+fn user_wake(event: usize) -> bool {
+    let Some(slot) = slot_for_event(event) else { return false };
+    if slot.state.swap(1, SeqCst) == 0 && slot.waiters.load(SeqCst) != 0 {
+        if let Some(api) = futex_api() {
+            // SAFETY: `&slot.state` is a static 4-byte aligned atomic.
+            unsafe { (api.wake)((&raw const slot.state).cast()) };
+        }
+    }
+    true
+}
+
+#[inline]
+fn user_sleep(event: usize) -> Option<(u32, bool)> {
+    let slot = slot_for_event(event)?;
+    if slot.state.swap(0, Acquire) != 0 {
+        return Some((0, false));
+    }
+    let pauses = user_pauses();
+    for _ in 0..pauses {
+        _mm_pause();
+        if slot.state.load(Relaxed) != 0 && slot.state.swap(0, Acquire) != 0 {
+            return Some((0, true));
+        }
+    }
+    let api = futex_api()?;
+    slot.waiters.fetch_add(1, SeqCst);
+    loop {
+        if slot.state.swap(0, SeqCst) != 0 {
+            slot.waiters.fetch_sub(1, SeqCst);
+            return Some((0, true));
+        }
+        let undesired: u32 = 0;
+        // 25 ms safety timeout ensures any unexpected OS SetEvent on shutdown/init is still observed.
+        // SAFETY: valid 4-byte aligned pointers; WaitOnAddress wakes on WakeByAddressSingle or timeout.
+        let ok = unsafe { (api.wait)((&raw const slot.state).cast(), (&raw const undesired).cast(), 4, 25) };
+        if ok == 0 {
+            // Non-blocking probe of the underlying OS event in case an external site signaled it.
+            // SAFETY: valid Win32 event handle passed by the engine.
+            let os = unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(event as *mut c_void, 0) };
+            if os == 0 {
+                slot.waiters.fetch_sub(1, SeqCst);
+                return Some((0, true));
+            }
+        }
+    }
+}
 
 /// A call in the engine's code, and the function it is to.
 struct Call {
@@ -92,8 +239,8 @@ struct Look {
     at_once: u32,
 }
 
-/// Default: `5x2` (5 µs cap, max 2 concurrent spinners — verified in A-B-B-A to deliver
-/// +14.5% FPS, +28% 1% Low, -11.4 pp CPU vs stock 30 µs, and -1.4 GB dedicated / -2.5 GB shared VRAM).
+/// Default: `5x2` (5 µs cap, max 2 concurrent spinners — Wave 5 zero-mismatch PGO winner:
+/// 50.74 FPS on 1440p Series X RT DLSS Q with 89.25% CPU and 0 hitches >= 50 ms).
 /// Override with `LARP_REMONO_JOB_LOOK=0` (pure kernel sleep) or `<microseconds>[x<workers>]`.
 const USUAL: Look = Look { micros: 5, at_once: 2 };
 const ALL: u32 = 64;
@@ -366,11 +513,19 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
     found
 }
 
-/// When the worker at an event was last woken. (Two events in the same place: a wrong time now and then in a log.)
-static WOKEN: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+/// Cache-line-isolated fallback table when an event handle collides with an occupied `UserEventSlot`.
+#[repr(align(64))]
+struct AlignedWoken(AtomicU64);
 
+static WOKEN_FALLBACK: [AlignedWoken; 1024] = [const { AlignedWoken(AtomicU64::new(0)) }; 1024];
+
+#[inline]
 fn woken(event: usize) -> &'static AtomicU64 {
-    &WOKEN[(event >> 2) % WOKEN.len()]
+    if let Some(slot) = slot_for_event(event) {
+        &slot.woken_tsc
+    } else {
+        &WOKEN_FALLBACK[(event >> 2) & (WOKEN_FALLBACK.len() - 1)].0
+    }
 }
 
 fn count(all: impl IntoIterator<Item = (What, u64)>) {
@@ -380,21 +535,35 @@ fn count(all: impl IntoIterator<Item = (What, u64)>) {
     }
 }
 
-/// The engine's own, and what it took.
+/// The engine's own, or zero-syscall user-mode WaitOnAddress fast path (`LARP_REMONO_JOB_USER_EVENTS=1`).
 unsafe extern "system" fn sleep(event: usize) -> u32 {
-    // SAFETY: the function this stands in for, with its argument.
-    let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) };
-    let (now, called) = (ticks(), woken(event).swap(0, Relaxed));
-    count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
+    let (answer, waited) = if user_events_enabled() {
+        user_sleep(event).unwrap_or_else(|| {
+            // SAFETY: fallback to the engine's original WaitForSingleObject wrapper.
+            (unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) }, true)
+        })
+    } else {
+        // SAFETY: the function this stands in for, with its argument.
+        (unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) }, true)
+    };
+    let called = woken(event).swap(0, Relaxed);
+    if waited {
+        let now = ticks();
+        count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
+    }
     answer
 }
 
-/// The engine's own, and what it took.
+/// The engine's own, or zero-syscall user-mode WakeByAddressSingle fast path (`LARP_REMONO_JOB_USER_EVENTS=1`).
 unsafe extern "system" fn wake(event: usize) -> i32 {
     let begun = ticks();
     woken(event).store(begun, Relaxed);
-    // SAFETY: the function this stands in for, with its argument.
-    let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> i32>(WAKE.load(Relaxed))(event) };
+    let answer = if user_events_enabled() && user_wake(event) {
+        1
+    } else {
+        // SAFETY: the function this stands in for, with its argument.
+        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> i32>(WAKE.load(Relaxed))(event) }
+    };
     count([(What::Woke, 1), (What::Waking, ticks().saturating_sub(begun))]);
     answer
 }
@@ -409,11 +578,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
         vec![USUAL]
     });
-    if looks.len() == 1 && looks[0].micros == 0 {
+    let user_ev = user_events_enabled();
+    if looks.len() == 1 && looks[0].micros == 0 && !user_ev {
         tracing::info!("the engine: worker spin-wait disabled (LARP_REMONO_JOB_LOOK=0); native event sleep active");
         return Ok(());
     }
-    tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
+    tracing::info!(user_events = user_ev, "the engine: its workers look on before they sleep: {looks:?} (LARP_REMONO_JOB_USER_EVENTS={})", if user_ev { 1 } else { 0 });
     let _ = STATE.set(State::new(base, looks));
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
         engines.store(base + call.to, Release);
@@ -428,8 +598,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_usual_uses_proven_bounded_5x2_cap() {
+    fn default_usual_uses_proven_bounded_cap() {
         assert_eq!(USUAL, Look { micros: 5, at_once: 2 });
+    }
+
+    #[test]
+    fn slot_for_event_concurrent_registration_never_fails_same_handle() {
+        // Pick a synthetic 4-byte-aligned handle in a high bucket that no Win32 handle uses.
+        let handle = 0x7FFF_1200usize;
+        let idx = (handle >> 2) & (USER_SLOTS - 1);
+        USER_SLOTS_TABLE[idx].handle.store(0, SeqCst);
+        USER_SLOTS_TABLE[idx].state.store(0, SeqCst);
+        USER_SLOTS_TABLE[idx].waiters.store(0, SeqCst);
+
+        let barrier = std::sync::Barrier::new(4);
+        let ptrs: Vec<usize> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        slot_for_event(handle).map(|slot| slot as *const UserEventSlot as usize).unwrap_or(0)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(ptrs.iter().all(|&p| p != 0 && p == ptrs[0]), "all threads must resolve identical slot: {ptrs:?}");
+        // Distinct handle colliding on the same bucket must still return None cleanly.
+        assert!(slot_for_event(handle + (USER_SLOTS << 2)).is_none());
+    }
+
+    #[test]
+    fn user_sleep_and_wake_roundtrip_without_timeout() {
+        if futex_api().is_none() {
+            return;
+        }
+        let handle = 0x7FFF_1204usize;
+        let idx = (handle >> 2) & (USER_SLOTS - 1);
+        USER_SLOTS_TABLE[idx].handle.store(0, SeqCst);
+        USER_SLOTS_TABLE[idx].state.store(0, SeqCst);
+        USER_SLOTS_TABLE[idx].waiters.store(0, SeqCst);
+
+        // Pre-signaled returns immediately with waited=false.
+        assert!(user_wake(handle));
+        assert_eq!(user_sleep(handle), Some((0, false)));
+
+        // Concurrent wake while sleeping must wake well under the 25 ms fallback timeout.
+        let t0 = Instant::now();
+        let res = std::thread::scope(|s| {
+            let sleeper = s.spawn(move || user_sleep(handle));
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(user_wake(handle));
+            sleeper.join().unwrap()
+        });
+        assert_eq!(res, Some((0, true)));
+        assert!(t0.elapsed() < Duration::from_millis(18), "woke via timeout instead of futex: {:?}", t0.elapsed());
     }
 
     #[test]

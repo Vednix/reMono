@@ -301,6 +301,15 @@ impl State {
     }
 
     fn name(&self, kind: usize) -> String {
+        match kind {
+            240 => return "lighting A1".to_string(),
+            241 => return "lighting A2".to_string(),
+            242 => return "lighting B".to_string(),
+            243 => return "lighting C".to_string(),
+            244 => return "scene, water A".to_string(),
+            245 => return "scene, water B".to_string(),
+            _ => {}
+        }
         self.names.iter().find(|(id, _)| *id as usize == kind).map_or_else(|| format!("job {kind}"), |(_, name)| name.to_string())
     }
 
@@ -331,6 +340,27 @@ impl State {
         ))
     }
 }
+
+    /// Microseconds elapsed since the current frame's first recording job was queued.
+    pub(crate) fn since_begins_us() -> u32 {
+        STATE.get().map_or(0, State::now)
+    }
+
+    /// Snapshot of `(recording_done_us, elapsed_since_begins_us)` for the frame currently ending.
+    pub(crate) fn frame_timing_snapshot() -> (u32, u32) {
+        STATE.get().map_or((0, 0), |s| (s.last.load(Relaxed) / 256, s.now()))
+    }
+
+    /// Feeds per-job timing into `order`'s log tally and breakdown metrics when `phase_split`
+    /// owns subrender scheduling (using virtual kind IDs `240..=245` for split sub-phases).
+    pub(super) fn note_split_job_done(kind: usize, began_us: u32, ended_us: u32) {
+        let Some(s) = STATE.get() else { return };
+        let slot = kind.min(KINDS - 1);
+        let k = &s.kinds[slot];
+        k.begins.store(average(k.begins.load(Relaxed), began_us.max(1)), Relaxed);
+        k.takes.store(average(k.takes.load(Relaxed), ended_us.saturating_sub(began_us).max(1)), Relaxed);
+        s.last.fetch_max(ended_us.min(u32::MAX / 256) * 256 + slot as u32, Relaxed);
+    }
 
 /// How the recording of the frames since the last time went, for the log.
 pub(crate) fn line() -> Option<String> {
@@ -381,6 +411,18 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let to = i32::from_le_bytes(ring.take.bytes[1..].try_into().expect("four bytes"));
     let lock = (base + ring.take.rva + 5).wrapping_add_signed(to as isize);
     let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on));
+    if on && super::phase_split::wanted() && let Some(workers) = super::threads::installed_workers() {
+        super::phase_split::install(crate::title::BUILD, super::known(hooks.subrender, WHAT)?, base, workers);
+        if super::phase_split::active() {
+            // Keep `task_init` hooked so frame-begin timestamps, job counts, `recording:` logs,
+            // and `LARP_REMONO_FRAME_BREAKDOWN` remain active alongside the split scheduler.
+            unsafe {
+                super::before(base, &ring.task_init, made as *const () as usize, &MADE, WHAT)?;
+            }
+            tracing::info!("the engine: parallel phase-split scheduler active ({workers} workers)");
+            return Ok(());
+        }
+    }
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;

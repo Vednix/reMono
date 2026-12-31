@@ -9,15 +9,19 @@
 //! So a piece is opened by its address when it is new. Before anybody has it, there is nothing in it to lose.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device13, ID3D12Heap, ID3D12Pageable};
+use windows::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
 use windows::core::Interface;
 
-use super::memory::{PAGE, commit, range};
+use super::memory::{PAGE, commit, range, try_large_pages};
 use crate::d3d::err;
 use crate::render::slow::{self, On};
+
+static PIECES_LARGE_REJECTED: AtomicBool = AtomicBool::new(false);
 
 /// Whole pages of 64 KiB, and the heap they are for the card (none: there was no card when they were new). They stay as long as the process does.
 #[derive(Clone, Debug)]
@@ -48,6 +52,30 @@ pub(crate) fn around(address: usize) -> Option<Piece> {
 /// New memory in one piece, whole pages of 64 KiB. Its addresses begin on `align` (0: on such a page).
 pub(crate) fn new(bytes: usize, align: usize) -> Option<usize> {
     let bytes = bytes.next_multiple_of(PAGE);
+    // Try 2 MiB OS large pages for large title heaps (>= 16 MiB) to cut Zen 3 dTLB misses;
+    // if D3D12 OpenExistingHeapFromAddress1 rejects large pages on this OS/driver, release cleanly
+    // and fall back permanently to standard 4 KiB pages.
+    if bytes >= (16 << 20) && bytes.is_multiple_of(2 << 20) && !PIECES_LARGE_REJECTED.load(Relaxed)
+        && let Some(at) = try_large_pages(bytes, align)
+    {
+        let began = Instant::now();
+        let heap = match CARD.get() {
+            Some(card) => match opened(card, at, bytes) {
+                Ok(heap) => Some(heap),
+                Err(e) => {
+                    PIECES_LARGE_REJECTED.store(true, Relaxed);
+                    tracing::info!(bytes_mib = bytes >> 20, "reMono (LARP_REMONO_LARGE_PAGES): D3D12 OpenExistingHeap rejected 2 MiB piece ({e}); using 4 KiB pages for GPU-opened pieces");
+                    // SAFETY: allocation made above by `try_large_pages`, unused by anyone.
+                    let _ = unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+                    return range(bytes, align, false).filter(|&a| fill(a, bytes));
+                }
+            },
+            None => None,
+        };
+        slow::spent(On::Memory, began.elapsed());
+        PIECES.write().unwrap_or_else(PoisonError::into_inner).insert(at, Piece { from: at, to: at + bytes, heap });
+        return Some(at);
+    }
     range(bytes, align, false).filter(|&at| fill(at, bytes))
 }
 

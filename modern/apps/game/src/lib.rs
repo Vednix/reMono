@@ -29,12 +29,22 @@ pub unsafe extern "system" fn remono_start() {
 
 extern "system" fn begin() -> usize {
     std::hint::black_box(REMONO_BUILD_ID_MARKER);
+    const MI_OPTION_ALLOW_LARGE_OS_PAGES: i32 = 6;
     const GOES_BACK_AFTER: i32 = 15;
     const ONLY_WHEN_USED: i32 = 40;
+    const LOW_RAM_LIMIT: u64 = 20 << 30;
+    let large_pages = remono_pc::system::enable_large_pages_for_allocator();
+    let total_ram = remono_pc::system::total_physical_ram_bytes();
+    let low_ram = total_ram != 0 && total_ram <= LOW_RAM_LIMIT;
     // SAFETY: mimalloc v3 options set before any allocation.
     unsafe {
-        mi_option_set_default(GOES_BACK_AFTER, 200);
-        mi_option_set_default(ONLY_WHEN_USED, 1);
+        if large_pages {
+            mi_option_set_default(MI_OPTION_ALLOW_LARGE_OS_PAGES, 1);
+            mi_option_set_default(GOES_BACK_AFTER, 2000);
+        } else {
+            mi_option_set_default(GOES_BACK_AFTER, if low_ram { 10 } else { 200 });
+            mi_option_set_default(ONLY_WHEN_USED, 1);
+        }
     }
     remono_pc::start::begin()
 }

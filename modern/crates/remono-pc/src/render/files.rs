@@ -403,12 +403,20 @@ impl HostCache {
     }
 
     /// A snapshot found by [`Self::find`] was checked against the texture and restored.
-    fn found(&mut self, name: Name, key: &Key, bytes: u64) {
+    /// Under smart host-cache mode (`LARP_REMONO_HOST_CACHE_SMART=1`), immediately unlinks the now-duplicate
+    /// snapshot so GPU-visible Shared VRAM is not held redundantly for 30 s after restoration.
+    fn found(&mut self, name: Name, key: &Key, bytes: u64) -> Option<Arc<HostSnapshot>> {
         self.hits += 1;
         self.saved += bytes;
         host_cache::hit(bytes);
-        self.mark_resident(name, key);
+        let dropped = if host_cache::smart_auto_enabled() {
+            self.unlink((name, *key)).map(|e| e.snap)
+        } else {
+            self.mark_resident(name, key);
+            None
+        };
         self.publish();
+        dropped
     }
 
     fn unlink(&mut self, id: (Name, Key)) -> Option<HostEntry> {
@@ -724,6 +732,43 @@ fn reserve(room: u64) -> u64 {
     reserve_for(room, vram_headroom_enabled(), vram_headroom_override_bytes())
 }
 
+/// Whether the proactive multi-zone VRAM governor (`LARP_REMONO_VRAM_GOVERNOR`, opt-out `=0`) is active.
+/// Bounds cold unshown file-texture cache (`Store::kept`) so crossing multiple zones does not accumulate
+/// 6+ GiB of dead textures in VRAM and trigger WDDM PCIe spills into Shared VRAM.
+fn vram_governor_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REMONO_VRAM_GOVERNOR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Hard ceiling on unshown (`users == 0`) cached file textures for a given card DXGI `room`.
+/// Preserves up to 2.5 GiB on 16 GB cards (instant U-turns/zone revisits) while preventing 6+ GiB bloat.
+fn kept_cap_for(room: u64, governor_on: bool) -> u64 {
+    if !governor_on || room == 0 {
+        return u64::MAX;
+    }
+    (room / 4).clamp(512 << 20, 2560 << 20)
+}
+
+/// Extra safety headroom reserve applied in `Files::trim()` under `LARP_REMONO_VRAM_GOVERNOR`
+/// so cold textures yield well before Windows WDDM starts paging allocations over PCIe.
+fn governor_reserve_for(room: u64, governor_on: bool) -> u64 {
+    let base = reserve(room);
+    if !governor_on {
+        return base;
+    }
+    if room >= (12 << 30) {
+        base.max((room / 6).clamp(1920 << 20, 2560 << 20))
+    } else if room >= (7 << 30) {
+        base.max((room / 6).clamp(1024 << 20, 1408 << 20))
+    } else {
+        base
+    }
+}
+
 /// Target dedicated VRAM usage (`budget - reserve`), displayed in the F9 overlay matching Legacy `cardmem::figures().target()`.
 pub(crate) fn target_for(budget: u64) -> u64 {
     budget.saturating_sub(reserve(budget))
@@ -1025,7 +1070,69 @@ pub(crate) struct Files {
 }
 
 /// A sum of bytes, to see whether they changed.
+/// Uses 4-lane hardware SSE4.2 CRC32C when available (`LARP_REMONO_FAST_FILES_SUM=0` falls back to scalar).
+#[inline]
 fn sum(bytes: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static USE_CRC32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fast = *USE_CRC32.get_or_init(|| {
+            std::is_x86_feature_detected!("sse4.2")
+                && !std::env::var("LARP_REMONO_FAST_FILES_SUM")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        });
+        if fast {
+            // SAFETY: SSE4.2 verified above.
+            return unsafe { sum_crc32_x4(bytes) };
+        }
+    }
+    sum_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn sum_crc32_x4(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let len = bytes.len();
+    let mut c0 = len as u64 ^ 0x9e37_79b9_7f4a_7c15;
+    let mut c1 = 0x243f_6a88_85a3_08d3u64;
+    let mut c2 = 0x1319_8a2e_0370_7344u64;
+    let mut c3 = 0xa409_3822_299f_31d0u64;
+    let mut ptr = bytes.as_ptr();
+    let mut rem = len;
+    // SAFETY: pointer advances strictly within `bytes` bounds.
+    unsafe {
+        while rem >= 32 {
+            let w0 = ptr.cast::<u64>().read_unaligned();
+            let w1 = ptr.add(8).cast::<u64>().read_unaligned();
+            let w2 = ptr.add(16).cast::<u64>().read_unaligned();
+            let w3 = ptr.add(24).cast::<u64>().read_unaligned();
+            c0 = _mm_crc32_u64(c0, w0);
+            c1 = _mm_crc32_u64(c1, w1);
+            c2 = _mm_crc32_u64(c2, w2);
+            c3 = _mm_crc32_u64(c3, w3);
+            ptr = ptr.add(32);
+            rem -= 32;
+        }
+        while rem >= 8 {
+            c0 = _mm_crc32_u64(c0, ptr.cast::<u64>().read_unaligned());
+            ptr = ptr.add(8);
+            rem -= 8;
+        }
+        while rem > 0 {
+            c0 = u64::from(_mm_crc32_u8(c0 as u32, *ptr));
+            ptr = ptr.add(1);
+            rem -= 1;
+        }
+    }
+    let lo = (c0 ^ c1.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let hi = (c2 ^ c3.rotate_left(29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mix = lo ^ hi.rotate_left(31);
+    mix ^ (mix >> 33)
+}
+
+fn sum_scalar(bytes: &[u8]) -> u64 {
     const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
     let mix = |s: u64, w: &[u8]| (s ^ u64::from_le_bytes(w.try_into().expect("eight"))).wrapping_mul(ODD).rotate_left(29);
     let mut s = [bytes.len() as u64, 1, 2, 3];
@@ -1293,7 +1400,8 @@ impl Files {
                 self.counts.host_restores.fetch_add(1, Relaxed);
                 host_cache::restored();
                 if let Some(n) = c.name {
-                    store.host.found(n, &r.key, host_bytes);
+                    let dup = store.host.found(n, &r.key, host_bytes);
+                    drop(dup);
                 }
             }
             r.flying += 1;
@@ -1819,13 +1927,17 @@ impl Files {
             self.card.fetch_back(super::strayed::bytes(), used, self.card.given());
         }
         if let Some((room, _)) = budget {
+            host_cache::set_card_room(room);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
-                let (short, later) = (super::limit::SHORT + super::limit::more(), reserve(room) + super::limit::more());
+                let gov = vram_governor_enabled();
+                let (short, later) = (super::limit::SHORT + super::limit::more(), governor_reserve_for(room, gov) + super::limit::more());
                 tracing::info!(
-                    "PC renderer: the card's memory: it is short with less than {} MiB free of what Windows gives; textures nobody shows leave {} MiB",
+                    "PC renderer: the card's memory: it is short with less than {} MiB free of what Windows gives; textures nobody shows leave {} MiB (LARP_REMONO_VRAM_GOVERNOR={} kept_cap={} MiB)",
                     short >> 20,
-                    later >> 20
+                    later >> 20,
+                    if gov { 1 } else { 0 },
+                    if gov { kept_cap_for(room, true) >> 20 } else { 0 }
                 );
             });
         }
@@ -1846,9 +1958,12 @@ impl Files {
         books.store.host.trim(&mut released);
         let kept = books.store.kept_bytes;
         let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
+        let gov = vram_governor_enabled();
         let most = budget.map_or(UNTOLD, |(budget, used)| {
             let others = used.saturating_sub(spare + kept);
-            budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
+            let res = governor_reserve_for(budget, gov);
+            let by_budget = budget.saturating_sub(res).saturating_sub(others).saturating_sub(beside);
+            by_budget.min(kept_cap_for(budget, gov))
         });
         // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
         let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);

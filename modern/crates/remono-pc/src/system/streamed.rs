@@ -624,11 +624,19 @@ fn shrinks(now: bool, memory: Option<[u64; 2]>) -> bool {
     }
 }
 
-/// Once a second, with `LARP_REMONO_TEXTURES_SHRINK=1` (a test): [`shrinks`].
+/// Once a second, with `LARP_REMONO_TEXTURES_SHRINK=1` (or automatically on `<= 4,600 MiB` effective VRAM unless `=0`): [`shrinks`].
 fn shrink() {
     static WANTED: OnceLock<bool> = OnceLock::new();
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    if !*WANTED.get_or_init(|| std::env::var("LARP_REMONO_TEXTURES_SHRINK").is_ok_and(|v| v.trim() == "1")) {
+    let wanted = *WANTED.get_or_init(|| match std::env::var("LARP_REMONO_TEXTURES_SHRINK").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") | Some("no") => false,
+        Some("1") | Some("on") | Some("true") | Some("yes") => true,
+        _ => {
+            let eff = crate::render::limit::of(crate::render::card_memory());
+            eff != 0 && eff <= (4_600u64 << 20)
+        }
+    });
+    if !wanted {
         return;
     }
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);

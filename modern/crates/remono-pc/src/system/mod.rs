@@ -14,6 +14,16 @@ mod icon;
 mod imports;
 mod layouts;
 pub(crate) mod memory;
+
+/// Enables `SeLockMemoryPrivilege` early so `mimalloc` and pure-CPU title pools can use 2 MiB OS large pages.
+pub fn enable_large_pages_for_allocator() -> bool {
+    memory::enable_large_pages_for_allocator()
+}
+
+/// Host physical RAM in bytes.
+pub fn total_physical_ram_bytes() -> u64 {
+    memory::total_physical_ram_bytes()
+}
 mod movies;
 mod network;
 pub(crate) mod pieces;

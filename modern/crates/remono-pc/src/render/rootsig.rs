@@ -100,8 +100,35 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     slot_entries.dedup();
     let slot_ranges = ranges(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
+    let mut used_slots = 0u64;
+    let mut mark_slot = |slot: u8| {
+        if slot < 64 {
+            used_slots |= 1u64 << slot;
+        } else {
+            used_slots = u64::MAX;
+        }
+    };
+    for sp in &plans {
+        for v in &sp.raw_srvs { mark_slot(v.slot); }
+        for v in &sp.structures { mark_slot(v.slot); }
+        for v in &sp.cbvs { mark_slot(v.slot); }
+        for run in sp.srvs.iter().chain(&sp.uavs) {
+            for &(_, v) in &run.views { mark_slot(v.slot); }
+        }
+        for s in &sp.samplers {
+            if s.slot != 0xff { mark_slot(s.slot); }
+        }
+        if let Some(w) = &sp.words {
+            for &(_, src) in &w.from {
+                match src {
+                    super::plan::Source::Table { slot, .. } | super::plan::Source::Address { slot, .. } => mark_slot(slot),
+                    _ => {}
+                }
+            }
+        }
+    }
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, used_slots, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.

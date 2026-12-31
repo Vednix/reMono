@@ -240,6 +240,29 @@ fn format_fg_summary(fg_pill: Option<&str>, generator: &str, off_label: &str) ->
     format!("{generator} {mult}")
 }
 
+/// Computes estimated extra input latency (ms) introduced by Frame Generation
+/// pacing hold-back (`(M - 1) / M * native_ft_ms`) plus FG dispatch overhead.
+/// Returns `None` when FG is off (`fg_mult <= 1`) or frametime is non-positive.
+pub(crate) fn fg_extra_input_lag_ms(native_ft_ms: f32, fg_mult: u32, dispatch_ms: f32) -> Option<f32> {
+    if fg_mult <= 1 || !native_ft_ms.is_finite() || native_ft_ms <= 0.0 {
+        return None;
+    }
+    let k = (fg_mult - 1) as f32;
+    let m = fg_mult as f32;
+    let disp = if dispatch_ms.is_finite() && dispatch_ms >= 0.0 { dispatch_ms } else { 0.0 };
+    Some((k / m) * native_ft_ms + disp)
+}
+
+fn fg_latency_tone(lag_ms: f32) -> PerfTone {
+    if lag_ms < 25.0 {
+        PerfTone::Ok
+    } else if lag_ms < 45.0 {
+        PerfTone::Warn
+    } else {
+        PerfTone::Alert
+    }
+}
+
 fn format_rt_summary(rays: bool, rr_active: bool, rr_raw: bool, cfg: &settings::OverlayConfigSummary, pt: bool) -> String {
     if !rays {
         return if pt { "Desligado".into() } else { "Off".into() };
@@ -470,6 +493,7 @@ pub(super) struct Snapshot {
     pub(super) sys_mem: Option<sensors::SystemMemory>,
     pub(super) cap_fps: Option<f32>,
     pub(super) fg_each: u32,
+    pub(super) fg_dispatch_ms: f32,
     pub(super) gameplay_secs: u64,
     pub(super) gameplay_total_avg: Option<f64>,
     pub(super) submit_ms: Option<f32>,
@@ -642,6 +666,14 @@ impl Snapshot {
             }
             if fg_mult > 1 {
                 rows.push(prow("FPS AVG (With FG)", format!("{:.1} FPS", avg * f64::from(fg_mult)), PerfTone::Ok));
+                let native_ft_ms = if avg > 0.0 { (1000.0 / avg) as f32 } else { 0.0 };
+                if let Some(lag_ms) = fg_extra_input_lag_ms(native_ft_ms, fg_mult, self.fg_dispatch_ms) {
+                    rows.push(prow(
+                        tr("FG Latency", "Latência FG"),
+                        format!("+{lag_ms:.1} ms"),
+                        fg_latency_tone(lag_ms),
+                    ));
+                }
             }
         } else {
             rows.push(prow("FPS Native AVG", "-".to_owned(), PerfTone::Muted));
@@ -997,6 +1029,15 @@ impl Snapshot {
                 }
                 advanced.push(prow(tr("Frames > 50 ms", "Quadros > 50 ms"), hitches.to_string(), if hitches > 0 { PerfTone::Warn } else { PerfTone::Ok }));
                 advanced.push(prow(tr("Held 30 / 60 FPS", "Meta 30 / 60 FPS"), format!("{:.0}% / {:.0}%", held(30.0), held(60.0)), PerfTone::Accent));
+                if fg_mult > 1
+                    && let Some(lag_ms) = fg_extra_input_lag_ms(median, fg_mult, self.fg_dispatch_ms)
+                {
+                    advanced.push(prow(
+                        tr("FG Latency", "Latência FG"),
+                        format!("+{lag_ms:.1} ms (disp {:.1})", self.fg_dispatch_ms),
+                        fg_latency_tone(lag_ms),
+                    ));
+                }
             }
         }
 
@@ -1102,6 +1143,7 @@ impl Overlay {
             sys_mem: sensors::system_memory(),
             cap_fps: render::frames::most().map(|c| c as f32),
             fg_each: render::generate::to_a_frame(),
+            fg_dispatch_ms: render::generate::last_dispatch_ms(),
             gameplay_secs: render::frames::gameplay_secs(),
             gameplay_total_avg: render::frames::gameplay_total_avg(),
             submit_ms: self.submit_ms,

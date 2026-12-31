@@ -1058,6 +1058,7 @@ pub(super) fn before_present(shows: &Shows) {
     s.kept.push((inputs.copies.clone(), shows.plain.cloned(), shows.field.cloned()));
     let over = s.kept.len().saturating_sub(KEPT);
     s.kept.drain(..over);
+    let t_sl = Instant::now();
     let said = (|| {
         if shows.frame == 0 {
             return Err("Reflex is not on, and it needs that".to_owned());
@@ -1100,6 +1101,7 @@ pub(super) fn before_present(shows: &Shows) {
     let switched = s.switch(f, wanted, shows.size, said.as_ref().err().map_or("", String::as_str));
     if s.on {
         s.earlier = Some((view, sizes));
+        generate::note_dispatch_us(t_sl.elapsed().as_micros().min(u32::MAX as u128) as u32);
     }
     if let Err(why) = said.and(switched) {
         s.trouble(&why);

@@ -276,8 +276,9 @@ impl Pack {
             return more.program(hash, stage);
         }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
+        let bindings_raw = &self.map.bytes()[entry.at..entry.at + entry.bindings];
         let bindings = entry.read.get_or_init(|| {
-            let read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
+            let read = Bindings::read(bindings_raw)?;
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         });
@@ -288,7 +289,13 @@ impl Pack {
         let code = self.other(hash, stage).unwrap_or_else(|| {
             let code = self.code(entry);
             // (The newer ones are all of the usual form: in the place of a raw one it would be as if nobody had asked for that.)
-            match super::renewed::of(hash, stage, &code).filter(|_| !self.is_raw) {
+            let newer = if self.is_raw {
+                None
+            } else {
+                super::renewed::of(hash, stage, &code)
+                    .or_else(|| super::native_opt::of(hash, stage, bindings_raw, &code))
+            };
+            match newer {
                 Some(newer) => Code { map: Arc::new(Map::ours(newer)), at: 0, len: newer.len() },
                 None => code,
             }

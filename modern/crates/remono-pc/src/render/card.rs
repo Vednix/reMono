@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
-use super::{crash, crawl, cvv, driver_profile, limit, renewed, sampler_places, streamline};
+use super::{crash, crawl, cvv, driver_profile, governor, limit, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -145,6 +145,7 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
+    pub(super) uma: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
     /// The same, met by a pipeline each ([`sampler_places::meet`]): kept for the same reason, and never let go.
@@ -177,12 +178,14 @@ static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
+    let mem = memory_used();
+    governor::frame(Instant::now(), mem);
     IS_SHORT.store(memory_to_fill().is_some_and(|[used, room]| used + limit::SHORT > room), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
-    IS_SHORT.load(Relaxed)
+    IS_SHORT.load(Relaxed) || governor::tight()
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.
@@ -191,7 +194,7 @@ const KEPT: Duration = Duration::from_secs(5);
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    short() || since.elapsed() >= KEPT
+    short() || governor::urgent() || since.elapsed() >= KEPT
 }
 
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
@@ -214,7 +217,8 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     let strayed = super::strayed::bytes();
     let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) };
-    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
+    let wddm = governor::line().map_or(String::new(), |l| format!("; {l}"));
+    format!("{} of {} MiB on the card, {} beside it{moved}{wddm}", used >> 20, room >> 20, beside >> 20)
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
@@ -470,7 +474,8 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers, _met: met });
+        let uma = unsafe { asked::<D3D12_FEATURE_DATA_ARCHITECTURE>(&device, D3D12_FEATURE_ARCHITECTURE) }.UMA.as_bool();
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, uma, _samplers: samplers, _met: met });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

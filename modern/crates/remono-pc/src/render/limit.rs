@@ -53,7 +53,7 @@ pub(crate) fn of(bytes: u64) -> u64 {
 /// short sooner by that ([`SHORT`]), and textures nobody shows leave as much more (`files.rs`). (What Windows gives is no promise. Close to it Windows
 /// first puts away memory of ours or of other programs, and whoever makes a heap waits for that, up to 126 ms.)
 pub(super) fn room(bytes: u64) -> u64 {
-    of(bytes.saturating_sub(more()))
+    of(bytes.saturating_sub(more())).min(super::governor::target())
 }
 
 /// What `LARP_CARD_RESERVE_MB` asks for beyond [`SHORT`].
@@ -76,7 +76,7 @@ fn beyond(said: &str) -> Option<u64> {
 
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
-    let line = room.saturating_sub((room / 10).max(FREE));
+    let line = room.saturating_sub((room / 10).max(FREE)).min(super::governor::target());
     line as i64 - used as i64
 }
 

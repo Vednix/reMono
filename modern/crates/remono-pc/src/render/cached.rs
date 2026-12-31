@@ -718,11 +718,31 @@ unsafe fn send(from: *const u8, to: *mut u8, bytes: usize) {
 /// As [`send_wc`], with `to` aligned to [`LINE`] and `bytes` a multiple of [`LINE`].
 #[target_feature(enable = "avx")]
 unsafe fn lines_of(from: *const u8, to: *mut u8, bytes: usize) {
-    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256};
-    for at in (0..bytes).step_by(LINE) {
-        // SAFETY: the caller's.
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch, _mm256_loadu_si256, _mm256_stream_si256};
+    let mut at = 0usize;
+    let body = bytes & !(2 * LINE - 1);
+    while at < body {
+        // SAFETY: the caller's; `at + 128 <= bytes` and `to` is 64-byte aligned.
         unsafe {
-            let (a, b) = (_mm256_loadu_si256(from.add(at).cast()), _mm256_loadu_si256(from.add(at + 32).cast()));
+            if at + 512 < bytes {
+                _mm_prefetch(from.add(at + 512).cast(), _MM_HINT_T0);
+            }
+            let a = _mm256_loadu_si256(from.add(at).cast());
+            let b = _mm256_loadu_si256(from.add(at + 32).cast());
+            let c = _mm256_loadu_si256(from.add(at + 64).cast());
+            let d = _mm256_loadu_si256(from.add(at + 96).cast());
+            _mm256_stream_si256(to.add(at).cast(), a);
+            _mm256_stream_si256(to.add(at + 32).cast(), b);
+            _mm256_stream_si256(to.add(at + 64).cast(), c);
+            _mm256_stream_si256(to.add(at + 96).cast(), d);
+        }
+        at += 2 * LINE;
+    }
+    if at < bytes {
+        // SAFETY: the caller's; trailing 64-byte line.
+        unsafe {
+            let a = _mm256_loadu_si256(from.add(at).cast());
+            let b = _mm256_loadu_si256(from.add(at + 32).cast());
             _mm256_stream_si256(to.add(at).cast(), a);
             _mm256_stream_si256(to.add(at + 32).cast(), b);
         }

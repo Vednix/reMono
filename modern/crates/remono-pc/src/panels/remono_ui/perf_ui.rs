@@ -247,7 +247,7 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     let body_bottom = y.max(right_h);
     let footer_text = view.footer_note.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let footer_y = footer_text.map(|_| body_bottom + 5.0);
-    let design_h = (body_bottom + if footer_text.is_some() { 26.0 } else { 9.0 }).max(96.0);
+    let design_h = (body_bottom + if footer_text.is_some() { 29.0 } else { 9.0 }).max(96.0);
 
     let mut k = perf_scale(output_w, output_h, panel_percent, design_w, design_h);
     if wide {
@@ -633,12 +633,15 @@ pub(crate) fn render(view: &PerfView, output_w: u32, output_h: u32, panel_percen
     }
 
     if let (Some(fy), Some(note)) = (footer_y, footer_text) {
-        c.fill_rect(pad * k, (fy - 2.0) * k, (total_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.22);
-        c.fill_circle((pad + 3.5) * k, (fy + 8.5) * k, (2.6 * k).max(1.5), CYAN, 0.92);
+        let div_footer_y = fy - 2.0;
+        c.fill_rect(pad * k, div_footer_y * k, (total_w - pad * 2.0) * k, 1.0 * k, BORDER, 0.22);
+        // Vertically center both the accent dot and text ink halfway between the divider and card bottom.
+        let band_mid_y = (div_footer_y + 1.0 + design_h) * 0.5;
+        c.fill_circle((pad + 3.5) * k, band_mid_y * k, (2.6 * k).max(1.5), CYAN, 0.92);
         let note_x = (pad + 11.0) * k;
         let note_max_w = ((total_w - pad * 2.0 - 12.0) * k).max(40.0);
         let fit = Canvas::fit_text(Face::Ui, 11.2 * k, 600, note, note_max_w);
-        c.text_ui(Face::Ui, note_x, (fy + 2.5) * k, 11.2 * k, 600, FG_MUTED, 1.0, Align::Left, &fit);
+        c.text_ui_mid_y(Face::Ui, note_x, band_mid_y * k, 11.2 * k, 600, FG_MUTED, 1.0, Align::Left, &fit);
     }
 
     c.stroke_rounded_rect(0.0, 0.0, pw as f32, ph as f32, r_outer, (1.1 * k).max(1.0), BORDER, BORDER, 0.25);

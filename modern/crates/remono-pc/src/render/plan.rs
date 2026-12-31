@@ -163,6 +163,9 @@ pub struct Plan {
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
     pub stages: Vec<StagePlan>,
+    /// Bitmask of title root-parameter table slots (`0..64`) actually referenced by any stage of this pipeline.
+    /// Bit 63 (`u64::MAX`) conservatively covers any slot `>= 64`.
+    pub used_slots: u64,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
 }
@@ -173,6 +176,12 @@ impl Plan {
     pub fn entries_of(&self, slot: u8) -> &[(u8, u32)] {
         let (from, to) = range(&self.slot_ranges, slot);
         &self.slot_entries[from..to]
+    }
+
+    /// Whether any stage in this pipeline references the title table at root parameter `slot`.
+    #[inline(always)]
+    pub fn uses_slot(&self, slot: u8) -> bool {
+        slot >= 64 || (self.used_slots & (1u64 << slot)) != 0
     }
 }
 
@@ -211,7 +220,7 @@ mod tests {
     #[test]
     fn a_slots_entries_are_found_by_its_range() {
         let entries = [(1, 9), (2, 1), (2, 4)];
-        let plan = Plan { slot_entries: entries.to_vec(), slot_ranges: ranges(&entries), system: None, stages: Vec::new(), dwords: 0 };
+        let plan = Plan { slot_entries: entries.to_vec(), slot_ranges: ranges(&entries), system: None, stages: Vec::new(), used_slots: 0, dwords: 0 };
         assert!(plan.entries_of(0).is_empty());
         assert_eq!(plan.entries_of(1), &[(1, 9)][..]);
         assert_eq!(plan.entries_of(2), &[(2, 1), (2, 4)][..]);

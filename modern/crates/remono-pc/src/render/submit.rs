@@ -304,17 +304,23 @@ impl Submission {
         }
         let queue = &self.cards[which].queue;
         let began = Instant::now();
+        let profile = super::hooks::breakdown_enabled();
         // (If that fails the device is gone, and the next call says it.)
         if self.mapper.before(queue).unwrap_or(false) {
             g.behind |= super::work::MEMORY;
         }
+        let mapper_us = if profile { began.elapsed().as_micros() as u64 } else { 0 };
         let behind = std::mem::take(&mut g.behind);
         if which == 0 {
             super::lead::sent(g.signalled + 1);
             super::work::given(g.ran[g.ran.len().saturating_sub(g.group.len())..].iter().map(|(number, _)| *number), behind);
         }
+        let exec_began = profile.then(Instant::now);
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        if let Some(t) = exec_began {
+            super::hooks::note_submit_timing(mapper_us, t.elapsed().as_micros() as u64);
+        }
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
         g.group.clear();
         self.counts.calls[which].fetch_add(1, Relaxed);

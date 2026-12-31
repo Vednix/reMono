@@ -544,11 +544,19 @@ struct Table {
 }
 
 impl Table {
-    /// There is no table here. (Its memory stays for the next one: layouts with a table and without one take turns all the time.)
+    /// There is no table here. Resets in place (zero `drop_glue<Table>` churn on hot paths).
+    #[inline(always)]
     fn none(&mut self) {
+        if self.stamp == 0 && self.dirty && self.run == NONE && self.layout == 0 && self.ready == 0 {
+            return;
+        }
+        self.layout = 0;
+        self.ready = 0;
+        self.dirty = true;
+        self.run = NONE;
         self.cells.clear();
+        self.stamp = 0;
         self.words.clear();
-        *self = Table { dirty: true, run: NONE, cells: std::mem::take(&mut self.cells), words: std::mem::take(&mut self.words), ..Default::default() };
     }
 }
 
@@ -1790,9 +1798,13 @@ impl Recorder {
             self.r.why("a draw or dispatch without the engine's layout");
             return false;
         };
+        let plan = &made.plan;
         for i in 0..4 {
-            // SAFETY: the caller's.
-            unsafe { self.table(pipe, n, i, &roots) };
+            let (addr, slot) = roots.tables[i];
+            if addr != 0 && plan.uses_slot(slot) {
+                // SAFETY: the caller's.
+                unsafe { self.table(pipe, n, i, &roots) };
+            }
         }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
@@ -1805,7 +1817,6 @@ impl Recorder {
                 if n == 0 { list.SetGraphicsRootSignature(signature) } else { list.SetComputeRootSignature(signature) }
             }
         }
-        let plan = &made.plan;
         if let Some(param) = plan.system
             && !self.sets[n].system
         {
@@ -1820,7 +1831,7 @@ impl Recorder {
         true
     }
 
-    #[inline]
+    #[inline(always)]
     fn set(&mut self, list: &ID3D12GraphicsCommandList7, n: usize, param: u32, kind: Kind, value: u64) {
         let bit = 1u64 << param;
         let set = &mut self.sets[n];
@@ -1859,8 +1870,8 @@ impl Recorder {
         }
         (t.dirty, t.layout, t.ready) = (false, layout.address(), ready);
         t.words.clear();
-        t.cells.clear();
         if ready != 0 {
+            t.cells.clear();
             // SAFETY: variables of the engine's.
             let (first, delta) = unsafe { (get::<u64>(r.engine.views), get::<u64>(r.engine.views_delta)) };
             let slot = ready.wrapping_sub(delta).wrapping_sub(first) / 32;
@@ -1875,8 +1886,12 @@ impl Recorder {
         (t.run, t.stamp) = (NONE, 2 << 40 | self.stamps);
         // SAFETY: the caller's; a layout of the engine's.
         unsafe {
-            let size = layout.size();
-            t.cells.resize(size as usize, EMPTY);
+            let size = layout.size() as usize;
+            t.cells.truncate(size);
+            t.cells.fill(EMPTY);
+            if t.cells.len() < size {
+                t.cells.resize(size, EMPTY);
+            }
             if ready != 0 {
                 return;
             }
@@ -1894,6 +1909,7 @@ impl Recorder {
     }
 
     /// The persistent place of a record of the engine's, if it has one.
+    #[inline(always)]
     fn persistent(&self, record: u64) -> Option<u32> {
         // SAFETY: a variable of the engine's.
         let first = unsafe { get::<u64>(self.r.engine.views) };
@@ -1902,6 +1918,7 @@ impl Recorder {
     }
 
     /// The entry of a table, looked up.
+    #[inline(always)]
     unsafe fn cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
         let t = &self.tables[n][i];
         if t.run != NONE {
@@ -1979,7 +1996,7 @@ impl Recorder {
 
     /// The view in the slot is about to be read, by work that may be done only once: a texture that is on its way is waited for ([`Views::bring`]).
     /// (Entries a program names itself, nearly all of them the engine's own. What it looks up by numbers of its material comes when it comes.)
-    #[inline]
+    #[inline(always)]
     fn bring(&self, slot: u32) {
         if self.r.views.is_coming(slot) {
             self.r.views.bring(slot);
@@ -1987,7 +2004,7 @@ impl Recorder {
     }
 
     /// The slot with the view of an entry, made now if it is a draw's own.
-    #[inline]
+    #[inline(always)]
     unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
         // Ready tables are a run of persistent records: their slot is known without making a Cell
         // (which would also read the record and its card address, neither needed here).
@@ -2079,6 +2096,7 @@ impl Recorder {
     }
 
     /// The card's address of an entry's bytes (0: it has none).
+    #[inline(always)]
     unsafe fn bytes_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
         // Ready tables: only the slot's card address is needed, not a whole Cell.
         let run = self.tables[n][i].run;
@@ -2386,7 +2404,13 @@ impl Recorder {
                 self.set(list, n, s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
             }
             let Some(w) = &stage.words else { return };
-            let mut words = [0u32; 64];
+            let count = (w.count as usize).min(64);
+            let mut words_uninit = [std::mem::MaybeUninit::<u32>::uninit(); 64];
+            for x in &mut words_uninit[..count] {
+                x.write(0);
+            }
+            // SAFETY: `0..count` was just initialized to 0.
+            let words_buf = std::slice::from_raw_parts_mut(words_uninit.as_mut_ptr().cast::<u32>(), count);
             for &(i, from) in &w.from {
                 let word = match from {
                     Source::Constant { dword, .. } => ctx!(self, constants + 4 * dword as usize),
@@ -2411,11 +2435,11 @@ impl Recorder {
                         0
                     }
                 };
-                if let Some(to) = words.get_mut(i as usize) {
+                if let Some(to) = words_buf.get_mut(i as usize) {
                     *to = word;
                 }
             }
-            let words = &words[..(w.count as usize).min(64)];
+            let words: &[u32] = words_buf;
             match w.at {
                 WordsAt::Constants { param } => {
                     if self.sets[n].has(param, words) {
@@ -2466,7 +2490,6 @@ impl Recorder {
         }
     }
 
-    #[inline(never)]
     unsafe fn run_many(&mut self, n: usize, roots: &Roots, run: &Run) -> (u32, u32) {
         let r = self.shared();
         let shift = |v: &super::plan::TableView, slot: u32| if v.shift_index < 16 { r.views.shift(slot) << (2 * v.shift_index) } else { 0 };
@@ -2474,45 +2497,109 @@ impl Recorder {
         unsafe {
             /// Nearly all runs are shorter: those take no memory of the heap's.
             const SHORT: usize = 64;
-            let (mut few, mut many);
-            let from: &mut [u32] = if run.count as usize <= SHORT {
-                few = [NULL; SHORT];
-                &mut few[..run.count as usize]
+            let count = run.count as usize;
+            let (mut few_uninit, mut many);
+            let from: &mut [u32] = if count <= SHORT {
+                few_uninit = [std::mem::MaybeUninit::<u32>::uninit(); SHORT];
+                for x in &mut few_uninit[..count] {
+                    x.write(NULL);
+                }
+                // SAFETY: `0..count` was just initialized to `NULL`.
+                std::slice::from_raw_parts_mut(few_uninit.as_mut_ptr().cast::<u32>(), count)
             } else {
-                many = vec![NULL; run.count as usize];
+                many = vec![NULL; count];
                 &mut many
             };
             let mut shifts = 0;
-            for ((place, v), &is_half) in run.views.iter().zip(&run.is_half) {
-                let Some(i) = roots.table_at(v.slot) else { continue };
-                let mut slot = self.slot_of(n, i, v.entry);
-                self.bring(slot);
-                if is_half {
-                    let (twin, record) = (self.ring_slots(1), self.cell(n, i, v.entry).record);
-                    if record != 0 && r.views.twin(twin, record) {
-                        slot = twin;
+            let mut cached_slot = u8::MAX;
+            let mut cached_i: Option<usize> = None;
+            let has_half = run.is_half.iter().any(|&h| h);
+            if !has_half {
+                for (place, v) in &run.views {
+                    let i = if v.slot == cached_slot {
+                        let Some(i) = cached_i else { continue };
+                        i
+                    } else {
+                        cached_slot = v.slot;
+                        cached_i = roots.table_at(v.slot);
+                        let Some(i) = cached_i else { continue };
+                        i
+                    };
+                    let slot = self.slot_of(n, i, v.entry);
+                    self.bring(slot);
+                    if let Some(f) = from.get_mut(*place as usize) {
+                        *f = slot;
                     }
+                    shifts |= shift(v, slot);
                 }
-                if let Some(f) = from.get_mut(*place as usize) {
-                    *f = slot;
+            } else {
+                for ((place, v), &is_half) in run.views.iter().zip(&run.is_half) {
+                    let i = if v.slot == cached_slot {
+                        let Some(i) = cached_i else { continue };
+                        i
+                    } else {
+                        cached_slot = v.slot;
+                        cached_i = roots.table_at(v.slot);
+                        let Some(i) = cached_i else { continue };
+                        i
+                    };
+                    let mut slot = self.slot_of(n, i, v.entry);
+                    self.bring(slot);
+                    if is_half {
+                        let (twin, record) = (self.ring_slots(1), self.cell(n, i, v.entry).record);
+                        if record != 0 && r.views.twin(twin, record) {
+                            slot = twin;
+                        }
+                    }
+                    if let Some(f) = from.get_mut(*place as usize) {
+                        *f = slot;
+                    }
+                    shifts |= shift(v, slot);
                 }
-                shifts |= shift(v, slot);
             }
             if from.windows(2).all(|w| w[1] == w[0] + 1) {
                 self.tally.runs_in_place += 1;
                 return (from[0], shifts);
             }
-            if let Some(first) = self.copies.get(from) {
+            if !descriptor_run_cache_enabled() {
+                let first = self.ring_slots(run.count);
+                r.views.copy_run(first, from);
+                self.tally.runs += 1;
+                return (first, shifts);
+            }
+            // Read each slot's descriptor generation BEFORE `copy_run` with one Acquire fence
+            // after the loop (paired with `Views::bump_slot_gen`'s Release) so a mid-frame
+            // `arrived()` / `left()` update immediately misses stale NULL/evicted ring runs
+            // without a per-slot compiler barrier in the inner loop.
+            let mut version_tag = 0x517c_c1b7_2722_0a95u64;
+            for &slot in &*from {
+                let g = r.views.slot_gen(slot);
+                version_tag = (version_tag.rotate_left(7) ^ u64::from(g)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let hash = Rows::sum(from);
+            if let Some(first) = self.copies.get_hashed_tagged(hash, version_tag, from) {
                 self.tally.runs_again += 1;
                 return (first, shifts);
             }
             let first = self.ring_slots(run.count);
-            r.views.copy_run(first, &from);
+            r.views.copy_run(first, from);
             self.tally.runs += 1;
-            self.copies.insert(from, first);
+            self.copies.insert_hashed_tagged(hash, version_tag, from, first);
             (first, shifts)
         }
     }
+}
+
+/// Whether per-frame descriptor-run deduplication is active (`LARP_REMONO_DESCRIPTOR_RUN_CACHE=0` opts out).
+#[inline]
+fn descriptor_run_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REMONO_DESCRIPTOR_RUN_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// Counts why and gives nothing.

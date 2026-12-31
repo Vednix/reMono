@@ -6,7 +6,7 @@
 //! piece of work for a picture, and one that is drawn when it is to be seen comes late by what is left of that.
 //! A frame that has nothing to be made of (a menu, a film, a load), or nothing before it, is shown as if there were none of this.
 use std::sync::{Condvar, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::dlssg::{self, For};
 use super::super::even::Even;
@@ -322,6 +322,7 @@ impl State {
             Some(feature) => Ok(feature),
             None => Feature::new(&self.device, &list, made_for).map(Arc::new),
         };
+        let t_fg = Instant::now();
         let done = feature.as_ref().map_err(String::clone).and_then(|feature| {
             let field = field.as_ref().map(|f| &f.texture);
             let reads: Vec<_> = [&pictures.real, &inputs.copies.depth, &inputs.copies.vectors].into_iter().chain(field).collect();
@@ -347,6 +348,9 @@ impl State {
                 }
             }
         });
+        if done.is_ok() {
+            generate::note_dispatch_us(t_fg.elapsed().as_micros().min(u32::MAX as u128) as u32);
+        }
         let flight = &mut self.air.all[n];
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
         flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));

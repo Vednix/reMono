@@ -74,6 +74,14 @@ pub(crate) fn one_queue() -> bool {
     ONE_QUEUE.load(Ordering::Relaxed)
 }
 
+/// Active recording worker count when expanded beyond the build's five threads.
+pub(super) fn installed_workers() -> Option<usize> {
+    if !one_queue() {
+        return None;
+    }
+    LIVE.get().map(|live| BUILT + live.added.len())
+}
+
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
 fn element(by: By, k: usize, index: u8) -> usize {
@@ -116,7 +124,7 @@ impl Live {
 }
 
 const SHARDS: usize = 64;
-const TRACK_CACHE_LEN: usize = 256;
+const TRACK_CACHE_LEN: usize = 4096;
 const VIEW_CACHE_LEN: usize = 64;
 
 #[derive(Default)]
@@ -630,7 +638,13 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    if !super::phase_split::active() {
+        return original(list, b, c, d);
+    }
+    super::phase_split::begin(list);
+    let result = original(list, b, c, d);
+    super::phase_split::end();
+    result
 }
 
 /// The function of `reset` as it was.

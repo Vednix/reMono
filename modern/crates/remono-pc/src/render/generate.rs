@@ -69,6 +69,21 @@ const UNHEARD: [&str; 3] =
     ["DLSS is not to be had here", "AMD's library is not to be had here (`remono get-fsr` fetches it)", "Intel's library is not to be had here (`remono get-xess` fetches it)"];
 /// The library refuses pictures like the ones there are now.
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// Last measured FG evaluate/tag CPU dispatch time in microseconds (for F9 `Latência FG`).
+static LAST_DISPATCH_US: AtomicU32 = AtomicU32::new(0);
+
+/// Records the latest Frame Generation dispatch duration in microseconds.
+pub(super) fn note_dispatch_us(us: u32) {
+    LAST_DISPATCH_US.store(us, Relaxed);
+}
+
+/// Returns the latest Frame Generation dispatch duration in milliseconds (0.0 when idle).
+pub(crate) fn last_dispatch_ms() -> f32 {
+    if to_a_frame() == 0 {
+        return 0.0;
+    }
+    LAST_DISPATCH_US.load(Relaxed) as f32 / 1000.0
+}
 
 /// So many pictures to each of the engine's frames from its next present on (0: none).
 pub fn ask(count: u32) {

@@ -542,14 +542,16 @@ fn check_defender_exclusion(root: &Path, game_dir: &Path) -> Check {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-MpPreference).ExclusionPath -join \"`n\"",
+            "(Get-MpPreference).ExclusionPath | ForEach-Object { $_ }",
         ],
     )
     .unwrap_or_default();
+    // Windows 11 22H2-24H2 returns "N/A" for un-elevated queries of ExclusionPath;
+    // ignore any non-path placeholder so we fall back cleanly to our verified local stamp.
     let paths: Vec<String> = out
         .lines()
         .map(|l| l.trim().trim_end_matches('\\').to_ascii_lowercase())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && (l.contains(":\\") || l.starts_with("\\\\")))
         .collect();
     let root_norm = normalize_win_path(root);
     let game_norm = normalize_win_path(game_dir);
@@ -1752,19 +1754,22 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                    if ($LASTEXITCODE -ne 0) {{ throw ('secedit /export failed with exit code ' + $LASTEXITCODE) }}; \
                    $txt = Get-Content -Raw -Path $inf; \
                    $tok = '*{sid}'; \
+                   $acct = $env:USERNAME; \
                    if ($txt -match '(?m)^SeLockMemoryPrivilege\\s*=') {{ \
-                     if ($txt -notmatch [regex]::Escape($tok)) {{ \
-                       $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=\\s*.*)$', ('$1,' + $tok)); \
+                     if ($txt -notmatch ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(' + [regex]::Escape($tok) + '|\\b' + [regex]::Escape($acct) + '\\b)')) {{ \
+                       $txt = [regex]::Replace($txt, '(?m)^(SeLockMemoryPrivilege\\s*=\\s*[^\\r\\n]*)', ('$1,' + $tok)); \
                      }} \
+                   }} elseif ($txt -match '(?m)^\\[Privilege Rights\\]\\s*$') {{ \
+                     $txt = [regex]::Replace($txt, '(?m)^(\\[Privilege Rights\\][^\\r\\n]*)', (\"`$1`r`nSeLockMemoryPrivilege = \" + $tok)); \
                    }} else {{ \
-                     $txt = $txt + \"`r`nSeLockMemoryPrivilege = $tok`r`n\"; \
+                     $txt = \"[Privilege Rights]`r`nSeLockMemoryPrivilege = $tok`r`n\" + $txt; \
                    }}; \
                    Set-Content -Path $inf -Value $txt -Encoding Unicode; \
                    secedit /configure /db $sdb /cfg $inf /areas USER_RIGHTS | Out-Null; \
                    if ($LASTEXITCODE -ne 0) {{ throw ('secedit /configure failed with exit code ' + $LASTEXITCODE) }}; \
                    secedit /export /cfg $inf2 /areas USER_RIGHTS | Out-Null; \
                    $verify = Get-Content -Raw -Path $inf2; \
-                   if ($verify -notmatch ('(?m)^SeLockMemoryPrivilege\\s*=.*' + [regex]::Escape($tok))) {{ \
+                   if ($verify -notmatch ('(?mi)^SeLockMemoryPrivilege\\s*=[^\\r\\n]*(' + [regex]::Escape($tok) + '|\\b' + [regex]::Escape($acct) + '\\b)')) {{ \
                      throw 'SeLockMemoryPrivilege verification failed after secedit /configure'; \
                    }}; \
                  }} finally {{ \

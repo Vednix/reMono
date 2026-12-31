@@ -28,6 +28,17 @@ use super::slow::{self, On};
 use super::space::buffer_desc;
 use crate::d3d::err;
 
+/// Diagnostic toggle (`LARP_REMONO_DISABLE_COMPACT_MOVES=1`) that suppresses `Moves::Together`
+/// heap compaction while keeping eviction/spillover intact.
+fn compact_moves_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_REMONO_DISABLE_COMPACT_MOVES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Steps in which memory is dealt out: to textures whose finest level is small, and to all others.
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either, unless [`larger`] says otherwise. (A larger texture gets one of its own size.)
@@ -201,6 +212,48 @@ fn larger() -> u64 {
         bytes
     });
     *BYTES
+}
+
+fn larger_for(device: &ID3D12Device) -> u64 {
+    if let Ok(raw) = std::env::var("LARP_REMONO_RENDER_TEXTURE_HEAP") {
+        let bytes = said(Some(&raw));
+        tracing::info!("PC renderer: the files' larger textures lie in heaps of {} MiB (LARP_REMONO_RENDER_TEXTURE_HEAP)", bytes >> 20);
+        return bytes;
+    }
+    let compact_4gb_enabled = !std::env::var("LARP_REMONO_CARD_HEAP_16MB_4GB")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    if compact_4gb_enabled {
+        // SAFETY: plain DXGI local memory budget query for the active device LUID.
+        let eff_budget = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+                .ok()
+                .and_then(|a| {
+                    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).ok()?;
+                    Some(limit::of(info.Budget))
+                })
+        };
+        if let Some(budget) = eff_budget {
+            let bytes = if budget <= (3_800u64 << 20) {
+                8 << 20
+            } else if budget <= (5_600u64 << 20) {
+                16 << 20
+            } else {
+                HEAP[1]
+            };
+            if bytes != HEAP[1] {
+                tracing::info!(
+                    budget_mib = budget >> 20,
+                    heap_mib = bytes >> 20,
+                    "reMono (LARP_REMONO_CARD_HEAP_16MB_4GB): compact file-texture heaps active for low-VRAM GPU"
+                );
+                return bytes;
+            }
+        }
+    }
+    larger()
 }
 
 fn said(mib: Option<&str>) -> u64 {
@@ -818,7 +871,7 @@ impl Drop for Card {
 
 impl Card {
     pub(super) fn new(device: &ID3D12Device) -> Result<Arc<Card>, String> {
-        Card::with_heaps(device, [HEAP[0], larger()])
+        Card::with_heaps(device, [HEAP[0], larger_for(device)])
     }
 
     fn with_heaps(device: &ID3D12Device, size: [u64; 2]) -> Result<Arc<Card>, String> {
@@ -1075,6 +1128,9 @@ impl Card {
                 moves.extend(h.close().into_iter().map(|t| (t, Moves::Away(None))));
             }
             if turned {
+                continue;
+            }
+            if compact_moves_disabled() {
                 continue;
             }
             let most = if short { 3 } else { 1 } * usual;

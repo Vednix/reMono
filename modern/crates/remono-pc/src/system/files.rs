@@ -543,8 +543,12 @@ extern "system" fn first_in(name: *const u16, out: *mut WIN32_FIND_DATAW) -> HAN
     // SAFETY: the engine's text.
     let path = unsafe { wide(name) };
     if !is_kept(kept(), &path) {
-        // (It says the same to the player when its saves or photos lie somewhere else than we think: the log names the place.)
-        said(format_args!("the folder {path} could not be listed: {why}"));
+        if path.to_ascii_lowercase().contains("\\decorations\\") {
+            tracing::debug!("files: optional debug folder {path} not present: {why}");
+        } else {
+            // (It says the same to the player when its saves or photos lie somewhere else than we think: the log names the place.)
+            said(format_args!("the folder {path} could not be listed: {why}"));
+        }
         // SAFETY: the engine may ask for it.
         unsafe { SetLastError(why.raw_os_error().unwrap_or_default() as u32) };
         return found;

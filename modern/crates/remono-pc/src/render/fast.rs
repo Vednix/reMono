@@ -59,8 +59,8 @@ impl Hasher for Sum {
 /// Rows of numbers and one number for each: a map by such rows that takes no memory of the heap's for a row, as they come and go every frame.
 #[derive(Default)]
 pub(crate) struct Rows {
-    /// Where each row begins in `all`, how long it is, and its number, by its sum.
-    places: Map<u64, (u32, u32, u32)>,
+    /// Where each row begins in `all`, how long it is, its version tag, and its number, by its keyed sum.
+    places: Map<u64, (u32, u32, u64, u32)>,
     all: Vec<u32>,
 }
 
@@ -70,24 +70,79 @@ impl Rows {
         self.all.clear();
     }
 
+    #[inline]
     pub(crate) fn get(&self, row: &[u32]) -> Option<u32> {
-        let &(from, long, number) = self.places.get(&Self::sum(row))?;
-        // (Two rows of one sum: the later one is known.)
-        (self.all[from as usize..][..long as usize] == *row).then_some(number)
+        self.get_hashed(Self::sum(row), row)
     }
 
+    #[inline]
+    pub(crate) fn get_hashed(&self, hash: u64, row: &[u32]) -> Option<u32> {
+        self.get_hashed_tagged(hash, 0, row)
+    }
+
+    #[inline]
+    pub(crate) fn get_hashed_tagged(&self, hash: u64, tag: u64, row: &[u32]) -> Option<u32> {
+        let key = if tag == 0 { hash } else { hash ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) };
+        let &(from, long, saved_tag, number) = self.places.get(&key)?;
+        // (Two rows of one sum: the later one is known.)
+        (saved_tag == tag && self.all[from as usize..][..long as usize] == *row).then_some(number)
+    }
+
+    #[inline]
     pub(crate) fn insert(&mut self, row: &[u32], number: u32) {
-        self.places.insert(Self::sum(row), (self.all.len() as u32, row.len() as u32, number));
+        self.insert_hashed(Self::sum(row), row, number);
+    }
+
+    #[inline]
+    pub(crate) fn insert_hashed(&mut self, hash: u64, row: &[u32], number: u32) {
+        self.insert_hashed_tagged(hash, 0, row, number);
+    }
+
+    #[inline]
+    pub(crate) fn insert_hashed_tagged(&mut self, hash: u64, tag: u64, row: &[u32], number: u32) {
+        let key = if tag == 0 { hash } else { hash ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) };
+        self.places.insert(key, (self.all.len() as u32, row.len() as u32, tag, number));
         self.all.extend_from_slice(row);
     }
 
-    fn sum(row: &[u32]) -> u64 {
-        let mut sum = Sum::default();
-        sum.add(row.len() as u64);
-        let (pairs, last) = row.as_chunks::<2>();
-        pairs.iter().for_each(|&[a, b]| sum.add(u64::from(a) | u64::from(b) << 32));
-        last.iter().for_each(|&a| sum.add(a.into()));
-        sum.finish()
+    #[inline]
+    pub(crate) fn sum(row: &[u32]) -> u64 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+        {
+            use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+            // SAFETY: compiled with target-cpu=x86-64-v3 (SSE4.2 always available).
+            unsafe {
+                let mut c0 = _mm_crc32_u64(0x243f_6a88_85a3_08d3, row.len() as u64);
+                let mut c1 = 0x9e37_79b9_7f4a_7c15u64;
+                let (pairs, last) = row.as_chunks::<2>();
+                let mut i = 0;
+                while i + 1 < pairs.len() {
+                    let [a, b] = pairs[i];
+                    let [c, d] = pairs[i + 1];
+                    c0 = _mm_crc32_u64(c0, u64::from(a) | (u64::from(b) << 32));
+                    c1 = _mm_crc32_u64(c1, u64::from(c) | (u64::from(d) << 32));
+                    i += 2;
+                }
+                if i < pairs.len() {
+                    let [a, b] = pairs[i];
+                    c0 = _mm_crc32_u64(c0, u64::from(a) | (u64::from(b) << 32));
+                }
+                if let Some(&a) = last.first() {
+                    c1 = u64::from(_mm_crc32_u32(c1 as u32, a));
+                }
+                let m = (c0 ^ c1.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                return m ^ (m >> 32);
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.2")))]
+        {
+            let mut sum = Sum::default();
+            sum.add(row.len() as u64);
+            let (pairs, last) = row.as_chunks::<2>();
+            pairs.iter().for_each(|&[a, b]| sum.add(u64::from(a) | u64::from(b) << 32));
+            last.iter().for_each(|&a| sum.add(a.into()));
+            sum.finish()
+        }
     }
 }
 
@@ -110,6 +165,19 @@ mod tests {
         assert_eq!(rows.get(&[1, 2, 3]), None);
         rows.clear();
         assert_eq!(rows.get(&row(17)), None);
+    }
+
+    #[test]
+    fn a_tagged_row_misses_when_its_version_tag_changes() {
+        let mut rows = Rows::default();
+        let slots = [12u32, 45, 78, 90];
+        let h = Rows::sum(&slots);
+        rows.insert_hashed_tagged(h, 0xAAAA, &slots, 100);
+        assert_eq!(rows.get_hashed_tagged(h, 0xAAAA, &slots), Some(100));
+        // When a streamed texture arrives and bumps slot_gen, the version tag changes -> cache miss.
+        assert_eq!(rows.get_hashed_tagged(h, 0xAAAB, &slots), None);
+        rows.insert_hashed_tagged(h, 0xAAAB, &slots, 200);
+        assert_eq!(rows.get_hashed_tagged(h, 0xAAAB, &slots), Some(200));
     }
     use std::hash::{BuildHasher, Hash};
 

@@ -29,10 +29,51 @@ pub(crate) fn to_pane(at: [u32; 2], pic: FloatingPicture) -> Pane {
 /// Converts a premultiplied RGBA8 [`FloatingPicture`] into premultiplied BGRA `u32`
 /// texels for both swapchain [`Pane`] and Win32 `UpdateLayeredWindow`.
 pub(crate) fn bgra_u32(pic: &FloatingPicture) -> Vec<u32> {
-    pic.pixels
-        .iter()
-        .map(|&[r, g, b, a]| u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
-        .collect()
+    let n = pic.pixels.len();
+    let mut out = Vec::with_capacity(n);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; `out` has capacity `n` and `pixels` has `n` valid `[u8; 4]` elements.
+            unsafe {
+                bgra_u32_avx2(pic.pixels.as_ptr().cast::<u8>(), out.as_mut_ptr(), n);
+                out.set_len(n);
+            }
+            return out;
+        }
+    }
+    out.extend(
+        pic.pixels
+            .iter()
+            .map(|&[r, g, b, a]| u32::from_le_bytes([b, g, r, a])),
+    );
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_u32_avx2(src: *const u8, dst: *mut u32, n: usize) {
+    use std::arch::x86_64::*;
+    // Swizzle [R, G, B, A] -> [B, G, R, A] (little-endian u32 = a<<24 | r<<16 | g<<8 | b) for 8 pixels at once.
+    let shuf = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    );
+    let mut i = 0usize;
+    let chunks = n & !7;
+    while i < chunks {
+        // SAFETY: `i + 8 <= n`, unaligned loads/stores on valid buffers.
+        let v = unsafe { _mm256_loadu_si256(src.add(i * 4).cast::<__m256i>()) };
+        let b = _mm256_shuffle_epi8(v, shuf);
+        unsafe { _mm256_storeu_si256(dst.add(i).cast::<__m256i>(), b) };
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        let p = unsafe { src.add(i * 4).cast::<[u8; 4]>().read() };
+        unsafe { dst.add(i).write(u32::from_le_bytes([p[2], p[1], p[0], p[3]])) };
+        i += 1;
+    }
 }
 
 /// Canonical VRAM pool utility colors (matching reMono v1.3.5 `overlay.rs`).

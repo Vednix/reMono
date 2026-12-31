@@ -374,7 +374,7 @@ fn it_says_what_the_titles_own_program_says() {
     let Some(gpu) = Gpu::get() else { return };
     let pack = Pack::open(&real()).unwrap();
     let theirs = pack.program(super::SUN_ON_NVIDIA.0, Stage::Compute).unwrap().code;
-    assert!(super::on([false, true], super::SUN_ON_NVIDIA.0, Stage::Compute, &theirs).is_some(), "this pack's binds something else, and stays");
+    assert!(super::on([false, true, false], super::SUN_ON_NVIDIA.0, Stage::Compute, &theirs).is_some(), "this pack's binds something else, and stays");
     let mut seed = 0x1234_5678u32;
     let mut any = move || {
         seed ^= seed << 13;

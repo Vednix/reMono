@@ -1,9 +1,12 @@
 //! How much system memory the RAM→VRAM texture cache may hold: automatically from free RAM and commit headroom,
 //! off, or a fixed number of MiB. Set in F1 → Memory (`host_cache`) and applied at once.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 /// Automatic: as much as the headroom safely allows, up to a quarter of the PC's memory and the largest tier.
@@ -22,6 +25,118 @@ const TIERS: [u64; 11] = [16 << 30, 12 << 30, 8 << 30, 6 << 30, 4 << 30, 3 << 30
 pub(crate) const CHOICES: &[&str] = &["auto", "0", "256", "512", "1024", "2048", "3072", "4096", "6144", "8192", "12288", "16384"];
 
 static CHOICE: AtomicU64 = AtomicU64::new(AUTO);
+/// Card VRAM budget reported by `files.rs` once the adapter is known (0 = unknown yet).
+static CARD_ROOM: AtomicU64 = AtomicU64::new(0);
+
+/// Records the card's DXGI local VRAM budget so smart `auto` sizing knows whether the GPU has plentiful VRAM.
+pub(crate) fn set_card_room(bytes: u64) {
+    if bytes > 0 {
+        CARD_ROOM.store(bytes, Relaxed);
+    }
+}
+
+/// Whether smart storage/VRAM-aware `auto` sizing (`LARP_REMONO_HOST_CACHE_SMART`, opt-out `=0`) is enabled.
+pub(crate) fn smart_auto_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REMONO_HOST_CACHE_SMART")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Detects whether the drive holding the game files incurs mechanical seek penalty (HDD vs SSD/NVMe)
+/// using Win32 `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceSeekPenaltyProperty`, zero admin needed).
+/// Returns `Some(true)` for HDD, `Some(false)` for SSD/NVMe, or `None` if indeterminate.
+fn detect_game_drive_is_hdd() -> Option<bool> {
+    let dir = std::env::var("LARP_GAME_DIR").ok().filter(|s| !s.trim().is_empty());
+    let drive_letter = dir
+        .as_deref()
+        .and_then(|p| {
+            let bytes = p.as_bytes();
+            (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()).then_some(bytes[0].to_ascii_uppercase() as char)
+        })
+        .unwrap_or('C');
+    let vol: Vec<u16> = format!("\\\\.\\{drive_letter}:\0").encode_utf16().collect();
+    // SAFETY: zero access asks only for device metadata; handle is always closed if valid.
+    unsafe {
+        let handle = CreateFileW(
+            vol.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        #[repr(C)]
+        struct StoragePropertyQuery {
+            property_id: u32,
+            query_type: u32,
+            additional: [u8; 4],
+        }
+        #[repr(C)]
+        struct DeviceSeekPenaltyDescriptor {
+            version: u32,
+            size: u32,
+            incurs_seek_penalty: u8,
+            _pad: [u8; 3],
+        }
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+        const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+        const PROPERTY_STANDARD_QUERY: u32 = 0;
+        let query = StoragePropertyQuery {
+            property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+            query_type: PROPERTY_STANDARD_QUERY,
+            additional: [0; 4],
+        };
+        let mut out = DeviceSeekPenaltyDescriptor { version: 0, size: 0, incurs_seek_penalty: 0, _pad: [0; 3] };
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            (&raw mut out).cast(),
+            std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(handle);
+        if ok != 0 && returned as usize >= 9 {
+            Some(out.incurs_seek_penalty != 0)
+        } else {
+            None
+        }
+    }
+}
+
+/// Cached storage type (`true` = mechanical HDD or indeterminate fallback; `false` = confirmed SSD/NVMe).
+pub(crate) fn game_drive_is_hdd() -> bool {
+    static IS_HDD: OnceLock<bool> = OnceLock::new();
+    *IS_HDD.get_or_init(|| match detect_game_drive_is_hdd() {
+        Some(false) => false,
+        Some(true) | None => true,
+    })
+}
+
+/// Pure policy helper for smart `auto` RAM→VRAM texture cache cap.
+/// - Confirmed SSD/NVMe + plentiful VRAM (`>= 10 GiB`): `0` (avoids 1.8+ GiB GPU-visible Shared VRAM bloat & copy-queue jitter).
+/// - Confirmed SSD/NVMe + tight VRAM (`< 10 GiB`, e.g. 4–8 GB cards): cap at `1 GiB`.
+/// - Mechanical HDD (or indeterminate): cap at `2 GiB` so evicted textures reload from RAM without HDD seek hitches or 16+ GiB RAM bloat.
+fn smart_auto_cap(is_hdd: bool, card_room: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if is_hdd {
+        2 * GIB
+    } else if card_room >= 10 * GIB {
+        0
+    } else {
+        1 * GIB
+    }
+}
 
 /// What the cache has now, for F3 and the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -206,7 +321,28 @@ pub(crate) fn off() -> bool {
 /// Bytes the RAM→VRAM cache may hold now, with `used` already kept by it.
 pub(crate) fn allowed_bytes(used: u64) -> u64 {
     let (avail_phys, avail_page, total_phys) = free_memory().unwrap_or((0, 0, 0));
-    allowed_for(CHOICE.load(Relaxed), avail_phys, avail_page, total_phys, used)
+    let choice = CHOICE.load(Relaxed);
+    let base = allowed_for(choice, avail_phys, avail_page, total_phys, used);
+    if choice != AUTO || !smart_auto_enabled() {
+        return base;
+    }
+    let card_room = CARD_ROOM.load(Relaxed);
+    let is_hdd = game_drive_is_hdd();
+    let cap = smart_auto_cap(is_hdd, card_room);
+    let final_allowed = base.min(cap);
+    if card_room > 0 {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::info!(
+                "reMono (LARP_REMONO_HOST_CACHE_SMART=1): storage={}, card_budget={} MiB -> auto RAM-VRAM cache cap={} MiB (effective={} MiB)",
+                if is_hdd { "HDD/unknown" } else { "SSD/NVMe" },
+                card_room >> 20,
+                cap >> 20,
+                final_allowed >> 20
+            );
+        });
+    }
+    final_allowed
 }
 
 #[cfg(test)]
@@ -256,5 +392,15 @@ mod tests {
         assert_eq!(allowed_for(AUTO, 5 * GIB, 9 * GIB, 8 * GIB, 0), 2 * GIB);
         // A size the player chose is theirs.
         assert_eq!(allowed_for(8 * GIB, 11 * GIB, 20 * GIB, sixteen, 0), 8 * GIB);
+    }
+
+    #[test]
+    fn smart_auto_cap_distinguishes_ssd_vs_hdd_and_vram_tier() {
+        assert_eq!(smart_auto_cap(false, 15 * GIB), 0);
+        assert_eq!(smart_auto_cap(false, 10 * GIB), 0);
+        assert_eq!(smart_auto_cap(false, 8 * GIB), 1 * GIB);
+        assert_eq!(smart_auto_cap(false, 4 * GIB), 1 * GIB);
+        assert_eq!(smart_auto_cap(true, 15 * GIB), 2 * GIB);
+        assert_eq!(smart_auto_cap(true, 8 * GIB), 2 * GIB);
     }
 }

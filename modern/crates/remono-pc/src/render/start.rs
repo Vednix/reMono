@@ -126,6 +126,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let folder = folder(places);
     prepare::before_play(&device, places);
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
+    super::renewed::set_rays(super::light::rays());
     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_REMONO_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()));
     super::rr::raw_is_there(pack.any_raw());

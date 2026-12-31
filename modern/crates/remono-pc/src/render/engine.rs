@@ -200,6 +200,7 @@ impl Pipe {
     ///
     /// # Safety
     /// `ctx` is a context of the engine, on the thread that records into it.
+    #[inline(always)]
     pub(crate) unsafe fn roots(self, ctx: usize) -> Option<Roots> {
         let (record, layouts, slots, constants, shader, unordered) = self.places();
         // SAFETY: the caller's; the record is the engine's and lives as long as its programs.
@@ -227,7 +228,7 @@ impl Roots {
         (self.tables[i].0 != 0).then_some(TableLayout(self.tables[i].0))
     }
     /// Which table a root parameter is.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn table_at(&self, slot: u8) -> Option<usize> {
         let [a, b, c, d] = self.tables;
         if a.0 != 0 && a.1 == slot {

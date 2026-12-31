@@ -51,6 +51,32 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.split([';', '#']).next()?.trim()))
 }
 
+fn floor_percent_choice(def: &title::Setting, value: &str) -> Option<&'static str> {
+    let raw = value.trim().strip_suffix('%')?.trim();
+    let pct = raw.parse::<f64>().ok()?;
+    if !pct.is_finite() {
+        return None;
+    }
+    let mut percent_choices: Vec<(f64, &'static str)> = def
+        .choices
+        .iter()
+        .filter_map(|c| {
+            let p = c.text.trim().strip_suffix('%')?.trim().parse::<f64>().ok()?;
+            Some((p, c.text))
+        })
+        .collect();
+    if percent_choices.is_empty() {
+        return None;
+    }
+    percent_choices.sort_by(|a, b| a.0.total_cmp(&b.0));
+    percent_choices
+        .iter()
+        .rev()
+        .find(|(p, _)| *p <= pct + 1e-6)
+        .or_else(|| percent_choices.first())
+        .map(|(_, text)| *text)
+}
+
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
@@ -65,6 +91,7 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
                 .find(|choice| (choice.value - number).abs() < 1e-4)
         })
         .map(|choice| choice.text)
+        .or_else(|| floor_percent_choice(def, value))
 }
 
 fn parse(text: &str) -> Values {
@@ -138,17 +165,24 @@ fn comment_only(line: &str) -> Option<String> {
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
+    let mut normalized: Values = Values::new();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(!def.at_launch(), "{key} is a launch setting");
-        ensure!(
-            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
-            "Invalid value for {}",
-            def.label
-        );
+        let resolved = if value == DEFAULT {
+            DEFAULT
+        } else if let Some(exact) = def.choices.iter().find(|choice| choice.text == value) {
+            exact.text
+        } else if let Some(floored) = floor_percent_choice(def, value) {
+            floored
+        } else {
+            anyhow::bail!("Invalid value `{value}` for {}", def.label);
+        };
+        normalized.insert(key.clone(), resolved.to_owned());
     }
+    let changes = &normalized;
 
     let (bom, source) = text
         .strip_prefix('\u{feff}')
@@ -375,5 +409,68 @@ mod tests {
         assert!(raw.contains("future_unknown_key = keep_me"));
         assert!(!raw.contains("texture_detail"));
         assert!(!raw.contains("bvh_quality"));
+    }
+
+    #[test]
+    fn floor_percent_choice_rounds_down_safely() {
+        let draw = SETTINGS.iter().find(|d| d.key == "draw_scale").unwrap();
+        assert_eq!(parse_value(draw, "72%"), Some("70%"));
+        assert_eq!(parse_value(draw, "15%"), Some("20%"));
+        assert_eq!(parse_value(draw, "140%"), Some("125%"));
+        let traffic = SETTINGS.iter().find(|d| d.key == "traffic_density").unwrap();
+        assert_eq!(parse_value(traffic, "62%"), Some("60%"));
+        assert_eq!(parse_value(traffic, "95%"), Some("85%"));
+        let panel = SETTINGS.iter().find(|d| d.key == "panel_scale").unwrap();
+        assert_eq!(parse_value(panel, "90%"), Some("75%"));
+        assert_eq!(parse_value(panel, "110%"), Some("100%"));
+        let out = rewrite("", &Values::from([("draw_scale".into(), "72%".into())])).unwrap();
+        assert!(out.contains("draw_scale = 70%"), "got: {out}");
+    }
+
+    #[test]
+    fn views_ts_preset_tables_and_auto_hardware_keys_are_all_valid() {
+        let views_src = include_str!("../../src/views.ts");
+        let defs: HashMap<_, _> = SETTINGS.iter().map(|d| (d.key, d)).collect();
+        for table_name in ["ENTRY_GPU_OPT_SETTINGS", "PS5_PRO_SETTINGS"] {
+            let marker = format!("export const {table_name}");
+            let start = views_src
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing {marker} in views.ts"));
+            let open = views_src[start..].find('{').unwrap() + start + 1;
+            let close = views_src[open..].find('}').unwrap() + open;
+            let body = &views_src[open..close];
+            let mut checked = 0usize;
+            for line in body.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with("//") {
+                    continue;
+                }
+                let Some((k, rest)) = line.split_once(':') else { continue };
+                let key = k.trim().trim_matches('\'').trim_matches('"');
+                let val = rest
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(',')
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"');
+                let def = defs
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{table_name}: unknown setting key `{key}`"));
+                assert!(
+                    !def.at_launch(),
+                    "{table_name}: `{key}` is a launch setting and cannot be written to settings.ini"
+                );
+                assert!(
+                    val == DEFAULT || def.choices.iter().any(|c| c.text == val),
+                    "{table_name}: `{key}` has invalid exact value `{val}` (valid: {:?})",
+                    def.choices.iter().map(|c| c.text).collect::<Vec<_>>()
+                );
+                checked += 1;
+            }
+            assert!(checked >= 20, "{table_name}: expected >= 20 entries, found {checked}");
+        }
     }
 }

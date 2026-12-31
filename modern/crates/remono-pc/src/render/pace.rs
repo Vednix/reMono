@@ -31,12 +31,33 @@ pub(super) fn now() -> Duration {
     }
 }
 
+/// Maximum uncapped in-world frame duration (30 FPS floor) so closing the pause/map menu can never
+/// leave the engine stuck at ~9 FPS (111 ms) when the user runs without an explicit FPS cap.
+const WORLD_MAX_FRAME: Duration = Duration::from_micros(33_333);
+
+fn menu_fps_unlock_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REMONO_MENU_FPS_UNLOCK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// How long a frame is when the engine asks for `asked` and is to make at most `cap` of them a second: what the limit in its settings says, if that
 /// is known. What it asks for does not follow that limit: it is whole refreshes of a screen of 60, and the engine asks before it takes over new
 /// settings, so for the limit it had before (30 stayed 30 when the player chose 60, and 30 after "unlimited" was not held). For anything else, a
 /// film say, it never asked for another length in the logs of 1,488 starts.
+fn length_with(asked: Duration, cap: Option<u32>, world_drawn: bool, unlock_guard: bool) -> Duration {
+    match cap.filter(|&c| c > 0) {
+        Some(c) => Duration::from_secs(1) / c,
+        None if world_drawn && unlock_guard => asked.min(WORLD_MAX_FRAME),
+        None => asked,
+    }
+}
+
 fn length(asked: Duration, cap: Option<u32>) -> Duration {
-    cap.filter(|&c| c > 0).map_or(asked, |c| Duration::from_secs(1) / c)
+    length_with(asked, cap, super::frames::world_drawn(), menu_fps_unlock_enabled())
 }
 
 struct Clock {
@@ -180,6 +201,18 @@ mod tests {
         // It asks for what the limit before says: 30 and then 60, 40 or none; 20 and then 30; none and then 30.
         assert_eq!([None, Some(60), Some(40), Some(1000), Some(20)].map(|cap| of(33_333, cap)), [33_333, 16_666, 25_000, 1_000, 50_000]);
         assert_eq!((of(50_000, Some(30)), of(16_667, Some(30))), (33_333, 33_333));
+    }
+
+    #[test]
+    fn world_drawn_uncapped_never_locks_below_30_fps() {
+        let map_9fps = Duration::from_micros(111_111);
+        assert_eq!(length_with(map_9fps, None, true, true), WORLD_MAX_FRAME);
+        assert_eq!(length_with(map_9fps, Some(0), true, true), WORLD_MAX_FRAME);
+        assert_eq!(length_with(map_9fps, None, true, false), map_9fps);
+        assert_eq!(length_with(map_9fps, None, false, true), map_9fps);
+        // Idle / explicit cap still wins verbatim.
+        assert_eq!(length_with(map_9fps, Some(10), true, true), Duration::from_millis(100));
+        assert_eq!(length_with(Duration::from_micros(16_667), None, true, true), Duration::from_micros(16_667));
     }
 
     #[test]

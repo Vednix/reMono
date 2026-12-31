@@ -8,6 +8,7 @@
 mod cas_opt;
 mod native_jobs;
 mod occlusion_recomp;
+mod quick_wins;
 mod re_patches;
 
 fn master_enabled() -> bool {
@@ -29,5 +30,7 @@ pub(crate) unsafe fn install(base: usize, info: &remono_pe::ImageInfo) {
     re_patches::remono_re_patches(build, base);
     occlusion_recomp::install(build, base);
     cas_opt::install(build, base, info);
+    // SAFETY: startup thread before title threads run (see `install` contract).
+    unsafe { quick_wins::install(build, base) };
     tracing::info!("reMono CPU optimization suite ready (LARP_REMONO_CPU_OPTS=1)");
 }

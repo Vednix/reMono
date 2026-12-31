@@ -120,7 +120,9 @@ static CHOICES: Choices = Choices {
     reflections: AtomicU32::new(0),
     air: AtomicU32::new(1f32.to_bits()),
     mirror: AtomicU32::new(1f32.to_bits()),
-    probes: AtomicU32::new(1f32.to_bits()),
+    // Default OFF (`0`): uses `raise()` (matching reMono Legacy `ambient.rs`) to avoid unoccluded
+    // night-sky probe leakage in RT OFF and improve Non-RT FPS. Set `LARP_REMONO_ESTIMATE_PROBES=1` to opt in.
+    probes: AtomicU32::new(0),
 };
 
 /// The player chooses (nothing: as it usually is). They count from the next frame on, and only without rays.
@@ -131,7 +133,7 @@ pub(crate) fn set(of: Light, value: Option<f64>) {
         Light::Reflections => (&CHOICES.reflections, 0.0, 1.0),
         Light::Air => (&CHOICES.air, 1.0, 16.0),
         Light::Mirror => (&CHOICES.mirror, 1.0, 16.0),
-        Light::Probes => (&CHOICES.probes, 1.0, 1.0),
+        Light::Probes => (&CHOICES.probes, 0.0, 1.0),
         _ => return,
     };
     let value = value.filter(|v| v.is_finite()).map_or(usual, |v| v as f32).clamp(0.0, most);
@@ -248,6 +250,17 @@ const WORDS: usize = 24;
 /// Of its `has`.
 const HAS_CAMERA: u32 = 1;
 const HAS_RAYS: u32 = 2;
+/// Disables dark/night luminance adaptation & probe damping (`LARP_REMONO_ESTIMATE_NIGHT_ADAPT=0`).
+const HAS_NO_NIGHT_ADAPT: u32 = 4;
+
+fn night_adapt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_REMONO_ESTIMATE_NIGHT_ADAPT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 /// What our passes are given.
 #[derive(Clone, Copy)]
@@ -271,7 +284,9 @@ impl Given {
     fn words(&self) -> [u32; WORDS] {
         let mut words = [0; WORDS];
         words[..5].copy_from_slice(&[self.level.to_bits(), self.other.to_bits(), self.size[0], self.size[1], self.count]);
-        words[6] = if self.camera.is_some() { HAS_CAMERA } else { 0 } | if self.rays { HAS_RAYS } else { 0 };
+        words[6] = if self.camera.is_some() { HAS_CAMERA } else { 0 }
+            | if self.rays { HAS_RAYS } else { 0 }
+            | if night_adapt_enabled() { 0 } else { HAS_NO_NIGHT_ADAPT };
         if let Some(v) = &self.camera {
             let [near, half_x, half_y] = v.reach();
             let rows = v.axes().into_iter().chain([v.eye()]).zip([near, half_x, half_y, 0.0]);

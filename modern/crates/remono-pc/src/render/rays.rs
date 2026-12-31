@@ -30,6 +30,8 @@ use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
 
+mod prebuild;
+
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
 const SPAN: u64 = 2 << 30;
 const POOL: u64 = 4 << 30;
@@ -354,6 +356,7 @@ pub(crate) struct Rays {
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    prebuild: prebuild::Shared,
     pub(super) counts: Counts,
 }
 
@@ -495,6 +498,7 @@ impl Rays {
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
+            prebuild: prebuild::Shared::new(builds && prebuild::enabled()),
             counts: Counts::default(),
         })
     }
@@ -551,12 +555,16 @@ impl Rays {
     // What the engine asks.
     // -----------------------------------------------------------------------
 
-    /// How big a structure gets.
+    /// How big a structure gets (cached by shape when `LARP_REMONO_RT_PREBUILD_CACHE` is on).
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
         if !self.builds {
             return [NOBODY; 3];
         }
+        self.prebuild.get(of, geometries, || self.raw_sizes(of, geometries))
+    }
+
+    fn raw_sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();

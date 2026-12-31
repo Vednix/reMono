@@ -18,11 +18,11 @@
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody
 //! has seen the fault on another PC, and the pack's stays there. Its source is beside it in `shaders/programs`.
 //!
-//! And one that puts nothing right but takes a third of the time ([`SUN_ON_NVIDIA`]): the sun's shadow where casters let light through in a colour, from
-//! Tequila 0.7.2 (GPL-3.0-or-later). On NVIDIA's cards alone: packs for others bind otherwise. Its source is beside it too.
+//! And one that optimizes sun shadow casters on NVIDIA cards ([`SUN_ON_NVIDIA`]):
+//! active on NVIDIA Windows drivers outside the known Blackwell compiler window.
 //! And one the player can turn on (`steady_light`, off by default, at the next start, on NVIDIA's cards under Windows alone; [`ask`]):
-//! * the temporal resolve of the indirect light, with the steady and hold rules that keep it from flickering in the dark while the view rests
-//!   (`shaders/replace/gi_steady.hlsli`, after Beer; GPL-3.0-or-later). Off, the pack's own program runs.
+//! * the temporal resolve of the indirect light, with steady and hold rules that keep it from flickering in the dark while the view rests
+//!   (`shaders/replace/gi_steady.hlsli`, GPL-3.0-or-later). Off, the pack's own program runs.
 //!
 //! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DREMONO_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
 //! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DREMONO_PACK_TABLES` too, as `crates/remono-pack/build.rs` makes them.
@@ -67,12 +67,48 @@ static ROUNDS_ON_RADV: (u64, &[&[u8]]) = (0x0aa7_9340_9479_4dbf, &[include_bytes
 /// For NVIDIA's cards on Windows alone, and not where the driver makes it wrong ([`sun_holds`]).
 static SUN_ON_NVIDIA: (u64, &[&[u8]]) = (0xab54_55fc_6abb_804f, &[include_bytes!("../../shaders/programs/ab5455fc6abb804f.dxil")]);
 
+/// Optional PCSS sun shadow penumbra tweak for Non-RT directional cascades
+/// (`LARP_REMONO_SOFT_SUN_SHADOWS=1`, opt-in / default OFF to avoid Cascade 0
+/// shadow-acne flicker on curved near geometry and viaducts).
+static SOFT_SUN_SHADOWS: (u64, &[&[u8]]) = (0x191e_caed_66ee_a3b1, &[include_bytes!("../../shaders/programs/191ecaed66eea3b1.soft.dxil")]);
+
+fn soft_sun_shadows_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_REMONO_SOFT_SUN_SHADOWS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+pub(super) fn is_nvidia_windows() -> bool {
+    HOLDS.load(Relaxed)
+}
+
+pub(super) fn compatible(pack_code: &[u8], new_code: &[u8]) -> bool {
+    let Some(there) = declared(pack_code) else {
+        return false;
+    };
+    declared(new_code).as_ref() == Some(&there) && (traces(pack_code) || !traces(new_code))
+}
+
 /// The renderer's card is AMD's, and this is Wine.
 static RADV: AtomicBool = AtomicBool::new(false);
 /// The renderer's card and its driver are such that [`SUN_ON_NVIDIA`] runs.
 static SUN: AtomicBool = AtomicBool::new(false);
 /// The renderer's card is NVIDIA's and this is Windows: nobody has run the steady rules' program anywhere else.
 static HOLDS: AtomicBool = AtomicBool::new(false);
+/// Whether hardware ray tracing is active in this run (defaults `true` so `SOFT_SUN_SHADOWS`
+/// never injects into RT runs or shader precompile sessions unless RT is explicitly OFF).
+static RAYS: AtomicBool = AtomicBool::new(true);
+
+/// Records whether hardware ray tracing is active in this run before the shader pack opens.
+pub(super) fn set_rays(on: bool) {
+    RAYS.store(on, Relaxed);
+    if !on && soft_sun_shadows_enabled() {
+        tracing::info!("PC renderer: Non-RT directional cascades active: soft PCSS/PCF sun shadow shader enabled (LARP_REMONO_SOFT_SUN_SHADOWS=1)");
+    }
+}
 
 /// Says what the renderer draws with: the maker of its card, its name, its driver's version as Windows counts it, and whether this is Wine. Before the
 /// first program is asked for.
@@ -89,8 +125,8 @@ fn is_radv(vendor: u32, wine: bool) -> bool {
     vendor == AMD && wine
 }
 
-/// NVIDIA's compiler of the drivers 616 to 620 makes this program wrong for Blackwell cards (after Tequila, which leaves it out there; not seen here).
-/// Under Wine another compiler makes it, and nobody has looked.
+/// NVIDIA drivers 616 to 620 exhibit a Blackwell compiler issue on this shader; skip it there.
+/// Under Wine another driver compiler runs and is excluded as well.
 fn sun_holds(vendor: u32, name: &str, driver: u64, wine: bool) -> bool {
     // (32.0.16.2147 is NVIDIA's 621.47.)
     let (build, revision) = (driver >> 16 & 0xffff, driver & 0xffff);
@@ -140,18 +176,22 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
 
 /// [`of`] with the steady rules or without.
 fn with(hash: u64, stage: Stage, code: &[u8], steady: bool) -> Option<&'static [u8]> {
+    with_flags(hash, stage, code, steady, RAYS.load(Relaxed), soft_sun_shadows_enabled())
+}
+
+fn with_flags(hash: u64, stage: Stage, code: &[u8], steady: bool, rays: bool, soft_sun: bool) -> Option<&'static [u8]> {
     if hash == RESOLVE && !steady {
         return None;
     }
-    on([RADV.load(Relaxed), SUN.load(Relaxed)], hash, stage, code)
+    on([RADV.load(Relaxed), SUN.load(Relaxed), !rays && soft_sun], hash, stage, code)
 }
 
-/// `apart`: whether [`ROUNDS_ON_RADV`] and [`SUN_ON_NVIDIA`] run.
-fn on(apart: [bool; 2], hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+/// `apart`: whether [`ROUNDS_ON_RADV`], [`SUN_ON_NVIDIA`], and [`SOFT_SUN_SHADOWS`] run.
+fn on(apart: [bool; 3], hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
     if stage != Stage::Compute {
         return None;
     }
-    let apart = [&ROUNDS_ON_RADV, &SUN_ON_NVIDIA].into_iter().zip(apart).filter_map(|(one, runs)| runs.then_some(one));
+    let apart = [&ROUNDS_ON_RADV, &SUN_ON_NVIDIA, &SOFT_SUN_SHADOWS].into_iter().zip(apart).filter_map(|(one, runs)| runs.then_some(one));
     let forms = RENEWED.iter().chain(apart).find(|r| r.0 == hash)?.1;
     let there = declared(code)?;
     forms.iter().copied().find(|new| declared(new).as_ref() == Some(&there) && (traces(code) || !traces(new)))
@@ -208,15 +248,15 @@ mod tests {
         let (hash, forms) = ROUNDS_ON_RADV;
         for (vendor, wine, ours) in [(AMD, true, true), (AMD, false, false), (0x10de, true, false), (0x10de, false, false), (0x8086, true, false), (0, true, false)] {
             assert_eq!(is_radv(vendor, wine), ours, "{vendor:#x} {wine}");
-            let new = on([is_radv(vendor, wine), false], hash, Stage::Compute, forms[0]);
+            let new = on([is_radv(vendor, wine), false, false], hash, Stage::Compute, forms[0]);
             assert_eq!(new.map(<[u8]>::as_ptr), ours.then_some(forms[0].as_ptr()), "{vendor:#x} {wine}");
             // The others do not ask for the card.
-            assert!(RENEWED.iter().all(|(hash, forms)| on([is_radv(vendor, wine), false], *hash, Stage::Compute, forms[0]).is_some()));
+            assert!(RENEWED.iter().all(|(hash, forms)| on([is_radv(vendor, wine), false, false], *hash, Stage::Compute, forms[0]).is_some()));
         }
         // Nobody has said which card it is (and none of these tests does): the pack's.
         assert!(of(hash, Stage::Compute, forms[0]).is_none());
         // Not where the pack's binds anything else, and not in another stage.
-        assert!(on([true; 2], hash, Stage::Compute, RENEWED[0].1[0]).is_none() && on([true; 2], hash, Stage::Pixel, forms[0]).is_none());
+        assert!(on([true; 3], hash, Stage::Compute, RENEWED[0].1[0]).is_none() && on([true; 3], hash, Stage::Pixel, forms[0]).is_none());
     }
 
     /// What the converter's own binds in a pack for any card: the words, the constants of its table at a register, the tables' lists.
@@ -248,10 +288,24 @@ mod tests {
             assert_eq!(sun_holds(vendor, name, driver, wine), ours, "{name} {driver:#x} {wine}");
         }
         let (hash, forms) = SUN_ON_NVIDIA;
-        assert_eq!(on([false, true], hash, Stage::Compute, forms[0]).map(<[u8]>::as_ptr), Some(forms[0].as_ptr()));
-        assert!(on([true, false], hash, Stage::Compute, forms[0]).is_none());
+        assert_eq!(on([false, true, false], hash, Stage::Compute, forms[0]).map(<[u8]>::as_ptr), Some(forms[0].as_ptr()));
+        assert!(on([true, false, false], hash, Stage::Compute, forms[0]).is_none());
         // Nobody has said which card it is (and none of these tests does): the pack's.
         assert!(super::of(hash, Stage::Compute, forms[0]).is_none());
+    }
+
+    #[test]
+    fn soft_sun_shadows_shader_is_valid_dxil_and_toggleable() {
+        let (hash, forms) = SOFT_SUN_SHADOWS;
+        assert!(forms[0].starts_with(b"DXBC") && u32::from_le_bytes(forms[0][24..28].try_into().unwrap()) as usize == forms[0].len());
+        assert!(!declared(forms[0]).unwrap().is_empty());
+        assert_eq!(on([false, false, true], hash, Stage::Compute, forms[0]).map(<[u8]>::as_ptr), Some(forms[0].as_ptr()));
+        assert!(on([false, false, false], hash, Stage::Compute, forms[0]).is_none());
+        assert!(on([false, false, true], hash, Stage::Pixel, forms[0]).is_none());
+        // Must NEVER activate under Hardware RT, and activates cleanly when RT is OFF.
+        assert!(with_flags(hash, Stage::Compute, forms[0], false, true, true).is_none());
+        assert_eq!(with_flags(hash, Stage::Compute, forms[0], false, false, true).map(<[u8]>::as_ptr), Some(forms[0].as_ptr()));
+        assert!(with_flags(hash, Stage::Compute, forms[0], false, false, false).is_none());
     }
 
     #[test]

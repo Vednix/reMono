@@ -12,10 +12,108 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, GetLastError, S_OK};
 use windows::Win32::System::Memory::{
-    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_LARGE_PAGES, MEM_RESERVE,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree,
 };
 use windows::core::HRESULT;
+
+/// Minimum host physical RAM for `LARP_REMONO_LARGE_PAGES=auto` (24 GiB).
+const LARGE_PAGES_AUTO_MIN_RAM: u64 = 24 << 30;
+/// Cap total 2 MiB large-page pools at 4 GiB so the OS retains generous 4 KiB headroom.
+const LARGE_PAGES_MAX_BYTES: usize = 4 << 30;
+static LARGE_PAGES_USED: AtomicUsize = AtomicUsize::new(0);
+static LARGE_PAGES_FAILED: AtomicBool = AtomicBool::new(false);
+static LARGE_PAGES_PRIV: OnceLock<bool> = OnceLock::new();
+
+pub fn total_physical_ram_bytes() -> u64 {
+    // SAFETY: plain Windows memory status query.
+    unsafe {
+        let mut mem: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = std::mem::zeroed();
+        mem.dwLength = size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
+        if windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut mem) != 0 { mem.ullTotalPhys } else { 0 }
+    }
+}
+
+fn large_pages_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("LARP_REMONO_LARGE_PAGES").ok().or_else(|| std::env::var("LARP_LARGE_PAGES").ok());
+        match val.as_deref().map(str::trim) {
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+            Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES") => true,
+            _ => total_physical_ram_bytes() >= LARGE_PAGES_AUTO_MIN_RAM,
+        }
+    })
+}
+
+fn enable_large_page_privilege() -> bool {
+    *LARGE_PAGES_PRIV.get_or_init(|| {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError as SysLastError, SetLastError};
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: queries and adjusts only our own process token for SeLockMemoryPrivilege.
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            let mut change: TOKEN_PRIVILEGES = std::mem::zeroed();
+            change.PrivilegeCount = 1;
+            change.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if LookupPrivilegeValueW(std::ptr::null(), windows_sys::w!("SeLockMemoryPrivilege"), &mut change.Privileges[0].Luid) == 0
+                || OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0
+            {
+                return false;
+            }
+            SetLastError(0);
+            let ok = AdjustTokenPrivileges(token, 0, &change, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            let err = SysLastError();
+            CloseHandle(token);
+            ok != 0 && err == 0
+        }
+    })
+}
+
+/// Enables `SeLockMemoryPrivilege` early in `remono_start` so `mimalloc` and pure-CPU XMem pools
+/// can use 2 MiB OS large pages (`LARP_REMONO_LARGE_PAGES=auto|1|0`).
+pub fn enable_large_pages_for_allocator() -> bool {
+    large_pages_requested() && enable_large_page_privilege()
+}
+
+/// Attempts a 2 MiB `MEM_LARGE_PAGES` allocation inside `[LOWEST, HIGHEST]` for fully committed
+/// pure-CPU pools (`>= 2 MiB`, never partially decommitted and never opened by D3D12).
+pub(super) fn try_large_pages(bytes: usize, align: usize) -> Option<usize> {
+    if bytes < (2 << 20) || LARGE_PAGES_FAILED.load(Relaxed) || !large_pages_requested() || !enable_large_page_privilege() {
+        return None;
+    }
+    // SAFETY: parameterless Windows query.
+    let page = unsafe { windows_sys::Win32::System::Memory::GetLargePageMinimum() };
+    let alloc_bytes = (page != 0).then(|| bytes.checked_next_multiple_of(page)).flatten()?;
+    if alloc_bytes == 0 || alloc_bytes > LARGE_PAGES_MAX_BYTES {
+        return None;
+    }
+    let used = LARGE_PAGES_USED.load(Relaxed);
+    if used.saturating_add(alloc_bytes) > LARGE_PAGES_MAX_BYTES {
+        return None;
+    }
+    let mut limits = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: LOWEST as *mut c_void,
+        HighestEndingAddress: HIGHEST as *mut c_void,
+        Alignment: align.max(page),
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
+    parameter.Anonymous2.Pointer = (&raw mut limits).cast();
+    // SAFETY: privilege active on our process token; limits live through the call.
+    let at = unsafe { VirtualAlloc2(None, None, alloc_bytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE.0, Some(&mut [parameter])) } as usize;
+    if at == 0 {
+        LARGE_PAGES_FAILED.store(true, Relaxed);
+        tracing::warn!(req_mib = bytes >> 20, alloc_mib = alloc_bytes >> 20, "reMono (LARP_REMONO_LARGE_PAGES): 2 MiB allocation fell back to 4 KiB pages");
+        return None;
+    }
+    let total = LARGE_PAGES_USED.fetch_add(alloc_bytes, Relaxed) + alloc_bytes;
+    tracing::info!(req_mib = bytes >> 20, alloc_mib = alloc_bytes >> 20, total_mib = total >> 20, "reMono (LARP_REMONO_LARGE_PAGES): allocated 2 MiB CPU pool");
+    Some(at)
+}
 
 use super::imports::Ours;
 use super::pieces;
@@ -148,7 +246,14 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
     let new = match (by, access) {
         SHARED => Heap::new(bytes, align).map(|heap| HEAP.get_or_init(|| heap).at),
         OTHERS => pieces::new(bytes, align),
-        _ => range(bytes, align, kind & MEM_COMMIT.0 != 0),
+        _ => {
+            let committed = kind & MEM_COMMIT.0 != 0;
+            if committed {
+                try_large_pages(bytes, align).or_else(|| range(bytes, align, true))
+            } else {
+                range(bytes, align, false)
+            }
+        }
     };
     new.unwrap_or(0)
 }
@@ -310,7 +415,7 @@ mod place {
 /// renderer's memory before anything is written, see `render::hooks::arena`.)
 extern "system" fn frames(own: usize, more: usize, first: usize, second: usize, third: usize) -> bool {
     let (before, of_frames) = (own + more, first + second + third);
-    let Some(block) = range(before + of_frames, 0, true) else { return false };
+    let Some(block) = try_large_pages(before + of_frames, 0).or_else(|| range(before + of_frames, 0, true)) else { return false };
     let base = super::base();
     let parts = [block + before, block + before + first, block + before + first + second];
     /// A plain buffer, as Direct3D describes it.

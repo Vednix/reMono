@@ -161,6 +161,13 @@ fn set_up() -> Result<Option<usize>, String> {
     }
     let mut at = Folders::find()?;
     tracing::info!("the game's files: {}; the player's: {}; what can be made again: {}", at.game.display(), at.data.display(), at.cache.cache_dir.display());
+    if let Some(mib) = variable("LARP_CARD_BUDGET_MB")
+        .or_else(|| variable("LARP_CARD_BUDGET"))
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|&mib| mib >= 1024)
+    {
+        render::limit::set_most(Some(mib));
+    }
     let places = render::Places {
         programs: variable("LARP_REMONO_RENDER_PACK").map_or_else(|| at.program.join("render.pack"), PathBuf::from),
         pipelines: at.made("pipelines")?,
@@ -169,6 +176,17 @@ fn set_up() -> Result<Option<usize>, String> {
         system::somebody_waits();
         settings::of_the_card(&at.data.join("settings.ini"));
         render::card()?;
+        // Check effective VRAM AFTER `render::card()` initializes adapter memory!
+        let eff_vram = render::limit::of(render::card_memory());
+        let low_vram_beside_off = variable("LARP_REMONO_LOW_VRAM_BESIDE")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if eff_vram != 0 && eff_vram <= (4_600u64 << 20) && !low_vram_beside_off {
+            render::limit::set_beside(true);
+            tracing::info!(
+                eff_vram_mib = eff_vram >> 20,
+                "reMono (LARP_REMONO_LOW_VRAM_BESIDE=1): enabled overflow texture spillover beside 4 GB card"
+            );
+        }
         return render::compile_everything(&places, threads).map(|()| None);
     }
     if !system::alone(&at.data)? {
@@ -207,6 +225,17 @@ fn set_up() -> Result<Option<usize>, String> {
         engine::threads::recording_threads(base);
         render::wine::tells_vkd3d();
         render::card()?;
+        // Check effective VRAM AFTER `render::card()` initializes adapter memory!
+        let eff_vram = render::limit::of(render::card_memory());
+        let low_vram_beside_off = variable("LARP_REMONO_LOW_VRAM_BESIDE")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if eff_vram != 0 && eff_vram <= (4_600u64 << 20) && !low_vram_beside_off {
+            render::limit::set_beside(true);
+            tracing::info!(
+                eff_vram_mib = eff_vram >> 20,
+                "reMono (LARP_REMONO_LOW_VRAM_BESIDE=1): enabled overflow texture spillover beside 4 GB card"
+            );
+        }
         scale::install(base)?;
         let hooks = remono_game::hooks::hooks(title::BUILD).ok_or("the engine: there is no table for this build")?;
         render::upscaler::install(base, hooks, settings::upscaler_kept())?;

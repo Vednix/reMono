@@ -68,6 +68,7 @@ fn sample_snapshot() -> Snapshot {
         }),
         cap_fps: Some(120.0),
         fg_each: 1,
+        fg_dispatch_ms: 1.2,
         gameplay_secs: 301,
         gameplay_total_avg: Some(53.2),
         submit_ms: Some(0.4),
@@ -113,6 +114,19 @@ fn badge_uses_console_x_or_s_never_m_and_advanced_shows_modern_engine() {
     assert!(view.advanced.iter().any(|r| r.label == "Min / Max"));
     assert!(view.advanced.iter().any(|r| r.label == "DLSS 5 Neural"));
     assert!(view.advanced.iter().any(|r| r.label == "Texturas" || r.label == "Textures"));
+    assert!(view.rows.iter().any(|r| (r.label == "Latência FG" || r.label == "FG Latency") && r.value.starts_with('+')));
+    assert!(view.advanced.iter().any(|r| (r.label == "Latência FG" || r.label == "FG Latency") && r.value.contains("disp 1.2")));
+}
+
+#[test]
+fn fg_extra_input_lag_scales_with_multiplier_and_frametime() {
+    assert_eq!(fg_extra_input_lag_ms(33.3, 1, 1.2), None);
+    let lag2 = fg_extra_input_lag_ms(33.3, 2, 1.2).unwrap();
+    assert!((lag2 - (16.65 + 1.2)).abs() < 0.05, "got {lag2}");
+    let lag4 = fg_extra_input_lag_ms(33.3, 4, 1.2).unwrap();
+    assert!((lag4 - (24.975 + 1.2)).abs() < 0.05, "got {lag4}");
+    let lag6 = fg_extra_input_lag_ms(20.0, 6, 1.2).unwrap();
+    assert!((lag6 - (16.666 + 1.2)).abs() < 0.05, "got {lag6}");
 }
 
 #[test]

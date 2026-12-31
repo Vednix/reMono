@@ -420,9 +420,28 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
         // SAFETY: a description of the engine's.
-        let said = all.as_mut().and_then(|all| unsafe { all.get_mut(&name)?.fsr.as_mut()?.query(desc) });
+        let mut other = false;
+        let said = all.as_mut().and_then(|all| {
+            let entry = all.get_mut(&name)?;
+            other = entry.fsr.is_some();
+            unsafe { entry.fsr.as_mut()?.query(desc) }
+        });
         if let Some(DONE) = said {
             return DONE;
+        }
+        // SAFETY: a description of the engine's, by its kind, with places for the answers.
+        unsafe {
+            match field::<u64>(desc, 0) {
+                0x1_0004 => {
+                    let out = field::<*mut i32>(desc, 0x18);
+                    if out.is_null() {
+                        return WRONG;
+                    }
+                    out.write(phases(field(desc, 0x10), field(desc, 0x14), !other && rr::on()));
+                    return DONE;
+                }
+                _ => {}
+            }
         }
     }
     // SAFETY: a description of the engine's, by its kind, with places for the answers.
@@ -604,12 +623,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
     let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
-    let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
-    if !asked.feature.as_ref().is_some_and(|f| fits(f, MODEL.load(Relaxed))) {
+    let fits = |f: &Feature, model: u32, is_rays: bool| {
+        f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (is_rays || f.auto_exposure || !auto_exposure)
+    };
+    if !asked.feature.as_ref().is_some_and(|f| fits(f, MODEL.load(Relaxed), false)) {
         leave(asked.feature.take());
         asked.last = asked.last.filter(|rays| *rays);
     }
-    if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model())) {
+    if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model(), true)) {
         leave(asked.rays.take());
         asked.last = asked.last.filter(|rays| !*rays);
     }
@@ -639,17 +660,19 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
     let mut record = |list: &ID3D12GraphicsCommandList7| {
+        let despiked = super::lone::without(&renderer.device, list, &color, render);
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
+            read.iter().map(|t| &t.resource).chain(&despiked).for_each(|t| turn(list, t, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
+            let a = despiked.as_ref().or(a);
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
+            read.iter().map(|t| &t.resource).chain(&despiked).for_each(|t| turn(list, t, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
@@ -769,7 +792,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     }
                 }
             }
-            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), &color.resource);
+            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), despiked.as_ref().unwrap_or(&color.resource));
             asked.last = done.is_ok().then_some(false);
             done
         })();

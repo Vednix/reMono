@@ -390,6 +390,9 @@ pub(crate) enum RawView {
     Other,
 }
 
+/// Number of buckets in the L1-resident descriptor slot generation table (4096 * 4 B = 16 KiB).
+const SLOT_GENS: usize = 4096;
+
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
@@ -410,6 +413,10 @@ pub(crate) struct Views {
     va_of: Box<[AtomicU64]>,
     /// The words tables have for a persistent place, as they were written last: plain, and packed above.
     told: Box<[AtomicU64]>,
+    /// Per-bucket descriptor write generation bumped on every persistent descriptor mutation
+    /// (`arrived`, `left`, `null`, `texture`, `buffer`, `constants`) so `Recorder::copies` never
+    /// serves a stale ring copy after a streamed texture arrives or leaves mid-frame.
+    slot_gens: Box<[AtomicU32]>,
     places: Places,
     shapes: Shapes,
     described: Samplers,
@@ -421,6 +428,8 @@ pub(crate) struct Views {
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
+    /// Number of slots currently having `WORTH` set in `waits`; allows `is_coming` to reject in 1 L1 load.
+    coming_worth: AtomicU32,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
@@ -470,6 +479,7 @@ impl Views {
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
+            slot_gens: (0..SLOT_GENS).map(|_| AtomicU32::new(1)).collect(),
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
@@ -477,6 +487,7 @@ impl Views {
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
+            coming_worth: AtomicU32::new(0),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
@@ -587,6 +598,21 @@ impl Views {
             // SAFETY: a view of nothing in our own heap.
             unsafe { self.device.CreateShaderResourceView(None, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&w)), h.at(slot)) };
         }
+        self.bump_slot_gen(slot);
+    }
+
+    #[inline(always)]
+    fn bump_slot_gen(&self, slot: u32) {
+        if slot < TITLE {
+            self.slot_gens[(slot as usize) & (SLOT_GENS - 1)].fetch_add(1, Release);
+        }
+    }
+
+    /// Generation stamp of persistent descriptor `slot` (paired with a single `Acquire` fence
+    /// after hashing a descriptor run in `recorder::run_many` to avoid per-slot compiler barriers).
+    #[inline(always)]
+    pub(crate) fn slot_gen(&self, slot: u32) -> u32 {
+        self.slot_gens[(slot as usize) & (SLOT_GENS - 1)].load(Relaxed)
     }
 
     fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
@@ -744,6 +770,7 @@ impl Views {
             }
         }
         self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
+        self.bump_slot_gen(slot);
         true
     }
 
@@ -780,6 +807,7 @@ impl Views {
             unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
         }
         self.says(slot, va, short, 0, 0);
+        self.bump_slot_gen(slot);
     }
 
     /// Copies constants out of the title's own memory, for as long as `slot` shows them: where the copy lies.
@@ -857,6 +885,7 @@ impl Views {
             }
         }
         self.says(slot, 0, 0, 0, 0);
+        self.bump_slot_gen(slot);
     }
 
     /// Writes the title's sampler into its slot.
@@ -876,7 +905,9 @@ impl Views {
         let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
         if let Some(w) = self.waits.get(slot as usize) {
-            w.store(0, Release);
+            if w.swap(0, Release) & WORTH != 0 {
+                self.coming_worth.fetch_sub(1, Release);
+            }
         }
         let before = match keep {
             Some(k) => shard.insert(slot, k),
@@ -1499,7 +1530,17 @@ impl Views {
         let w = waits.load(Relaxed);
         let came = (w / CAME + 1) % COUNTED * CAME;
         let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
-        waits.store(came | often | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+        let next = came | often | if coming { COMING | WORTH | w & WRITTEN } else { 0 };
+        let prev = waits.swap(next, Release);
+        match (prev & WORTH != 0, next & WORTH != 0) {
+            (false, true) => {
+                self.coming_worth.fetch_add(1, Release);
+            }
+            (true, false) => {
+                self.coming_worth.fetch_sub(1, Release);
+            }
+            _ => {}
+        }
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -1534,8 +1575,11 @@ impl Views {
     }
 
     /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_coming(&self, slot: u32) -> bool {
+        if self.coming_worth.load(Relaxed) == 0 {
+            return false;
+        }
         self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0)
     }
 
@@ -1560,6 +1604,9 @@ impl Views {
         slow::spent(On::Textures, began.elapsed());
         if !came {
             let w = waits.fetch_and(!WORTH, Release);
+            if w & WORTH != 0 {
+                self.coming_worth.fetch_sub(1, Release);
+            }
             if n < 12 {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
             }
@@ -1771,7 +1818,10 @@ impl Shows for Views {
     fn awaited(&self, slot: u32, turn: u32, now: &dyn Fn() -> bool) {
         let _making = self.places.making(slot);
         if self.there(slot, turn) && now() {
-            self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, Release);
+            let prev = self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, Release);
+            if prev & WORTH == 0 {
+                self.coming_worth.fetch_add(1, Release);
+            }
         }
     }
 }

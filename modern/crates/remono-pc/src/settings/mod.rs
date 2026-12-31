@@ -93,6 +93,29 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 // ---- The file and the environment ---------------------------------------------------------------------------------------------------------
 
+/// Rounds an intermediate `%` value safely down to the nearest valid `%` choice (or lowest valid step if below min)
+/// so manually edited or older `settings.ini` values never silently reset to `100%`.
+fn floor_percent_choice(of: &Setting, text: &str) -> Option<usize> {
+    let pct = text.trim().strip_suffix('%')?.trim().parse::<f64>().ok()?;
+    if !pct.is_finite() {
+        return None;
+    }
+    let mut best_le: Option<(f64, usize)> = None;
+    let mut lowest: Option<(f64, usize)> = None;
+    for (idx, c) in of.choices.iter().enumerate() {
+        let Some(p) = c.text.trim().strip_suffix('%').and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        if lowest.is_none_or(|(lp, _)| p < lp) {
+            lowest = Some((p, idx));
+        }
+        if p <= pct + 1e-6 && best_le.is_none_or(|(bp, _)| p > bp) {
+            best_le = Some((p, idx));
+        }
+    }
+    best_le.or(lowest).map(|(_, idx)| idx)
+}
+
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if text.eq_ignore_ascii_case("default") {
@@ -100,7 +123,10 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     }
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || text.parse::<f64>().ok().and_then(|n| of.choices.iter().position(|c| (c.value - n).abs() < 1e-4));
-    by_text.or_else(by_number).map(Some)
+    by_text
+        .or_else(by_number)
+        .or_else(|| floor_percent_choice(of, text))
+        .map(Some)
 }
 
 /// A part of the whole: "75%", "0.75".

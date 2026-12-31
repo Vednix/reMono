@@ -9,7 +9,7 @@ import { type AppState, esc, fmtBytes, fmtEpoch, fmtEta, fmtNum, getLang } from 
 import type { AdviceItem, BenchmarkSummary, Hardware, Lang, ModEntry, SetupCheck, ShaderTier, Tab, Values } from './types'
 
 const UPSCALERS = ['default', 'off', 'dlss', 'fsr', 'xess']
-const FG_MODES = ['default', 'off', '2x', '3x', '4x']
+const FG_MODES = ['default', 'off', '2x', '3x', '4x', '5x', '6x']
 const FG_GENS = ['default', 'dlss', 'fsr', 'xess']
 const FPS_CAPS = ['default', '20', '30', '40', '60', '90', '120']
 
@@ -82,10 +82,11 @@ export function effectiveConsoleProfile(s: AppState): 'series-s' | 'series-x' | 
 export function fgCapInfo(
   s: AppState,
   lang: Lang,
-): { max2x: boolean; reason: string | null; generator: 'dlss' | 'fsr' | 'xess' } {
+): { max2x: boolean; maxMult: 2 | 4 | 6; reason: string | null; generator: 'dlss' | 'fsr' | 'xess' } {
   const hw = s.hardware
   const gpu = (hw?.gpu ?? '').toLowerCase()
   const isIntel = /\bintel\b|\barc\b/.test(gpu) && !/\bnvidia\b|\bgeforce\b|\brtx\b|\bradeon\b|\bamd\b/.test(gpu)
+  const isRtx50 = /\brtx\s*50\d{2}\b/.test(gpu)
   const supportsDlss = hw ? hw.supportsDlss : /\brtx\b/.test(gpu)
   const rawGen = (s.settings['frame_generator'] ?? 'default').trim().toLowerCase()
   const generator: 'dlss' | 'fsr' | 'xess' =
@@ -99,6 +100,7 @@ export function fgCapInfo(
   if (generator === 'fsr') {
     return {
       max2x: true,
+      maxMult: 2,
       generator,
       reason: lang === 'en' ? 'FSR 3.1: max 2×' : 'FSR 3.1: máx. 2×',
     }
@@ -106,11 +108,28 @@ export function fgCapInfo(
   if (generator === 'xess' && !isIntel) {
     return {
       max2x: true,
+      maxMult: 2,
       generator,
       reason: lang === 'en' ? 'XeSS FG: max 2× (non-Arc)' : 'XeSS FG: máx. 2× (não-Arc)',
     }
   }
-  return { max2x: false, generator, reason: null }
+  if (generator === 'xess') {
+    return {
+      max2x: false,
+      maxMult: 4,
+      generator,
+      reason: lang === 'en' ? 'XeSS FG (Arc): max 4×' : 'XeSS FG (Arc): máx. 4×',
+    }
+  }
+  if (!isRtx50) {
+    return {
+      max2x: false,
+      maxMult: 4,
+      generator,
+      reason: lang === 'en' ? '5×/6× requires RTX 50 (DLSS 4.5)' : '5×/6× requer RTX 50 (DLSS 4.5)',
+    }
+  }
+  return { max2x: false, maxMult: 6, generator, reason: null }
 }
 
 function threadOptions(logicalCores: number): number[] {
@@ -680,8 +699,8 @@ export const ENTRY_GPU_OPT_SETTINGS: Record<string, string> = {
   mirror_quality: 'low',
   lens_flares_screen_res_div_exponent: '1',
   rt_dynamic_shadows: 'off',
-  people_texture_limit: 'medium',
-  people_props_texture_limit: 'medium',
+  ped_max_texture_quality: 'medium',
+  ped_prop_max_texture_quality: 'medium',
   depth_of_field: 'off',
   heat_haze: 'off',
 }
@@ -691,11 +710,37 @@ export const RESET_ENTRY_GPU_OPT_SETTINGS: Record<string, string> = Object.fromE
   Object.keys(ENTRY_GPU_OPT_SETTINGS).map((k) => [k, 'default']),
 )
 
+export function resolveActiveEngineForAuto(
+  s: Pick<AppState, 'engines' | 'config' | 'hardware'>,
+): 'modern' | 'legacy' {
+  if (s.engines?.effective === 'modern' && s.hardware?.supportsMeshShaders !== false) {
+    return 'modern'
+  }
+  if (s.config?.launch.engineMode === 'modern' && s.hardware?.supportsMeshShaders !== false) {
+    return 'modern'
+  }
+  if (
+    (!s.config?.launch.engineMode || s.config.launch.engineMode === 'auto') &&
+    s.engines?.modern?.installed &&
+    s.hardware?.supportsMeshShaders !== false
+  ) {
+    return 'modern'
+  }
+  return 'legacy'
+}
+
 export function computeRecommendedPresetPlan(
   hw: Hardware | null,
   lang: Lang,
   includeFg = false,
+  engine: 'modern' | 'legacy' = 'legacy',
 ): RecommendedPresetPlan {
+  const isModern = engine === 'modern' && hw?.supportsMeshShaders !== false
+  const engineRowValue = isModern
+    ? 'Modern (D3D12 Native)'
+    : lang === 'en'
+      ? 'Legacy (DXIL Runtime)'
+      : 'Legado (DXIL Runtime)'
   const vramGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
   const ramGb = hw?.totalRamBytes ? hw.totalRamBytes / 1073741824 : 32
   const logicalCores = hw?.logicalCores ?? 16
@@ -760,9 +805,9 @@ export function computeRecommendedPresetPlan(
         ? en ? '1 level down (-1) · Crisp + 16 MiB Heaps' : '1 nível abaixo (-1) · Nítido + Blocos 16 MiB'
         : en ? '1 level down (-1) · 2.8 GB Pool (0 Spill)' : '1 nível abaixo (-1) · Pool 2,8 GB (0 Spill)'
     const entryStreamBudget = is4Gb ? null : 2800
-    const drawVal = isLegacy4Gb ? '60%' : is4Gb ? '65%' : '75%'
-    const trafficVal = isLegacy4Gb ? '45%' : is4Gb ? '50%' : '60%'
-    const crowdVal = isLegacy4Gb ? '45%' : is4Gb ? '50%' : '60%'
+    const drawVal = isLegacy4Gb ? '60%' : is4Gb ? (isModern ? '70%' : '60%') : (isModern ? '80%' : '70%')
+    const trafficVal = isLegacy4Gb ? '40%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
+    const crowdVal = isLegacy4Gb ? '40%' : is4Gb ? (isModern ? '65%' : '50%') : (isModern ? '75%' : '65%')
     const densityDisp = `${drawVal} / ${trafficVal} / ${crowdVal}`
     const entryCap = isLegacy4Gb ? '30' : '60'
     const entryLowVramFg = is4Gb && includeFg
@@ -781,15 +826,15 @@ export function computeRecommendedPresetPlan(
           : en ? 'Entry / 6 GB GPU · Crisp 1080p Output / 720p Quality (-1 Textures)' : 'GPU de Entrada / 6 GB · Saída 1080p / 720p Quality Nítido (Texturas -1)',
       tierNote: isLegacy4Gb
         ? en
-          ? '1080p UI/output (or native <1080p) with Balanced upscaling (~1120×624 internal) keeps sharp edges without sub-500p blur, Textures -2 + medium NPC limits fit 4 GB + Mesh Emulation, Draw 60% / Traffic 45% / Crowd 45% + zero-loss GPU trims cut GPU load, Reflex Off + Frame Latency 2 maximizes native FPS, and Low-VRAM FG headroom activates automatically if you opt into FG 2×.'
-          : 'Saída 1080p (ou nativa <1080p) com upscaling Balanced (~1120×624 interno) mantém nitidez sem borrão sub-500p, Texturas -2 + limite médio em NPCs cabe em 4 GB + Emulação Mesh, Distância 60% / Trânsito 45% / Multidão 45% + cortes sem perda visual aliviam a GPU, Reflex Off + Frame Latency 2 maximiza FPS nativo, e Low-VRAM FG ativa automaticamente se você ligar FG 2×.'
+          ? '1080p UI/output (or native <1080p) with Balanced upscaling (~1120×624 internal) keeps sharp edges without sub-500p blur, Textures -2 + medium NPC limits fit 4 GB + Mesh Emulation, Draw 60% / Traffic 40% / Crowd 40% + zero-loss GPU trims cut GPU load, Reflex Off + Frame Latency 2 maximizes native FPS, and Low-VRAM FG headroom activates automatically if you opt into FG 2×.'
+          : 'Saída 1080p (ou nativa <1080p) com upscaling Balanced (~1120×624 interno) mantém nitidez sem borrão sub-500p, Texturas -2 + limite médio em NPCs cabe em 4 GB + Emulação Mesh, Distância 60% / Trânsito 40% / Multidão 40% + cortes sem perda visual aliviam a GPU, Reflex Off + Frame Latency 2 maximiza FPS nativo, e Low-VRAM FG ativa automaticamente se você ligar FG 2×.'
         : is4Gb
           ? en
-            ? 'Crisp 1080p output (or safe monitor native <1080p) with 720p internal rendering via Quality (67%), Textures -1 + medium NPC limits + Sharper Textures (16× aniso) for sharp visuals inside 4 GB VRAM (native Mesh Shaders), balanced city density (65% / 50% / 50%), zero-loss volumetrics/water/POM trims, Reflex Off + Frame Latency 2 for max native FPS, and automatic Low-VRAM FG if you opt into FG 2×.'
-            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 720p via Quality (67%), Texturas -1 + limite médio em NPCs + Texturas mais nítidas (16× aniso) mantendo alta fidelidade dentro de 4 GB de VRAM (Mesh Shaders nativos), densidade equilibrada (65% / 50% / 50%), cortes sem perda visual em volumétricos/água/POM, Reflex Off + Frame Latency 2 para máximo FPS nativo e Low-VRAM FG automático ao ligar FG 2×.'
+            ? 'Crisp 1080p output (or safe monitor native <1080p) with 720p internal rendering via Quality (67%), Textures -1 + medium NPC limits + Sharper Textures (16× aniso) for sharp visuals inside 4 GB VRAM (native Mesh Shaders), balanced city density (60% / 50% / 50%), zero-loss volumetrics/water/POM trims, Reflex Off + Frame Latency 2 for max native FPS, and automatic Low-VRAM FG if you opt into FG 2×.'
+            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 720p via Quality (67%), Texturas -1 + limite médio em NPCs + Texturas mais nítidas (16× aniso) mantendo alta fidelidade dentro de 4 GB de VRAM (Mesh Shaders nativos), densidade equilibrada (60% / 50% / 50%), cortes sem perda visual em volumétricos/água/POM, Reflex Off + Frame Latency 2 para máximo FPS nativo e Low-VRAM FG automático ao ligar FG 2×.'
           : en
-            ? 'Crisp 1080p output (or safe monitor native <1080p) with 1280×720 internal rendering via Quality (67%), Textures -1 + 16× Sharper Textures + medium NPC limits, 2.8 GB streaming pool cap (zero 6 GB PCIe spill), balanced city density (75% / 60% / 60%), zero-loss volumetrics/water/POM/flare trims, and Reflex Off + Frame Latency 2 for maximum native FPS on GTX 1660S / 6 GB entry GPUs.'
-            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 1280×720 via Quality (67%), Texturas -1 + Texturas mais nítidas (16× aniso) + limite médio em NPCs, limite de 2,8 GB no pool de streaming (zero estouro de VRAM de 6 GB via PCIe), cidade viva (75% / 60% / 60%), cortes sem perda visual em volumétricos/água/POM/flares e Reflex Off + Frame Latency 2 para máximo FPS nativo em GTX 1660S e GPUs 6 GB.' ,
+            ? 'Crisp 1080p output (or safe monitor native <1080p) with 1280×720 internal rendering via Quality (67%), Textures -1 + 16× Sharper Textures + medium NPC limits, 2.8 GB streaming pool cap (zero 6 GB PCIe spill), balanced city density (70% / 65% / 65%), zero-loss volumetrics/water/POM/flare trims, and Reflex Off + Frame Latency 2 for maximum native FPS on GTX 1660S / 6 GB entry GPUs.'
+            : 'Saída nítida 1080p (ou nativa segura <1080p) com render interno em 1280×720 via Quality (67%), Texturas -1 + Texturas mais nítidas (16× aniso) + limite médio em NPCs, limite de 2,8 GB no pool de streaming (zero estouro de VRAM de 6 GB via PCIe), cidade viva (70% / 65% / 65%), cortes sem perda visual em volumétricos/água/POM/flares e Reflex Off + Frame Latency 2 para máximo FPS nativo em GTX 1660S e GPUs 6 GB.' ,
       launch: {
         console: 'series-s',
         resolution: res,
@@ -811,7 +856,6 @@ export function computeRecommendedPresetPlan(
         taa: 'default',
         hdr: 'default',
         texture_detail: texVal,
-        sharper_textures: 'on',
         draw_scale: drawVal,
         traffic_density: trafficVal,
         crowd_density: crowdVal,
@@ -827,6 +871,7 @@ export function computeRecommendedPresetPlan(
         frame_warp: 'default',
       },
       rows: [
+        { label: en ? 'Active Engine' : 'Motor Selecionado', value: engineRowValue },
         { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series S' },
         { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
         { label: 'Upscaler', value: `${upscalerDisp} · ${entryUpDisp}` },
@@ -868,14 +913,15 @@ export function computeRecommendedPresetPlan(
     const is8Gb = vramGb >= 6.5 && vramGb < 9.5
     const is12GbMid = vramGb >= 11.5 // e.g. RTX 3060 12 GB / RX 7600 XT / Arc A770
     const consoleProf: 'series-s' | 'series-x' = is12GbMid ? 'series-x' : 'series-s'
-    // 8 GB GPUs with Hardware RT allocate ~900 MB for BVH/V-buffers; Textures -1 prevents VRAM eviction/CPU detile thrash.
-    const compactTextures = is6Gb || (is8Gb && supportsRt)
-    // 6-core CPUs with Hardware RT BVH builds benefit significantly from slightly lighter draw/traffic/crowd.
-    const trimCpuDensity = logicalCores <= 12 && supportsRt
-    const drawVal = trimCpuDensity ? '85%' : 'default'
-    const trafficVal = trimCpuDensity ? '70%' : 'default'
-    const crowdVal = trimCpuDensity ? '70%' : 'default'
-    const densityDisp = trimCpuDensity ? '85% / 70% / 70%' : '100% / 100% / 100%'
+    // 8 GB GPUs with Hardware RT (~900 MB BVH) or Non-Mesh Shader emulation (e.g. RX 5700)
+    // benefit from Textures -1 in dense 1080p city scenes to avoid Shared VRAM spill & CPU detile thrash.
+    const compactTextures = is6Gb || (is8Gb && (supportsRt || hw?.supportsMeshShaders === false))
+    // 6-core CPUs with Hardware RT BVH builds (or 8 GB Non-Mesh emulation) benefit from lighter draw/traffic/crowd.
+    const trimCpuDensity = logicalCores <= 12 && (supportsRt || hw?.supportsMeshShaders === false)
+    const drawVal = trimCpuDensity ? (isModern ? '90%' : '80%') : 'default'
+    const trafficVal = trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const crowdVal = trimCpuDensity ? (isModern ? '85%' : '75%') : 'default'
+    const densityDisp = trimCpuDensity ? `${drawVal} / ${trafficVal} / ${crowdVal}` : '100% / 100% / 100%'
     const res =
       computeTier === 'mid'
         ? dw < 1920 || dh < 1080
@@ -899,7 +945,7 @@ export function computeRecommendedPresetPlan(
           : '2560×1440 (1440p)'
     const resDisp = intHint ? `${baseResDisp} · ${intHint}` : baseResDisp
     const preload = vramGb < 9.5 || ramGb <= 16.5 ? 'drawn' : (hw?.recommendedPreload ?? 'auto')
-    const midReflex = !includeFg && is6Gb ? 'off' : isNvidia ? 'on' : 'off'
+    const midReflex = !includeFg && (is6Gb || isModern) ? 'off' : isNvidia ? 'on' : 'off'
     const midLatency = !includeFg && is6Gb ? 2 : 1
     const rtVal: 'hardware' | 'off' = supportsRt ? 'hardware' : 'off'
     const rebarPill = is12GbMid ? 'ReBAR Auto (On)' : 'ReBAR Auto (Off < 12 GB)'
@@ -977,6 +1023,7 @@ export function computeRecommendedPresetPlan(
         frame_warp: 'default',
       },
       rows: [
+        { label: en ? 'Active Engine' : 'Motor Selecionado', value: engineRowValue },
         { label: en ? 'Console Profile' : 'Perfil de Console', value: consoleProf === 'series-x' ? 'Xbox Series X' : 'Xbox Series S' },
         { label: en ? 'Output Resolution' : 'Resolução de Saída', value: resDisp },
         { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
@@ -1063,13 +1110,14 @@ export function computeRecommendedPresetPlan(
       frame_rate: '60',
       frame_generation: fgMode,
       frame_generator: fgGen,
-      reflex: includeFg ? 'on' : 'default',
+      reflex: includeFg ? (isNvidia ? 'on' : 'off') : isModern ? 'off' : 'default',
       ray_reconstruction: 'off',
       neural_rendering: 'off',
       neural_rendering_scale: '100%',
       frame_warp: 'default',
     },
     rows: [
+      { label: en ? 'Active Engine' : 'Motor Selecionado', value: engineRowValue },
       { label: en ? 'Console Profile' : 'Perfil de Console', value: 'Xbox Series X' },
       { label: en ? 'Output Resolution' : 'Resolução de Saída', value: highResDisp },
       { label: 'Upscaler', value: `${upscalerDisp} · ${defaultUpModeDisp}` },
@@ -1770,6 +1818,10 @@ interface VramEstimate {
   baseTargetsGb: number
   texturesGb: number
   rtFxGb: number
+  fgGb: number
+  nrGb: number
+  rrGb: number
+  hdrGb: number
   totalGb: number
   gpuTotalGb: number | null
   usableBudgetGb: number | null
@@ -1785,15 +1837,15 @@ function estimateVramUsage(s: AppState): VramEstimate {
   const gpuTotalGb = hw?.vramBytes ? hw.vramBytes / 1073741824 : null
   // Match real Windows DXGI VRAM Target observed in F9 HUD (~3.0 GB on 4 GB, ~4.9 GB on 6 GB,
   // ~7.0 GB on 8 GB, ~14.8 GB on 16 GB).
-  const usableBudgetGb =
+  const dxgiBudgetGb =
     gpuTotalGb != null
       ? gpuTotalGb * (gpuTotalGb <= 4.5 ? 0.76 : gpuTotalGb <= 6.5 ? 0.82 : gpuTotalGb <= 8.5 ? 0.87 : 0.925)
       : null
-  const effectiveBudgetGb =
+  const usableBudgetGb =
     cfg.launch.cardBudget != null
-      ? Math.min(cfg.launch.cardBudget / 1024, usableBudgetGb ?? cfg.launch.cardBudget / 1024)
-      : usableBudgetGb
-  const ultraTight = effectiveBudgetGb != null && effectiveBudgetGb < 5.0
+      ? Math.min(cfg.launch.cardBudget / 1024, dxgiBudgetGb ?? cfg.launch.cardBudget / 1024)
+      : dxgiBudgetGb
+  const ultraTight = usableBudgetGb != null && usableBudgetGb < 5.0
 
   // Resolve output resolution (pixels in millions)
   let outW = hw?.desktopWidth ?? 1920
@@ -1818,7 +1870,8 @@ function estimateVramUsage(s: AppState): VramEstimate {
           : 'fsr'
       : upscalerRaw
   const upMode = (s.settings['upscaler_mode'] ?? 'default').toLowerCase()
-  let scale = 2 / 3
+  // Engine default in settings.rs is Performance (50%) when upscaler is active and mode is `default`.
+  let scale = 0.5
   if (effectiveUp === 'off') {
     scale = 1.0
   } else {
@@ -1826,7 +1879,7 @@ function estimateVramUsage(s: AppState): VramEstimate {
     else if (upMode === 'ultra quality' || upMode === 'ultra-quality') scale = 0.77
     else if (upMode === 'quality') scale = 2 / 3
     else if (upMode === 'balanced') scale = 0.58
-    else if (upMode === 'performance') scale = 0.5
+    else if (upMode === 'performance' || upMode === 'default') scale = 0.5
     else if (upMode === 'ultra performance' || upMode === 'ultra-performance') scale = 1 / 3
   }
   const renderPixelsM = outPixelsM * scale * scale
@@ -1837,26 +1890,61 @@ function estimateVramUsage(s: AppState): VramEstimate {
     (cfg.launch.engineMode === 'modern' && hw?.supportsMeshShaders !== false)
 
   // 1. Base engine, geometry, Title Memory Copies, Driver/Unpooled, Heaps Free Space & render targets
-  // Calibrated to v1.3.3–v1.3.6 / v2.0 measured gameplay peaks (4 GB, RX 5700 8 GB, RTX 5070 Ti 16 GB).
+  // Calibrated to v1.3.6–v1.3.8 & Modern v2.0 Wave 5 measured peaks (4 GB, RX 5700 8 GB, RTX 5070 Ti 16 GB).
   let baseGb = seriesS ? 2.05 : 2.5
+  if (isModernEngine && !ultraTight) {
+    // Modern D3D12 Native eliminates DXIL runtime translation & redundant copy slabs (~0.25-0.30 GB leaner)
+    baseGb -= seriesS ? 0.22 : 0.28
+  }
   if (ultraTight) {
-    // 4 GB ultra-tight mode spills Title Memory Copies & overflow geometry to PC RAM (L0)
+    // 4 GB ultra-tight mode spills Title Memory Copies & overflow geometry/Space heaps to PC RAM (L0)
     baseGb -= 0.95
   }
-  const targetsGb = 0.42 + outPixelsM * 0.17 + renderPixelsM * 0.3
+  let targetsGb = 0.42 + outPixelsM * 0.17 + renderPixelsM * 0.3
+  const taaOff = settingVal('taa') === '0' || settingVal('taa') === 'off'
+  if (taaOff && effectiveUp === 'off') {
+    targetsGb = Math.max(0.2, targetsGb - (0.08 + renderPixelsM * 0.05))
+  }
+  const hdrOn = settingVal('hdr') === 'on'
+  const hdrGb = hdrOn ? 0.1 + outPixelsM * 0.025 : 0
+  if (settingVal('map_msaa') === 'on') targetsGb += 0.05
+  // Water & shadow-atlas render targets
+  const waterQ = settingVal('water_quality')
+  if (waterQ === 'low') targetsGb -= 0.05
+  else if (waterQ === 'high' && seriesS) targetsGb += 0.05
+  else if (waterQ === 'ultra') targetsGb += 0.1
+  if (settingVal('water_reflection_ssr') === 'off') targetsGb -= 0.04
+  const waterRx = parseInt(s.settings['water_reflection_res_x'] ?? '', 10)
+  if (Number.isFinite(waterRx) && waterRx > 0 && waterRx <= 256) targetsGb -= 0.03
+  if (settingVal('tessellation') === 'off') targetsGb -= 0.04
+  else if (settingVal('tessellation') === 'high' && seriesS) targetsGb += 0.04
+  if (settingVal('tree_tessellation_enabled') === 'on') targetsGb += 0.04
+  if (settingVal('deepsurface_quality') === 'low') targetsGb -= 0.03
+  if (settingVal('fur_display_quality') === 'low') targetsGb -= 0.03
+  else if (settingVal('fur_display_quality') === 'high') targetsGb += 0.05
+  if (settingVal('hair_simulation_quality') === 'low') targetsGb -= 0.03
+  if (settingVal('particle_quality') === 'low') targetsGb -= 0.03
+  else if (settingVal('particle_quality') === 'high') targetsGb += 0.04
+  if (settingVal('decal_quality') === 'low') targetsGb -= 0.03
+  if (settingVal('volumetrics_raymarch_resolution_unclamped') === 'on') targetsGb += 0.08
+  if (settingVal('volumetrics_lighting_quality') === 'low') targetsGb -= 0.04
+  if (settingVal('lighting_quality') === 'high') targetsGb += 0.04
+
   const preload = (cfg.launch.preloadNoDepth || hw?.recommendedPreload || 'auto').toLowerCase()
   const psoGb =
     preload === 'off' || preload === 'drawn' || ultraTight
       ? 0.2
       : preload === 'all' || preload === 'force'
         ? 0.45
-        : 0.32
+        : preload === 'essential'
+          ? 0.26
+          : 0.32
   // ReBAR Direct Slab keeps mapped upload/copy slabs resident in dedicated VRAM (never reduces VRAM).
   const rb = rebarDirectActive(s)
   const rebarDelta = !isModernEngine && rb.active ? (gpuTotalGb != null && gpuTotalGb < 11.5 ? 0.25 : 0.15) : 0
   const meshEmuActive = !isModernEngine && Boolean(cfg.launch.forceMeshEmulation || hw?.supportsMeshShaders === false)
   const meshEmuGb = meshEmuActive ? (ultraTight ? 0.18 : 0.3) : 0
-  const baseTargetsGb = Math.max(0.9, baseGb + targetsGb + psoGb + rebarDelta + meshEmuGb)
+  const baseTargetsGb = Math.max(0.85, baseGb + Math.max(0.2, targetsGb) + hdrGb + psoGb + rebarDelta + meshEmuGb)
 
   // 2. Streamed textures, warm Texture Objects (sustained driving), individual Ultra/High texture keys & world density
   const defaultStreamMb = seriesS ? 3977 : 6236
@@ -1872,18 +1960,26 @@ function estimateVramUsage(s: AppState): VramEstimate {
         ? 0.66
         : 1.0
   let texExtraGb = 0
-  const addHiUl = (k: string, hi: number, ul: number) => {
+  const addTexDelta = (k: string, lo: number, hi: number, ul: number) => {
     const v = settingVal(k)
-    if (v === 'high') texExtraGb += hi
+    if (v === 'low') texExtraGb += lo
+    else if (v === 'high') texExtraGb += hi
     else if (v === 'ultra') texExtraGb += ul
   }
-  addHiUl('texture_streaming_quality', 0.15, 0.3)
-  addHiUl('vehicle_max_texture_quality', 0.1, 0.2)
-  addHiUl('ped_max_texture_quality', 0.05, 0.1)
-  addHiUl('ped_prop_max_texture_quality', 0.05, 0.1)
-  addHiUl('weapon_max_texture_quality', 0.04, 0.08)
-  addHiUl('volumetrics_quality', 0.08, 0.16)
-  if (settingVal('hair_gpu_memory_budget') === 'high') texExtraGb += 0.08
+  addTexDelta('texture_quality', -0.25, 0.1, 0.25)
+  addTexDelta('texture_streaming_quality', -0.15, 0.15, 0.3)
+  addTexDelta('vehicle_max_texture_quality', -0.08, 0.1, 0.2)
+  addTexDelta('ped_max_texture_quality', -0.06, 0.05, 0.1)
+  addTexDelta('ped_prop_max_texture_quality', -0.05, 0.05, 0.1)
+  addTexDelta('weapon_max_texture_quality', -0.04, 0.04, 0.08)
+  addTexDelta('volumetrics_quality', -0.08, 0.08, 0.16)
+  if (settingVal('hair_gpu_memory_budget') === 'low') texExtraGb -= 0.06
+  else if (settingVal('hair_gpu_memory_budget') === 'high') texExtraGb += 0.08
+  const vehHd = parseInt(s.settings['vehicle_hd_count'] ?? '', 10)
+  if (Number.isFinite(vehHd)) {
+    const baseHd = seriesS ? 0 : 2
+    texExtraGb += (vehHd - baseHd) * 0.05
+  }
 
   const parsePct = (k: string) => {
     const raw = s.settings[k]
@@ -1892,7 +1988,12 @@ function estimateVramUsage(s: AppState): VramEstimate {
     return Number.isFinite(n) ? n : 100
   }
   const worldScale = (parsePct('draw_scale') + parsePct('traffic_density') + parsePct('crowd_density')) / 300
-  const worldDelta = (worldScale - 1.0) * 0.55
+  let worldDelta = (worldScale - 1.0) * 0.55
+  const objDist = parseFloat(s.settings['object_detail_distance'] ?? '')
+  if (Number.isFinite(objDist) && objDist > 0) worldDelta += (objDist - 1.0) * 0.2
+  const treeQ = settingVal('tree_quality')
+  if (treeQ === 'low') worldDelta -= 0.06
+  else if (treeQ === 'high' || treeQ === 'ultra') worldDelta += 0.08
   // On 12 GB+ GPUs DXGI grants headroom so Texture Objects stays warmer across city zones (~+12%)
   const residencyFactor = gpuTotalGb != null && gpuTotalGb >= 11.5 && texFactor >= 1.0 ? 1.12 : 1.0
   let texturesGb = ((seriesS ? 2.65 : 3.25) + texExtraGb) * streamFactor * texFactor * residencyFactor + worldDelta
@@ -1917,15 +2018,22 @@ function estimateVramUsage(s: AppState): VramEstimate {
     addRtHiUl('rt_directional_shadows', 0.07, 0.14)
     addRtHiUl('rt_local_shadows', 0.07, 0.14)
     if (settingVal('rt_lod_light_shadows') === 'on') rtGb += 0.08
+    if (settingVal('rt_dynamic_shadows') === 'off') rtGb = Math.max(0.25, rtGb - 0.08)
   }
   addRtHiUl('reflection_quality', 0.08, 0.18)
   addRtHiUl('global_illumination_quality', 0.1, 0.2)
-  if (settingVal('mirror_quality') === 'ultra') rtGb += 0.14
+  if (settingVal('mirror_quality') === 'low') rtGb = Math.max(0, rtGb - 0.04)
+  else if (settingVal('mirror_quality') === 'ultra') rtGb += 0.14
   for (const sk of ['directional_shadow_quality', 'local_shadow_quality']) {
     const sv = settingVal(sk)
-    if (sv === 'ultra') rtGb += 0.12
+    if (sv === 'low') rtGb = Math.max(0, rtGb - 0.04)
+    else if (sv === 'ultra') rtGb += 0.12
     else if (sv === 'high' && seriesS) rtGb += 0.06
   }
+  if (settingVal('shadow_long_shadows') === 'on') rtGb += 0.05
+  if (settingVal('shadow_grass_shadows') === 'high' || settingVal('shadow_grass_shadows') === 'ultra') rtGb += 0.05
+  if (settingVal('shadow_alpha_shadow_quality') === 'high' || settingVal('shadow_alpha_shadow_quality') === 'ultra') rtGb += 0.04
+  if (settingVal('shadow_soft_shadows') === 'ultra') rtGb += 0.04
 
   const upGb =
     effectiveUp === 'off'
@@ -1934,28 +2042,54 @@ function estimateVramUsage(s: AppState): VramEstimate {
         ? 0.24 + outPixelsM * 0.015
         : 0.2 + outPixelsM * 0.01
   const rrVal = settingVal('ray_reconstruction')
-  const rrUltra = rrVal === 'ultra' || rrVal === 'raw'
-  const rrOn = (rrVal === 'on' || rrUltra) && effectiveUp === 'dlss' && rtOn
+  const rrUltra =
+    rrVal === 'ultra' ||
+    rrVal === 'raw' ||
+    settingVal('rr_raw') === 'on' ||
+    cfg.launch.remonoOptOverrides?.['LARP_REMONO_RR_ULTRA'] === true
+  const rrOn = (rrVal === 'on' || rrVal === 'ultra' || rrVal === 'raw') && effectiveUp === 'dlss' && rtOn
   const rrGb = !rrOn
     ? 0
     : rrUltra
       ? 0.56 + outPixelsM * 0.045
       : 0.42 + outPixelsM * 0.03
-  const nrOn = settingVal('neural_rendering') === 'on'
+  const nrVal = settingVal('neural_rendering')
+  const nrOn = nrVal === 'on' || nrVal === 'force'
   const nrScaleNum = parseFloat(s.settings['neural_rendering_scale'] ?? '100') / 100 || 1
   const nrGb = nrOn ? 0.95 + 0.65 * nrScaleNum + outPixelsM * 0.06 * nrScaleNum : 0
   const fg = settingVal('frame_generation')
-  const fgMult = fg === '4x' ? 4 : fg === '3x' ? 3 : fg === '2x' ? 2 : 0
+  const fgMult =
+    effectiveUp === 'off'
+      ? 0
+      : fg === '6x'
+        ? 6
+        : fg === '5x'
+          ? 5
+          : fg === '4x'
+            ? 4
+            : fg === '3x'
+              ? 3
+              : fg === '2x' || fg === 'on'
+                ? 2
+                : 0
   const fgGen = settingVal('frame_generator')
   const fgDlss = fgGen === 'dlss' || (fgGen === 'default' && Boolean(hw?.supportsDlss))
-  const lowVramFgActive = ultraTight && fgMult > 0
+  const fgXess = fgGen === 'xess'
+  const lowVramFgActive = (ultraTight || Boolean(cfg.launch.lowVramFg)) && fgMult > 0
+  // Calibrated against live measurements:
+  // - DLSS-G Streamline: ~0.80 GB @ 1440p 2x, ~1.25 GB @ 4K 2x, +0.16 GB per extra MFG frame (3x..6x)
+  // - AMD FSR 3.1 FG 2x (physical RX 5700 v1.3.8): ~0.12-0.18 GB @ 1080p, ~0.23 GB @ 1440p, ~0.39 GB @ 4K
+  // - Intel XeSS FG 2x-4x: ~0.16-0.20 GB @ 1080p + 0.09 GB/extra frame
   const fgGb =
     fgMult > 0
-      ? (fgDlss ? 0.45 + outPixelsM * 0.095 + (fgMult - 2) * 0.16 : 0.18 + outPixelsM * 0.04) *
-        (lowVramFgActive ? 0.7 : 1.0)
+      ? (fgDlss
+          ? 0.45 + outPixelsM * 0.095 + (fgMult - 2) * 0.16
+          : fgXess
+            ? 0.12 + outPixelsM * 0.03 + (fgMult - 2) * 0.09
+            : 0.1 + outPixelsM * 0.035) * (lowVramFgActive ? 0.8 : 1.0)
       : 0
   const rtFxGb = rtGb + upGb + rrGb + nrGb + fgGb
-  const totalGb = Math.max(0.9, baseTargetsGb - (lowVramFgActive ? 0.15 : 0)) + texturesGb + rtFxGb
+  const totalGb = Math.max(0.85, baseTargetsGb - (ultraTight && fgMult > 0 ? 0.1 : 0)) + texturesGb + rtFxGb
   let status: 'ok' | 'warn' | 'bad' = 'ok'
   if (usableBudgetGb != null) {
     if (totalGb > usableBudgetGb * 1.04) status = 'bad'
@@ -1965,6 +2099,10 @@ function estimateVramUsage(s: AppState): VramEstimate {
     baseTargetsGb,
     texturesGb,
     rtFxGb,
+    fgGb,
+    nrGb,
+    rrGb,
+    hdrGb,
     totalGb,
     gpuTotalGb,
     usableBudgetGb,
@@ -2029,9 +2167,25 @@ function renderVramEstimator(s: AppState, lang: Lang): string {
       </div>
       <div class="vram-est-foot">
         <div class="vram-est-legend">
-          <span><i class="vram-dot base"></i>${lang === 'en' ? 'Engine & Targets' : 'Motor & Alvos'} ${est.baseTargetsGb.toFixed(1)} GB</span>
+          <span><i class="vram-dot base"></i>${lang === 'en' ? 'Engine & Targets' : 'Motor & Alvos'} ${est.baseTargetsGb.toFixed(1)} GB${est.hdrGb > 0 ? ` (HDR +${est.hdrGb.toFixed(2)})` : ''}</span>
           <span><i class="vram-dot tex"></i>${lang === 'en' ? 'Textures' : 'Texturas'} ${est.texturesGb.toFixed(1)} GB</span>
-          <span><i class="vram-dot fx"></i>RT / Upscaling / FG ${est.rtFxGb.toFixed(1)} GB</span>
+          <span><i class="vram-dot fx"></i>RT / Upscaling / FG ${est.rtFxGb.toFixed(1)} GB${
+            [
+              est.fgGb > 0 ? `FG +${est.fgGb.toFixed(2)}` : '',
+              est.rrGb > 0 ? `RR +${est.rrGb.toFixed(2)}` : '',
+              est.nrGb > 0 ? `DLSS 5 +${est.nrGb.toFixed(2)}` : '',
+            ]
+              .filter(Boolean)
+              .length > 0
+              ? ` (${[
+                  est.fgGb > 0 ? `FG +${est.fgGb.toFixed(2)}` : '',
+                  est.rrGb > 0 ? `RR +${est.rrGb.toFixed(2)}` : '',
+                  est.nrGb > 0 ? `DLSS 5 +${est.nrGb.toFixed(2)}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')})`
+              : ''
+          }</span>
         </div>
         <span class="vram-est-hint">${esc(tipText)}</span>
       </div>
@@ -2730,6 +2884,35 @@ function renderHardwareLimitBanners(s: AppState, lang: Lang): string {
   const vramGb = hw.vramBytes ? hw.vramBytes / 1073741824 : null
   const banners: string[] = []
 
+  const storageCheck = s.pcChecks.find((c) => c.id === 'storage')
+  if (storageCheck && (storageCheck.status === 'bad' || storageCheck.status === 'warn')) {
+    const isHdd = storageCheck.status === 'bad'
+    banners.push(`
+      <div class="banner ${isHdd ? 'warn' : 'info'}">
+        <div>
+          <h3>${
+            isHdd
+              ? lang === 'en'
+                ? 'Mechanical HDD detected for game/cache storage'
+                : 'HD mecânico detectado na pasta do jogo/cache'
+              : lang === 'en'
+                ? 'External USB drive detected for game/cache storage'
+                : 'Drive USB externo detectado na pasta do jogo/cache'
+          }</h3>
+          <p>${
+            isHdd
+              ? lang === 'en'
+                ? 'Running from a mechanical HDD can cause world-streaming hitches, texture pop-in when driving fast, and slower shader loading. reMono automatically enables up to 2 GB of RAM→VRAM texture caching to help smooth streaming; moving the game to an NVMe or SATA SSD is strongly recommended.'
+                : 'Rodar o jogo em um HD mecânico pode causar engasgos (stutter) ao carregar o mapa, demora de texturas em alta velocidade e carregamento lento de shaders. O reMono ativa automaticamente até 2 GB de cache RAM→VRAM para suavizar o streaming; para a melhor fluidez, recomenda-se mover o jogo para um SSD NVMe ou SATA.'
+              : lang === 'en'
+                ? 'External USB storage has higher latency and lower streaming bandwidth than an internal NVMe/SATA SSD, which may cause brief streaming stutters at high speed.'
+                : 'Unidades USB externas têm latência maior e menor banda de streaming que um SSD interno NVMe/SATA, podendo causar breves engasgos ao dirigir em alta velocidade.'
+          }</p>
+        </div>
+      </div>
+    `)
+  }
+
   if (hw.gpu && hw.supportsMeshShaders === false) {
     banners.push(`
       <div class="banner info">
@@ -3206,16 +3389,16 @@ function renderHome(s: AppState): string {
       const recSummary =
         isLegacy4Gb
           ? lang === 'en'
-            ? `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Textures -2 · 30 FPS (4 GB).`
-            : `Series S · 720p · ${autoUp} Performance (640×368) · 70/50/50% · Texturas -2 · 30 FPS (4 GB).`
+            ? `Series S · 1080p / ~624p ${autoUp} Balanced · 60/40/40% · Textures -2 · 30 FPS (4 GB).`
+            : `Series S · 1080p / ~624p ${autoUp} Balanced · 60/40/40% · Texturas -2 · 30 FPS (4 GB).`
           : is4Gb
             ? lang === 'en'
-              ? `Series S · 720p · ${autoUp} Quality (848×480) · 50/40/40% · Textures -1 · 30 FPS (4 GB).`
-              : `Series S · 720p · ${autoUp} Quality (848×480) · 50/40/40% · Texturas -1 · 30 FPS (4 GB).`
+              ? `Series S · 1080p / 720p ${autoUp} Quality · 60/50/50% · Textures -1 · 60 FPS (4 GB).`
+              : `Series S · 1080p / 720p ${autoUp} Quality · 60/50/50% · Texturas -1 · 60 FPS (4 GB).`
             : isEntry
               ? lang === 'en'
-                ? `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Textures -1 · 30 FPS.`
-                : `Series S · 720p · ${autoUp} Quality (848×480) · 80/65/65% · Texturas -1 · 30 FPS.`
+                ? `Series S · 1080p / 720p ${autoUp} Quality · 70/65/65% · Textures -1 · 60 FPS.`
+                : `Series S · 1080p / 720p ${autoUp} Quality · 70/65/65% · Texturas -1 · 60 FPS.`
               : vramGb < 11.5
                 ? lang === 'en'
                   ? `Series S · ${vramGb < 8.5 ? '1080p' : `${Math.min(dw, 2560)}×${Math.min(dh, 1440)}`} · ${autoUp} ${autoUpMode} · 60 FPS (ReBAR Auto Off).`
@@ -3436,8 +3619,9 @@ function renderHome(s: AppState): string {
             ${esc(t(lang, 'home.fg'))}
             ${(() => {
               const cap = fgCapInfo(s, lang)
-              if (!cap.max2x || !cap.reason) return ''
-              const clamped = fg === '3x' || fg === '4x'
+              if (!cap.reason) return ''
+              const fgNum = parseInt(fg, 10) || 0
+              const clamped = fgNum > cap.maxMult
               return `<span class="pill ${clamped ? 'warn' : 'info'}">${esc(cap.reason)}</span>`
             })()}
           </div>
@@ -3447,12 +3631,14 @@ function renderHome(s: AppState): string {
         <div class="setting-ctrl">
           ${(() => {
             const cap = fgCapInfo(s, lang)
-            const shownFg = cap.max2x && (fg === '3x' || fg === '4x') ? '2x' : fg
+            const fgNum = parseInt(fg, 10) || 0
+            const shownFg = fgNum > cap.maxMult ? `${cap.maxMult}x` : fg
             return segButtons(
               'setting-frame_generation',
               shownFg,
               FG_MODES.map((m) => {
-                const blocked = cap.max2x && (m === '3x' || m === '4x')
+                const mNum = parseInt(m, 10) || 0
+                const blocked = mNum > cap.maxMult
                 return {
                   value: m,
                   label: m === 'default' ? 'Auto' : m.toUpperCase(),
@@ -5702,24 +5888,27 @@ function renderSettingsTab(s: AppState): string {
               ${lang === 'en' ? 'Frame Generation &amp; Generator' : 'Frame Generation &amp; Gerador'}
               ${(() => {
                 const cap = fgCapInfo(s, lang)
-                if (!cap.max2x || !cap.reason) return ''
-                const clamped = fg === '3x' || fg === '4x'
+                if (!cap.reason) return ''
+                const fgNum = parseInt(fg, 10) || 0
+                const clamped = fgNum > cap.maxMult
                 return `<span class="pill ${clamped ? 'warn' : 'info'}">${esc(cap.reason)}</span>`
               })()}
               ${renderImpactBadges('frame_generation', false, lang)}
             </div>
-            <div class="setting-desc">${lang === 'en' ? 'DLSS 2×–4× uses Streamline (+ MFG-Unlocker on RTX 20/30/40); FSR 3.1 supports up to 2× on any GPU; XeSS supports 2× on NVIDIA/AMD and up to 4× on Intel Arc.' : 'DLSS 2×–4× usa Streamline (+ MFG-Unlocker em RTX 20/30/40); FSR 3.1 suporta até 2× em qualquer GPU; XeSS suporta 2× em NVIDIA/AMD e até 4× em Intel Arc.'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'DLSS 2×–6× uses Streamline (5×/6× on RTX 50 DLSS 4.5; + MFG-Unlocker on RTX 20/30/40); FSR 3.1 supports up to 2× on any GPU; XeSS supports 2× on NVIDIA/AMD and up to 4× on Intel Arc.' : 'DLSS 2×–6× usa Streamline (5×/6× em RTX 50 DLSS 4.5; + MFG-Unlocker em RTX 20/30/40); FSR 3.1 suporta até 2× em qualquer GPU; XeSS suporta 2× em NVIDIA/AMD e até 4× em Intel Arc.'}</div>
             ${renderInlineDepAlerts(s, upDeps, 'fg', lang)}
           </div>
           <div class="setting-ctrl">
             ${(() => {
               const cap = fgCapInfo(s, lang)
-              const shownFg = cap.max2x && (fg === '3x' || fg === '4x') ? '2x' : fg
+              const fgNum = parseInt(fg, 10) || 0
+              const shownFg = fgNum > cap.maxMult ? `${cap.maxMult}x` : fg
               return segButtons(
                 'setting-frame_generation',
                 shownFg,
                 FG_MODES.map((m) => {
-                  const blocked = cap.max2x && (m === '3x' || m === '4x')
+                  const mNum = parseInt(m, 10) || 0
+                  const blocked = mNum > cap.maxMult
                   return {
                     value: m,
                     label: m === 'default' ? 'Auto' : m.toUpperCase(),
@@ -7292,7 +7481,7 @@ function renderModals(s: AppState): string {
 
   if (s.showPresetPreviewModal && s.config) {
     const hw = s.hardware
-    const plan = computeRecommendedPresetPlan(hw, lang, s.presetPreviewFg)
+    const plan = computeRecommendedPresetPlan(hw, lang, s.presetPreviewFg, resolveActiveEngineForAuto(s))
     const vramGbNum = hw?.vramBytes ? hw.vramBytes / 1073741824 : 12
     const tightVramForFg = vramGbNum < 9.5
     const previewSettings: Values = { ...s.settings }

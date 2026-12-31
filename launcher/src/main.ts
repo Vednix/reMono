@@ -52,6 +52,7 @@ import { buildSpotlightCatalog, filterSpotlightItems, type SpotlightItem } from 
 import {
   classifyGpuComputeTier,
   computeRecommendedPresetPlan,
+  resolveActiveEngineForAuto,
   effectiveConsoleProfile,
   ENTRY_GPU_OPT_SETTINGS,
   essentialRuntimeIdsForGpu,
@@ -511,8 +512,8 @@ async function saveSetting(key: string, value: string): Promise<void> {
   render()
 }
 
-async function saveSettingsBatch(changes: Values): Promise<void> {
-  if (!state.config) return
+async function saveSettingsBatch(changes: Values): Promise<boolean> {
+  if (!state.config) return false
   try {
     state.settings = await invoke<Values>('save_settings', {
       dataDir: state.config.paths.dataDir,
@@ -521,8 +522,12 @@ async function saveSettingsBatch(changes: Values): Promise<void> {
     state.lastSettingsMtime = await invoke<number>('settings_mtime', {
       dataDir: state.config.paths.dataDir,
     }).catch(() => state.lastSettingsMtime)
+    render()
+    return true
   } catch (err) {
     showToast(`Erro ao gravar settings.ini: ${err}`, true)
+    render()
+    return false
   }
 }
 
@@ -1557,7 +1562,12 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'confirm-apply-recommended': {
       state.showPresetPreviewModal = false
       const lang = getLang(state)
-      const plan = computeRecommendedPresetPlan(state.hardware, lang, state.presetPreviewFg)
+      const plan = computeRecommendedPresetPlan(
+        state.hardware,
+        lang,
+        state.presetPreviewFg,
+        resolveActiveEngineForAuto(state),
+      )
       try {
         state.configSnapshot = await invoke<ConfigSnapshotInfo>('save_config_snapshot', {
           config: state.config,
@@ -1596,8 +1606,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.diagnosticCapture = false
       state.config.launch.remonoOptOverrides = {}
       await persistConfigNow()
-      await saveSettingsBatch(plan.settings)
-      showToast(plan.toastMsg)
+      const ok = await saveSettingsBatch(plan.settings)
+      if (ok) showToast(plan.toastMsg)
       render()
       return
     }
@@ -1945,12 +1955,14 @@ async function handleClick(el: HTMLElement): Promise<void> {
     case 'setting-frame_generation': {
       const lang = getLang(state)
       const cap = fgCapInfo(state, lang)
-      if (cap.max2x && (value === '3x' || value === '4x')) {
-        await saveSetting('frame_generation', '2x')
+      const valNum = parseInt(value, 10) || 0
+      if (valNum > cap.maxMult) {
+        const clamped = `${cap.maxMult}x`
+        await saveSetting('frame_generation', clamped)
         showToast(
           lang === 'en'
-            ? `${cap.reason ?? 'Active generator maxes at 2×'} — clamped Frame Generation to 2×.`
-            : `${cap.reason ?? 'O gerador ativo limita a 2×'} — Frame Generation ajustado para 2×.`,
+            ? `${cap.reason ?? `Active generator maxes at ${cap.maxMult}×`} — clamped Frame Generation to ${cap.maxMult}×.`
+            : `${cap.reason ?? `O gerador ativo limita a ${cap.maxMult}×`} — Frame Generation ajustado para ${cap.maxMult}×.`,
         )
         return
       }
@@ -1965,12 +1977,14 @@ async function handleClick(el: HTMLElement): Promise<void> {
       }
       const cap = fgCapInfo(previewState, lang)
       const curFg = (state.settings['frame_generation'] ?? 'default').toLowerCase()
-      if (cap.max2x && (curFg === '3x' || curFg === '4x')) {
-        await saveSettingsBatch({ frame_generator: value, frame_generation: '2x' })
+      const curNum = parseInt(curFg, 10) || 0
+      if (curNum > cap.maxMult) {
+        const clamped = `${cap.maxMult}x`
+        await saveSettingsBatch({ frame_generator: value, frame_generation: clamped })
         showToast(
           lang === 'en'
-            ? `${cap.reason ?? 'Max 2×'} — Frame Generation clamped to 2×.`
-            : `${cap.reason ?? 'Máx. 2×'} — Frame Generation ajustado para 2×.`,
+            ? `${cap.reason ?? `Max ${cap.maxMult}×`} — Frame Generation clamped to ${cap.maxMult}×.`
+            : `${cap.reason ?? `Máx. ${cap.maxMult}×`} — Frame Generation ajustado para ${cap.maxMult}×.`,
         )
         return
       }

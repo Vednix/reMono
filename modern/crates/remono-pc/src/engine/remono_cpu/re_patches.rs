@@ -343,7 +343,7 @@ pub fn remono_re_patches(blake3_hex: &str, base: usize) {
     //     plus direct `call 0x4dccb20` (skipping `vzeroupper` + thunk at `0x4dcc93f`) and inlining
     //     all 6 remaining `call 0x4f4b620` (`pause; ret`) spin-wait calls into `pause; nop3`.
     if env_remono_on("LARP_REMONO_SCARLETT_W3", Some("LARP_OPT_SCARLETT_W3")) {
-        let skip_pacer_pause = false;
+        let skip_pacer_pause = env_remono_on("LARP_REMONO_PACER_YIELD", None);
         remono_scarlett_w3(base, skip_pacer_pause);
     }
     // 12. LARP_REMONO_SCARLETT_W4 (default ON): Wave 4A Scarlett `.exe` hot-function optimizations:

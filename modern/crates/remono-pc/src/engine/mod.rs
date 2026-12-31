@@ -8,8 +8,10 @@ use std::sync::atomic::AtomicUsize;
 use remono_game::hooks::{Function, Hooks};
 
 pub mod budget;
+mod bvh_pool;
 pub mod car_detail;
 pub mod crowds;
+mod csm_tuning;
 pub mod cutscene_bars;
 pub(crate) mod cutscene_question;
 pub mod finer;
@@ -18,12 +20,16 @@ mod event_room;
 mod fast_sim;
 pub mod first_person;
 mod hair_shadow;
+mod hand_over;
+mod image;
 mod instance_list;
 pub(crate) mod jobs;
 pub(crate) mod remono_cpu;
 pub mod map_cursor;
 pub(crate) mod object_room;
 pub(crate) mod order;
+mod patch_pair;
+pub(crate) mod phase_split;
 pub mod rain;
 mod rain_range;
 mod ranges;
@@ -34,17 +40,31 @@ mod requests;
 pub mod shapes;
 mod shared_shader;
 mod small;
+mod steady_reflections;
 mod tables;
 mod textures;
 pub mod threads;
+mod title_code;
+mod tree_change;
+mod tree_fade;
+mod tree_keys;
+mod tree_quality;
 mod uploads;
 pub mod view_angle;
+mod visible;
 pub(crate) mod water_order;
 mod weather;
 mod weathers;
 pub mod wide_interface;
 
 pub use small::leave_out_levels;
+
+/// Optional engine fixes apply by default unless explicitly disabled (`0`/`off`/`false`/`no`).
+fn enabled(name: &str) -> bool {
+    !std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -110,11 +130,16 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        visible::install(crate::title::BUILD, base)?;
+        bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        steady_reflections::install(crate::title::BUILD, base);
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
         small::install(base, hooks)?;
         jobs::install(base)?;
+        // Must verify the ordered append loop before phase_split redirects its wait site.
+        hand_over::install(base);
         order::install(base, hooks)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;
@@ -122,6 +147,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         crowds::install(base, hooks)?;
         car_detail::install(base, hooks)?;
         rain_range::install(base, hooks)?;
+        // Must precede tree_quality, which chains over the four shared tree handoff sites.
+        tree_change::install(crate::title::BUILD, base)?;
         reflection_tiles::install(base, hooks)?;
         weathers::install(base)?;
         requests::install(base)?;
@@ -135,6 +162,12 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     cutscene_bars::install(base);
     // SAFETY: by contract.
     unsafe { cutscene_question::install(base) };
+    csm_tuning::install(crate::title::BUILD, base);
+    // SAFETY: by contract.
+    unsafe {
+        let _ = tree_quality::install(crate::title::BUILD, base)?;
+        tree_fade::install(crate::title::BUILD, base);
+    }
     // SAFETY: by contract.
     unsafe { finer::install(base) };
     // (Ends of the game players met, kept from happening.)

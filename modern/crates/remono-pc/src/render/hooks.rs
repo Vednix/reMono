@@ -988,27 +988,142 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
     });
 }
 
+/// Opt-in per-frame timing breakdown (`LARP_REMONO_FRAME_BREAKDOWN=1`, default OFF = 0 overhead).
+pub(super) fn breakdown_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_REMONO_FRAME_BREAKDOWN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[derive(Default)]
+struct FrameBreakdown {
+    frames: AtomicU64,
+    frame_wall_us: AtomicU64,
+    rec_done_us: AtomicU64,
+    end_enter_at_us: AtomicU64,
+    rows_us: AtomicU64,
+    moves_us: AtomicU64,
+    sheets_us: AtomicU64,
+    r_frame_us: AtomicU64,
+    settle_us: AtomicU64,
+    given_us: AtomicU64,
+    orig_end_us: AtomicU64,
+    end_exit_at_us: AtomicU64,
+    last_end_enter: Mutex<Option<Instant>>,
+}
+
+static BREAKDOWN: FrameBreakdown = FrameBreakdown {
+    frames: AtomicU64::new(0),
+    frame_wall_us: AtomicU64::new(0),
+    rec_done_us: AtomicU64::new(0),
+    end_enter_at_us: AtomicU64::new(0),
+    rows_us: AtomicU64::new(0),
+    moves_us: AtomicU64::new(0),
+    sheets_us: AtomicU64::new(0),
+    r_frame_us: AtomicU64::new(0),
+    settle_us: AtomicU64::new(0),
+    given_us: AtomicU64::new(0),
+    orig_end_us: AtomicU64::new(0),
+    end_exit_at_us: AtomicU64::new(0),
+    last_end_enter: Mutex::new(None),
+};
+
+static SUBMIT_MAPPER_US: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_EXEC_US: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn note_submit_timing(mapper_us: u64, exec_us: u64) {
+    SUBMIT_MAPPER_US.fetch_add(mapper_us, Relaxed);
+    SUBMIT_EXEC_US.fetch_add(exec_us, Relaxed);
+}
+
+fn breakdown_line() -> Option<String> {
+    if !breakdown_enabled() {
+        return None;
+    }
+    let frames = BREAKDOWN.frames.swap(0, Relaxed);
+    if frames == 0 {
+        return None;
+    }
+    let avg = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames as f64 / 1000.0;
+    let wall = avg(&BREAKDOWN.frame_wall_us);
+    let rec = avg(&BREAKDOWN.rec_done_us);
+    let enter = avg(&BREAKDOWN.end_enter_at_us);
+    let exit = avg(&BREAKDOWN.end_exit_at_us);
+    let rows = avg(&BREAKDOWN.rows_us);
+    let moves = avg(&BREAKDOWN.moves_us);
+    let sheets = avg(&BREAKDOWN.sheets_us);
+    let r_frame = avg(&BREAKDOWN.r_frame_us);
+    let settle = avg(&BREAKDOWN.settle_us);
+    let given = avg(&BREAKDOWN.given_us);
+    let orig_end = avg(&BREAKDOWN.orig_end_us);
+    let mapper = avg(&SUBMIT_MAPPER_US);
+    let exec = avg(&SUBMIT_EXEC_US);
+    let post_exit = (wall - exit).max(0.0);
+    Some(format!(
+        "breakdown ({frames} fr): wall={wall:.2}ms | rec_done={rec:.2}ms end_enter={enter:.2}ms end_exit={exit:.2}ms post_exit={post_exit:.2}ms | \
+         rows={rows:.2} moves={moves:.2} sheets={sheets:.2} r_frame={r_frame:.2} settle={settle:.2} given={given:.2} orig_end={orig_end:.2} | \
+         submit: mapper={mapper:.2}ms exec={exec:.2}ms"
+    ))
+}
+
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    let profile = breakdown_enabled();
+    let t_enter = profile.then(Instant::now);
+    let mut rows_us = 0u64;
+    let mut moves_us = 0u64;
+    let mut sheets_us = 0u64;
+    let mut r_frame_us = 0u64;
+    let mut settle_us = 0u64;
+    let mut given_us = 0u64;
+    if let Some(now) = t_enter {
+        let mut prev = BREAKDOWN.last_end_enter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = prev.replace(now) {
+            let dt = now.saturating_duration_since(p).as_micros() as u64;
+            if dt < 1_000_000 {
+                BREAKDOWN.frame_wall_us.fetch_add(dt, Relaxed);
+            }
+        }
+        let (rec_done, enter_at) = crate::engine::order::frame_timing_snapshot();
+        if enter_at < 1_000_000 {
+            BREAKDOWN.rec_done_us.fetch_add(u64::from(rec_done), Relaxed);
+            BREAKDOWN.end_enter_at_us.fetch_add(u64::from(enter_at), Relaxed);
+        }
+    }
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
         with(ctx, false, "the frame's end", |r| unsafe {
+            let t = profile.then(Instant::now);
             r.rows_in_place();
+            if let Some(t) = t { rows_us = t.elapsed().as_micros() as u64; }
+            let t = profile.then(Instant::now);
             r.move_pictures(super::stale::full());
+            if let Some(t) = t { moves_us = t.elapsed().as_micros() as u64; }
             if super::listing::on() {
                 super::listing::lay("-buffers.txt".into(), s.buffers.all().into_bytes());
                 if labels::on() {
                     super::listing::lay("-labels.txt".into(), labels::text(s.base).into_bytes());
                 }
             }
+            let t = profile.then(Instant::now);
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
+            if let Some(t) = t { sheets_us = t.elapsed().as_micros() as u64; }
         });
+        let t = profile.then(Instant::now);
         s.r.frame();
+        if let Some(t) = t { r_frame_us = t.elapsed().as_micros() as u64; }
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::lead::ended();
+        let t = profile.then(Instant::now);
         s.r.views.settle();
+        if let Some(t) = t { settle_us = t.elapsed().as_micros() as u64; }
+        let t = profile.then(Instant::now);
         // SAFETY: the engine's image, with its pool, and records it gave back.
         unsafe {
             s.given_back.frame(s.r.views.now(), |record| {
@@ -1019,6 +1134,7 @@ extern "system" fn frame_ends() -> u64 {
         }
         // SAFETY: the engine's image, which is past the end of a frame.
         unsafe { s.left.look() };
+        if let Some(t) = t { given_us = t.elapsed().as_micros() as u64; }
         if let Some(line) = clock::frame() {
             tracing::info!("PC renderer: {line}");
         }
@@ -1031,7 +1147,24 @@ extern "system" fn frame_ends() -> u64 {
             super::slow::spent(super::slow::On::Report, began.elapsed());
         }
     });
-    original!(O_FRAME_END, fn() -> u64,)
+    let t_orig = profile.then(Instant::now);
+    let ret = original!(O_FRAME_END, fn() -> u64,);
+    if let Some(t) = t_orig {
+        let orig_us = t.elapsed().as_micros() as u64;
+        let exit_at = crate::engine::order::since_begins_us();
+        BREAKDOWN.frames.fetch_add(1, Relaxed);
+        BREAKDOWN.rows_us.fetch_add(rows_us, Relaxed);
+        BREAKDOWN.moves_us.fetch_add(moves_us, Relaxed);
+        BREAKDOWN.sheets_us.fetch_add(sheets_us, Relaxed);
+        BREAKDOWN.r_frame_us.fetch_add(r_frame_us, Relaxed);
+        BREAKDOWN.settle_us.fetch_add(settle_us, Relaxed);
+        BREAKDOWN.given_us.fetch_add(given_us, Relaxed);
+        BREAKDOWN.orig_end_us.fetch_add(orig_us, Relaxed);
+        if exit_at < 1_000_000 {
+            BREAKDOWN.end_exit_at_us.fetch_add(u64::from(exit_at), Relaxed);
+        }
+    }
+    ret
 }
 
 impl State {
@@ -1075,6 +1208,9 @@ impl State {
             tracing::info!("{line}");
         }
         if let Some(line) = super::work::line() {
+            tracing::info!("PC renderer: {line}");
+        }
+        if let Some(line) = breakdown_line() {
             tracing::info!("PC renderer: {line}");
         }
         if let Some(clock) = clock::running().filter(|_| clock::wanted() > 0) {

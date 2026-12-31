@@ -281,10 +281,17 @@ void mean(uint one : SV_GroupIndex) {
     }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    float rate = dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+    float now_luma = dot(now, LUMA);
+    float was_luma = dot(was.rgb, LUMA);
+    // On sharp darkening (day->night transition or entering a dark interior), adapt promptly
+    // instead of crawling at 0.01/f while answer() feeds stale bright radiance back into keep().
+    bool night_adapt = (has & 4) == 0;
+    float rate = (night_adapt && now_luma < was_luma * 0.20)
+        ? 0.25
+        : (now_luma < was_luma ? follow * 0.25 : follow);
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
     // At the same rate, so that their difference is only what the lamps were held down by.
-    cells[WHOLE] = float4(was.a > 0.0 ? lerp(cells[WHOLE].rgb, whole / CELLS, rate) : whole / CELLS, dot(now, LUMA));
+    cells[WHOLE] = float4(was.a > 0.0 ? lerp(cells[WHOLE].rgb, whole / CELLS, rate) : whole / CELLS, now_luma);
 }
 
 // What the cells show now goes into what is around, each of its directions on the screen from the cells there. What is not on the screen
@@ -361,6 +368,17 @@ void remember(uint3 at : SV_DispatchThreadID) {
         sure = 1.0;
     } else {
         sure *= 0.9995;
+        if ((has & 4) == 0) {
+            float slow_luma = dot(cells[CELLS].rgb, LUMA);
+            float cur_luma = cells[WHOLE].w;
+            // Only flush stale off-screen directions when the whole scene is darkening
+            // sharply (e.g., day->night transition or entering a dark interior), so bright
+            // lamps behind the camera in a steady room remain intact.
+            if (cur_luma < slow_luma * 0.20 && dot(was.rgb, LUMA) > max(cur_luma * 6.0, 0.25)) {
+                was.rgb = lerp(was.rgb, cells[WHOLE].rgb, 0.35);
+                sure *= 0.75;
+            }
+        }
         if (sure < 0.01) {
             // Nobody has looked there: it goes on as what is beside it, and the farther from that the more like the whole.
             int2 q = int2(at.x % SIDES, at.x / SIDES);

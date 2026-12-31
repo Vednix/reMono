@@ -1,21 +1,462 @@
 //! Clean-room retail CPU patches ported from reMono Legado (`title_opt.rs`):
+//! - `LARP_REMONO_PSO_CACHE` (per-thread 2-way 256-entry L1 cache over `0xb5a5d0` + `0x2482c70` teardown,
+//!   serving hits for BOTH `sync_compile == 0` and Modern's `sync_compile == 1` lookup path)
 //! - `LARP_REMONO_CAS_TO_LOCK_ADD` (44 transactional `[gfxContext + 0x12198]` CAS -> LOCK ADD/XADD sites)
+//! - `LARP_REMONO_DIV4_PATCH` (replaces 64-bit `div rcx` by constant 4 in `0x4d9f200` with `shr eax, 2`)
 //! - `LARP_REMONO_FAST_TANF` (<0.5 ULP Pade [7/6] fast `tanf` on IAT `0x6794710`)
 //! - `LARP_REMONO_FAST_SCAN_4DA9EC0` (AVX2 128B `vptest` sparse qword scan at `0x4da9ec0`)
-//!
-//! D3D12.X-specific patches (`PSO_CACHE`, `FAST_TABLE_FILL`, `DIV4_PATCH`) are omitted
-//! because reMono Modern replaces those renderer paths directly in native D3D12.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
 const RETAIL_1021: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const TANF_IAT_RVA: usize = 0x0679_4710;
 
+const PSO_LOOKUP_RVA: usize = 0x00b5_a5d0;
+const PSO_LOOKUP_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const PSO_TEARDOWN_RVA: usize = 0x0248_2c70;
+const PSO_TEARDOWN_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+
+const PSO_TABLE_CAP_RVA: usize = 0x075d_5ad8;
+const PSO_TABLE_PTR_RVA: usize = 0x075d_5ae0;
+const BLEND_TBL_RVA: usize = 0x075a_7ee0;
+const DS_TBL_RVA: usize = 0x075a_58d0;
+const RS_TBL_RVA: usize = 0x075a_5080;
+const DS_FALLBACK_RVA: usize = 0x09dd_6f40;
+
+const BLEND_TBL_CAP: usize = 512;
+const DS_TBL_CAP: usize = 270;
+const RS_TBL_CAP: usize = 78;
+const PSO_SETS: usize = 128;
+const PSO_GEN_MASK: u64 = (1u64 << 40) - 1;
+
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PSO_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PSO_TEARDOWN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TANF: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SCAN_4DA9EC0: AtomicUsize = AtomicUsize::new(0);
+
+static PSO_GEN: AtomicU64 = AtomicU64::new(1);
+static TABLE_WAS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+fn bump_pso_gen(counter: &AtomicU64) -> u64 {
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        let mut next = cur.wrapping_add(1) & PSO_GEN_MASK;
+        if next == 0 {
+            next = 1;
+        }
+        if counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return next;
+        }
+    }
+}
+
+#[inline(always)]
+fn load_pso_gen(counter: &AtomicU64) -> u64 {
+    let g = counter.load(Ordering::Acquire) & PSO_GEN_MASK;
+    if g == 0 { 1 } else { g }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+struct PsoEntry {
+    prog_hash: u64,
+    blend_hash: u64,
+    ds_hash: u64,
+    rs_hash: u64,
+    tail_hi: u64,
+    tail_lo_gen: u64,
+    pso: usize,
+    _pad: usize,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PsoEntry>() == 64);
+    assert!(std::mem::align_of::<PsoEntry>() == 64);
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PsoKey {
+    prog_hash: u64,
+    blend_hash: u64,
+    ds_hash: u64,
+    rs_hash: u64,
+    tail_hi: u64,
+    tail_lo_gen: u64,
+}
+
+impl PsoKey {
+    #[inline(always)]
+    fn set_index(&self) -> usize {
+        let mut h = self.prog_hash
+            ^ self.blend_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ self.ds_hash.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ self.rs_hash.wrapping_mul(0x94d0_49bb_1331_11eb)
+            ^ self.tail_hi.wrapping_mul(0x517c_c1b7_2722_0a95)
+            ^ (self.tail_lo_gen & 0x00FF_FFFF).wrapping_mul(0x2545_f491_4f6c_dd1d);
+        h ^= h >> 32;
+        h ^= h >> 16;
+        (h as usize) & (PSO_SETS - 1)
+    }
+
+    #[inline(always)]
+    fn matches(&self, e: &PsoEntry) -> bool {
+        let diff = (e.tail_lo_gen ^ self.tail_lo_gen)
+            | (e.prog_hash ^ self.prog_hash)
+            | (e.blend_hash ^ self.blend_hash)
+            | (e.ds_hash ^ self.ds_hash)
+            | (e.rs_hash ^ self.rs_hash)
+            | (e.tail_hi ^ self.tail_hi);
+        diff == 0
+    }
+}
+
+struct PsoCache {
+    sets: [[PsoEntry; 2]; PSO_SETS],
+    lru: [u8; PSO_SETS],
+}
+
+impl PsoCache {
+    fn new() -> Self {
+        Self { sets: [[PsoEntry::default(); 2]; PSO_SETS], lru: [0; PSO_SETS] }
+    }
+
+    #[inline(always)]
+    fn lookup(&mut self, key: &PsoKey) -> usize {
+        let idx = key.set_index();
+        let set = &self.sets[idx];
+        if key.matches(&set[0]) {
+            self.lru[idx] = 1;
+            return set[0].pso;
+        }
+        if key.matches(&set[1]) {
+            self.lru[idx] = 0;
+            return set[1].pso;
+        }
+        0
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, key: &PsoKey, pso: usize) {
+        let idx = key.set_index();
+        let way = if key.matches(&self.sets[idx][0]) {
+            0
+        } else if key.matches(&self.sets[idx][1]) {
+            1
+        } else {
+            (self.lru[idx] & 1) as usize
+        };
+        self.sets[idx][way] = PsoEntry {
+            prog_hash: key.prog_hash,
+            blend_hash: key.blend_hash,
+            ds_hash: key.ds_hash,
+            rs_hash: key.rs_hash,
+            tail_hi: key.tail_hi,
+            tail_lo_gen: key.tail_lo_gen,
+            pso,
+            _pad: 0,
+        };
+        self.lru[idx] = (way ^ 1) as u8;
+    }
+}
+
+struct PsoCacheSlot(Cell<*mut PsoCache>);
+
+impl PsoCacheSlot {
+    const fn new() -> Self {
+        Self(Cell::new(std::ptr::null_mut()))
+    }
+
+    #[inline(always)]
+    fn get_or_init(&self) -> *mut PsoCache {
+        let p = self.0.get();
+        if !p.is_null() {
+            return p;
+        }
+        self.init_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_cold(&self) -> *mut PsoCache {
+        let p = Box::into_raw(Box::new(PsoCache::new()));
+        self.0.set(p);
+        p
+    }
+}
+
+impl Drop for PsoCacheSlot {
+    fn drop(&mut self) {
+        let p = self.0.replace(std::ptr::null_mut());
+        if !p.is_null() {
+            // SAFETY: allocated exclusively by `Box::into_raw` in `init_cold` on this thread.
+            unsafe { drop(Box::from_raw(p)) };
+        }
+    }
+}
+
+thread_local! {
+    static TL_PSO_FAST: PsoCacheSlot = const { PsoCacheSlot::new() };
+}
+
+#[derive(Clone, Copy)]
+struct GuestPsoTables {
+    table_cap: *const u32,
+    table_ptr: *const usize,
+    blend_tbl: *const *const u8,
+    ds_tbl: *const *const u8,
+    rs_tbl: *const *const u8,
+    ds_fallback: *const u16,
+}
+
+impl GuestPsoTables {
+    #[inline(always)]
+    fn from_base(base: usize) -> Self {
+        Self {
+            table_cap: (base + PSO_TABLE_CAP_RVA) as *const u32,
+            table_ptr: (base + PSO_TABLE_PTR_RVA) as *const usize,
+            blend_tbl: (base + BLEND_TBL_RVA) as *const *const u8,
+            ds_tbl: (base + DS_TBL_RVA) as *const *const u8,
+            rs_tbl: (base + RS_TBL_RVA) as *const *const u8,
+            ds_fallback: (base + DS_FALLBACK_RVA) as *const u16,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn table_live(&self) -> bool {
+        let cap = unsafe { self.table_cap.read_volatile() };
+        let ptr = unsafe { self.table_ptr.read_volatile() };
+        cap != 0 && ptr != 0
+    }
+
+    #[inline(always)]
+    unsafe fn extract_key(&self, desc: *const u8, pso_gen: u64) -> Option<PsoKey> {
+        if desc.is_null() {
+            return None;
+        }
+        let prog = unsafe { (desc as *const *const u8).read() };
+        if prog.is_null() {
+            return None;
+        }
+        let extra = unsafe { (desc.add(8) as *const *const u8).read() };
+        if !extra.is_null() {
+            let prog8 = unsafe { (prog.add(8) as *const *const u8).read() };
+            if !prog8.is_null() && unsafe { (*prog8.add(0x56) & 0x10) == 0 } {
+                return None;
+            }
+        }
+        let packed10 = unsafe { (desc.add(0x10) as *const u64).read_unaligned() };
+        let blend_slot = (packed10 & 0xFFFF) as usize;
+        if blend_slot >= BLEND_TBL_CAP {
+            return None;
+        }
+        let tail_hi = unsafe { (desc.add(0x18) as *const u64).read_unaligned() };
+        let dsv_format = (tail_hi >> 56) as u8;
+        let ds_slot = if dsv_format == 0 {
+            usize::from(unsafe { self.ds_fallback.read_volatile() })
+        } else {
+            ((packed10 >> 16) & 0xFFFF) as usize
+        };
+        if ds_slot >= DS_TBL_CAP {
+            return None;
+        }
+        let rs_slot = ((packed10 >> 32) & 0xFF) as usize;
+        if rs_slot >= RS_TBL_CAP {
+            return None;
+        }
+        let blend_ptr = unsafe { self.blend_tbl.add(blend_slot).read_volatile() };
+        let ds_ptr = unsafe { self.ds_tbl.add(ds_slot).read_volatile() };
+        let rs_ptr = unsafe { self.rs_tbl.add(rs_slot).read_volatile() };
+        if blend_ptr.is_null() || ds_ptr.is_null() || rs_ptr.is_null() {
+            return None;
+        }
+        let prog_hash = unsafe { (prog.add(0x68) as *const u64).read() };
+        let blend_hash = unsafe { (blend_ptr.add(8) as *const u64).read() };
+        let ds_hash = unsafe { (ds_ptr.add(8) as *const u64).read() };
+        let rs_hash = unsafe { (rs_ptr.add(8) as *const u64).read() };
+        let tail_lo_24 = (packed10 >> 40) & 0x00FF_FF7F;
+        let tail_lo_gen = tail_lo_24 | (pso_gen << 24);
+        Some(PsoKey { prog_hash, blend_hash, ds_hash, rs_hash, tail_hi, tail_lo_gen })
+    }
+}
+
+/// Core PSO lookup serving cache HITS for both `sync_compile == 0` and Modern's
+/// `sync_compile == 1` (`render/engine.rs:graphics_pipeline`), forwarding misses
+/// with the exact caller `sync_compile` flag and caching only non-zero live PSOs.
+#[cfg(test)]
+#[inline(always)]
+unsafe fn pso_lookup_core(
+    tables: &GuestPsoTables,
+    pso_gen: &AtomicU64,
+    was_nonempty: &AtomicBool,
+    cache: *mut PsoCache,
+    desc: *const u8,
+    sync_compile: u8,
+    orig: impl FnOnce(*const u8, u8) -> usize,
+) -> usize {
+    if !unsafe { tables.table_live() } {
+        if was_nonempty.swap(false, Ordering::AcqRel) {
+            bump_pso_gen(pso_gen);
+        }
+        return orig(desc, sync_compile);
+    }
+    if !was_nonempty.load(Ordering::Relaxed) {
+        was_nonempty.store(true, Ordering::Relaxed);
+    }
+    let gen_before = load_pso_gen(pso_gen);
+    let Some(key) = (unsafe { tables.extract_key(desc, gen_before) }) else {
+        return orig(desc, sync_compile);
+    };
+    if !cache.is_null() {
+        // SAFETY: `cache` is exclusive to this thread.
+        let hit = unsafe { (*cache).lookup(&key) };
+        if hit != 0 && load_pso_gen(pso_gen) == gen_before {
+            return hit;
+        }
+    }
+    let pso = orig(desc, sync_compile);
+    if pso != 0 && !cache.is_null() && unsafe { tables.table_live() } {
+        let gen_after = load_pso_gen(pso_gen);
+        if gen_after == gen_before
+            && let Some(key_after) = (unsafe { tables.extract_key(desc, gen_after) })
+            && key_after == key
+        {
+            // SAFETY: `cache` is exclusive to this thread.
+            unsafe { (*cache).insert(&key, pso) };
+        }
+    }
+    pso
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn hook_pso_lookup_miss(
+    orig: unsafe extern "C" fn(*const u8, u8) -> usize,
+    tables: &GuestPsoTables,
+    desc: *const u8,
+    sync_compile: u8,
+    key: PsoKey,
+    gen_before: u64,
+    cache: *mut PsoCache,
+) -> usize {
+    let pso = unsafe { orig(desc, sync_compile) };
+    if pso != 0 && unsafe { tables.table_live() } {
+        let gen_after = load_pso_gen(&PSO_GEN);
+        if gen_after == gen_before
+            && let Some(key_after) = (unsafe { tables.extract_key(desc, gen_after) })
+            && key_after == key
+        {
+            // SAFETY: `cache` is this thread's exclusive `PsoCache`.
+            unsafe { (*cache).insert(&key, pso) };
+        }
+    }
+    pso
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn hook_pso_lookup_passthrough(
+    orig: unsafe extern "C" fn(*const u8, u8) -> usize,
+    desc: *const u8,
+    sync_compile: u8,
+    table_dead: bool,
+) -> usize {
+    if table_dead && TABLE_WAS_NONEMPTY.swap(false, Ordering::AcqRel) {
+        bump_pso_gen(&PSO_GEN);
+    }
+    unsafe { orig(desc, sync_compile) }
+}
+
+unsafe extern "C" fn hook_pso_lookup(desc: *const u8, sync_compile: u8) -> usize {
+    let orig: unsafe extern "C" fn(*const u8, u8) -> usize =
+        unsafe { std::mem::transmute(ORIG_PSO_LOOKUP.load(Ordering::Relaxed)) };
+    let tables = GuestPsoTables::from_base(TITLE_BASE.load(Ordering::Relaxed));
+    if !unsafe { tables.table_live() } {
+        return unsafe { hook_pso_lookup_passthrough(orig, desc, sync_compile, true) };
+    }
+    if !TABLE_WAS_NONEMPTY.load(Ordering::Relaxed) {
+        TABLE_WAS_NONEMPTY.store(true, Ordering::Relaxed);
+    }
+    let gen_before = load_pso_gen(&PSO_GEN);
+    let Some(key) = (unsafe { tables.extract_key(desc, gen_before) }) else {
+        return unsafe { hook_pso_lookup_passthrough(orig, desc, sync_compile, false) };
+    };
+    if let Ok(cache_ptr) = TL_PSO_FAST.try_with(PsoCacheSlot::get_or_init) {
+        // SAFETY: `cache_ptr` is exclusive to this thread and non-null.
+        let hit = unsafe { (*cache_ptr).lookup(&key) };
+        if hit != 0 && load_pso_gen(&PSO_GEN) == gen_before {
+            return hit;
+        }
+        return unsafe { hook_pso_lookup_miss(orig, &tables, desc, sync_compile, key, gen_before, cache_ptr) };
+    }
+    unsafe { hook_pso_lookup_passthrough(orig, desc, sync_compile, false) }
+}
+
+unsafe extern "C" fn hook_pso_teardown() {
+    bump_pso_gen(&PSO_GEN);
+    TABLE_WAS_NONEMPTY.store(false, Ordering::Release);
+    let orig: unsafe extern "C" fn() =
+        unsafe { std::mem::transmute(ORIG_PSO_TEARDOWN.load(Ordering::Acquire)) };
+    unsafe { orig() };
+    bump_pso_gen(&PSO_GEN);
+}
+
+fn install_pso_cache(base: usize) {
+    let lookup_target = base + PSO_LOOKUP_RVA;
+    let teardown_target = base + PSO_TEARDOWN_RVA;
+    let lookup_ok = unsafe { std::slice::from_raw_parts(lookup_target as *const u8, PSO_LOOKUP_PROLOGUE.len()) } == PSO_LOOKUP_PROLOGUE;
+    let teardown_ok = unsafe { std::slice::from_raw_parts(teardown_target as *const u8, PSO_TEARDOWN_PROLOGUE.len()) } == PSO_TEARDOWN_PROLOGUE;
+    let ok = if lookup_ok && teardown_ok {
+        let td = unsafe {
+            remono_loader::detour(
+                teardown_target,
+                &PSO_TEARDOWN_PROLOGUE,
+                &[],
+                hook_pso_teardown as *const () as usize,
+                &ORIG_PSO_TEARDOWN,
+            )
+        };
+        td.is_ok()
+            && unsafe {
+                remono_loader::detour(
+                    lookup_target,
+                    &PSO_LOOKUP_PROLOGUE,
+                    &[],
+                    hook_pso_lookup as *const () as usize,
+                    &ORIG_PSO_LOOKUP,
+                )
+            }
+            .is_ok()
+    } else {
+        false
+    };
+    tracing::info!(
+        ok,
+        sets = PSO_SETS,
+        ways = 2,
+        "reMono (LARP_REMONO_PSO_CACHE): lock-free per-thread PSO L1 cache (+0xb5a5d0, +0x2482c70)"
+    );
+}
+
+fn install_div4_patch(base: usize) {
+    let sites: &[(usize, &[u8], &[u8])] = &[
+        (0x04d9_f2ce, &[0x89, 0xC1], &[0x66, 0x90]),
+        (0x04d9_f2df, &[0xC1, 0xE9, 0x03], &[0x0F, 0x1F, 0x00]),
+        (0x04d9_f2f8, &[0x48, 0xF7, 0xF1], &[0xC1, 0xE8, 0x02]),
+    ];
+    let verified = sites.iter().all(|&(rva, old, _)| {
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, old.len()) == old }
+    });
+    let ok = verified
+        && sites
+            .iter()
+            .all(|&(rva, old, new)| unsafe { remono_loader::patch(base + rva, old, new) }.is_ok());
+    tracing::info!(ok, "reMono (LARP_REMONO_DIV4_PATCH): 0x4d9f200 div-by-4 replaced with 1-cycle shr eax, 2");
+}
 
 fn env_remono_on(remono_name: &str, legacy_name: &str) -> bool {
     !std::env::var(remono_name)
@@ -693,8 +1134,14 @@ pub fn install(blake3_hex: &str, base: usize, info: &remono_pe::ImageInfo) {
         return;
     }
     TITLE_BASE.store(base, Ordering::Release);
+    if env_remono_on("LARP_REMONO_PSO_CACHE", "LARP_PSO_CACHE") {
+        install_pso_cache(base);
+    }
     if env_remono_on("LARP_REMONO_CAS_TO_LOCK_ADD", "LARP_CAS_TO_LOCK_ADD") {
         install_cas_to_lock_add(base, info);
+    }
+    if env_remono_on("LARP_REMONO_DIV4_PATCH", "LARP_DIV4_PATCH") {
+        install_div4_patch(base);
     }
     if env_remono_on("LARP_REMONO_FAST_TANF", "LARP_FAST_TANF") {
         install_fast_tanf(base);
@@ -707,6 +1154,91 @@ pub fn install(blake3_hex: &str, base: usize, info: &remono_pe::ImageInfo) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32};
+
+    #[repr(C)]
+    struct MockProg {
+        _pad0: u64,
+        prog8: *const u8,
+        _pad1: [u8; 0x58],
+        hash: u64,
+    }
+
+    #[repr(C)]
+    struct MockState {
+        _hdr: u64,
+        content_hash: u64,
+    }
+
+    #[repr(C)]
+    struct MockDesc {
+        prog: *const u8,
+        extra: *const u8,
+        blend_slot: u16,
+        ds_slot: u16,
+        rs_slot: u8,
+        b15: u8,
+        b16: u8,
+        b17: u8,
+        rtv_and_dsv: [u8; 8],
+    }
+
+    #[test]
+    fn pso_cache_serves_sync_compile_hits_and_invalidates_on_teardown() {
+        let cap = AtomicU32::new(1024);
+        let ptr = AtomicUsize::new(0x1000);
+        let ds_fb = AtomicU16::new(0);
+        let blend = MockState { _hdr: 0, content_hash: 0x1111_2222 };
+        let ds = MockState { _hdr: 0, content_hash: 0x3333_4444 };
+        let rs = MockState { _hdr: 0, content_hash: 0x5555_6666 };
+        let blend_tbl = [AtomicPtr::new((&blend as *const MockState).cast::<u8>().cast_mut())];
+        let ds_tbl = [AtomicPtr::new((&ds as *const MockState).cast::<u8>().cast_mut())];
+        let rs_tbl = [AtomicPtr::new((&rs as *const MockState).cast::<u8>().cast_mut())];
+        let tables = GuestPsoTables {
+            table_cap: &cap as *const AtomicU32 as *const u32,
+            table_ptr: &ptr as *const AtomicUsize as *const usize,
+            blend_tbl: blend_tbl.as_ptr() as *const *const u8,
+            ds_tbl: ds_tbl.as_ptr() as *const *const u8,
+            rs_tbl: rs_tbl.as_ptr() as *const *const u8,
+            ds_fallback: &ds_fb as *const AtomicU16 as *const u16,
+        };
+        let prog = MockProg { _pad0: 0, prog8: std::ptr::null(), _pad1: [0; 0x58], hash: 0xABCD_1234 };
+        let desc = MockDesc {
+            prog: (&prog as *const MockProg).cast::<u8>(),
+            extra: std::ptr::null(),
+            blend_slot: 0,
+            ds_slot: 0,
+            rs_slot: 0,
+            b15: 1,
+            b16: 4,
+            b17: 0,
+            rtv_and_dsv: [28, 0, 0, 0, 0, 0, 0, 45],
+        };
+        let desc_ptr = (&desc as *const MockDesc).cast::<u8>();
+        let pso_gen = AtomicU64::new(1);
+        let nonempty = AtomicBool::new(false);
+        let mut cache = Box::new(PsoCache::new());
+        let cache_ptr: *mut PsoCache = &mut *cache;
+        let mut calls = 0usize;
+
+        // First call with sync_compile=0 returning 0 (uncompiled) must NOT cache 0.
+        let r0 = unsafe { pso_lookup_core(&tables, &pso_gen, &nonempty, cache_ptr, desc_ptr, 0, |_, sc| { calls += 1; assert_eq!(sc, 0); 0 }) };
+        assert_eq!((r0, calls), (0, 1));
+
+        // Next call with sync_compile=1 compiles and populates cache.
+        let r1 = unsafe { pso_lookup_core(&tables, &pso_gen, &nonempty, cache_ptr, desc_ptr, 1, |_, sc| { calls += 1; assert_eq!(sc, 1); 0xDEAD_BEEF }) };
+        assert_eq!((r1, calls), (0xDEAD_BEEF, 2));
+
+        // Subsequent calls with sync_compile=1 and sync_compile=0 both HIT cache without invoking orig!
+        let r2 = unsafe { pso_lookup_core(&tables, &pso_gen, &nonempty, cache_ptr, desc_ptr, 1, |_, _| { calls += 1; 0xBAD }) };
+        let r3 = unsafe { pso_lookup_core(&tables, &pso_gen, &nonempty, cache_ptr, desc_ptr, 0, |_, _| { calls += 1; 0xBAD }) };
+        assert_eq!((r2, r3, calls), (0xDEAD_BEEF, 0xDEAD_BEEF, 2));
+
+        // Teardown generation bump forces a clean miss.
+        bump_pso_gen(&pso_gen);
+        let r4 = unsafe { pso_lookup_core(&tables, &pso_gen, &nonempty, cache_ptr, desc_ptr, 1, |_, _| { calls += 1; 0xCAFE_BABE }) };
+        assert_eq!((r4, calls), (0xCAFE_BABE, 3));
+    }
 
     #[test]
     fn fast_tanf_matches_libm_within_half_ulp_across_domain() {

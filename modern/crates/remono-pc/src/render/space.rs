@@ -1083,9 +1083,24 @@ impl Space {
     }
 
     /// Whether memory stands behind all of the bytes, in the window they begin in too.
+    #[inline]
     pub(crate) fn backed(&self, address: u64, len: u64) -> bool {
         if !Self::holds(address, len) {
             return false;
+        }
+        let g0 = address / GRANULE;
+        let g1 = (address + len.max(1) - 1) / GRANULE;
+        if g0 == g1 {
+            // Fast single-granule path (~99% of calls): one `part()` lookup checks both `shown_at` and `granules`.
+            let Some(p) = self.part(g0 / PER) else {
+                return false;
+            };
+            let idx = (g0 % PER) as usize;
+            let n = p.shown_at[idx].load(Acquire) & BLOCK;
+            if n != 0 {
+                return self.shown[usize::from(n) - 1].get().is_some_and(|s| address + len <= s.to);
+            }
+            return p.granules[idx].load(Acquire) != 0;
         }
         if let Some(s) = self.shown(address) {
             return address + len <= s.to;
@@ -1998,8 +2013,32 @@ impl Space {
     }
 
     /// Memory of the card's for buffers, whose granules are dealt out.
+    /// On tight 4 GB cards (`limit::beside()` enabled, opt-out via `LARP_REMONO_LOW_VRAM_SPACE_BESIDE=0`),
+    /// overflow buffer heaps spill cleanly to CPU/GPU-accessible `L0` system RAM (`cvv::ORDINARY`) once
+    /// local VRAM approaches its limit, keeping dedicated VRAM under budget and preventing texture thrash.
     fn heap_to_deal(&self) -> Result<Heap, String> {
-        self.heap_of(self.dealt, if self.copies { UNSEEN } else { UPLOAD }, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
+        let props = if self.space_goes_beside() {
+            cvv::ORDINARY
+        } else if self.copies {
+            UNSEEN
+        } else {
+            UPLOAD
+        };
+        self.heap_of(self.dealt, props, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
+    }
+
+    fn space_goes_beside(&self) -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            !std::env::var("LARP_REMONO_LOW_VRAM_SPACE_BESIDE")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        });
+        if !enabled || !super::limit::beside() {
+            return false;
+        }
+        let over = super::card::memory_to_fill()
+            .is_some_and(|[used, room]| used.saturating_add(384 << 20) >= room);
+        over && super::limit::ordinary_has(self.dealt)
     }
 
     fn heap_of(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS) -> Result<Heap, String> {

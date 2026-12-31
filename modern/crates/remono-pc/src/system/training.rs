@@ -17,9 +17,12 @@ const EVERY: Duration = Duration::from_secs(60);
 static WRITING: Mutex<bool> = Mutex::new(false);
 
 pub(super) fn begin() {
+    let env_dir = std::env::var_os("REMONO_PGO_OUT_DIR")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from);
     let own = || std::env::var_os("LOCALAPPDATA").map(|folder| std::path::Path::new(&folder).join("remono"));
     let home = std::env::var_os("LARP_HOME").filter(|home| !home.is_empty()).map(std::path::PathBuf::from);
-    let Some(folder) = home.or_else(own).map(|home| home.join("profile")) else { return };
+    let Some(folder) = env_dir.or_else(|| home.or_else(own).map(|home| home.join("profile"))) else { return };
     let file = folder.join(format!("play-{}.profraw", std::process::id()));
     let made = std::fs::create_dir_all(&folder);
     let Some(name) = file.to_str().and_then(|name| CString::new(name).ok()).filter(|_| made.is_ok()) else {
