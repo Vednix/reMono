@@ -1307,6 +1307,9 @@ pub struct ProfileImportPreview {
 }
 
 pub const SHARE_CODE_PREFIX: &str = "REMONO1:";
+pub const SHARE_CODE_V2_PREFIX: &str = "REMONO:";
+const SHARE_BINARY_VERSION: u8 = 2;
+const SHARE_FLAG_DEFLATE: u8 = 0x80;
 const MAX_SHARE_CODE_BYTES: usize = 32 * 1024;
 const MAX_SHARE_JSON_BYTES: usize = 128 * 1024;
 
@@ -2128,17 +2131,409 @@ pub fn sanitize_loaded_profile(
     (clean, report)
 }
 
+const COMPACT_RES_TABLE: &[&str] = &[
+    "default",
+    "960x540",
+    "1024x576",
+    "1152x648",
+    "1280x720",
+    "1280x800",
+    "1366x768",
+    "1440x900",
+    "1600x900",
+    "1664x936",
+    "1680x1050",
+    "1920x1080",
+    "1920x1200",
+    "2560x1080",
+    "2560x1440",
+    "2560x1600",
+    "3440x1440",
+    "3840x1600",
+    "3840x2160",
+    "5120x2160",
+    "5120x2880",
+];
+
+fn write_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    loop {
+        ensure!(*pos < data.len(), "Truncated varint in profile code");
+        let b = data[*pos];
+        *pos += 1;
+        ensure!(shift < 64, "Overflowing varint in profile code");
+        out |= u64::from(b & 0x7F) << shift;
+        if b & 0x80 == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+    }
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    write_varint(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn read_str(data: &[u8], pos: &mut usize) -> Result<String> {
+    let len = read_varint(data, pos)? as usize;
+    ensure!(len <= MAX_SHARE_JSON_BYTES && *pos + len <= data.len(), "Truncated string in profile code");
+    let slice = &data[*pos..*pos + len];
+    *pos += len;
+    String::from_utf8(slice.to_vec()).context("Invalid UTF-8 string in profile code")
+}
+
+fn write_enum_or_str(out: &mut Vec<u8>, val: &str, table: &[&str]) {
+    if let Some(idx) = table.iter().position(|t| t.eq_ignore_ascii_case(val)) {
+        out.push(idx as u8);
+    } else {
+        out.push(0xFF);
+        write_str(out, val);
+    }
+}
+
+fn read_enum_or_str(data: &[u8], pos: &mut usize, table: &[&str]) -> Result<String> {
+    ensure!(*pos < data.len(), "Truncated enum in profile code");
+    let tag = data[*pos];
+    *pos += 1;
+    if tag == 0xFF {
+        read_str(data, pos)
+    } else {
+        table
+            .get(tag as usize)
+            .map(|s| (*s).to_owned())
+            .context("Unknown enum index in profile code")
+    }
+}
+
+fn encode_compact_profile_v2(profile: &CustomProfile) -> Result<String> {
+    use std::io::Write;
+    let ver = profile
+        .app_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+
+    let mut body = Vec::with_capacity(128);
+    write_str(&mut body, profile.name.trim());
+
+    let def_l = LaunchOptions::default();
+    let l = &profile.launch;
+    let mut launch_buf = Vec::new();
+    let mut launch_count = 0u8;
+
+    macro_rules! push_enum {
+        ($tag:expr, $cur:expr, $def:expr, $tbl:expr) => {
+            if $cur != $def {
+                launch_count += 1;
+                launch_buf.push($tag);
+                write_enum_or_str(&mut launch_buf, $cur, $tbl);
+            }
+        };
+    }
+    macro_rules! push_bool {
+        ($tag:expr, $cur:expr, $def:expr) => {
+            if $cur != $def {
+                launch_count += 1;
+                launch_buf.push($tag);
+                launch_buf.push(u8::from($cur));
+            }
+        };
+    }
+    macro_rules! push_u8 {
+        ($tag:expr, $cur:expr, $def:expr) => {
+            if $cur != $def {
+                launch_count += 1;
+                launch_buf.push($tag);
+                launch_buf.push($cur);
+            }
+        };
+    }
+    macro_rules! push_opt_u64 {
+        ($tag:expr, $cur:expr, $def:expr) => {
+            if $cur != $def {
+                launch_count += 1;
+                launch_buf.push($tag);
+                write_varint(&mut launch_buf, $cur.unwrap_or(0));
+            }
+        };
+    }
+
+    push_enum!(0x01, &l.console, &def_l.console, &["series-x", "series-s"]);
+    push_enum!(0x02, &l.resolution, &def_l.resolution, COMPACT_RES_TABLE);
+    push_enum!(0x03, &l.rt, &def_l.rt, &["hardware", "off", "software"]);
+    push_enum!(0x04, &l.preload_no_depth, &def_l.preload_no_depth, &["auto", "off", "drawn", "all", "force"]);
+    push_enum!(0x05, &l.rebar_direct_mode, &def_l.rebar_direct_mode, &["auto", "on", "off"]);
+    push_opt_u64!(0x06, l.stream_budget, def_l.stream_budget);
+    push_opt_u64!(0x07, l.card_budget, def_l.card_budget);
+    push_u8!(0x08, l.frame_latency, def_l.frame_latency);
+    push_bool!(0x09, l.low_vram_fg, def_l.low_vram_fg);
+    push_bool!(0x0A, l.lazy_pipelines, def_l.lazy_pipelines);
+    push_enum!(0x0B, &l.vrs_mode, &def_l.vrs_mode, &["auto", "foveated", "off"]);
+    push_enum!(0x0C, &l.rr_toksvig, &def_l.rr_toksvig, &["1.0", "0.5", "off"]);
+    if l.dlss_preset != def_l.dlss_preset {
+        launch_count += 1;
+        launch_buf.push(0x0D);
+        write_str(&mut launch_buf, &l.dlss_preset);
+    }
+    push_bool!(0x0F, l.async_compute, def_l.async_compute);
+    push_bool!(0x10, l.ultrawide, def_l.ultrawide);
+    push_bool!(0x11, l.allow_tearing, def_l.allow_tearing);
+    push_bool!(0x12, l.vsync, def_l.vsync);
+    push_bool!(0x13, l.force_mesh_emulation, def_l.force_mesh_emulation);
+    push_u8!(0x14, l.subrender_workers, def_l.subrender_workers);
+    push_opt_u64!(0x15, l.mesh_ring_mb.map(u64::from), def_l.mesh_ring_mb.map(u64::from));
+
+    const PACKED_LAUNCH_KEYS: &[&str] = &[
+        "console", "resolution", "rt", "preloadNoDepth", "rebarDirectMode",
+        "streamBudget", "cardBudget", "frameLatency", "lowVramFg", "lazyPipelines",
+        "vrsMode", "rrToksvig", "dlssPreset", "engineMode", "asyncCompute",
+        "ultrawide", "allowTearing", "vsync", "forceMeshEmulation",
+        "subrenderWorkers", "meshRingMb",
+        "gpuAdapter", "firstBootDone", "language", "uiMode", "autoSaveBackupCount",
+        "includePrereleases", "discordRpc", "discordRpcAppId", "keepGameplayLogs",
+        "diagnosticCapture", "cardTimes", "diagnosticPresentmon", "shaderTier",
+        "shaderWarmProfile", "perfOverlay", "perfOverlayMode", "perfOverlayCorner",
+        "perfMemUnit", "perfGraphStyle", "overlayTheme", "skipIntro", "loadingArt",
+        "psDriverMode", "dsTriggersMode", "dsTriggers", "dsTriggerStrength",
+        "dsTriggerRumble", "dsLightbar", "dsHapticsMode", "dsHaptics", "hapticsGainDb",
+        "dsTouchpad", "useMfgUnlocker", "mfgUnlocker", "noMods",
+    ];
+    let cur_val = serde_json::to_value(l)?;
+    let def_val = serde_json::to_value(&def_l)?;
+    let mut extra_launch = serde_json::Map::new();
+    if let (Some(co), Some(do_)) = (cur_val.as_object(), def_val.as_object()) {
+        for (k, v) in co {
+            if PACKED_LAUNCH_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            if do_.get(k) != Some(v) {
+                extra_launch.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if !extra_launch.is_empty() {
+        launch_count += 1;
+        launch_buf.push(0xFE);
+        let s = serde_json::to_string(&serde_json::Value::Object(extra_launch))?;
+        write_str(&mut launch_buf, &s);
+    }
+
+    body.push(launch_count);
+    body.extend_from_slice(&launch_buf);
+
+    let active_settings: Vec<(&String, &String)> = profile
+        .settings
+        .iter()
+        .filter(|(_, v)| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+        .collect();
+    write_varint(&mut body, active_settings.len() as u64);
+    for (k, v) in active_settings {
+        if let Some((s_idx, def)) = crate::settings::SETTINGS
+            .iter()
+            .enumerate()
+            .find(|(idx, d)| *idx < 255 && d.key == k.as_str())
+            && let Some(c_idx) = def
+                .choices
+                .iter()
+                .position(|c| c.text.eq_ignore_ascii_case(v.as_str()))
+            && c_idx < 255
+        {
+            body.push(s_idx as u8);
+            body.push(c_idx as u8);
+        } else {
+            body.push(0xFF);
+            write_str(&mut body, k);
+            write_str(&mut body, v);
+        }
+    }
+
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&body)?;
+    let deflated = enc.finish()?;
+
+    let mut blob = Vec::with_capacity(1 + body.len().min(deflated.len()));
+    if deflated.len() < body.len() {
+        blob.push(SHARE_BINARY_VERSION | SHARE_FLAG_DEFLATE);
+        blob.extend_from_slice(&deflated);
+    } else {
+        blob.push(SHARE_BINARY_VERSION);
+        blob.extend_from_slice(&body);
+    }
+    Ok(format!("{SHARE_CODE_V2_PREFIX}{ver}:{}", encode_base64url(&blob)))
+}
+
+fn decode_compact_profile_v2_to_json(ver: &str, payload: &str) -> Result<String> {
+    use std::io::Read;
+    let blob = decode_base64url(payload)?;
+    ensure!(!blob.is_empty(), "Empty compact profile code");
+    let header = blob[0];
+    let codec_ver = header & 0x7F;
+    ensure!(
+        codec_ver == SHARE_BINARY_VERSION,
+        "Unsupported compact profile format version {codec_ver} — update reMono Launcher"
+    );
+    let body: Vec<u8> = if header & SHARE_FLAG_DEFLATE != 0 {
+        let dec = flate2::read::DeflateDecoder::new(&blob[1..]);
+        let mut out = Vec::new();
+        dec.take((MAX_SHARE_JSON_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .context("Corrupted compressed profile code")?;
+        ensure!(
+            out.len() <= MAX_SHARE_JSON_BYTES,
+            "Decompressed profile exceeds safety limit (128 KiB)"
+        );
+        out
+    } else {
+        ensure!(
+            blob.len() - 1 <= MAX_SHARE_JSON_BYTES,
+            "Profile exceeds safety limit (128 KiB)"
+        );
+        blob[1..].to_vec()
+    };
+
+    let mut pos = 0usize;
+    let name = read_str(&body, &mut pos)?;
+    ensure!(pos < body.len(), "Truncated launch section in profile code");
+    let launch_count = body[pos];
+    pos += 1;
+
+    let mut launch_obj = serde_json::Map::new();
+    for _ in 0..launch_count {
+        ensure!(pos < body.len(), "Truncated launch tag in profile code");
+        let tag = body[pos];
+        pos += 1;
+        let read_bool = |data: &[u8], p: &mut usize| -> Result<bool> {
+            ensure!(*p < data.len(), "Truncated bool in profile code");
+            let v = data[*p] != 0;
+            *p += 1;
+            Ok(v)
+        };
+        let read_u8 = |data: &[u8], p: &mut usize| -> Result<u8> {
+            ensure!(*p < data.len(), "Truncated byte in profile code");
+            let v = data[*p];
+            *p += 1;
+            Ok(v)
+        };
+        match tag {
+            0x01 => { launch_obj.insert("console".into(), read_enum_or_str(&body, &mut pos, &["series-x", "series-s"])?.into()); }
+            0x02 => { launch_obj.insert("resolution".into(), read_enum_or_str(&body, &mut pos, COMPACT_RES_TABLE)?.into()); }
+            0x03 => { launch_obj.insert("rt".into(), read_enum_or_str(&body, &mut pos, &["hardware", "off", "software"])?.into()); }
+            0x04 => { launch_obj.insert("preloadNoDepth".into(), read_enum_or_str(&body, &mut pos, &["auto", "off", "drawn", "all", "force"])?.into()); }
+            0x05 => { launch_obj.insert("rebarDirectMode".into(), read_enum_or_str(&body, &mut pos, &["auto", "on", "off"])?.into()); }
+            0x06 => {
+                let n = read_varint(&body, &mut pos)?;
+                launch_obj.insert("streamBudget".into(), if n == 0 { serde_json::Value::Null } else { n.into() });
+            }
+            0x07 => {
+                let n = read_varint(&body, &mut pos)?;
+                launch_obj.insert("cardBudget".into(), if n == 0 { serde_json::Value::Null } else { n.into() });
+            }
+            0x08 => { launch_obj.insert("frameLatency".into(), read_u8(&body, &mut pos)?.into()); }
+            0x09 => { launch_obj.insert("lowVramFg".into(), read_bool(&body, &mut pos)?.into()); }
+            0x0A => { launch_obj.insert("lazyPipelines".into(), read_bool(&body, &mut pos)?.into()); }
+            0x0B => { launch_obj.insert("vrsMode".into(), read_enum_or_str(&body, &mut pos, &["auto", "foveated", "off"])?.into()); }
+            0x0C => { launch_obj.insert("rrToksvig".into(), read_enum_or_str(&body, &mut pos, &["1.0", "0.5", "off"])?.into()); }
+            0x0D => { launch_obj.insert("dlssPreset".into(), read_str(&body, &mut pos)?.into()); }
+            0x0E => { launch_obj.insert("engineMode".into(), read_enum_or_str(&body, &mut pos, &["auto", "modern", "legacy"])?.into()); }
+            0x0F => { launch_obj.insert("asyncCompute".into(), read_bool(&body, &mut pos)?.into()); }
+            0x10 => { launch_obj.insert("ultrawide".into(), read_bool(&body, &mut pos)?.into()); }
+            0x11 => { launch_obj.insert("allowTearing".into(), read_bool(&body, &mut pos)?.into()); }
+            0x12 => { launch_obj.insert("vsync".into(), read_bool(&body, &mut pos)?.into()); }
+            0x13 => { launch_obj.insert("forceMeshEmulation".into(), read_bool(&body, &mut pos)?.into()); }
+            0x14 => { launch_obj.insert("subrenderWorkers".into(), read_u8(&body, &mut pos)?.into()); }
+            0x15 => {
+                let n = read_varint(&body, &mut pos)?;
+                launch_obj.insert("meshRingMb".into(), if n == 0 { serde_json::Value::Null } else { n.into() });
+            }
+            0xFE => {
+                let extra_str = read_str(&body, &mut pos)?;
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&extra_str) {
+                    for (k, v) in map {
+                        launch_obj.insert(k, v);
+                    }
+                }
+            }
+            other => anyhow::bail!("Unknown launch field tag 0x{other:02x} in profile code"),
+        }
+    }
+
+    let settings_count = read_varint(&body, &mut pos)? as usize;
+    ensure!(settings_count <= 512, "Too many settings in profile code");
+    let mut settings_obj = serde_json::Map::new();
+    for _ in 0..settings_count {
+        ensure!(pos < body.len(), "Truncated setting entry in profile code");
+        let s_idx = body[pos];
+        pos += 1;
+        if s_idx == 0xFF {
+            let k = read_str(&body, &mut pos)?;
+            let v = read_str(&body, &mut pos)?;
+            settings_obj.insert(k, v.into());
+        } else {
+            ensure!(pos < body.len(), "Truncated setting choice in profile code");
+            let c_idx = body[pos] as usize;
+            pos += 1;
+            let def = crate::settings::SETTINGS
+                .get(s_idx as usize)
+                .with_context(|| format!("Unknown setting index {s_idx} in profile code"))?;
+            let choice = def
+                .choices
+                .get(c_idx)
+                .with_context(|| format!("Unknown choice index {c_idx} for {}", def.key))?;
+            settings_obj.insert(def.key.to_owned(), choice.text.into());
+        }
+    }
+
+    let mut root = serde_json::Map::new();
+    root.insert("name".into(), name.into());
+    if !ver.is_empty() {
+        root.insert("appVersion".into(), ver.into());
+    }
+    root.insert("launch".into(), serde_json::Value::Object(launch_obj));
+    root.insert("settings".into(), serde_json::Value::Object(settings_obj));
+    serde_json::to_string(&serde_json::Value::Object(root)).context("Reconstructing profile JSON")
+}
+
 fn decode_share_code_to_json(raw_code: &str) -> Result<String> {
     use std::io::Read;
     let trimmed = raw_code
         .trim()
         .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '<' | '>'))
         .trim();
-    ensure!(!trimmed.is_empty(), "Paste a REMONO1:... profile code");
+    ensure!(!trimmed.is_empty(), "Paste a REMONO:... profile code");
     ensure!(
         trimmed.len() <= MAX_SHARE_CODE_BYTES,
         "Share code is too large (max 32 KiB)"
     );
+    if let Some(rest) = trimmed
+        .strip_prefix(SHARE_CODE_V2_PREFIX)
+        .or_else(|| {
+            let up = trimmed.get(..SHARE_CODE_V2_PREFIX.len())?;
+            up.eq_ignore_ascii_case(SHARE_CODE_V2_PREFIX)
+                .then(|| &trimmed[SHARE_CODE_V2_PREFIX.len()..])
+        })
+    {
+        let (ver, payload) = rest
+            .split_once(':')
+            .context("Invalid REMONO:<VER>:<payload> profile code")?;
+        let ver = ver.trim();
+        ensure!(
+            !ver.is_empty() && ver.len() <= 24 && ver.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')),
+            "Invalid version segment in REMONO:<VER>:<payload> code"
+        );
+        return decode_compact_profile_v2_to_json(ver, payload);
+    }
+
     let payload = trimmed
         .strip_prefix(SHARE_CODE_PREFIX)
         .or_else(|| {
@@ -2146,7 +2541,7 @@ fn decode_share_code_to_json(raw_code: &str) -> Result<String> {
             up.eq_ignore_ascii_case(SHARE_CODE_PREFIX)
                 .then(|| &trimmed[SHARE_CODE_PREFIX.len()..])
         })
-        .context("Invalid profile code (must start with REMONO1:)")?;
+        .context("Invalid profile code (must start with REMONO: or REMONO1:)")?;
     let gz = decode_base64url(payload)?;
     let dec = flate2::read::GzDecoder::new(gz.as_slice());
     let mut json_bytes = Vec::new();
@@ -2326,16 +2721,11 @@ pub fn export_custom_profile_json(base: &Path, slot: u8, dst_path: &Path) -> Res
 }
 
 pub fn export_custom_profile_code(base: &Path, slot: u8) -> Result<String> {
-    use std::io::Write;
     let mut profile = load_custom_profile(base, slot)?;
     if profile.app_version.is_none() {
         profile.app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
     }
-    let json = serde_json::to_vec(&profile)?;
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    enc.write_all(&json)?;
-    let gz = enc.finish()?;
-    Ok(format!("{SHARE_CODE_PREFIX}{}", encode_base64url(&gz)))
+    encode_compact_profile_v2(&profile)
 }
 
 pub fn import_custom_profile_code(
@@ -2612,11 +3002,15 @@ mod tests {
         save_custom_profile(tmp.path(), 1, "RX 5700 Sweetspot", &launch, &settings_map).unwrap();
 
         let code = export_custom_profile_code(tmp.path(), 1).unwrap();
-        assert!(code.starts_with(SHARE_CODE_PREFIX));
-        assert!(code.len() < 1500, "share code should be compact: {} chars", code.len());
+        let expected_prefix = format!("{SHARE_CODE_V2_PREFIX}{}:", env!("CARGO_PKG_VERSION"));
+        assert!(code.starts_with(&expected_prefix), "got: {code}");
+        assert!(
+            code.len() < 90,
+            "compact REMONO:<VER>: code must be ultra-short, got {} chars: {code}",
+            code.len()
+        );
 
-        // Simulate user pasting from Discord with backticks, lowercase prefix, and wrapped lines.
-        let messy = format!("  `remono1:{}\n`  ", &code[SHARE_CODE_PREFIX.len()..]);
+        let messy = format!("  `remono:{}\n`  ", &code[SHARE_CODE_V2_PREFIX.len()..]);
         let (report, list) = import_custom_profile_code(tmp.path(), &messy, Some(3), None).unwrap();
         assert_eq!(report.slot, 3);
         assert_eq!(report.profile_name, "RX 5700 Sweetspot");
@@ -2626,13 +3020,27 @@ mod tests {
         assert_eq!(loaded.launch.stream_budget, Some(3072));
         assert_eq!(loaded.settings.get("draw_scale").map(String::as_str), Some("70%"));
 
-        // Gzip bomb (> 128 KiB decompressed) must be rejected cleanly.
+        let legacy_json = serde_json::to_vec(&loaded).unwrap();
+        let mut l_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        l_enc.write_all(&legacy_json).unwrap();
+        let legacy_code = format!("{SHARE_CODE_PREFIX}{}", encode_base64url(&l_enc.finish().unwrap()));
+        let (leg_report, _) = import_custom_profile_code(tmp.path(), &legacy_code, Some(4), None).unwrap();
+        assert_eq!(leg_report.profile_name, "RX 5700 Sweetspot");
+
         let big = vec![b'A'; 200 * 1024];
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         enc.write_all(&big).unwrap();
         let bomb_code = format!("{SHARE_CODE_PREFIX}{}", encode_base64url(&enc.finish().unwrap()));
         let err = import_custom_profile_code(tmp.path(), &bomb_code, Some(4), None).unwrap_err();
         assert!(err.to_string().contains("128 KiB"), "unexpected error: {err}");
+
+        let mut d_enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        d_enc.write_all(&big).unwrap();
+        let mut v2_bomb = vec![SHARE_BINARY_VERSION | SHARE_FLAG_DEFLATE];
+        v2_bomb.extend_from_slice(&d_enc.finish().unwrap());
+        let bomb_v2 = format!("REMONO:1.3.10:{}", encode_base64url(&v2_bomb));
+        let err2 = import_custom_profile_code(tmp.path(), &bomb_v2, Some(4), None).unwrap_err();
+        assert!(err2.to_string().contains("128 KiB"), "unexpected error: {err2}");
     }
 
     #[test]

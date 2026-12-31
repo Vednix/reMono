@@ -892,9 +892,12 @@ async function applyPcFix(checkId: string): Promise<void> {
     state.config.launch.console = 'series-s'
     await persistConfigNow()
     const vram = state.hardware?.vramBytes ?? 0
-    if (vram > 0 && vram < 7 * 1073741824) {
+    if (vram > 0 && vram < 5 * 1073741824) {
       await saveSetting('texture_detail', '2 levels down')
       if (state.settings['texture_detail'] !== '2 levels down') return
+    } else if (vram >= 5 * 1073741824 && vram < 7 * 1073741824) {
+      await saveSetting('texture_detail', '1 level down')
+      if (state.settings['texture_detail'] !== '1 level down') return
     }
     showToast('Perfil ajustado para Series S conforme recomendado para sua VRAM.')
     await refreshPcChecks()
@@ -1479,7 +1482,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       const code = state.profileCodeDraft.trim()
       if (!code) {
         showToast(
-          lang === 'en' ? 'Paste a REMONO1:... code first.' : 'Cole um código REMONO1:... primeiro.',
+          lang === 'en' ? 'Paste a REMONO:... code first.' : 'Cole um código REMONO:... primeiro.',
           true,
         )
         return

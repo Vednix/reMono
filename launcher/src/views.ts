@@ -716,7 +716,7 @@ export const RESET_ENTRY_GPU_OPT_SETTINGS: Record<string, string> = Object.fromE
 export const MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = {
   directional_shadow_quality: 'low',
   local_shadow_quality: 'low',
-  directional_screen_space_shadow_quality: '1',
+  directional_screen_space_shadow_quality: '0',
   shadow_grass_shadows: 'low',
   shadow_long_shadows: 'off',
   shadow_particle_shadows: 'off',
@@ -3058,8 +3058,8 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
           }">${s.importingCodeSlot ?? '+'}</span>
           <input type="text" id="profile-code-input" value="${esc(s.profileCodeDraft)}" placeholder="${
             en
-              ? 'Paste REMONO1:... share code here'
-              : 'Cole aqui o código REMONO1:... recebido'
+              ? 'Paste REMONO:... share code here'
+              : 'Cole aqui o código REMONO:... recebido'
           }">
           <button type="button" class="btn sm" data-action="paste-clipboard-code">${en ? 'Paste' : 'Colar'}</button>
           <button type="button" class="btn sm primary" data-action="commit-import-code">${
@@ -3113,7 +3113,7 @@ function renderCustomProfilesBar(s: AppState, lang: Lang): string {
                 </button>
                 <div class="profile-slot-foot">
                   <button type="button" class="profile-foot-btn primary" data-action="export-profile-code" data-value="${slot}" title="${
-                    en ? 'Copy shareable REMONO1:... code to clipboard' : 'Copiar código REMONO1:... para compartilhar no chat'
+                    en ? 'Copy compact REMONO:... code to clipboard' : 'Copiar código compacto REMONO:... para compartilhar no chat'
                   }">${en ? 'Copy code' : 'Código'}</button>
                   <button type="button" class="profile-foot-btn" data-action="export-profile-json" data-value="${slot}" title="${
                     en ? 'Export profile as .json file' : 'Exportar perfil como arquivo .json'

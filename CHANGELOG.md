@@ -2,6 +2,15 @@
 
 All notable changes to **reMono** and **reMono Launcher** are documented in this file.
 
+## 1.3.10
+
+**Launcher Hotfix — Ultra-Compact `REMONO:<VER>:` Share Codes, 6 GB VRAM PC Setup Alignment, Mesh-Emu Shadow Preset Fix & Opt-In Shader Cache Stability** (`reMono.exe` unchanged from `v1.3.9`, `translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation**).
+
+- **Ultra-Compact Profile Share Codes (`REMONO:<VER>:<payload>`):** Replaces verbose gzip-JSON codes with a compact binary delta + indexed settings codec (~15–20× shorter, fitting comfortably on a single chat line) while maintaining 100% backward compatibility with legacy `REMONO1:` codes and forward compatibility with `v2.0+` codes.
+- **6 GB VRAM PC Setup Alignment (`pcsetup.rs`, `main.ts`):** Aligns PC Setup's `"Settings for your VRAM"` check and `"Apply recommended"` fix with Auto-Hardware (`5–7 GB` GPUs such as GTX 1060 / 1660 / 1660S recommend `Texture Detail −1` and accept `−1` or `−2` as OK; `< 5 GB` GPUs keep `−2`).
+- **Mesh-Emulation Shadow Preset Fix (`views.ts`):** Restores `directional_screen_space_shadow_quality: '0'` in `MESH_EMU_SHADOW_GI_OPT_SETTINGS` to match native Series S defaults and prevent low-res screen-space shadow blotches on non-mesh-shader GPUs.
+- **Opt-In Sidecar Fingerprint Hygiene (`shaders.rs`):** Excludes opt-in `shader-replace/soft-sun/` from default cache invalidation checks so updating to `v1.3.9+` never triggers a false shader rebuild prompt.
+
 ## 1.3.9
 
 **Mesh-Emulation Wave & Overflow Overhaul (`+33.1%` on RX 5700 at `1080p`), Physical Soft Sun Cascade Shadows (`LARP_REMONO_SOFT_SUN_SHADOWS`), Upgraded Non-RT Rain Despike, Live F9 FG Latency, DLSS 4.5 MFG `5×/6×` & Smart Profile Sharing (`REMONO1:` + Import Preview Modal)** (`translator-id` preserved: `cf1b712316762b685aebef821902d9f7` — **0 seconds of shader recompilation** from `v1.3.2–v1.3.8`, MSVC `x86-64-v3` Fat-LTO+PGO, `0` MinGW DLLs).

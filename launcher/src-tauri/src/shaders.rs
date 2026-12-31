@@ -200,6 +200,9 @@ fn shader_replace_fingerprint_inner(dir: Option<&Path>, include_no_rt: bool, inc
                     if !include_nvapi && name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("nvapi")) {
                         continue;
                     }
+                    if name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("soft-sun")) {
+                        continue;
+                    }
                 }
                 stack.push(p);
             } else if ft.is_file() {
