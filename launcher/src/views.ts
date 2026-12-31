@@ -737,7 +737,7 @@ export function resolveActiveEngineForAuto(
 export const MESH_EMU_SHADOW_GI_OPT_SETTINGS: Record<string, string> = {
   directional_shadow_quality: 'low',
   local_shadow_quality: 'low',
-  directional_screen_space_shadow_quality: '1',
+  directional_screen_space_shadow_quality: '0',
   shadow_grass_shadows: 'low',
   shadow_long_shadows: 'off',
   shadow_particle_shadows: 'off',
