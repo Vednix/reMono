@@ -283,6 +283,8 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    #[serde(default)]
+    pub use_anr_optiscaler: bool,
     pub keep_gameplay_logs: bool,
     /// Advanced per-session diagnostics (LARP_STREAM_TIMING=1 + profile.json + metrics.csv RAM/CPU 1 Hz).
     /// Zero Admin/UAC required; ~0.5–1.5% CPU overhead.
@@ -367,6 +369,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            use_anr_optiscaler: false,
             keep_gameplay_logs: true,
             diagnostic_capture: false,
             card_times: false,

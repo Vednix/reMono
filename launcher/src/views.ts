@@ -82,7 +82,15 @@ export function effectiveConsoleProfile(s: AppState): 'series-s' | 'series-x' | 
 export function fgCapInfo(
   s: AppState,
   lang: Lang,
-): { max2x: boolean; maxMult: 2 | 4 | 6; reason: string | null; generator: 'dlss' | 'fsr' | 'xess' } {
+): { max2x: boolean; maxMult: 2 | 4 | 6; reason: string | null; generator: 'dlss' | 'fsr' | 'xess' | 'anr' } {
+  if (s.config?.launch.useAnrOptiscaler) {
+    return {
+      max2x: false,
+      maxMult: 6,
+      generator: 'anr',
+      reason: null,
+    }
+  }
   const hw = s.hardware
   const gpu = (hw?.gpu ?? '').toLowerCase()
   const isIntel = /\bintel\b|\barc\b/.test(gpu) && !/\bnvidia\b|\bgeforce\b|\brtx\b|\bradeon\b|\bamd\b/.test(gpu)
@@ -1777,6 +1785,68 @@ function countEnabledRemonoOpts(s: AppState, group?: 'cpu' | 'd3d12'): { on: num
   const list = group ? REMONO_OPT_CATALOG.filter((o) => o.group === group) : REMONO_OPT_CATALOG
   const on = list.filter((o) => overrides[o.key] !== false).length
   return { on, total: list.length }
+}
+
+function renderFgGeneratorButtons(s: AppState, fgGen: string, lang: Lang): string {
+  const hw = s.hardware
+  const supportsDlss = !hw || hw.supportsDlss
+  const isRtx50 = /\brtx\s*50\d{2}\b/i.test(hw?.gpu ?? '')
+  const anrInstalled = s.runtimes.some((r) => r.id === 'anr-optiscaler' && r.status === 'Verified')
+  const anrActive = Boolean(s.config?.launch.useAnrOptiscaler)
+  const activeVal = anrActive ? 'anr' : fgGen
+
+  const opts: { value: string; label: string; title?: string }[] = [{ value: 'default', label: 'Auto' }]
+  if (supportsDlss) {
+    opts.push({ value: 'dlss', label: 'DLSS' })
+    if (anrInstalled || anrActive || isAdvanced(s)) {
+      opts.push({
+        value: 'anr',
+        label: 'ANR (Exp.)',
+        title: isRtx50
+          ? lang === 'en'
+            ? 'RTX 50 already has native DLSS MFG 4×/6×'
+            : 'RTX 50 já possui DLSS MFG 4×/6× nativo'
+          : undefined,
+      })
+    }
+  } else {
+    // On non-DLSS GPUs (AMD / Intel / GTX), automatically replace the DLSS slot with ANR (Exp.).
+    opts.push({
+      value: 'anr',
+      label: 'ANR (Exp.)',
+      title:
+        lang === 'en'
+          ? 'Universal Multi-Frame Gen 2×–6× via ANR + OptiScaler'
+          : 'Multi-Frame Gen universal 2×–6× via ANR + OptiScaler',
+    })
+  }
+  opts.push({ value: 'fsr', label: 'FSR' })
+  opts.push({ value: 'xess', label: 'XeSS' })
+  return segButtons('setting-frame_generator', activeVal, opts)
+}
+
+function renderAnrInlineNote(s: AppState, lang: Lang): string {
+  if (!s.config?.launch.useAnrOptiscaler) return ''
+  const en = lang === 'en'
+  const rt = s.runtimes.find((r) => r.id === 'anr-optiscaler')
+  const verified = rt?.status === 'Verified'
+  const busy = s.downloadingRuntime === 'anr-optiscaler'
+  if (!verified) {
+    return `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--warn)">
+      <span>${en ? 'ANR + OptiScaler not installed yet (~79 MB).' : 'ANR + OptiScaler ainda não instalado (~79 MB).'}</span>
+      <button type="button" class="btn sm primary" data-action="install-runtime" data-id="anr-optiscaler" ${busy ? 'disabled' : ''}>${busy ? (en ? 'Downloading...' : 'Baixando...') : en ? 'Install ANR (79 MB)' : 'Instalar ANR (79 MB)'}</button>
+    </div>`
+  }
+  const supportsDlss = !s.hardware || s.hardware.supportsDlss
+  return `<div style="margin-top:4px;font-size:11.5px;color:var(--fg-muted)">${
+    supportsDlss
+      ? en
+        ? 'ANR + OptiScaler active (overrides native DLSS until switched back).'
+        : 'ANR + OptiScaler ativo (substitui o DLSS nativo até você trocar de volta).'
+      : en
+        ? 'Native DLSS requires RTX · ANR + OptiScaler active (2×–6×).'
+        : 'DLSS nativo requer RTX · ANR + OptiScaler ativo (2×–6×).'
+  }</div>`
 }
 
 function segButtons(
@@ -3897,6 +3967,7 @@ function renderHome(s: AppState): string {
           </div>
           <div class="setting-desc">${esc(t(lang, 'home.fgDesc'))}</div>
           ${renderInlineDepAlerts(s, missingDeps, 'fg', lang)}
+          ${renderAnrInlineNote(s, lang)}
         </div>
         <div class="setting-ctrl">
           ${(() => {
@@ -3912,20 +3983,12 @@ function renderHome(s: AppState): string {
                 return {
                   value: m,
                   label: m === 'default' ? 'Auto' : m.toUpperCase(),
-                  disabled: blocked,
                   title: blocked ? (cap.reason ?? undefined) : undefined,
                 }
               }),
             )
           })()}
-          ${segButtons(
-            'setting-frame_generator',
-            fgGen,
-            FG_GENS.filter((g) => g !== 'dlss' || !hw || hw.supportsDlss || isAdvanced(s)).map((g) => ({
-              value: g,
-              label: g === 'default' ? 'Auto' : g.toUpperCase(),
-            })),
-          )}
+          ${renderFgGeneratorButtons(s, fgGen, lang)}
         </div>
       </div>
 
@@ -6205,6 +6268,7 @@ function renderSettingsTab(s: AppState): string {
             </div>
             <div class="setting-desc">${lang === 'en' ? 'DLSS 2×–6× uses Streamline (5×/6× on RTX 50 DLSS 4.5; + MFG-Unlocker on RTX 20/30/40); FSR 3.1 supports up to 2× on any GPU; XeSS supports 2× on NVIDIA/AMD and up to 4× on Intel Arc.' : 'DLSS 2×–6× usa Streamline (5×/6× em RTX 50 DLSS 4.5; + MFG-Unlocker em RTX 20/30/40); FSR 3.1 suporta até 2× em qualquer GPU; XeSS suporta 2× em NVIDIA/AMD e até 4× em Intel Arc.'}</div>
             ${renderInlineDepAlerts(s, upDeps, 'fg', lang)}
+            ${renderAnrInlineNote(s, lang)}
           </div>
           <div class="setting-ctrl">
             ${(() => {
@@ -6220,20 +6284,12 @@ function renderSettingsTab(s: AppState): string {
                   return {
                     value: m,
                     label: m === 'default' ? 'Auto' : m.toUpperCase(),
-                    disabled: blocked,
                     title: blocked ? (cap.reason ?? undefined) : undefined,
                   }
                 }),
               )
             })()}
-            ${segButtons(
-              'setting-frame_generator',
-              fgGen,
-              FG_GENS.filter((g) => g !== 'dlss' || !hw || hw.supportsDlss || isAdvanced(s)).map((g) => ({
-                value: g,
-                label: g === 'default' ? 'Auto' : g.toUpperCase(),
-              })),
-            )}
+            ${renderFgGeneratorButtons(s, fgGen, lang)}
           </div>
         </div>
         <div class="setting-row${hitCls('lowVramFg')}" data-setting-key="lowVramFg">

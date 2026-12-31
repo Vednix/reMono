@@ -1829,6 +1829,7 @@ async function handleClick(el: HTMLElement): Promise<void> {
       state.config.launch.vsync = false
       state.config.launch.allowTearing = true
       state.config.launch.diagnosticCapture = false
+      state.config.launch.useAnrOptiscaler = false
       state.config.launch.remonoOptOverrides = {}
       await persistConfigNow()
       const savedOk = await saveSettingsBatch(plan.settings)
@@ -2193,8 +2194,8 @@ async function handleClick(el: HTMLElement): Promise<void> {
         await saveSetting('frame_generation', clamped)
         showToast(
           lang === 'en'
-            ? `${cap.reason ?? `Active generator maxes at ${cap.maxMult}×`} — clamped Frame Generation to ${cap.maxMult}×.`
-            : `${cap.reason ?? `O gerador ativo limita a ${cap.maxMult}×`} — Frame Generation ajustado para ${cap.maxMult}×.`,
+            ? `${cap.reason ?? `Active generator maxes at ${cap.maxMult}×`}. For 3×–6×, select ANR (Exp.) next to it.`
+            : `${cap.reason ?? `O gerador ativo limita a ${cap.maxMult}×`}. Para 3×–6×, selecione ANR (Exp.) ao lado.`,
         )
         return
       }
@@ -2203,8 +2204,34 @@ async function handleClick(el: HTMLElement): Promise<void> {
     }
     case 'setting-frame_generator': {
       const lang = getLang(state)
+      if (value === 'anr') {
+        state.config.launch.useAnrOptiscaler = true
+        await persistConfigNow()
+        const verified = state.runtimes.some((r) => r.id === 'anr-optiscaler' && r.status === 'Verified')
+        const isRtx50 = /\brtx\s*50\d{2}\b/i.test(state.hardware?.gpu ?? '')
+        if (!verified) {
+          showToast(
+            lang === 'en'
+              ? 'ANR (Exp.) selected — click "Install ANR (79 MB)" below to enable 2×–6×.'
+              : 'ANR (Exp.) selecionado — clique em "Instalar ANR (79 MB)" abaixo para ativar 2×–6×.',
+          )
+        } else if (isRtx50) {
+          showToast(
+            lang === 'en'
+              ? 'ANR + OptiScaler active (note: your RTX 50 already has native DLSS MFG 4×/6×).'
+              : 'ANR + OptiScaler ativo (sua RTX 50 já possui DLSS MFG 4×/6× nativo).',
+          )
+        }
+        render()
+        return
+      }
+      if (state.config.launch.useAnrOptiscaler) {
+        state.config.launch.useAnrOptiscaler = false
+        await persistConfigNow()
+      }
       const previewState = {
         ...state,
+        config: { ...state.config, launch: { ...state.config.launch, useAnrOptiscaler: false } },
         settings: { ...state.settings, frame_generator: value },
       }
       const cap = fgCapInfo(previewState, lang)

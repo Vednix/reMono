@@ -123,6 +123,7 @@ export interface LaunchOptions {
   dsTouchpad: string
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
+  useAnrOptiscaler?: boolean
   mfgUnlocker: string
   keepGameplayLogs: boolean
   diagnosticCapture: boolean

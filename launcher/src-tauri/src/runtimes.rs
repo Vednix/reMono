@@ -94,6 +94,11 @@ enum Source {
         url: &'static str,
         pin: Option<&'static str>,
     },
+    ArchiveTree {
+        url: &'static str,
+        pin: &'static str,
+        prefix: &'static str,
+    },
     Files {
         base: &'static str,
     },
@@ -110,7 +115,7 @@ struct Package {
 
 impl Package {
     fn is_nr(&self) -> bool {
-        matches!(self.id, "dlss-nr" | "dlss-nr-compat")
+        matches!(self.id, "dlss-nr" | "dlss-nr-compat" | "anr-optiscaler")
     }
 
     fn download_limit(&self) -> u64 {
@@ -222,6 +227,35 @@ const PACKAGES: &[Package] = &[
             NR_DLL,
             "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed",
         )],
+    },
+    #[cfg(windows)]
+    Package {
+        id: "anr-optiscaler",
+        title: "ANR 0.2.1 + OptiScaler (Universal MFG 2×–6× · Exp.)",
+        detail: "Optional/Experimental (~79 MB). Apex Neural Rendering + OptiScaler for universal Multi-Frame Gen (2×–6×) on AMD, Intel, GTX & RTX.",
+        folder: "anr-optiscaler",
+        source: Source::ArchiveTree {
+            url: "https://github.com/apex-compute/ANR/releases/download/v0.2.1/anr-0.2.1-optiscaler-full.zip",
+            pin: "75313f139f91cd06cdc0d9f5d7594c494977f07a8cceb76da227246c165206a5",
+            prefix: "game/",
+        },
+        members: &[
+            Member::new(
+                "dxgi.dll",
+                "game/dxgi.dll",
+                "c9ea07c6c35bc277654094a6dddcb440026b4556e94cab3d16868d44ec9699d2",
+            ),
+            Member::new(
+                "OptiScaler/custom/Apex Neural Rendering/dlss/nvngx.dll",
+                "game/OptiScaler/custom/Apex Neural Rendering/dlss/nvngx.dll",
+                "eb864f2ddb7361a9ca864d973276cb22192f51cef12645c787bc79fad41dfd89",
+            ),
+            Member::new(
+                "OptiScaler/custom/Apex Neural Rendering/dlssg/nvngx_dlssg.dll",
+                "game/OptiScaler/custom/Apex Neural Rendering/dlssg/nvngx_dlssg.dll",
+                "88c0dfa217d8e036fbdbb9b00067fd507773072f9abf836af8ea949079384527",
+            ),
+        ],
     },
     Package {
         id: "dlss-int8",
@@ -707,6 +741,51 @@ fn install_one(
             )?;
             progress(app, package, &format!("Verifying {}", package.title), 0, None);
             extract(file, &dir, package.members, pin, package.download_limit())?
+        }
+        Source::ArchiveTree { url, pin, prefix } => {
+            let mut file = download(
+                app,
+                client,
+                package,
+                &dir,
+                url,
+                &format!("{} (official archive)", package.title),
+            )?;
+            progress(app, package, &format!("Verifying {}", package.title), 0, None);
+            verify(&hash(&mut file, package.download_limit())?, pin, "the runtime archive")?;
+            file.seek(SeekFrom::Start(0))?;
+            progress(app, package, &format!("Installing {}", package.title), 0, None);
+            let mut archive = ZipArchive::new(file).context("Opening the runtime archive")?;
+            for i in 0..archive.len() {
+                if is_cancelled() {
+                    bail!("Download cancelled.");
+                }
+                let mut entry = archive.by_index(i)?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let raw_name = entry.name().replace('\\', "/");
+                let Some(rel_str) = raw_name.strip_prefix(prefix) else {
+                    continue;
+                };
+                if rel_str.is_empty() || rel_str.contains("..") || rel_str.starts_with('/') {
+                    continue;
+                }
+                let dest = dir.join(rel_str);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                out.sync_all()?;
+            }
+            for member in package.members {
+                let path = dir.join(member.name);
+                ensure!(path.is_file(), "Expected {} after extracting {}", member.name, package.title);
+                let mut f = File::open(&path)?;
+                verify(&hash(&mut f, member.size_limit())?, member.sha256, member.name)?;
+            }
+            return Ok(());
         }
         Source::Files { base } => {
             let mut staged = Vec::new();

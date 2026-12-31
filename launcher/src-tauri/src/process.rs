@@ -203,6 +203,70 @@ fn resolve_mfg_unlocker(
     .find(|file| file.is_file()))
 }
 
+/// Marker file tracking reversible ANR + OptiScaler injection inside an engine directory.
+const ANR_MARKER: &str = ".remono-anr-active.txt";
+
+/// Safely injects (when `enable` is true) or cleanly removes (when `enable` is false)
+/// the isolated `anr-optiscaler` proxy files (`dxgi.dll`, `OptiScaler.ini`, `OptiScaler` junction)
+/// inside `target_dir`. Never touches native files when disabled or switching GPUs.
+fn sync_anr_dir(anr_source: &Path, target_dir: &Path, enable: bool) -> Result<()> {
+    let marker = target_dir.join(ANR_MARKER);
+    let dst_dxgi = target_dir.join("dxgi.dll");
+    let dst_ini = target_dir.join("OptiScaler.ini");
+    let dst_opti = target_dir.join("OptiScaler");
+
+    if !enable {
+        if marker.is_file() {
+            let _ = fs::remove_file(&dst_dxgi);
+            let _ = fs::remove_file(&dst_ini);
+            if dst_opti.exists() {
+                // `remove_dir` deletes a Windows junction without touching the target directory.
+                if fs::remove_dir(&dst_opti).is_err() {
+                    let _ = fs::remove_dir_all(&dst_opti);
+                }
+            }
+            let _ = fs::remove_file(&marker);
+        }
+        return Ok(());
+    }
+
+    if !anr_source.join("dxgi.dll").is_file() || !target_dir.is_dir() {
+        return Ok(());
+    }
+    let src_dxgi = anr_source.join("dxgi.dll");
+    let src_ini = anr_source.join("OptiScaler.ini");
+    let src_opti = anr_source.join("OptiScaler");
+
+    let _ = fs::remove_file(&dst_dxgi);
+    if fs::hard_link(&src_dxgi, &dst_dxgi).is_err() {
+        fs::copy(&src_dxgi, &dst_dxgi)?;
+    }
+    if src_ini.is_file() && !dst_ini.is_file() {
+        let _ = fs::copy(&src_ini, &dst_ini);
+    }
+    if src_opti.is_dir() && !dst_opti.exists() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &dst_opti.to_string_lossy(),
+                    &src_opti.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .status();
+            if status.is_err() || !dst_opti.exists() {
+                let _ = fs::create_dir_all(&dst_opti);
+            }
+        }
+    }
+    let _ = fs::write(&marker, "anr-optiscaler-0.2.1\n");
+    Ok(())
+}
+
 /// The MFG Unlocker's overlay settings, beside the working directory.
 const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
 
@@ -1112,6 +1176,25 @@ impl Runner {
         let hw = crate::hardware::detect_for_adapter(&config.launch.gpu_adapter);
         let inv = crate::engines::detect_inventory(base, &config, &hw);
         let use_modern = kind == Kind::Play && inv.effective == crate::engines::EngineKind::Modern;
+        let anr_source_dir = base.join("anr-optiscaler");
+        let anr_enabled = kind == Kind::Play
+            && config.launch.use_anr_optiscaler
+            && anr_source_dir.join("dxgi.dll").is_file();
+        let modern_anr_dir = inv.modern.cache_dir.clone();
+        let legacy_anr_dir = inv
+            .legacy
+            .exe_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        if kind == Kind::Play {
+            // Always clean stale ANR injection on the inactive engine (and on both when ANR is off)
+            // so switching back to DLSS/FSR/XeSS or upgrading to an RTX GPU leaves zero proxy DLLs.
+            let _ = sync_anr_dir(&anr_source_dir, &modern_anr_dir, anr_enabled && use_modern);
+            if let Some(ref leg_dir) = legacy_anr_dir {
+                let _ = sync_anr_dir(&anr_source_dir, leg_dir, anr_enabled && !use_modern);
+            }
+        }
         let (root, mut first, launch_exe_label) = if use_modern {
             let modern_exe = inv
                 .modern
@@ -1145,6 +1228,11 @@ impl Runner {
         };
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
+            if anr_enabled {
+                // ANR + OptiScaler intercepts DLSS / Streamline (`nvngxfg`) hooks.
+                first.env("LARP_UPSCALER", "dlss");
+                first.env("LARP_FRAME_GENERATOR", "dlss");
+            }
         }
         let write_disk_logs = kind != Kind::Play
             || config.launch.keep_gameplay_logs
