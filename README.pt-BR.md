@@ -42,7 +42,7 @@ O `reMono v2.0` reúne **dois motores dedicados dentro de um único Launcher**, 
 | Motor | Hardware Alvo | Como Funciona | Ideal Para |
 |---|---|---|---|
 | **🚀 reMono Modern (`v2.0` · Native D3D12)** | **GPUs com Mesh Shaders DX12 em hardware** (`GTX 16xx`, `RTX 20/30/40/50`, `RX 6000/7000/9000`, `Intel Arc`) | Converte estaticamente o executável localmente em programa Windows x64 nativo (`cache-modern/`), compilado com Fat-LTO + PGO real de gameplay, Large Pages de 2 MiB e escalonamento lock-free | **`+19%` a `+26%` mais FPS nativo** em trechos limitados por CPU, **`+38%` a `+61%` no 1% Low**, **`0` engasgos `≥50 ms`** e menor uso de CPU |
-| **🛡️ reMono Legado (`v1.3.x` · DXIL Runtime)** | **Todas as GPUs DX12** — incluindo **GPUs sem Mesh Shaders** (`GTX 1060 / 1050 Ti`, `RX 5700 / 5600 XT`, `RX 580 / 590` Wave64 Polaris) | Camada de tradução DXIL em runtime com **Shader Engine 2.0**, emulação de **Mesh Shaders na GPU** (`EWMA` + `Mesh-as-VS` para Polaris/Vega), estabilidade **RDNA 1 `+canon-br`**, **VRS Tier 2 Foveado** e **NVAPI `op98`** | Compatibilidade universal (`4 GB` a `24 GB+`), estabilidade sólida em AMD RDNA 1 e NVIDIA Pascal com `0` TDRs |
+| **🛡️ reMono Legado (`v1.4.x` · DXIL Runtime)** | **Todas as GPUs DX12** — incluindo **GPUs sem Mesh Shaders** (`GTX 1060 / 1050 Ti`, `RX 5700 / 5600 XT`, `RX 580 / 590` Wave64 Polaris) | Camada de tradução DXIL em runtime com **Shader Engine 2.0**, emulação de **Mesh Shaders na GPU** (`EWMA` + `Mesh-as-VS` para Polaris/Vega), estabilidade **RDNA 1 `+canon-br`**, **VRS Tier 2 Foveado** e **NVAPI `op98`** | Compatibilidade universal (`4 GB` a `24 GB+`), estabilidade sólida em AMD RDNA 1 e NVIDIA Pascal com `0` TDRs |
 
 > **Detecção Automática:** Deixe **Motor = `Automático`** (padrão). O `reMono Launcher` escolhe **Modern** automaticamente em GPUs com Mesh Shaders e **Legado** em Pascal / RDNA 1 / Polaris — exibindo um banner de segurança com troca em 1 clique caso o modo Modern seja forçado numa GPU sem suporte.
 
@@ -124,13 +124,49 @@ O `reMono v2.0` reúne **dois motores dedicados dentro de um único Launcher**, 
 
 ## ⌨️ Atalhos In-Game
 
+> **`F1`–`F4` e `F11`–`F12` ficam 100% livres para mods** (`Kerosene`, `VISE`, `ViceHook`). Você também pode exigir **`Shift`** ou **`Insert`** junto com `F5–F10` em **Configurações → Desempenho, HUD & Logs → Modificador de Atalhos** (ou pelo atalho direto dentro da aba **Mods**, via `LARP_HOTKEY_MODIFIER=none|shift|insert`).
+
 | Atalho | Ação |
 |---|---|
 | **`F10`** | Abrir Menu Gráfico e Controles Unificado (`Simples \| Avançado`, botão `Aplicar alterações`) |
-| **`F9`** *(ou **`Shift+F9`** com FasterMP)* | Alternar HUD de Desempenho Neon Sunset Glass (`Off → Mini → Compacto → Resumo → Completo → Avançado`) |
-| **`F7`** | Alternar Câmera em 1ª Pessoa (com toast no topo-centro) |
+| **`F9`** *(ou **`Shift+F9`** com FasterMP)* | Alternar HUD de Desempenho Neon Sunset Glass (`Off → Mini → Compacto → Resumo → Completo → Avançado`) com toast suave de transição |
+| **`Ctrl + F9`** | Ligar / Desligar instantaneamente o Overlay inteiro de desempenho (mantém o modo ativo salvo) |
+| **`F8`** | Alternar Auto-Centralização da Câmera de Veículo (`Auto / Ligado / Desligado`) |
+| **`F7`** | Alternar Câmera em 1ª Pessoa |
+| **`F6`** | Liberar / Capturar Cursor do Mouse |
+| **`F5`** | Alternar Direção pelo Teclado (`Ligado / A Pé`) |
 | **`[` / `]`** | Ajustar sensibilidade de mira do mouse ao vivo |
 | **`Alt + Enter`** | Alternar Tela Cheia Sem Bordas (Direct Flip) / Janela |
+
+> **Autores de Mods — `UniversalToast` ABI v1:** A `remono_modern.dll` exporta [`universal_toast_v1`](docs/UNIVERSAL-TOAST.md) ([header C](docs/universal_toast.h)) para notificações nativas sem dependências (`TopQuick` com pilha vertical de até 3 toasts + animação fade/slide estilo Toastr e `BottomWide` fixo na barra inferior).
+
+---
+
+<details>
+<summary><strong>🔨 Compilar a partir do Código-Fonte (Desenvolvedores)</strong></summary>
+
+Requer **Rust** (`x86_64-pc-windows-msvc`), **MSVC Build Tools**, **Node.js 20+** e **`dxc.exe`** x64.
+
+```powershell
+# 1. Motor reMono Modern (x86-64-v3 nativo com Fat-LTO)
+cd modern
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+cargo build --release -p remono-modern -p remono-pc
+
+# 2. Motor reMono Legado (x86-64-v3 portável com Fat-LTO)
+cd ..
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+cargo build --release -p larp
+
+# 3. Launcher nativo de desktop (Rust + Tauri v2)
+cd launcher
+npm install
+npm run build
+cd src-tauri
+cargo build --release
+```
+
+</details>
 
 ---
 
