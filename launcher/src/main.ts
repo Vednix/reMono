@@ -2767,17 +2767,31 @@ async function handleClick(el: HTMLElement): Promise<void> {
         )
       } finally {
         state.installingComponent = null
+        if (state.updateProgress?.stage === 'done') {
+          state.updateProgress = null
+        }
         render()
       }
       return
     }
     case 'install-update':
       try {
-        await invoke('install_update', {
+        const updated = await invoke<UpdateInfo>('install_update', {
           larpExe: state.config.paths.larpExe,
           gitUrl: state.config.community.gitUrl,
           includePrereleases: Boolean(state.config.launch.includePrereleases),
         })
+        if (updated) {
+          state.updateInfo = updated
+        }
+        if (state.updateProgress?.stage === 'done') {
+          state.updateProgress = null
+        }
+        state.showUpdateModal = false
+        await refreshEngineInventory()
+        await refreshShaderCacheQuick()
+        showToast(tr('Atualização aplicada com sucesso!', 'Update applied successfully!'))
+        render()
       } catch (err) {
         showToast(tr(`Erro na atualização: ${err}`, `Update failed: ${err}`), true)
       }
@@ -4277,6 +4291,15 @@ async function init(): Promise<void> {
     state.updateProgress = ev.payload
     if (!hadProg || stageChanged || !patchUpdateProgressDom(ev.payload)) {
       render()
+    }
+    if (ev.payload.stage === 'done') {
+      const doneMsg = ev.payload.message
+      window.setTimeout(() => {
+        if (state.updateProgress?.stage === 'done' && state.updateProgress.message === doneMsg) {
+          state.updateProgress = null
+          render()
+        }
+      }, 3000)
     }
   })
 

@@ -1370,9 +1370,33 @@ pub fn install_and_restart(
     git_url: Option<&str>,
     include_prereleases: bool,
 ) -> Result<UpdateInfo> {
-    let info = check(git_url, include_prereleases)?;
+    let mut info = check_for_base(Some(base), git_url, include_prereleases)?;
     if !info.update_available {
         return Ok(info);
+    }
+    // If the Launcher binary itself is already on `latest_version`, apply only the pending
+    // modular engine components (modern / legacy) in-place without restarting the Launcher.
+    if !is_newer(CURRENT_VERSION, &info.latest_version) {
+        let pending: Vec<String> = info
+            .component_updates
+            .iter()
+            .filter(|c| c.update_available && c.id != "launcher")
+            .map(|c| c.id.clone())
+            .collect();
+        if !pending.is_empty() {
+            for comp_id in pending {
+                info = install_component(
+                    app,
+                    base,
+                    larp_exe,
+                    git_url,
+                    include_prereleases,
+                    None,
+                    &comp_id,
+                )?;
+            }
+            return Ok(info);
+        }
     }
     install_info_and_restart(app, base, larp_exe, info)
 }

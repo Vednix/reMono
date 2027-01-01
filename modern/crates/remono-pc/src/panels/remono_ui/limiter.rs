@@ -84,9 +84,11 @@ const GPU_STALL_TDP_RATIO: f32 = 0.68;
 fn gpu_stall_detect_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_REMONO_GPU_STALL_DETECT")
+        // Opt-in only (`LARP_REMONO_GPU_STALL_DETECT=1`): high-TDP GPUs (e.g. RTX 5070 Ti 300-350W)
+        // routinely saturate at 98% GPU while drawing ~50-55% TDP under DLSS/FG, causing false stall alerts.
+        std::env::var("LARP_REMONO_GPU_STALL_DETECT")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 

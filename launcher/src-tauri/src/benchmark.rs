@@ -589,10 +589,21 @@ pub fn parse_latest_log_telemetry(root: &Path) -> Option<SessionTelemetry> {
                 pipelines_loaded = Some(p);
             }
         }
-        if line.contains("spilling overflow streamed textures to PC RAM (L0)") {
+        // Modern engine log telemetry equivalents
+        if line.contains("card_budget=") {
+            if let Some(b) = extract_u64_kv(line, "card_budget=") {
+                vram_budget_mb = Some(b);
+            }
+        }
+        if line.contains("spilling overflow streamed textures to PC RAM (L0)")
+            || line.contains("heaps beside the card")
+                && !line.contains("0 MiB of heaps beside the card")
+        {
             l0_spill_active = true;
         }
-        if line.contains("using non-RT SM 6.6 miss-stub replacements") {
+        if line.contains("using non-RT SM 6.6 miss-stub replacements")
+            || line.contains("ray tracing is off: nothing is built for rays")
+        {
             no_rt_active = true;
         }
     }
@@ -1081,8 +1092,9 @@ fn utc_stamp() -> String {
     format!("{year:04}{m:02}{d:02}-{hour:02}{min:02}{sec:02}")
 }
 
-/// Starts a standalone timed Intel PresentMon ETW capture targeting `reMono.exe`
-/// and saving the CSV inside `<root>/benchmarks/`.
+/// Starts a standalone timed Intel PresentMon ETW capture targeting the active
+/// game process (`remono-game.exe` on Modern, `reMono.exe` on Legacy) and saving
+/// the CSV inside `<root>/benchmarks/`.
 pub fn start_timed_capture(root: &Path, duration_secs: u32) -> Result<PathBuf> {
     let pm_exe = process::find_presentmon_exe(root).context(
         "Intel PresentMon is not installed yet. Install it in PC Setup -> Runtimes or click Record Reference Test to download it automatically.",
@@ -1095,8 +1107,23 @@ pub fn start_timed_capture(root: &Path, duration_secs: u32) -> Result<PathBuf> {
 
     #[cfg(windows)]
     {
+        // Auto-detect whether Modern (`remono-game.exe`) or Legacy (`reMono.exe`) is running;
+        // default to `remono-game.exe` if neither is detected yet (Modern is default on supported GPUs).
+        let target_proc = {
+            let out = process::command("tasklist.exe")
+                .args(["/FI", "IMAGENAME eq reMono.exe", "/NH"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
+                .unwrap_or_default();
+            if out.contains("remono.exe") {
+                "reMono.exe"
+            } else {
+                "remono-game.exe"
+            }
+        };
         let args = format!(
-            "--process_name reMono.exe --output_file \"{}\" --timed {duration} --stop_existing_session --terminate_after_timed --terminate_on_proc_exit --no_console_stats",
+            "--process_name {target_proc} --output_file \"{}\" --timed {duration} --stop_existing_session --terminate_after_timed --terminate_on_proc_exit --no_console_stats",
             out_csv.display()
         );
         let script = format!(

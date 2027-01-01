@@ -216,6 +216,10 @@ pub(super) fn shown() {
         if world_drawn() {
             GAMEPLAY_FRAMES.fetch_add(1, Relaxed);
             crate::engine::jobs::frame(took);
+            let dt_us = took.as_micros().min(u32::MAX as u128) as u32;
+            if dt_us > 0 {
+                super::ftbin::record(dt_us);
+            }
         }
         let since = rate.meanwhile.frame();
         // (What the engine's thread made is shown one or two frames later.)
@@ -234,6 +238,7 @@ pub(super) fn shown() {
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
     }
     if let Some(past) = past {
+        super::ftbin::flush();
         let memory = super::card::memory();
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
         tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));

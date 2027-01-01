@@ -4439,11 +4439,11 @@ function renderShadersTab(s: AppState): string {
         </div>
       </div>
       ${
-        up
+        up && up.stage !== 'done'
           ? `
         <div class="update-prog-box" data-update-prog-box>
           <div class="update-prog-head">
-            <span data-update-prog-msg>${esc(up.message)}</span>
+            <span data-update-prog-msg>${esc(translateUpdateMessage(up.message, lang))}</span>
             <span class="rt-dl-pct" data-update-prog-pct>${updatePct != null ? `${updatePct}%` : '...'}</span>
           </div>
           <div class="progress-track" style="margin-top:6px"><div class="progress-fill ${updatePct == null ? 'indeterminate' : ''}" data-update-prog-fill style="width:${updatePct ?? 100}%"></div></div>
@@ -4465,7 +4465,9 @@ function renderShadersTab(s: AppState): string {
                 c.id === 'modern'
                   ? 'reMono Modern'
                   : c.id === 'legacy'
-                    ? 'reMono Legado'
+                    ? lang === 'en'
+                      ? 'reMono Legacy'
+                      : 'reMono Legado'
                     : 'reMono Launcher'
               const busy = s.installingComponent === c.id
               return `
@@ -5177,7 +5179,7 @@ function renderModCard(s: AppState, mod: ModEntry): string {
               ? `<button type="button" class="btn neon sm" data-action="launch-coop">${ICONS.play} ${esc(t(lang, 'dock.playCoop'))}</button>`
               : ''
           }
-          <button type="button" class="btn ${mod.updateAvailable ? 'warn' : 'primary'} sm" data-action="install-mod" data-id="${esc(mod.id)}" ${prog ? 'disabled' : ''}>
+          <button type="button" class="btn ${mod.updateAvailable ? 'warn' : mod.installed ? '' : 'primary'} sm" data-action="install-mod" data-id="${esc(mod.id)}" ${prog ? 'disabled' : ''}>
             ${
               prog
                 ? esc(
@@ -5199,8 +5201,8 @@ function renderModCard(s: AppState, mod: ModEntry): string {
                     : `Atualizar p/ ${mod.latestVersion}`
                   : mod.installed
                     ? lang === 'en'
-                      ? 'Update / Reinstall'
-                      : 'Atualizar'
+                      ? 'Reinstall'
+                      : 'Reinstalar'
                     : lang === 'en'
                       ? 'Install'
                       : 'Instalar'
@@ -8099,9 +8101,18 @@ function renderModals(s: AppState): string {
 
           <div class="modal-body">
             <div class="update-version-row">
-              <span class="pill">v${esc(appVer)}</span>
-              <span class="update-version-arrow">&#8594;</span>
-              <span class="pill ok">v${esc(u.latestVersion)}${u.isPrerelease ? ' · Pre-release' : ''}</span>
+              ${(() => {
+                const pendingComps = (u.componentUpdates ?? []).filter((c) => c.updateAvailable && c.id !== 'launcher')
+                if (appVer === u.latestVersion && pendingComps.length > 0) {
+                  return pendingComps
+                    .map(
+                      (c) =>
+                        `<span class="pill">${esc(c.id === 'modern' ? 'Modern' : 'Legacy')} v${esc(c.installedVersion ?? '?')}</span><span class="update-version-arrow">&#8594;</span><span class="pill ok">v${esc(c.latestVersion)}</span>`,
+                    )
+                    .join(' ')
+                }
+                return `<span class="pill">v${esc(appVer)}</span><span class="update-version-arrow">&#8594;</span><span class="pill ok">v${esc(u.latestVersion)}${u.isPrerelease ? ' · Pre-release' : ''}</span>`
+              })()}
               <span class="pill info">SHA-256 ${lang === 'en' ? 'Verified' : 'Verificado'}</span>
               ${pkgLabel ? `<span class="pill">${esc(pkgLabel)}</span>` : ''}
             </div>

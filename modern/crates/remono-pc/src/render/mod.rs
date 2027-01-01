@@ -68,6 +68,7 @@ mod fast;
 mod field;
 pub(crate) mod figures;
 mod filling;
+pub(crate) mod ftbin;
 mod lone;
 mod native_opt;
 mod finished;
