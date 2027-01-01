@@ -4998,8 +4998,8 @@ function renderModConfigPanel(s: AppState, mod: ModEntry, lang: 'pt-BR' | 'en'):
   if (mod.id === 'variable-weather') {
     const enabled = val('weather', 'enabled', '1') === '1'
     const fairShare = val('weather', 'fair_share', '40')
-    const minH = val('weather', 'spell_hours_min', '4')
-    const maxH = val('weather', 'spell_hours_max', '48')
+    const minM = val('weather', 'spell_minutes_min', '10')
+    const maxM = val('weather', 'spell_minutes_max', '90')
     const variance = val('weather', 'variance', 'high').toLowerCase()
     const hurricanes = val('weather', 'hurricanes', '1') === '1'
     const force = val('weather', 'force', 'none')
@@ -5024,7 +5024,7 @@ function renderModConfigPanel(s: AppState, mod: ModEntry, lang: 'pt-BR' | 'en'):
       <div class="mod-guide" style="margin-top:12px">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
           <strong>${lang === 'en' ? 'Mod Settings' : 'Configurações do Mod'} · <code>${esc(cfg.fileName)}</code></strong>
-          <button type="button" class="btn primary sm" data-action="save-mod-config" data-id="${esc(mod.id)}">${lang === 'en' ? 'Save Mod Settings' : 'Salvar Config do Mod'}</button>
+          <span class="pill ok">${lang === 'en' ? 'Auto-saved on change ✓' : 'Salvo automaticamente ✓'}</span>
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -5062,13 +5062,13 @@ function renderModConfigPanel(s: AppState, mod: ModEntry, lang: 'pt-BR' | 'en'):
         </div>
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label">${lang === 'en' ? 'Spell Duration (in-game hours)' : 'Duração dos Ciclos (horas no jogo)'}</div>
-            <div class="setting-desc">${lang === 'en' ? 'Min and max hours per fair/unsettled spell (default 4–48 h).' : 'Duração mínima e máxima de cada ciclo climático (padrão 4 a 48 h).'}</div>
+            <div class="setting-label">${lang === 'en' ? 'Spell Duration (real minutes)' : 'Duração dos Ciclos (minutos reais)'}</div>
+            <div class="setting-desc">${lang === 'en' ? 'Min and max real minutes per fair/unsettled spell (default 10–90 min).' : 'Duração mínima e máxima de cada ciclo climático em minutos reais (padrão 10 a 90 min).'}</div>
           </div>
           <div class="setting-ctrl" style="gap:6px">
-            <input type="number" min="1" max="168" value="${esc(minH)}" style="width:74px" title="Min" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="spell_hours_min">
+            <input type="number" min="1" max="360" value="${esc(minM)}" style="width:74px" title="Min" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="spell_minutes_min">
             <span style="color:var(--fg-muted)">–</span>
-            <input type="number" min="1" max="168" value="${esc(maxH)}" style="width:74px" title="Max" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="spell_hours_max">
+            <input type="number" min="1" max="360" value="${esc(maxM)}" style="width:74px" title="Max" data-action="mod-cfg-field" data-id="${esc(mod.id)}" data-section="weather" data-key="spell_minutes_max">
           </div>
         </div>
         <div class="setting-row">
@@ -5120,7 +5120,7 @@ function renderModConfigPanel(s: AppState, mod: ModEntry, lang: 'pt-BR' | 'en'):
     <div class="mod-guide" style="margin-top:12px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
         <strong>${lang === 'en' ? 'Mod Settings' : 'Configurações do Mod'} · <code>${esc(cfg.fileName)}</code></strong>
-        <button type="button" class="btn primary sm" data-action="save-mod-config" data-id="${esc(mod.id)}">${lang === 'en' ? 'Save Mod Settings' : 'Salvar Config do Mod'}</button>
+        <span class="pill ok">${lang === 'en' ? 'Auto-saved on change ✓' : 'Salvo automaticamente ✓'}</span>
       </div>
       ${cfg.entries
         .map(
@@ -5291,6 +5291,30 @@ function renderModsTab(s: AppState): string {
         </div>
         <div class="setting-ctrl">
           ${toggleBtn('launch-toggle', cfg.launch.noMods, 'noMods')}
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">
+            ${lang === 'en' ? 'reMono Hotkeys (F5–F10) · Mod Compatibility' : 'Atalhos do reMono (F5–F10) · Conflitos com Mods'}
+            <span class="pill info">${
+              cfg.launch.hotkeyModifier === 'shift'
+                ? 'Shift + F5–F10'
+                : cfg.launch.hotkeyModifier === 'insert'
+                  ? 'Insert + F5–F10'
+                  : lang === 'en'
+                    ? 'Direct (F5–F10)'
+                    : 'Direto (F5–F10)'
+            }</span>
+          </div>
+          <div class="setting-desc">${
+            lang === 'en'
+              ? 'F1–F4 are always free for mods (Kerosene, VISE, ViceHook). Ctrl+F9 toggles the entire overlay ON/OFF. If a mod uses F5–F10, combine reMono hotkeys with Shift or Insert.'
+              : 'F1–F4 ficam 100% livres para mods (Kerosene, VISE, ViceHook). Ctrl+F9 liga/desliga o overlay inteiro. Se algum mod usar F5–F10, combine os atalhos do reMono com Shift ou Insert.'
+          }</div>
+        </div>
+        <div class="setting-ctrl">
+          <button type="button" class="btn sm" data-action="goto-hotkey-modifier">${lang === 'en' ? 'Configure Hotkeys →' : 'Configurar Atalhos →'}</button>
         </div>
       </div>
     </div>
@@ -6666,6 +6690,23 @@ function renderSettingsTab(s: AppState): string {
           </div>
         </div>
         ${panelScaleDef ? renderDefRow(panelScaleDef, lang === 'en' ? 'F9 HUD Scale' : 'Tamanho do HUD F9', lang === 'en' ? 'Scales F9 overlay text and panel size (75% to 200%).' : 'Escala o texto e o painel de métricas do F9 (75% a 200%).') : ''}
+        <div class="setting-row${hitCls('hotkeyModifier')}" data-setting-key="hotkeyModifier">
+          <div class="setting-info">
+            <div class="setting-label">${lang === 'en' ? 'reMono In-Game Hotkey Modifier (F5–F10)' : 'Modificador de Atalhos do reMono (F5–F10)'}</div>
+            <div class="setting-desc">${
+              lang === 'en'
+                ? 'Choose whether F5–F10 trigger directly or require holding Shift or Insert (avoids conflicts with mods like Kerosene/VISE). F1–F4 are always free for mods; Ctrl+F9 toggles the whole overlay ON/OFF.'
+                : 'Define se F5–F10 funcionam direto ou exigem segurar Shift ou Insert (evita conflito com mods como Kerosene/VISE). F1–F4 ficam sempre livres para mods; Ctrl+F9 liga/desliga o overlay inteiro.'
+            }</div>
+          </div>
+          <div class="setting-ctrl">
+            ${segButtons('launch-hotkey-modifier', cfg.launch.hotkeyModifier || 'none', [
+              { value: 'none', label: lang === 'en' ? 'None (F5–F10)' : 'Nenhum (F5–F10)' },
+              { value: 'shift', label: 'Shift + F5–F10' },
+              { value: 'insert', label: 'Insert + F5–F10' },
+            ])}
+          </div>
+        </div>
         <div class="setting-row${hitCls('audioAsync')}" data-setting-key="audioAsync">
           <div class="setting-info"><div class="setting-label">${lang === 'en' ? 'Async Audio DSP Threading (LARP_AUDIO_ASYNC)' : 'Áudio DSP Assíncrono (LARP_AUDIO_ASYNC)'} ${renderImpactBadges('audio_async', false, lang)}</div><div class="setting-desc">${lang === 'en' ? 'Keeps Opus decoding and DSP/Reverb on dedicated threads off the main game thread.' : 'Mantém decodificação Opus e DSP/Reverb em threads dedicadas fora da thread principal.'}</div></div>
           <div class="setting-ctrl">${toggleBtn('launch-toggle', cfg.launch.audioAsync, 'audioAsync')}</div>

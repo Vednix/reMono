@@ -246,6 +246,8 @@ pub struct LaunchOptions {
     pub perf_graph_style: String,
     /// "remono" | "larp" | "ember" | ...
     pub overlay_theme: String,
+    /// Modifier key required alongside F5–F10 in-game hotkeys: "none" (default) | "shift" | "insert"
+    pub hotkey_modifier: String,
     pub one_queue: bool,
     pub heap_scatter: bool,
     pub send_as_prepared: bool,
@@ -343,6 +345,7 @@ impl Default for LaunchOptions {
             perf_mem_unit: "gb".into(),
             perf_graph_style: "equalizer".into(),
             overlay_theme: "larp".into(),
+            hotkey_modifier: "none".into(),
             one_queue: true,
             heap_scatter: true,
             send_as_prepared: true,
@@ -696,6 +699,10 @@ impl Config {
         ensure!(
             matches!(options.perf_mem_unit.as_str(), "gb" | "mb"),
             "Choose a valid F9 memory unit"
+        );
+        ensure!(
+            matches!(options.hotkey_modifier.as_str(), "none" | "shift" | "insert"),
+            "Choose a valid hotkey modifier (none, shift, or insert)"
         );
         ensure!(
             matches!(options.perf_graph_style.as_str(), "equalizer" | "sparkline"),
@@ -1844,6 +1851,12 @@ fn sanitize_launch_options(
         "perfMemUnit",
         matches!(opts.perf_mem_unit.as_str(), "gb" | "mb"),
         "Unsupported F9 memory unit; reset to default"
+    );
+    check_str!(
+        hotkey_modifier,
+        "hotkeyModifier",
+        matches!(opts.hotkey_modifier.as_str(), "none" | "shift" | "insert"),
+        "Unsupported hotkey modifier; reset to default"
     );
     check_str!(
         perf_graph_style,

@@ -493,6 +493,17 @@ export function buildSpotlightCatalog(s: AppState): SpotlightItem[] {
       targetKey: 'streamBudget',
     },
     {
+      id: 'set-hotkey-modifier',
+      title: en ? 'reMono In-Game Hotkey Modifier (F5–F10 / Shift / Insert)' : 'Modificador de Atalhos do reMono (F5–F10 / Shift / Insert)',
+      subtitle: en ? 'Avoid mod hotkey conflicts (Kerosene/VISE): require Shift or Insert alongside F5–F10. Ctrl+F9 toggles overlay.' : 'Evite conflitos com mods (Kerosene/VISE): exija Shift ou Insert junto com F5–F10. Ctrl+F9 alterna o overlay.',
+      category: en ? 'Settings · Performance & HUD' : 'Configurações · Desempenho & HUD',
+      keywords: 'hotkey hotkeys atalho atalhos tecla teclas f5 f6 f7 f8 f9 f10 ctrl+f9 shift insert kerosene conflito mod overlay LARP_HOTKEY_MODIFIER',
+      tags: ['F5–F10', 'Ctrl+F9', 'Shift', 'Insert'],
+      tab: 'settings',
+      settingsSub: 'desempenho',
+      targetKey: 'hotkeyModifier',
+    },
+    {
       id: 'set-paths',
       title: en ? 'Game Folder, Executable, Cache & Shader-Replace Paths' : 'Diretórios do Jogo, Executável, Cache e Shader-Replace',
       subtitle: en ? 'Configure gameDir, reMono.exe, data/, cache/ and shader-replace/' : 'Configurar pasta do jogo, reMono.exe, data/, cache/ e shader-replace/',

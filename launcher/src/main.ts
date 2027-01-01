@@ -1253,6 +1253,28 @@ async function handleClick(el: HTMLElement): Promise<void> {
       scheduleSaveConfig()
       render()
       return
+    case 'launch-hotkey-modifier':
+      state.config.launch.hotkeyModifier = value === 'shift' || value === 'insert' ? value : 'none'
+      scheduleSaveConfig()
+      render()
+      return
+    case 'goto-hotkey-modifier': {
+      state.tab = 'settings'
+      state.settingsSub = 'desempenho'
+      state.highlightKey = 'hotkeyModifier'
+      render()
+      window.requestAnimationFrame(() => {
+        const target = root.querySelector<HTMLElement>('[data-setting-key="hotkeyModifier"]')
+        target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      })
+      window.setTimeout(() => {
+        if (state.highlightKey === 'hotkeyModifier') {
+          state.highlightKey = null
+          root.querySelectorAll('.spotlight-hit').forEach((n) => n.classList.remove('spotlight-hit'))
+        }
+      }, 2600)
+      return
+    }
     case 'launch-rebar-direct':
       state.config.launch.rebarDirectMode = value === 'on' || value === 'off' ? value : 'auto'
       scheduleSaveConfig()
@@ -3893,6 +3915,22 @@ async function handleChange(el: HTMLInputElement | HTMLSelectElement): Promise<v
         found.value = el.value
       } else {
         cfg.entries.push({ section, key: fieldKey, value: el.value })
+      }
+      // Instant auto-save to the mod's .ini file so users never have to hunt for a Save button.
+      if (state.config) {
+        const snapshot = cfg.entries.map((e) => ({ ...e }))
+        void invoke<ModConfigPayload>('save_mod_config', {
+          config: state.config,
+          id: modId,
+          entries: snapshot,
+        })
+          .then((saved) => {
+            state.modConfigs[modId] = saved
+            showToast(tr(`Salvo em ${saved.fileName} ✓`, `Saved to ${saved.fileName} ✓`))
+          })
+          .catch((err) => {
+            showToast(tr(`Erro ao salvar ${cfg.fileName}: ${err}`, `Failed to save ${cfg.fileName}: ${err}`), true)
+          })
       }
       return
     }

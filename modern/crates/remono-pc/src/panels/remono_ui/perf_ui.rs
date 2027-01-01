@@ -81,7 +81,12 @@ pub struct NoticeToast {
     pub label: String,
     pub status: String,
     pub active_tone: bool,
+    /// `0.0..=1.0` renders the shrinking progress bar; `< 0.0` hides the bar (pinned/sticky).
     pub fraction: f32,
+    /// Master opacity (`0.0..=1.0`) for smooth Toastr fade-in / fade-out transitions.
+    pub opacity: f32,
+    /// `true` for the wide bottom-center status/controls bar (`BottomWide` slot).
+    pub wide: bool,
 }
 
 const NOTE_FONT: f32 = 11.2;
@@ -741,24 +746,39 @@ pub(crate) fn render_notice_toast(toast: &NoticeToast, output_w: u32, output_h: 
     };
     let lbl_w = Canvas::measure_ink(Face::Ui, lbl_fs, 600, &toast.label).0;
 
-    let max_design_w: f32 = if has_status { 540.0 } else { 620.0 };
+    let max_design_w: f32 = if toast.wide {
+        1040.0
+    } else if has_status {
+        540.0
+    } else {
+        620.0
+    };
     let chrome_w = pad * 2.0
         + if has_key { key_w + 10.0 } else { 0.0 }
         + if has_status { st_w + 12.0 } else { 0.0 };
-    let design_w: f32 = (chrome_w + lbl_w).clamp(312.0, max_design_w);
+    let min_design_w: f32 = if toast.wide { 420.0 } else { 312.0 };
+    let design_w: f32 = (chrome_w + lbl_w).clamp(min_design_w, max_design_w);
     let lbl_room = (design_w - chrome_w).max(120.0);
 
-    let wrapped_lines = if !has_status && lbl_w > lbl_room {
+    let wrapped_lines = if !toast.wide && !has_status && lbl_w > lbl_room {
         Canvas::wrap_text(Face::Ui, lbl_fs, 600, &toast.label, lbl_room, 2)
     } else {
         vec![toast.label.clone()]
     };
     let two_lines = wrapped_lines.len() >= 2;
-    let design_h: f32 = if two_lines { 58.0 } else { 44.0 };
+    let show_bar = toast.fraction >= 0.0;
+    let design_h: f32 = if two_lines {
+        58.0
+    } else if toast.wide && !show_bar {
+        38.0
+    } else {
+        44.0
+    };
 
+    let max_w_frac = if toast.wide { 0.90 } else { 0.64 };
     let k = (output_h as f32 / 1080.0)
         .clamp(0.72, 2.15)
-        .min((output_w as f32 * 0.64) / design_w);
+        .min((output_w as f32 * max_w_frac) / design_w);
     let pw = (design_w * k).round().max(1.0) as u32;
     let ph = (design_h * k).round().max(1.0) as u32;
 
@@ -823,14 +843,27 @@ pub(crate) fn render_notice_toast(toast: &NoticeToast, output_w: u32, output_h: 
         c.text_ui(Face::Ui, lbl_x * k, 10.5 * k, lbl_fs * k, 600, FG, 1.0, Align::Left, &lbl_fit);
     }
 
-    let bar_x = 14.0 * k;
-    let bar_y = (design_h - 9.5) * k;
-    let bar_w = (design_w - 28.0) * k;
-    let bar_h = (3.0 * k).max(2.0);
-    c.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, TRACK, 0.90);
-    let fill_w = (bar_w * toast.fraction.clamp(0.0, 1.0)).max(if toast.fraction > 0.0 { bar_h } else { 0.0 });
-    if fill_w > 0.5 {
-        c.fill_rounded_gradient_h(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, CYAN, PINK, 0.98);
+    if show_bar {
+        let bar_x = 14.0 * k;
+        let bar_y = (design_h - 9.5) * k;
+        let bar_w = (design_w - 28.0) * k;
+        let bar_h = (3.0 * k).max(2.0);
+        c.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, TRACK, 0.90);
+        let fill_w = (bar_w * toast.fraction.clamp(0.0, 1.0)).max(if toast.fraction > 0.0 { bar_h } else { 0.0 });
+        if fill_w > 0.5 {
+            c.fill_rounded_gradient_h(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, CYAN, PINK, 0.98);
+        }
+    }
+
+    let op = toast.opacity.clamp(0.0, 1.0);
+    if op < 0.996 {
+        let a_u32 = (op * 255.0).round() as u32;
+        for px in &mut c.px {
+            px[0] = ((u32::from(px[0]) * a_u32 + 127) / 255) as u8;
+            px[1] = ((u32::from(px[1]) * a_u32 + 127) / 255) as u8;
+            px[2] = ((u32::from(px[2]) * a_u32 + 127) / 255) as u8;
+            px[3] = ((u32::from(px[3]) * a_u32 + 127) / 255) as u8;
+        }
     }
 
     c.into_floating()
@@ -967,6 +1000,8 @@ mod tests {
             status: "ATIVO".into(),
             active_tone: true,
             fraction: 0.78,
+            opacity: 1.0,
+            wide: false,
         };
         let info_notice = NoticeToast {
             keycap: "MEMÓRIA".into(),
@@ -974,6 +1009,8 @@ mod tests {
             status: String::new(),
             active_tone: false,
             fraction: 0.65,
+            opacity: 1.0,
+            wide: false,
         };
 
         let pc = render(&compact, 2560, 1440, 100);

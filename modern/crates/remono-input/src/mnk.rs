@@ -3145,13 +3145,36 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         wm::WM_KEYDOWN => {
             let is_repeat = (lparam & (1 << 30)) != 0;
             if !is_repeat && !crate::held_out() {
+                let mod_ok = || {
+                    static MOD: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+                    let m = *MOD.get_or_init(|| {
+                        match std::env::var("LARP_HOTKEY_MODIFIER")
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "shift" => "shift",
+                            "insert" | "ins" => "insert",
+                            _ => "none",
+                        }
+                    });
+                    unsafe extern "system" {
+                        fn GetAsyncKeyState(vkey: i32) -> i16;
+                    }
+                    match m {
+                        "shift" => (unsafe { GetAsyncKeyState(0x10) } as u16 & 0x8000) != 0,
+                        "insert" => (unsafe { GetAsyncKeyState(0x2D) } as u16 & 0x8000) != 0,
+                        _ => true,
+                    }
+                };
                 match wparam {
-                    0x74 /* VK_F5 */ => {
+                    0x74 /* VK_F5 */ if mod_ok() => {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
                         crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
                     }
-                    0x75 /* VK_F6 */ => {
+                    0x75 /* VK_F6 */ if mod_ok() => {
                         let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         if unlocked {
                             crate::mouselook::set_captured(hwnd, false);
@@ -3162,7 +3185,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                         crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
                     }
-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
+                    0x77 /* VK_F8 */ if mod_ok() && crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
                         crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));

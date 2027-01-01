@@ -414,6 +414,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PREWARM_TIER",
     "LARP_DEFERRED_DRAIN",
     "LARP_PERF_OVERLAY",
+    "LARP_HOTKEY_MODIFIER",
     "LARP_RAM_TARGET_MB",
     "LARP_LOADING_ART",
     "LARP_PERF_CORNER",
@@ -599,6 +600,7 @@ fn prepare_modern_command(
     child
         .env("LARP_PERF_OVERLAY", perf_val)
         .env("LARP_PERF_CORNER", &launch.perf_overlay_corner)
+        .env("LARP_HOTKEY_MODIFIER", &launch.hotkey_modifier)
         .env("LARP_PERF_MEM_UNIT", &launch.perf_mem_unit)
         .env("LARP_PERF_GRAPH_STYLE", &launch.perf_graph_style)
         .env("LARP_OVERLAY_THEME", theme_spec)
@@ -942,6 +944,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_PRELOAD_NO_DEPTH", &launch.preload_no_depth)
         .env("LARP_PERF_OVERLAY", perf_val)
         .env("LARP_PERF_CORNER", &launch.perf_overlay_corner)
+        .env("LARP_HOTKEY_MODIFIER", &launch.hotkey_modifier)
         .env("LARP_PERF_MEM_UNIT", &launch.perf_mem_unit)
         .env("LARP_PERF_GRAPH_STYLE", &launch.perf_graph_style)
         .env("LARP_ONE_QUEUE", if launch.one_queue { "1" } else { "0" })

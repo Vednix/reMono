@@ -98,6 +98,7 @@ export interface LaunchOptions {
   perfMemUnit: string
   perfGraphStyle: string
   overlayTheme: string
+  hotkeyModifier?: string
   oneQueue: boolean
   heapScatter: boolean
   sendAsPrepared: boolean

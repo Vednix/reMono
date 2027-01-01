@@ -168,6 +168,18 @@ fn more_figures() {
     if next == overlay::NOTHING && rows::fps_line() {
         rows::set("fps_line", "0");
     }
+    let pt = remono_ui::limiter::portuguese();
+    let prefix = hotkey_prefix();
+    let keycap = if prefix.is_empty() { "F9".to_owned() } else { format!("{prefix}F9") };
+    let (status, active) = match next {
+        overlay::NOTHING => (if pt { "OCULTO" } else { "OFF" }, false),
+        overlay::MINI_LARP => ("MINI", true),
+        overlay::MINI_STRIP => (if pt { "COMPACTO" } else { "COMPACT" }, true),
+        overlay::SUMMARY => (if pt { "RESUMO" } else { "SUMMARY" }, true),
+        overlay::FULL => (if pt { "DETALHADO" } else { "DETAILED" }, true),
+        _ => (if pt { "AVANÇADO" } else { "ADVANCED" }, true),
+    };
+    notice::show_hotkey(&keycap, if pt { "HUD de Desempenho" } else { "Performance HUD" }, status, active);
     tell(Event::Changed);
 }
 
@@ -206,8 +218,78 @@ pub fn load(settings: std::path::PathBuf) {
     f1::load(settings);
 }
 
-/// Whether F1 to F4 are ours: a mod may want them for itself. F10 opens the menu either way, and in the menu every key is the menu's.
-static PANEL_KEYS: AtomicBool = AtomicBool::new(true);
+/// Whether F1 to F4 are ours: default OFF so mods (Kerosene, VISE, ViceHook) own F1–F4 cleanly.
+/// reMono uses F5–F10 (optionally gated by `LARP_HOTKEY_MODIFIER=none|shift|insert`) + `Ctrl+F9`.
+static PANEL_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// Configured modifier required alongside F5–F10 (`LARP_HOTKEY_MODIFIER`: `"none"` | `"shift"` | `"insert"`).
+pub(crate) fn hotkey_modifier() -> &'static str {
+    static MOD: OnceLock<&'static str> = OnceLock::new();
+    *MOD.get_or_init(|| {
+        match std::env::var("LARP_HOTKEY_MODIFIER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "shift" => "shift",
+            "insert" | "ins" => "insert",
+            _ => "none",
+        }
+    })
+}
+
+/// Prefix for hotkey toast keycaps (e.g. `""`, `"SHIFT+"`, `"INS+"`).
+pub(crate) fn hotkey_prefix() -> &'static str {
+    match hotkey_modifier() {
+        "shift" => "SHIFT+",
+        "insert" => "INS+",
+        _ => "",
+    }
+}
+
+/// Returns `true` when the user's configured `LARP_HOTKEY_MODIFIER` key is currently held
+/// (always `true` for `"none"`).
+pub(crate) fn modifier_active() -> bool {
+    const VK_INS: i32 = 0x2D;
+    match hotkey_modifier() {
+        "shift" => (unsafe { GetKeyState(VK_SHIFT.into()) }) < 0,
+        "insert" => (unsafe { GetKeyState(VK_INS) }) < 0,
+        _ => true,
+    }
+}
+
+/// Last non-zero overlay mode remembered by `Ctrl+F9` instant overlay hide/show toggle.
+static LAST_OVERLAY_MODE: AtomicU8 = AtomicU8::new(overlay::MINI_LARP);
+
+fn toggle_overlay_all() {
+    let cur = FIGURES.load(Relaxed);
+    let pt = remono_ui::limiter::portuguese();
+    if cur != overlay::NOTHING {
+        LAST_OVERLAY_MODE.store(cur, Relaxed);
+        FIGURES.store(overlay::NOTHING, Relaxed);
+        if rows::fps_line() {
+            rows::set("fps_line", "0");
+        }
+        notice::show_hotkey(
+            "CTRL+F9",
+            if pt { "Overlay de Desempenho" } else { "Performance Overlay" },
+            if pt { "OCULTO" } else { "HIDDEN" },
+            false,
+        );
+    } else {
+        let prev = LAST_OVERLAY_MODE.load(Relaxed);
+        let restored = if prev == overlay::NOTHING { overlay::MINI_LARP } else { prev };
+        FIGURES.store(restored, Relaxed);
+        notice::show_hotkey(
+            "CTRL+F9",
+            if pt { "Overlay de Desempenho" } else { "Performance Overlay" },
+            if pt { "VISÍVEL" } else { "VISIBLE" },
+            true,
+        );
+    }
+    tell(Event::Changed);
+}
 
 pub(crate) fn let_panel_keys(on: bool) {
     PANEL_KEYS.store(on, Relaxed);
@@ -338,7 +420,16 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             true
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F9 => {
-            if !f9_triggers_hud(shift(), fastermp_shift_f9()) {
+            if ctrl() {
+                if !again {
+                    toggle_overlay_all();
+                }
+                return true;
+            }
+            if !modifier_active() {
+                return false;
+            }
+            if hotkey_modifier() == "none" && !f9_triggers_hud(shift(), fastermp_shift_f9()) {
                 if !again {
                     static LAST_HINT: Mutex<Option<Instant>> = Mutex::new(None);
                     let mut last = lock(&LAST_HINT);
@@ -385,6 +476,9 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             true
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if open() || matches!(wparam, F1 | F10) => {
+            if !open() && wparam == F10 && !modifier_active() {
+                return false;
+            }
             if !again {
                 f1::textbox::window_has_a_key();
                 key(true);
@@ -566,8 +660,10 @@ struct Panels {
     limits: bool,
     /// The frame rate is, while there are no figures.
     rate: Option<overlay::line::Line>,
-    /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page or the frame rate.
+    /// The panels as they were painted last: the menu, the figures, what limits the frames, the achievements' page or the frame rate.
     painted: [Option<Arc<Pane>>; 6],
+    /// Active UniversalToast panes (up to 3 stacked TopQuick + optional BottomWide).
+    notice_panes: Vec<Arc<Pane>>,
     /// The size of the picture they were painted for.
     picture: [u32; 2],
     failed: bool,
@@ -582,9 +678,10 @@ impl Panels {
 
     fn run(mut self, heard: &Receiver<Event>) {
         loop {
+            let now = Instant::now();
             let look = if open() { Self::OPEN } else { Self::CLOSED };
-            let next = self.next.into_iter().chain(self.notices.until()).min();
-            let wait = next.map_or(look, |next| next.saturating_duration_since(Instant::now()).min(look));
+            let next = self.next.into_iter().chain(self.notices.next_tick(now)).min();
+            let wait = next.map_or(look, |next| next.saturating_duration_since(now).min(look));
             let event = heard.recv_timeout(wait);
             let event = match event {
                 Ok(event) => Some(event),
@@ -653,7 +750,7 @@ impl Panels {
             self.painted[4] = self.awards.as_ref().and_then(|view| awards::paint(view, picture)).map(Arc::new);
         }
         if notice_changed {
-            self.painted[2] = if building::active() { None } else { self.notices.pane(picture, now) };
+            self.notice_panes = if building::active() { Vec::new() } else { self.notices.panes(picture, now) };
         }
         if figures == 0 {
             (self.painted[1], self.overlay) = (None, Default::default());
@@ -687,7 +784,8 @@ impl Panels {
                 self.painted[3] = self.paint(&limits::page(&numbers, &limits::Also::now()), settings::panel_scale(), other);
             }
         }
-        let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
+        let mut panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
+        panes.extend(self.notice_panes.iter().cloned());
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
