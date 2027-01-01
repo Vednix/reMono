@@ -124,13 +124,21 @@
 
 ## ⌨️ In-Game Hotkeys
 
+> **`F1`–`F4` & `F11`–`F12` are 100% free for mods** (`Kerosene`, `VISE`, `ViceHook`). You can also require **`Shift`** or **`Insert`** alongside `F5–F10` via **Settings → Performance, HUD & Logs → Hotkey Modifier** (or the quick link in the **Mods** tab, `LARP_HOTKEY_MODIFIER=none|shift|insert`).
+
 | Hotkey | Action |
 |---|---|
 | **`F10`** | Open Unified Graphics & Controls Overlay (`Simple \| Advanced`, batch `Apply Changes`) |
-| **`F9`** *(or **`Shift+F9`** with FasterMP)* | Cycle Neon Sunset Glass Performance HUD (`Off → Mini → Compact → Summary → Full → Advanced`) |
-| **`F7`** | Toggle First-Person Camera (with live top-center toast) |
+| **`F9`** *(or **`Shift+F9`** with FasterMP)* | Cycle Neon Sunset Glass Performance HUD (`Off → Mini → Compact → Summary → Full → Advanced`) with smooth mode toast |
+| **`Ctrl + F9`** | Toggle the entire Performance Overlay **ON / OFF** instantly (remembers your active mode) |
+| **`F8`** | Cycle Vehicle Camera Auto-Center (`Auto / On / Off`) |
+| **`F7`** | Toggle First-Person Camera |
+| **`F6`** | Release / Capture Mouse Cursor |
+| **`F5`** | Toggle Keyboard Driving (`On / On-Foot`) |
 | **`[` / `]`** | Adjust Mouse Aim Sensitivity live |
 | **`Alt + Enter`** | Toggle Borderless Fullscreen (Direct Flip) / Windowed |
+
+> **Mod Authors — `UniversalToast` ABI v1:** `remono_modern.dll` exports [`universal_toast_v1`](docs/UNIVERSAL-TOAST.md) ([C header](docs/universal_toast.h)) for zero-dependency native toasts (`TopQuick` 3-toast vertical stack with Toastr fade/slide + `BottomWide` pinned bar).
 
 ---
 
